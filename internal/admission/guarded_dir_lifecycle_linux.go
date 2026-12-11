@@ -22,13 +22,15 @@ var ErrGuardedDirLifecycle = errors.New("guarded dir original or authority unava
 // GuardedDirRoute is a protected writer-side pin. Never decode it from a
 // provider or owner RPC body. The stock scope must also match active enrollment.
 type GuardedDirRoute struct {
-	Allocation            nativeidentity.DirAllocation `json:"allocation"`
-	PreviousAllocationSHA string                       `json:"previous_allocation_sha256,omitempty"`
-	OwnerKey              string                       `json:"owner_public_key_hex"`
-	StorageKey            string                       `json:"storage_public_key_hex"`
-	FreeFloor             uint64                       `json:"free_floor_bytes"`
-	PolicyGeneration      uint64                       `json:"policy_generation,omitempty"`
-	ExclusionPolicySHA256 string                       `json:"exclusion_policy_sha256,omitempty"`
+	ContinuityLeaseID           string                       `json:"continuity_lease_id,omitempty"`
+	ContinuityEnforcementSHA256 string                       `json:"continuity_enforcement_sha256,omitempty"`
+	Allocation                  nativeidentity.DirAllocation `json:"allocation"`
+	PreviousAllocationSHA       string                       `json:"previous_allocation_sha256,omitempty"`
+	OwnerKey                    string                       `json:"owner_public_key_hex"`
+	StorageKey                  string                       `json:"storage_public_key_hex"`
+	FreeFloor                   uint64                       `json:"free_floor_bytes"`
+	PolicyGeneration            uint64                       `json:"policy_generation,omitempty"`
+	ExclusionPolicySHA256       string                       `json:"exclusion_policy_sha256,omitempty"`
 }
 
 // PolicyPinned reports whether the route carries both deployed writer-side
@@ -47,7 +49,7 @@ func (r GuardedDirRoute) ValidDeployed() bool {
 
 func (r GuardedDirRoute) Valid() bool {
 	policyOK := (r.PolicyGeneration == 0 && r.ExclusionPolicySHA256 == "") || r.PolicyPinned()
-	return r.Allocation.Valid() && r.Allocation.NativeProject == "default" && nonZeroDigest(r.OwnerKey) && nonZeroDigest(r.StorageKey) &&
+	return (r.ContinuityLeaseID == "" && r.ContinuityEnforcementSHA256 == "" || nonZeroDigest(r.ContinuityLeaseID) && nonZeroDigest(r.ContinuityEnforcementSHA256)) && r.Allocation.Valid() && r.Allocation.NativeProject == "default" && nonZeroDigest(r.OwnerKey) && nonZeroDigest(r.StorageKey) &&
 		r.OwnerKey != r.StorageKey && r.FreeFloor > 0 && policyOK &&
 		(r.PreviousAllocationSHA == "" || r.Allocation.Staged() && nonZeroDigest(r.PreviousAllocationSHA) && r.PreviousAllocationSHA != r.Allocation.Digest())
 }

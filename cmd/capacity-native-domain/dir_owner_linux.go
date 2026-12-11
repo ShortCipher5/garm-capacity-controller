@@ -57,6 +57,8 @@ type dirOwnerCapsuleConfig struct {
 }
 
 type dirOwnerConfiguration struct {
+	GenerationSource     *dircustody.GenerationSource        `json:"generation_source,omitempty"`
+	GenerationContinuity *dircapsule.GenerationContinuity    `json:"generation_continuity,omitempty"`
 	CapsuleAttachment    *dirOwnerCapsuleConfig              `json:"capsule_attachment,omitempty"`
 	EnableDirOwner       bool                                `json:"enable_dir_owner"`
 	DomainDir            string                              `json:"domain_dir"`
@@ -117,6 +119,12 @@ func loadDirOwnerConfig(path string) (dirOwnerConfiguration, error) {
 	}
 	if gatewayrpc.Decode(bytes.NewReader(raw), &c) != nil {
 		return c, errDirOwnerConfig
+	}
+	if c.GenerationSource != nil {
+		if !c.EnableDirOwner || c.GenerationContinuity == nil || c.CapsuleAttachment == nil || c.IntakeAuthority == nil {
+			return c, errDirOwnerConfig
+		}
+		return c, nil
 	}
 	return c, validateDirOwnerConfig(c)
 }
@@ -214,7 +222,8 @@ func inspectDirOwnerPreflight(ctx context.Context, c dirOwnerConfiguration) dirO
 	if pool.ProtectedImage == nil || pool.ProtectedImage.RunnerRelease != protectedboot.PinnedRunnerRelease {
 		report.HoldReasons = append(report.HoldReasons, "unapproved_runner_release")
 	}
-	if imgs, err := nativeapi.OpenRunnerImages(ctx, c.Policy, map[string]string{pool.Fingerprint: c.RunnerImage}, c.ImageByteLimit); err != nil {
+	policy, policyErr := nativeapi.NewGuardedDirPolicy(c.Policy)
+	if imgs, err := nativeapi.OpenGuardedDirRunnerImage(ctx, policy, c.Allocation, c.RunnerImage, c.ImageByteLimit); policyErr != nil || err != nil {
 		report.HoldReasons = append(report.HoldReasons, "runner_image_unverified")
 	} else {
 		imgs.Close()
@@ -337,7 +346,38 @@ func serveConfiguredDirOwner(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	return startConfiguredDirOwner(ctx, c)
+	if c.GenerationSource == nil {
+		return startConfiguredDirOwner(ctx, c)
+	}
+	return c.GenerationSource.Run(ctx, func(ctx context.Context, e dircustody.HostGenerationEvidence) error {
+		next := c
+		a := e.Result.Allocation
+		next.Allocation = a
+		next.Paths = e.Result.Paths
+		next.PlatformEnforcement = &e.Platform
+		next.ExclusionPolicySHA = e.Result.ExclusionPolicySHA256
+		next.Policy.DomainID = a.DomainID
+		pin, err := next.GenerationContinuity.ForGeneration(e)
+		if err != nil {
+			return err
+		}
+		intake := *next.IntakeAuthority
+		intake.Continuity = pin
+		next.IntakeAuthority = &intake
+		next.InitialKeeperHead, err = c.GenerationSource.RetirementHead(e, c.Keeper.Binding, writeranchor.RetirementRoleNative, c.InitialKeeperHead)
+		if err != nil {
+			return err
+		}
+		next.Keeper.ExpectedEpoch = next.InitialKeeperHead.Epoch
+		next.DomainDir, err = dircustody.GenerationDirectory(c.DomainDir, a.ID)
+		if err != nil {
+			return err
+		}
+		if err := validateDirOwnerConfig(next); err != nil {
+			return err
+		}
+		return startConfiguredDirOwner(ctx, next)
+	})
 }
 
 func openDirOwnerAttachment(c dirOwnerConfiguration) (*dircapsule.AttachmentClient, error) {
@@ -397,12 +437,6 @@ func startConfiguredDirOwner(ctx context.Context, c dirOwnerConfiguration) error
 	if pool.ProtectedImage == nil || pool.ProtectedImage.RunnerRelease != protectedboot.PinnedRunnerRelease {
 		return errDirOwnerConfig
 	}
-	images, err := nativeapi.OpenRunnerImages(ctx, c.Policy, map[string]string{pool.Fingerprint: c.RunnerImage}, c.ImageByteLimit)
-	if err != nil {
-		return errDirOwnerConfig
-	}
-	defer images.Close()
-
 	serverTLS, err := securefiles.LoadTLS(c.ServerTLS)
 	if err != nil {
 		return errDirOwnerConfig
@@ -474,6 +508,50 @@ func startConfiguredDirOwner(ctx context.Context, c dirOwnerConfiguration) error
 		return errDirOwnerConfig
 	}
 	defer exclusionClient.Close()
+	owner := tier1writer.GuardedDirNativeOwnerConfig{
+		Allocation:          c.Allocation,
+		Paths:               c.Paths,
+		Writer:              writerClient,
+		Keeper:              keeper,
+		Head:                c.InitialKeeperHead,
+		WriterKey:           ed25519.PublicKey(writerKeyRaw),
+		StorageKey:          ed25519.PublicKey(storageKeyRaw),
+		OwnerKey:            ownerKey,
+		CurrentGeneration:   fenceClient,
+		Custody:             custodyClient,
+		RetirementExclusion: exclusionClient.RequestRetirement,
+	}
+	server := tier1writer.GuardedDirOwnerServerConfig{
+		TLS:              serverTLS,
+		WriterLeaf:       c.WriterLeaf,
+		OwnerClientLeaf:  c.OwnerClientLeaf,
+		NativeServerName: c.NativeServerName,
+	}
+	listen := func() (net.Listener, error) {
+		ln, err := net.Listen("tcp", c.Listen)
+		if err != nil {
+			return nil, errors.New("guarded dir owner listener failed")
+		}
+		return ln, nil
+	}
+	exit, err := nativeapi.ReadRetainedCapsuleExit(c.DomainDir, c.Allocation, ownerKey.Public().(ed25519.PublicKey))
+	if err == nil {
+		ln, err := listen()
+		if err != nil {
+			return err
+		}
+		defer ln.Close()
+		server.Listener = ln
+		return tier1writer.ServeRetiredCapsuleOwner(ctx, exit, owner, server)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read exact capsule exit journal: %w", err)
+	}
+	images, err := nativeapi.OpenGuardedDirRunnerImage(ctx, policy, c.Allocation, c.RunnerImage, c.ImageByteLimit)
+	if err != nil {
+		return errDirOwnerConfig
+	}
+	defer images.Close()
 
 	// Intake coordinator: when no commissioned external intake authority is
 	// configured, Coordinator fails closed with ErrUpstreamIntakeContractMissing
@@ -540,32 +618,14 @@ func startConfiguredDirOwner(ctx context.Context, c dirOwnerConfiguration) error
 	}
 	defer birth.Close()
 
-	ln, err := net.Listen("tcp", c.Listen)
+	ln, err := listen()
 	if err != nil {
-		return errors.New("guarded dir owner listener failed")
+		return err
 	}
 	defer ln.Close()
-
-	return tier1writer.ServeFreshGuardedDirOwner(ctx, birth, policy, images, tier1writer.GuardedDirNativeOwnerConfig{
-		Allocation:          c.Allocation,
-		Paths:               c.Paths,
-		Writer:              writerClient,
-		Keeper:              keeper,
-		Head:                c.InitialKeeperHead,
-		WriterKey:           ed25519.PublicKey(writerKeyRaw),
-		StorageKey:          ed25519.PublicKey(storageKeyRaw),
-		OwnerKey:            ownerKey,
-		Lease:               exclusionClient.RequestLease,
-		CurrentGeneration:   fenceClient,
-		Custody:             custodyClient,
-		Intake:              intakeCoord,
-		RetirementExclusion: exclusionClient.RequestRetirement,
-		StockRegistration:   attachmentClient.Register,
-	}, tier1writer.GuardedDirOwnerServerConfig{
-		Listener:         ln,
-		TLS:              serverTLS,
-		WriterLeaf:       c.WriterLeaf,
-		OwnerClientLeaf:  c.OwnerClientLeaf,
-		NativeServerName: c.NativeServerName,
-	})
+	server.Listener = ln
+	owner.Lease = exclusionClient.RequestLease
+	owner.Intake = intakeCoord
+	owner.StockRegistration = attachmentClient.Register
+	return tier1writer.ServeFreshGuardedDirOwner(ctx, birth, policy, images, owner, server)
 }

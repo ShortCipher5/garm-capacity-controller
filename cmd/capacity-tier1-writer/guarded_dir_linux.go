@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircapsule"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirfence"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
@@ -45,20 +46,21 @@ type writerGuardedDirIntakeConfig struct {
 }
 
 type writerGuardedDirConfig struct {
-	Provider            *writerGuardedDirProviderConfig `json:"provider,omitempty"`
-	Fence               *writerGuardedDirFenceConfig    `json:"generation_fence,omitempty"`
-	Intake              *writerGuardedDirIntakeConfig   `json:"intake_authority,omitempty"`
-	RepositoryNumericID int64                           `json:"repository_numeric_id,omitempty"`
-	LaneTemplateOnly    bool                            `json:"lane_template_only,omitempty"`
-	RetainedOnly        bool                            `json:"retained_only,omitempty"`
-	Route               admission.GuardedDirRoute       `json:"route"`
-	Endpoint            string                          `json:"custodian_endpoint"`
-	ServerSPKI          string                          `json:"custodian_spki_sha256"`
-	LeaseTLS            securefiles.TLSFiles            `json:"lease_tls"`
-	ReaderTLS           securefiles.TLSFiles            `json:"reader_tls"`
-	OwnerEndpoint       string                          `json:"owner_endpoint"`
-	OwnerTLS            securefiles.TLSFiles            `json:"owner_tls"`
-	CreateSeed          string                          `json:"create_seed_file,omitempty"`
+	GenerationContinuity *dircapsule.GenerationContinuity `json:"generation_continuity,omitempty"`
+	Provider             *writerGuardedDirProviderConfig  `json:"provider,omitempty"`
+	Fence                *writerGuardedDirFenceConfig     `json:"generation_fence,omitempty"`
+	Intake               *writerGuardedDirIntakeConfig    `json:"intake_authority,omitempty"`
+	RepositoryNumericID  int64                            `json:"repository_numeric_id,omitempty"`
+	LaneTemplateOnly     bool                             `json:"lane_template_only,omitempty"`
+	RetainedOnly         bool                             `json:"retained_only,omitempty"`
+	Route                admission.GuardedDirRoute        `json:"route"`
+	Endpoint             string                           `json:"custodian_endpoint"`
+	ServerSPKI           string                           `json:"custodian_spki_sha256"`
+	LeaseTLS             securefiles.TLSFiles             `json:"lease_tls"`
+	ReaderTLS            securefiles.TLSFiles             `json:"reader_tls"`
+	OwnerEndpoint        string                           `json:"owner_endpoint"`
+	OwnerTLS             securefiles.TLSFiles             `json:"owner_tls"`
+	CreateSeed           string                           `json:"create_seed_file,omitempty"`
 }
 
 func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, configs []writerGuardedDirConfig, rollout *tier1writer.GuardedDirRolloutPolicy, garm writerGarmConfig, controller string, registerLanes bool) error {
@@ -120,6 +122,7 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 		var intake tier1writer.GuardedDirIntakeReader
 		var brokerComm dirintake.BrokerCommissioner
 		var brokerPub ed25519.PublicKey
+		var generationIntake *dirintake.AuthorityClient
 		var continuity *dirintake.ContinuityClient
 		var continuityPin dirintake.ContinuityPin
 		if config.Intake != nil {
@@ -146,6 +149,7 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 			if err != nil {
 				return err
 			}
+			generationIntake = intakeClient
 			intake = dirintake.NewCoordinator(dirintake.CoordinatorConfig{Authority: intakeClient})
 			brokerComm = intakeClient
 			if config.Intake.CommissionTLS != nil {
@@ -251,7 +255,7 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 			repoNumID = config.Provider.RepositoryNumericID
 		}
 		entry := tier1writer.GuardedDirWriterEnrollment{
-			LaneTLS: leaseTrust, LaneLeaseEndpoint: config.Endpoint, LaneReaderEndpoint: config.Endpoint, LaneLeaseServerKeySHA256: config.ServerSPKI,
+			GenerationIntake: generationIntake, GenerationContinuity: config.GenerationContinuity, LaneTLS: leaseTrust, LaneLeaseEndpoint: config.Endpoint, LaneReaderEndpoint: config.Endpoint, LaneLeaseServerKeySHA256: config.ServerSPKI,
 			Route: config.Route, Rollout: rollout, RepositoryNumericID: repoNumID,
 			Lease: lease, Reader: reader, Fence: fence, Intake: intake,
 			RequireContinuity: true, RequirePolicyPins: true, ContinuityPin: continuityPin, Continuity: continuity,

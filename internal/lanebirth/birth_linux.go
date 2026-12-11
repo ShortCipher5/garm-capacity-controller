@@ -6,6 +6,7 @@ package lanebirth
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -14,11 +15,13 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/laneprovision"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 )
 
 var ErrHeld = errors.New("host generation unavailable; retain reservation")
 
 type Writer interface {
+	ReadDirLaneTerminal(context.Context, tier1writer.GuardedDirLaneTerminalRequest) (writeranchor.GenerationTerminal, error)
 	InstalledStatus(context.Context) (tier1writer.StatusReport, error)
 	ReadDirLaneStatus(context.Context, tier1writer.GuardedDirLaneStatusRequest) (admission.DirLaneReservation, error)
 }
@@ -27,6 +30,7 @@ type Fence interface {
 	Promote(context.Context, string, nativeidentity.DirAllocation) (dirfence.GenerationRecord, error)
 }
 type Platform struct {
+	WriterPublicKey     ed25519.PublicKey
 	PoolScoped          bool
 	Writer              Writer
 	Fence               Fence
@@ -42,7 +46,7 @@ func (p Platform) reservation(ctx context.Context, generation uint64, key, state
 	if p.PoolScoped {
 		lane.Pool = cfg.GARMPoolID
 	}
-	if err != nil || !row.Valid() || row.State != state || row.RequestKey != key || lane.AllocationID() != key ||
+	if err != nil || !row.Valid() || row.LaneID != lane.ReservationID() || row.State != state || row.RequestKey != key || lane.AllocationID() != key ||
 		row.Host != cfg.Host || row.GroupID != cfg.GroupID || row.Controller != cfg.Controller || row.RepositoryNumericID != p.RepositoryNumericID || row.Pool != cfg.GARMPoolID {
 		return admission.DirLaneReservation{}, ErrHeld
 	}
@@ -53,6 +57,9 @@ func (p Platform) reservation(ctx context.Context, generation uint64, key, state
 // requires the exact previous writer release and the protected fence's
 // matching allocation. A lost promotion acknowledgement re-reads its head.
 func (p Platform) Birth(ctx context.Context, key string) (dircustody.AllocationResult, error) {
+	return p.birth(ctx, key, writeranchor.PublishGenerationTerminal)
+}
+func (p Platform) birth(ctx context.Context, key string, publish func(string, writeranchor.GenerationTerminal) error) (dircustody.AllocationResult, error) {
 	var zero dircustody.AllocationResult
 	if ctx == nil || ctx.Err() != nil || p.Writer == nil || p.Fence == nil || p.Prepare == nil {
 		return zero, ErrHeld
@@ -88,6 +95,10 @@ func (p Platform) Birth(ctx context.Context, key string) (dircustody.AllocationR
 		case current.Allocation.RequestKey == key && current.Epoch == row.Epoch:
 			spec.PreviousSHA256 = current.PreviousAllocationSHA
 		default:
+			return zero, ErrHeld
+		}
+		proof, err := p.Writer.ReadDirLaneTerminal(ctx, tier1writer.GuardedDirLaneTerminalRequest{Generation: status.Generation, Allocation: spec.PreviousSHA256})
+		if err != nil || !proof.VerifyIdentity(row.Epoch-1, previousKey, spec.PreviousSHA256, p.WriterPublicKey) || publish(spec.HandoffDirectory, proof) != nil {
 			return zero, ErrHeld
 		}
 	}

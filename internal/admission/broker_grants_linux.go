@@ -313,21 +313,21 @@ func sqliteBrokerPolicy(tx *sql.Tx) (BrokerPolicy, error) {
 	return p, nil
 }
 func (s *SQLiteStore) ReadBrokerGrantState(ctx context.Context) (BrokerGrantState, error) {
-	return s.readBrokerGrantState(ctx, nil, false)
+	return s.readBrokerGrantState(ctx, nil, false, nil)
 }
 
 // ReadScalingAccounting captures the runner-size catalog and accounting at the
 // same ledger revision. The catalog includes current retirements and references.
 func (s *SQLiteStore) ReadScalingAccounting(ctx context.Context) (BrokerGrantState, []Profile, error) {
 	var profiles []Profile
-	state, err := s.readBrokerGrantState(ctx, &profiles, false)
+	state, err := s.readBrokerGrantState(ctx, &profiles, false, nil)
 	if err != nil {
 		return BrokerGrantState{}, nil, err
 	}
 	return state, profiles, nil
 }
 
-func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Profile, planning bool) (BrokerGrantState, error) {
+func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Profile, planning bool, laneWork *[]LanePlanningWork) (BrokerGrantState, error) {
 	var v BrokerGrantState
 	e := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		var e error
@@ -359,6 +359,11 @@ func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Prof
 					return err
 				}
 				v.NativeDomains[ref.Sequence] = domain
+			}
+		}
+		if laneWork != nil {
+			if *laneWork, e = readLanePlanningWork(tx); e != nil {
+				return e
 			}
 		}
 		if v.Policy, e = sqliteBrokerPolicy(tx); e != nil {

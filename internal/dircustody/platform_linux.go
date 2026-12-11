@@ -645,3 +645,40 @@ func acquireLoopReservation(dir string, a nativeidentity.DirAllocation) (*os.Fil
 	_ = unix.Fsync(dfd)
 	return f, nil
 }
+
+// ExclusionObserver independently measures a reservation held exclusively by
+// the already enrolled custodian. It cannot acquire custody or seed a claim.
+type ExclusionObserver struct {
+	Config     PlatformConfig
+	Enrollment Enrollment
+}
+
+func (p ExclusionObserver) Verify(ctx context.Context) error {
+	cfg, e := p.Config, p.Enrollment
+	if !PreflightPlatform(ctx, cfg, e).Ready {
+		return ErrPlatformBoundary
+	}
+	a := e.Allocation
+	path := filepath.Join(cfg.LoopReservationDir, fmt.Sprintf("loop-%d.lock", a.LoopIndex))
+	fd, err := unix.Openat2(unix.AT_FDCWD, path, &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_NONBLOCK | unix.O_NOFOLLOW | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS})
+	if err != nil {
+		return ErrPlatformBoundary
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || st.Mode != unix.S_IFREG|0600 || st.Uid != 0 || st.Nlink != 1 {
+		return ErrPlatformBoundary
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, 4097))
+	want := canonical(loopReservationRecord{AllocationSHA256: a.Digest(), BootID: a.BootID, LoopIndex: a.LoopIndex, DiskSequence: a.DiskSequence})
+	if err != nil || !bytes.Equal(bytes.TrimSpace(raw), want) {
+		return ErrPlatformBoundary
+	}
+	// A successful nonblocking lock means no custodian owns it.
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+		return ErrPlatformBoundary
+	}
+	return nil
+}
+func (ExclusionObserver) Close() error { return nil }

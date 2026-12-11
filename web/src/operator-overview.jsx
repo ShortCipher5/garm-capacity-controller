@@ -147,7 +147,14 @@ export function FleetSummary({ data, historyAvailable, activity }) {
         {summary.recent_lanes.map(lane => <li key={lane.request_key}><strong>Job {lane.job_id} · {lane.host}</strong>
           <p>{Object.hasOwn(laneStatus,lane.state) ? laneStatus[lane.state] : "Outcome unavailable."}</p>
           <p>Pool {lane.pool} · Workflow {lane.workflow_id}</p>
-          <p>Original request <code>{lane.request_key}</code></p></li>)}</ul>}
+          <p>Original request <code>{lane.request_key}</code></p>
+          {lane.release && <details id={`release-${lane.release.release_id}`}><summary>View retirement receipt</summary>
+            <p>Released <time dateTime={lane.release.released_at}>{new Date(lane.release.released_at).toLocaleString()}</time>.</p>
+            <dl>{[["Stock request",lane.release.stock_request_key],["Original runner",lane.release.original_sha256],
+              ["Allocation",lane.release.allocation_sha256],["Release",lane.release.release_id],["Receipt SHA-256",lane.release.receipt_sha256],
+              ["Custodian checkpoint",lane.release.checkpoint_sha256]].map(([label,value]) =>
+              <div key={label}><dt>{label}</dt><dd><code>{value}</code></dd></div>)}</dl>
+          </details>}</li>)}</ul>}
     </details>}
   </section>;
 }

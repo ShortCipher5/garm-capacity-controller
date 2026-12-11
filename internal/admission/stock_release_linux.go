@@ -74,23 +74,12 @@ func (s *SQLiteStore) ReleaseOriginalStockRunner(ctx context.Context, authority 
 		// intent (which pins the terminal job and exact incarnation), then STOP
 		// and DELETE terminal successes, all matching the versioned receipt's
 		// instance and storage identity.
-		intent, _, err := nativeRetirementIntent(tx, record.PermitID)
+		intent, intentDigest, err := nativeRetirementIntent(tx, record.PermitID)
 		if err != nil || intent.RequestKey != record.RequestKey || intent.NativeName != record.NativeName ||
 			intent.DomainID != record.DomainID || intent.ResourceID != receipt.Record.ResourceID || intent.DatasetGUID != receipt.Record.DatasetGUID {
 			return ErrStockRelease
 		}
-		stop, err := nativeRetirementClaimByStep(tx, record.PermitID, NativeRetireStop)
-		if err != nil {
-			return ErrStockRelease
-		}
-		if _, err := nativeRetirementReceipt(tx, stop.ID, "succeeded"); err != nil {
-			return ErrStockRelease
-		}
-		deleted, err := nativeRetirementClaimByStep(tx, record.PermitID, NativeRetireDelete)
-		if err != nil {
-			return ErrStockRelease
-		}
-		deleteReceipt, err := nativeRetirementReceipt(tx, deleted.ID, "succeeded")
+		deleteReceipt, err := validatedRetirementHistory(ctx, tx, intent, intentDigest)
 		if err != nil {
 			return ErrStockRelease
 		}

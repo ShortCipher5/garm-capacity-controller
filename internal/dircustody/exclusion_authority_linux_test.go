@@ -216,6 +216,11 @@ func TestExclusionAuthorityLifecycleLostACKContinuityAndStaleGeneration(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Allow the loopback TLS handshake to complete on a software-emulated
+	// guest so this fixture can exercise continuity and durable retries.
+	srv.ReadHeaderTimeout = 15 * time.Second
+	srv.ReadTimeout = 20 * time.Second
+	srv.WriteTimeout = 30 * time.Second
 	go func() { _ = srv.ServeTLS(ln, "", "") }()
 	t.Cleanup(func() { _ = srv.Close() })
 
@@ -229,6 +234,10 @@ func TestExclusionAuthorityLifecycleLostACKContinuityAndStaleGeneration(t *testi
 		t.Fatal(err)
 	}
 	defer readerClient.Close()
+	for _, client := range []*ExclusionClient{ownerClient, readerClient} {
+		client.http.Timeout = 30 * time.Second
+		client.http.Transport.(*http.Transport).TLSHandshakeTimeout = 15 * time.Second
+	}
 
 	ctx := t.Context()
 	// 1. Issue lease over mTLS and verify signature + PolicyGeneration against enforcer public key.

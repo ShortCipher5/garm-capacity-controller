@@ -174,10 +174,37 @@ func (s *SQLiteStore) checkBrokerProfiles(ctx context.Context) error {
 // A source fingerprint is operator-configured endpoint identity, not an
 // independently authenticated GARM controller identity or a remote write fence.
 func (s *SQLiteStore) RegisterBrokerPoolProfile(ctx context.Context, r BrokerPoolProfileRequest, observed stockidentity.Observation, policies map[int64]nativeapi.Policy) (BrokerPoolProfile, error) {
+	out, _, _, err := s.registerBrokerPoolProfile(ctx, nil, r, observed, policies)
+	return out, err
+}
+
+// RemapActivePoolProfile changes a previously enrolled pool's mapping only
+// within its original authority and independently validated native domains.
+func (s *SQLiteStore) RemapActivePoolProfile(ctx context.Context, env Tier1WriterEnvelope, r BrokerPoolProfileRequest, observed stockidentity.Observation, policies map[int64]nativeapi.Policy) (int64, bool, error) {
+	if env.Role != Tier1RoleOperator || !nonZeroDigest(env.RequestDigest) || observed.ControllerID() != r.Authority.Controller || r.ExpectedProfileSequence <= 0 {
+		return 0, false, ErrTier1WriterAuthority
+	}
+	// Bind the reviewed recipe revision to its resolved immutable request and every
+	// native policy. Observation timestamps do not change the command identity.
+	digests := make(map[int64]string, len(policies))
+	for seq, p := range policies {
+		digests[seq] = p.Digest()
+	}
+	payload, err := json.Marshal([]any{env.RequestDigest, r, digests})
+	if err != nil {
+		return 0, false, ErrBrokerProfile
+	}
+	env.RequestDigest = evidenceDigest(payload)
+	env.OpKind = "remap_active_pool_profile"
+	_, replay, seq, err := s.registerBrokerPoolProfile(ctx, &env, r, observed, policies)
+	return seq, replay, err
+}
+
+func (s *SQLiteStore) registerBrokerPoolProfile(ctx context.Context, env *Tier1WriterEnvelope, r BrokerPoolProfileRequest, observed stockidentity.Observation, policies map[int64]nativeapi.Policy) (BrokerPoolProfile, bool, int64, error) {
 	var out BrokerPoolProfile
 	if (observed.ControllerID() != "" && observed.ControllerID() != r.Authority.Controller) || !observed.Valid() || r.ExpectedProfileSequence < 0 || !profileName(r.SizeProfile) || !bindingFingerprint(r.SourceIdentity) ||
 		r.SourceIdentity != observed.SourceIdentity() || r.Execution.Name != "" || len(policies) == 0 || len(policies) > 1000 {
-		return out, ErrBrokerProfile
+		return out, false, 0, ErrBrokerProfile
 	}
 	frozenPolicies := make(map[int64]nativeapi.Policy, len(policies))
 	for sequence, policy := range policies {
@@ -186,11 +213,11 @@ func (s *SQLiteStore) RegisterBrokerPoolProfile(ctx context.Context, r BrokerPoo
 	policies = frozenPolicies
 	pool := observed.Facts()
 	if pool.Pool != r.Authority.PoolID || pool.Provider != r.Authority.ProviderName || pool.Flavor != r.Execution.Flavor || pool.Image != r.Execution.Image || pool.OSArch != r.Execution.Arch {
-		return out, ErrBrokerProfile
+		return out, false, 0, ErrBrokerProfile
 	}
 	// Snapshot caller slices before entering the transaction.
 	r.Execution.Profiles = append([]string(nil), r.Execution.Profiles...)
-	err := s.transaction(ctx, func(tx *sql.Tx) error {
+	save := func(tx *sql.Tx) error {
 		now := s.now()
 		if observed.ObservedAt().After(now) || now.Sub(observed.ObservedAt()) > 30*time.Second {
 			return ErrBrokerProfile
@@ -286,6 +313,57 @@ func (s *SQLiteStore) RegisterBrokerPoolProfile(ctx context.Context, r BrokerPoo
 		}
 		out = v
 		return nil
+	}
+	if env == nil {
+		if s.ActiveTier1WriterBound() {
+			return out, false, 0, ErrTier1WriterAuthority
+		}
+		err := s.transaction(ctx, save)
+		return out, false, 0, err
+	}
+	_, replay, seq, err := s.ExecuteActiveTier1Mutation(ctx, *env, false, func(tx *sql.Tx, act Tier1ActivationRecord, _ Tier1WriterAuthorityState) ([]byte, error) {
+		current, err := sqliteBrokerPoolProfiles(tx)
+		if err != nil {
+			return nil, err
+		}
+		old, ok := current[pool.Pool]
+		if !ok || old.Authority != r.Authority || old.Repository != pool.Repository || old.SourceIdentity != r.SourceIdentity || len(old.Domains) != len(policies) || old.PoolFingerprint != pool.Fingerprint() {
+			return nil, ErrBrokerProfile
+		}
+		if old.Sequence != r.ExpectedProfileSequence {
+			return nil, ErrBrokerConflict
+		}
+		for _, d := range old.Domains {
+			ownerPinned := false
+			for _, owner := range act.Spec.Owners {
+				if owner.Host == d.Host && owner.DomainBindingSequence == d.Sequence && owner.DomainID == d.DomainID && owner.PolicyDigest == d.PolicyDigest {
+					ownerPinned = true
+					break
+				}
+			}
+			allowed := false
+			for _, scope := range act.Spec.Scopes {
+				if scope.Host == d.Host && scope.PoolID == old.Pool && scope.RepositoryID == old.Repository && scope.Authority == old.Authority {
+					allowed = true
+					break
+				}
+			}
+			if !ownerPinned || !allowed || policies[d.Sequence].Digest() != d.PolicyDigest {
+				return nil, ErrBrokerProfile
+			}
+		}
+		config, ready, _, _, err := sqliteMetadata(tx)
+		if err != nil || !ready || !sqliteObservationsFresh(config, s.now()) {
+			return nil, ErrReconciliation
+		}
+		charges, err := groupEditAllocations(tx, config)
+		if err != nil {
+			return nil, err
+		}
+		if charges.Pools[old.Pool] != (Resources{}) {
+			return nil, ErrGroupMembership
+		}
+		return nil, save(tx)
 	})
-	return out, err
+	return out, replay, seq, err
 }

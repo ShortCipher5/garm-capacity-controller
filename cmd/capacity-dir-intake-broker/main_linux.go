@@ -33,6 +33,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
@@ -41,6 +42,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircapsule"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
@@ -66,6 +68,8 @@ type capsuleRelayConfig struct {
 }
 
 type configuration struct {
+	GenerationSource       *dircustody.GenerationSource         `json:"generation_source,omitempty"`
+	GenerationContinuity   *dircapsule.GenerationContinuity     `json:"generation_continuity,omitempty"`
 	EnableIntakeBroker     bool                                 `json:"enable_intake_broker"`
 	MediatedEgressEnforced bool                                 `json:"mediated_egress_enforced"`
 	AuthorityListen        string                               `json:"authority_listen"`
@@ -637,7 +641,48 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		if !allow {
 			return dirintake.ErrIntakeAuthorityUnavailable
 		}
-		return serve(ctx, cfg)
+		if cfg.GenerationSource == nil {
+			return serve(ctx, cfg)
+		}
+		if !cfg.EnableIntakeBroker || cfg.GenerationContinuity == nil || cfg.ContinuityAuthority == nil || !cfg.Enrollment.AllowDynamicCommission || !cfg.Enrollment.RequireContinuity || cfg.Enrollment.RunnerID != 0 || cfg.Enrollment.RunnerName != "" {
+			return dirintake.ErrIntakeConflict
+		}
+		return cfg.GenerationSource.Run(ctx, func(ctx context.Context, e dircustody.HostGenerationEvidence) error {
+			next := cfg
+			a := e.Result.Allocation
+			pin, err := cfg.GenerationContinuity.ForGeneration(e)
+			if err != nil {
+				return err
+			}
+			authority := *cfg.ContinuityAuthority
+			authority.Pin = pin
+			next.ContinuityAuthority = &authority
+			next.Enrollment.Allocation = a
+			next.Enrollment.Paths = e.Result.Paths
+			next.Enrollment.InitialHead.CheckpointSHA256 = nativeidentity.Fingerprint([]byte("garm-fenced-intake-genesis/v1\x00" + cfg.Enrollment.InitialHead.CheckpointSHA256 + "\x00" + a.Digest()))
+			next.StateDir, err = dircustody.GenerationDirectory(cfg.StateDir, a.ID)
+			if err != nil {
+				return err
+			}
+			anchor, err := dircustody.GenerationDirectory(filepath.Dir(cfg.AnchorPath), a.ID)
+			if err != nil {
+				return err
+			}
+			next.AnchorPath = filepath.Join(anchor, filepath.Base(cfg.AnchorPath))
+			if _, err := os.Lstat(next.AnchorPath); errors.Is(err, os.ErrNotExist) {
+				if _, err = dirintake.ProvisionBroker(ctx, next.StateDir, next.AnchorPath, next.AnchorBinding, next.Enrollment); err != nil {
+					return err
+				}
+			}
+			// The intake anchor is separately retained, only the original
+			// broker state may supply a matching committed head.
+			_, head, err := dirintake.PreflightBroker(ctx, next.StateDir, next.AnchorPath, next.AnchorBinding, writeranchor.Head{})
+			if err != nil {
+				return err
+			}
+			next.PinnedHead = head
+			return serve(ctx, next)
+		})
 	}
 }
 

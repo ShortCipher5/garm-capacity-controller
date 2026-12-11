@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 )
@@ -22,6 +23,8 @@ const (
 )
 
 type GuardedDirLaneReserveRequest struct {
+	PlanningSequence int64     `json:"planning_sequence,omitempty"`
+	PlanUntil        time.Time `json:"plan_until,omitzero"`
 	MutationHeader
 	Reservation admission.DirLaneReservation `json:"reservation"`
 }
@@ -49,14 +52,14 @@ func (s *Server) serveDirLaneReserve(w http.ResponseWriter, r *http.Request, pee
 	}
 	var in GuardedDirLaneReserveRequest
 	_, err := decodeStrictJSON(w, r, &in)
-	if err != nil || !in.Reservation.Valid() || in.Reservation.State != "" || in.Reservation.Generation != 0 || in.Reservation.Sequence != 0 {
+	if err != nil || in.PlanningSequence < 0 || ((in.PlanningSequence == 0) != in.PlanUntil.IsZero()) || !in.Reservation.Valid() || in.Reservation.State != "" || in.Reservation.Generation != 0 || in.Reservation.Sequence != 0 {
 		failed("dir_held")
 		return
 	}
 	s.mu.Lock()
-	template, ok := s.dirLaneTemplates[in.Reservation.Host]
+	template, ok := s.dirLaneTemplates[laneTemplateKey{in.Reservation.Host, in.Reservation.Pool}]
 	s.mu.Unlock()
-	if !ok || template.Rollout == nil || template.RepositoryNumericID != in.Reservation.RepositoryNumericID ||
+	if !ok || template.Route.Allocation.GroupID != in.Reservation.GroupID || template.Route.Allocation.Controller != in.Reservation.Controller || template.Rollout == nil || template.RepositoryNumericID != in.Reservation.RepositoryNumericID ||
 		!slices.Contains(template.AllowedWorkflowIDs, in.Reservation.WorkflowDefinitionID) ||
 		template.Rollout.AuthorizeAdmission(in.Reservation.Host, in.Reservation.RepositoryNumericID, []int64{in.Reservation.WorkflowDefinitionID}) != nil {
 		failed("dir_held")
@@ -65,13 +68,15 @@ func (s *Server) serveDirLaneReserve(w http.ResponseWriter, r *http.Request, pee
 	digest, _ := CanonicalRequestDigest(r.URL.Path, in)
 	env := admission.Tier1WriterEnvelope{OperationID: in.OperationID, Generation: in.Generation,
 		Role: admission.Tier1RoleOwner, CallerFingerprint: peer, RequestDigest: digest}
-	res, replay, seq, err := s.store.ReserveDirLane(r.Context(), env, in.Reservation)
+	env.RequireSequence = in.PlanningSequence > 0
+	env.ExpectedSequence = in.PlanningSequence
+	res, replay, seq, err := s.store.ReserveDirLane(r.Context(), env, in.Reservation, in.PlanUntil)
 	if err != nil {
 		if errors.Is(err, admission.ErrDirLaneUpgradeRequired) {
 			failed("legacy_lane_reconciliation_required")
 			return
 		}
-		if errors.Is(err, admission.ErrDirLaneCapacityHeld) {
+		if errors.Is(err, admission.ErrBrokerConflict) || errors.Is(err, admission.ErrDirLaneCapacityHeld) {
 			failed("capacity_held")
 			return
 		}

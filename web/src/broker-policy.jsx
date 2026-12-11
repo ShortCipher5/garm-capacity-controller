@@ -58,7 +58,8 @@ export function BrokerPolicy({ fleetGeneration, verifiedNativeLinks, readPolicy,
           <h4>Pool row {j + 1}</h4>
           <label>GARM pool UUID<input required readOnly={fixedAssignments} value={p.id} onChange={e=>pool(i,j,'id',e.target.value)}/></label>
           <label>Pool runner cap<input type="number" min="0" max={r.max_runners===''?undefined:r.max_runners} required value={p.max_runners} onChange={e=>pool(i,j,'max_runners',e.target.value===''?'':Number(e.target.value))}/></label>
-          <label>Warm idle target<input type="number" min="0" max={p.max_runners===''?undefined:p.max_runners} required value={p.warm_idle} onChange={e=>pool(i,j,'warm_idle',e.target.value===''?'':Number(e.target.value))}/></label>
+          {view.workflow_bound_pools?.includes(p.id) && <p>Workflow-bound pool. New runners need an approved queued job. A job-free warm idle target cannot be fulfilled.</p>}
+          <label>Warm idle target<input disabled={view.workflow_bound_pools?.includes(p.id)} type="number" min="0" max={p.max_runners===''?undefined:p.max_runners} required value={p.warm_idle} onChange={e=>pool(i,j,'warm_idle',e.target.value===''?'':Number(e.target.value))}/></label>
           <button type="button" disabled={fixedAssignments} onClick={()=>repo(i,'pools',r.pools.filter((_,x)=>x!==j))}>Remove pool from draft policy</button>
         </div>)}
         <p>Draft soft pool idle targets combined: {idleTotal ?? 'not available until pool values are valid'}. This is not a guaranteed repository idle floor.</p>

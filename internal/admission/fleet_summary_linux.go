@@ -2,6 +2,7 @@ package admission
 
 import (
 	"database/sql"
+	"encoding/json"
 	"strconv"
 	"time"
 )
@@ -16,12 +17,49 @@ type FleetSummary struct {
 }
 
 type FleetLaneObservation struct {
-	Host       string `json:"host"`
-	Pool       string `json:"pool"`
-	JobID      string `json:"job_id"`
-	WorkflowID string `json:"workflow_id"`
-	RequestKey string `json:"request_key"`
-	State      string `json:"state"`
+	Host       string            `json:"host"`
+	Pool       string            `json:"pool"`
+	JobID      string            `json:"job_id"`
+	WorkflowID string            `json:"workflow_id"`
+	RequestKey string            `json:"request_key"`
+	State      string            `json:"state"`
+	Release    *FleetLaneRelease `json:"release,omitempty"`
+}
+
+// FleetLaneRelease links the staged request to the stock request that actually
+// consumed the grant. Only public identifiers and the terminal checkpoint are
+// projected from the retained receipt.
+type FleetLaneRelease struct {
+	StockRequest string    `json:"stock_request_key"`
+	Original     string    `json:"original_sha256"`
+	Allocation   string    `json:"allocation_sha256"`
+	ReleaseID    string    `json:"release_id"`
+	Receipt      string    `json:"receipt_sha256"`
+	Checkpoint   string    `json:"checkpoint_sha256"`
+	At           time.Time `json:"released_at"`
+}
+
+func fleetLaneRelease(tx *sql.Tx, lane FleetLaneObservation) *FleetLaneRelease {
+	var out FleetLaneRelease
+	err := tx.QueryRow(`SELECT c.request_key,c.allocation_sha FROM guarded_dir_grant_links l
+		JOIN guarded_dir_charges c ON c.allocation_sha=l.allocation_sha WHERE l.request_key=?`, lane.RequestKey).Scan(&out.StockRequest, &out.Allocation)
+	if err != nil {
+		return nil
+	}
+	var proof dirReleaseRecord
+	released, err := releaseRecord(tx, out.StockRequest)
+	if err != nil || readDirEvent(tx, out.StockRequest, "release", &proof) != nil || released.Request != proof.Request ||
+		proof.Request.Host != lane.Host || proof.Request.Pool != lane.Pool || proof.Request.Key != out.StockRequest ||
+		proof.Original.PreStart.Allocation.RequestKey != lane.RequestKey || proof.Original.PreStart.Allocation.Digest() != out.Allocation {
+		return nil
+	}
+	raw, err := json.Marshal(proof)
+	if err != nil || evidenceDigest(raw) != released.AbsenceDigest || !nonZeroDigest(proof.ReleaseKey) || !nonZeroDigest(proof.Checkpoint.CheckpointSHA256) {
+		return nil
+	}
+	out.Original = proof.Original.Digest()
+	out.ReleaseID, out.Receipt, out.Checkpoint, out.At = proof.ReleaseKey, released.AbsenceDigest, proof.Checkpoint.CheckpointSHA256, released.ReleasedAt
+	return &out
 }
 
 func fleetSummary(tx *sql.Tx, active bool, now time.Time) *FleetSummary {
@@ -56,6 +94,11 @@ func fleetSummary(tx *sql.Tx, active bool, now time.Time) *FleetSummary {
 		}
 		if rows.Err() != nil {
 			return view
+		}
+	}
+	for i := range lanes {
+		if lanes[i].State == "released" {
+			lanes[i].Release = fleetLaneRelease(tx, lanes[i])
 		}
 	}
 	view.Waits, _ = readFleetLaneWaits(tx, exists, now)

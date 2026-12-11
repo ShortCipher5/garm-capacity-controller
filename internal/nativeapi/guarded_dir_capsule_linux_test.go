@@ -5,16 +5,19 @@ package nativeapi
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 	"golang.org/x/sys/unix"
 )
 
@@ -32,6 +35,17 @@ func TestCapsuleShutdownLostAckKeepsTheOriginalPidfd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	path := t.TempDir()
+	journal, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	key, signer, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := writeranchor.Head{Epoch: 6, CheckpointSHA256: h("5")}
 	identity, err := parsePinnedIncusIdentity(rootBytes, h("a"), time.Now(), GuardedDirNativeVersion, "7.0.1", "default")
 	if err != nil {
 		t.Fatal(err)
@@ -108,26 +122,55 @@ func TestCapsuleShutdownLostAckKeepsTheOriginalPidfd(t *testing.T) {
 		}
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(raw))}, nil
 	})
-	client := &GuardedDirClient{pidfd: pidfd, daemon: GuardedDirDaemon{Allocation: allocation, LXCVersion: "7.0.1",
+	client := &GuardedDirClient{pidfd: pidfd, capsuleJournal: journal, daemon: GuardedDirDaemon{Allocation: allocation, LXCVersion: "7.0.1",
 		PoolSource: nativeidentity.DirCapsulePoolSource, OwnerBoundary: func(context.Context) error { return nil }},
 		transport: &Client{http: &http.Client{Transport: transport}}, capsuleShutdown: func(commitment string) error {
 			intent++
 			if commitment != terminal.retained().TerminalRecord() {
 				t.Fatal("shutdown intent lost its original terminal record")
 			}
-			return nil
+			return writeCapsuleRecord(journal, "shutdown", []byte(commitment+"\n"))
 		}}
-	defer client.Close()
-	if err := client.WithdrawCapsuleExport(ctx, terminal); err == nil || intent != 0 || dispatches != 0 {
+	t.Cleanup(client.Close)
+	if err := client.WithdrawCapsuleExport(ctx, terminal, head, signer); err == nil || intent != 0 || dispatches != 0 {
 		t.Fatal("a same-name replacement allowed the daemon shutdown")
+	}
+	if _, err := readCapsuleExit(journal, allocation, key, uint32(os.Geteuid())); err == nil {
+		t.Fatal("live capsule had retained exit proof")
 	}
 	replacementVisible = false
 	for range 2 {
-		if err := client.WithdrawCapsuleExport(ctx, terminal); err != nil {
+		if err := client.WithdrawCapsuleExport(ctx, terminal, head, signer); err != nil {
 			t.Fatalf("original pidfd readback failed: %v", err)
 		}
 	}
 	if intent != 1 || dispatches != 1 {
 		t.Fatalf("original shutdown repeated: intents=%d dispatches=%d", intent, dispatches)
+	}
+	client.Close()
+	journal.Close()
+	journal, err = os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	exit, err := readCapsuleExit(journal, allocation, key, uint32(os.Geteuid()))
+	if err != nil || exit.KeeperHead() != head {
+		t.Fatalf("reopen retained exit and keeper head: %v", err)
+	}
+	retained, err := terminal.Retain(signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(retained)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := retained.Statement.TerminalRecord()
+	if _, err := exit.ReconnectRetainedCapsuleTerminal(ctx, original, terminal.claim, terminal.operation, record, raw, key); err != nil {
+		t.Fatalf("original writer-retained delete did not reconnect: %v", err)
+	}
+	if _, err := exit.ReconnectRetainedCapsuleTerminal(ctx, original, terminal.claim, terminal.operation, h("7"), raw, key); err == nil {
+		t.Fatal("mismatched writer-retained terminal reconnected")
 	}
 }

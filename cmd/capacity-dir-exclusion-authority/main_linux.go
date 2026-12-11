@@ -31,6 +31,7 @@ import (
 const usage = "capacity-dir-exclusion-authority provision|preflight|status|serve [--allow-experimental-dir-exclusion] PRIVATE_CONFIG"
 
 type configuration struct {
+	GenerationSource    *dircustody.GenerationSource   `json:"generation_source,omitempty"`
 	EnableExclusion     bool                           `json:"enable_exclusion"`
 	Enrollment          dircustody.ExclusionEnrollment `json:"enrollment"`
 	PlatformEnforcement *dircustody.PlatformConfig     `json:"platform_enforcement,omitempty"`
@@ -189,9 +190,21 @@ func serve(ctx context.Context, c configuration, allowExclusion bool) error {
 		PolicySHA256:     c.Enrollment.PolicySHA256,
 		InitialHead:      c.InitialAnchorHead,
 	}
-	platform, err := dircustody.NewHostPlatform(ctx, *c.PlatformEnforcement, ce)
-	if err != nil {
-		return err
+	var platform interface {
+		Verify(context.Context) error
+		Close() error
+	}
+	if c.GenerationSource != nil {
+		observer := dircustody.ExclusionObserver{Config: *c.PlatformEnforcement, Enrollment: ce}
+		if err := observer.Verify(ctx); err != nil {
+			return err
+		}
+		platform = observer
+	} else {
+		platform, err = dircustody.NewHostPlatform(ctx, *c.PlatformEnforcement, ce)
+		if err != nil {
+			return err
+		}
 	}
 	defer platform.Close()
 
@@ -265,7 +278,25 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	case "preflight", "status":
 		return runPreflight(ctx, cfg, out)
 	default:
-		return serve(ctx, cfg, allowExclusion)
+		if cfg.GenerationSource == nil {
+			return serve(ctx, cfg, allowExclusion)
+		}
+		if !allowExclusion || !cfg.EnableExclusion {
+			return dircustody.ErrHeld
+		}
+		return cfg.GenerationSource.Run(ctx, func(ctx context.Context, e dircustody.HostGenerationEvidence) error {
+			next := cfg
+			next.Enrollment.Allocation = e.Result.Allocation
+			next.Enrollment.Paths = e.Result.Paths
+			next.Enrollment.PolicySHA256 = e.Result.ExclusionPolicySHA256
+			next.PlatformEnforcement = &e.Platform
+			var err error
+			next.Journal, err = dircustody.EnsureFencedExclusionEnrollment(cfg.Journal, next.Enrollment)
+			if err != nil {
+				return err
+			}
+			return serve(ctx, next, true)
+		})
 	}
 }
 

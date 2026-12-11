@@ -28,7 +28,8 @@ func (s *Server) stagedGrantRevalidation(ctx context.Context, lane GuardedDirWri
 	}
 	// Keep the complete authenticated observation private until the SQLite
 	// commit. Only the original pending stock instance may already cover this
-	// job. A lock or other eligible supply leaves its current charge in place.
+	// job. GARM locks a queued job to its repository before it sends CREATE.
+	// A foreign lock or ambiguous repository placement keeps the charge held.
 	proof.Queued = func(row admission.DirLaneReservation, stock admission.GuardedDirStockOrigin, now time.Time, age time.Duration) bool {
 		if row.RepositoryNumericID != lane.RepositoryNumericID || !slices.Contains(lane.AllowedWorkflowIDs, row.WorkflowDefinitionID) ||
 			queue.SourceIdentity() != stock.StockSource || queue.StartedAt.IsZero() || queue.FinishedAt.Before(queue.StartedAt) ||
@@ -36,14 +37,19 @@ func (s *Server) stagedGrantRevalidation(ctx context.Context, lane GuardedDirWri
 			return false
 		}
 		for _, job := range queue.Jobs {
-			if job.WorkflowJobID != row.WorkflowJobID || job.RepositoryID != a.RepositoryID || job.Locked || !slices.Contains(job.CandidatePoolIDs, row.Pool) {
+			if job.WorkflowJobID != row.WorkflowJobID || job.RepositoryID != a.RepositoryID || (job.Locked && !job.LockedByRepository()) || !slices.Contains(job.CandidatePoolIDs, row.Pool) {
 				continue
+			}
+			if job.Locked && slices.ContainsFunc(queue.Jobs, func(other garmapi.QueuedJob) bool {
+				return other.WorkflowJobID != job.WorkflowJobID && slices.Contains(other.CandidatePoolIDs, row.Pool)
+			}) {
+				return false
 			}
 			found := false
 			for _, runner := range queue.Runners {
 				if runner.RowID == stock.StockInstance {
 					found = runner.Name == stock.Runner.Name && runner.Kind == "creating" && runner.ProviderName == authority.ProviderName && runner.PoolID == row.Pool
-				} else if (runner.Kind == "creating" || runner.Kind == "idle") && slices.Contains(job.CandidatePoolIDs, runner.PoolID) {
+				} else if (job.Locked || runner.Kind == "creating" || runner.Kind == "idle") && slices.Contains(job.CandidatePoolIDs, runner.PoolID) {
 					return false
 				}
 			}

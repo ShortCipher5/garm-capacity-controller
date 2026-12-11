@@ -2,6 +2,7 @@ package admission
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"reflect"
 	"sort"
@@ -19,7 +20,11 @@ type BrokerPlanningCharge struct {
 // authoritative for grant CAS; charges are detached advisory planning input.
 // In particular, Ready proves only ledger freshness, not exclusive native access.
 func (s *SQLiteStore) ReadBrokerPlanningState(ctx context.Context) (BrokerGrantState, []BrokerPlanningCharge, error) {
-	state, err := s.readBrokerGrantState(ctx, nil, true)
+	return s.readBrokerPlanningState(ctx, nil)
+}
+
+func (s *SQLiteStore) readBrokerPlanningState(ctx context.Context, lanes *[]LanePlanningWork) (BrokerGrantState, []BrokerPlanningCharge, error) {
+	state, err := s.readBrokerGrantState(ctx, nil, true, lanes)
 	if err != nil {
 		return BrokerGrantState{}, nil, err
 	}
@@ -137,4 +142,68 @@ func brokerPlanningCharges(s BrokerGrantState) ([]BrokerPlanningCharge, error) {
 	}
 	sort.Slice(charges, func(i, j int) bool { return charges[i].ID < charges[j].ID })
 	return charges, nil
+}
+
+// LanePlanningWork binds an occupied workflow to the pool already serving it.
+// A reserved lane adds its frozen resources only when choosing new lane work.
+// Consumed lanes already charge their durable grant or reservation.
+type LanePlanningWork struct {
+	Pool          string `json:"pool"`
+	Host          string `json:"host"`
+	WorkflowJobID int64  `json:"workflow_job_id"`
+	charge        BrokerPlanningCharge
+}
+
+func readLanePlanningWork(tx *sql.Tx) ([]LanePlanningWork, error) {
+	out := []LanePlanningWork{}
+	exists, err := dirLaneTableExists(tx)
+	if err != nil || !exists {
+		return out, err
+	}
+	if err = verifyDirLaneUpgrade(tx); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(`SELECT r.lane_id,r.host,r.pool,r.workflow_job_id,r.state,COALESCE(s.cpu,0),COALESCE(s.ram,0),COALESCE(s.disk,0),COALESCE(s.runners,0)
+		FROM guarded_dir_lane_reservations r LEFT JOIN guarded_dir_lane_resources s ON s.lane_id=r.lane_id
+		WHERE r.state IN ('reserved','consumed') ORDER BY r.lane_id LIMIT 10001`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var w LanePlanningWork
+		var id, state string
+		var size Resources
+		if err := rows.Scan(&id, &w.Host, &w.Pool, &w.WorkflowJobID, &state, &size.CPU, &size.RAM, &size.Disk, &size.Runners); err != nil {
+			return nil, err
+		}
+		if len(out) >= 10000 || !nonZeroDigest(id) || !routeUUID(w.Pool) || !validHostID(w.Host) || w.WorkflowJobID <= 0 {
+			return nil, ErrDenied
+		}
+		if state == "reserved" {
+			if size.CPU <= 0 || size.RAM <= 0 || size.Disk <= 0 || size.Runners != 1 {
+				return nil, ErrDenied
+			}
+			w.charge = BrokerPlanningCharge{"lane:" + id, w.Host, w.Pool, size}
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) ReadNewLanePlanningState(ctx context.Context) (BrokerGrantState, []BrokerPlanningCharge, []LanePlanningWork, error) {
+	var work []LanePlanningWork
+	state, charges, err := s.readBrokerPlanningState(ctx, &work)
+	if err != nil {
+		return BrokerGrantState{}, nil, nil, err
+	}
+	for _, w := range work {
+		if c := w.charge; c.ID != "" {
+			if !state.Allocated.addPoolCharge(c.Host, c.Pool, c.Resources) {
+				return BrokerGrantState{}, nil, nil, ErrDenied
+			}
+			charges = append(charges, c)
+		}
+	}
+	return state, charges, work, nil
 }

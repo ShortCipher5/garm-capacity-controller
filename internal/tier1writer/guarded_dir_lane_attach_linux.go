@@ -4,6 +4,7 @@ package tier1writer
 
 import (
 	"context"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
 	"net/http"
 	"slices"
 	"sort"
@@ -48,8 +49,12 @@ type GuardedDirLaneAttachRequest struct {
 
 func (r GuardedDirLaneAttachRequest) writerGeneration() uint64 { return r.Generation }
 
+// A pool UUID occurs in exactly one immutable activation scope. Pair it with
+// the host to preclude borrowing a commissioned owner or custody endpoint.
+type laneTemplateKey struct{ host, pool string }
+
 // RegisterDirLaneTemplate registers the writer-side onboarding template for
-// one host. The template supplies every non-serializable enrollment part
+// one activated host and pool. The template supplies every non-serializable enrollment part
 // (owner/lease mTLS identities, pool observer, commissioning policy, intake
 // and continuity clients), so the runtime lane-attach RPC can stay a small
 // wire-safe identity delta. Host onboarding remains an operator action; this
@@ -73,8 +78,29 @@ func (s *Server) RegisterDirLaneTemplate(host string, tpl GuardedDirWriterEnroll
 	if err != nil {
 		return err
 	}
+	a := tpl.Route.Allocation
+	key := laneTemplateKey{host, tpl.Provider.Stock.Pool}
+	if a.Host != host || a.GARMPoolID != key.pool || a.Controller != act.Spec.ControllerID || tpl.Provider.Policy.Controller() != a.Controller ||
+		tpl.Provider.RepositoryNumericID != tpl.RepositoryNumericID || !slices.Equal(tpl.Provider.AllowedWorkflowIDs, tpl.AllowedWorkflowIDs) ||
+		!slices.ContainsFunc(act.Spec.Scopes, func(scope admission.Tier1ScopePin) bool {
+			return scope.Host == host && scope.PoolID == key.pool && scope.RepositoryID == a.RepositoryID && scope.GroupID == a.GroupID &&
+				scope.StorageBackend == nativeidentity.DirStorageBackend && scope.Authority.ProviderName == tpl.Provider.Stock.Provider
+		}) {
+		return ErrUnavailable
+	}
+	if !slices.ContainsFunc(act.Spec.Owners, func(o admission.Tier1OwnerIdentityPin) bool {
+		return o.Host == host && o.DomainID == tpl.Provider.Policy.DomainID() && o.PolicyDigest == tpl.Provider.Policy.Digest()
+	}) {
+		return ErrUnavailable
+	}
+	if _, ok := tpl.Provider.Policy.ProtectedImage(key.pool); !ok {
+		return ErrUnavailable
+	}
 	live := make(map[string]GuardedDirWriterEnrollment, len(routes))
 	for _, route := range routes {
+		if route.Allocation.GARMPoolID != key.pool {
+			continue
+		}
 		owner, ok := route.ActivatedOwner(act)
 		if !ok {
 			return ErrUnavailable
@@ -88,9 +114,9 @@ func (s *Server) RegisterDirLaneTemplate(host string, tpl GuardedDirWriterEnroll
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.dirLaneTemplates == nil {
-		s.dirLaneTemplates = make(map[string]GuardedDirWriterEnrollment)
+		s.dirLaneTemplates = make(map[laneTemplateKey]GuardedDirWriterEnrollment)
 	}
-	if _, ok := s.dirLaneTemplates[host]; ok {
+	if _, ok := s.dirLaneTemplates[key]; ok {
 		return ErrConflict
 	}
 	if s.guardedDir == nil {
@@ -99,7 +125,7 @@ func (s *Server) RegisterDirLaneTemplate(host string, tpl GuardedDirWriterEnroll
 	for key, entry := range live {
 		s.guardedDir[key] = entry
 	}
-	s.dirLaneTemplates[host] = tpl
+	s.dirLaneTemplates[key] = tpl
 	return nil
 }
 
@@ -110,12 +136,14 @@ type laneEnrollmentAuthority struct {
 }
 
 func (s *Server) enrollLane(ctx context.Context, act admission.Tier1ActivationRecord, tpl GuardedDirWriterEnrollment, route admission.GuardedDirRoute, authority laneEnrollmentAuthority) (GuardedDirWriterEnrollment, error) {
-	if tpl.Route.OwnerKey != route.OwnerKey || tpl.Route.StorageKey != route.StorageKey || tpl.Route.FreeFloor != route.FreeFloor ||
+	a, base := route.Allocation, tpl.Route.Allocation
+	if a.Controller != base.Controller || a.Host != base.Host || a.GroupID != base.GroupID || a.GARMPoolID != base.GARMPoolID || a.RepositoryID != base.RepositoryID ||
+		tpl.Route.OwnerKey != route.OwnerKey || tpl.Route.StorageKey != route.StorageKey || tpl.Route.FreeFloor != route.FreeFloor ||
 		tpl.Route.PolicyGeneration != route.PolicyGeneration || !route.PolicyPinned() {
 		return tpl, ErrConflict
 	}
 	res, err := s.store.LookupDirLaneReservation(ctx, route.Allocation.RequestKey)
-	if err != nil || res.RepositoryNumericID != tpl.RepositoryNumericID || !slices.Contains(tpl.AllowedWorkflowIDs, res.WorkflowDefinitionID) {
+	if err != nil || res.Host != a.Host || res.GroupID != a.GroupID || res.Pool != a.GARMPoolID || res.Controller != a.Controller || res.RepositoryNumericID != tpl.RepositoryNumericID || !slices.Contains(tpl.AllowedWorkflowIDs, res.WorkflowDefinitionID) {
 		return tpl, ErrConflict
 	}
 	tpl.attestLanePolicy = true
@@ -127,8 +155,54 @@ func (s *Server) enrollLane(ctx context.Context, act admission.Tier1ActivationRe
 			return tpl, err
 		}
 	}
-	tpl.Route = route
 	provider := *tpl.Provider
+	if tpl.GenerationContinuity != nil {
+		pin := tpl.ContinuityPin
+		if authority.restored {
+			if route.ContinuityLeaseID == "" || route.ContinuityEnforcementSHA256 == "" {
+				return tpl, ErrConflict
+			}
+			pin.LeaseID = route.ContinuityLeaseID
+			pin.EnforcementSHA256 = route.ContinuityEnforcementSHA256
+		} else {
+			if route.ContinuityLeaseID != "" || route.ContinuityEnforcementSHA256 != "" {
+				return tpl, ErrConflict
+			}
+			status, err := tpl.Reader.Status(ctx)
+			if err != nil || status.GenerationEvidence == nil || status.GenerationEvidence.Result.Allocation != a || status.GenerationEvidence.Result.ExclusionPolicySHA256 != route.ExclusionPolicySHA256 {
+				return tpl, ErrConflict
+			}
+			pin, err = tpl.GenerationContinuity.ForGeneration(*status.GenerationEvidence)
+			if err != nil || pin.PublicKeyHex != tpl.ContinuityPin.PublicKeyHex {
+				return tpl, ErrConflict
+			}
+			route.ContinuityLeaseID = pin.LeaseID
+			route.ContinuityEnforcementSHA256 = pin.EnforcementSHA256
+		}
+		continuity, err := tpl.Continuity.ForPin(pin)
+		if err != nil {
+			return tpl, err
+		}
+		client, err := tpl.GenerationIntake.ForContinuity(pin)
+		if err != nil {
+			return tpl, err
+		}
+		initial, ok := provider.BrokerCommission.(*dirintake.AuthorityClient)
+		if !ok {
+			return tpl, ErrUnavailable
+		}
+		commission, err := initial.ForContinuity(pin)
+		if err != nil {
+			return tpl, err
+		}
+		tpl.ContinuityPin = pin
+		tpl.Continuity = continuity
+		tpl.Intake = dirintake.NewCoordinator(dirintake.CoordinatorConfig{Authority: client})
+		provider.BrokerCommission = commission
+	} else if route.ContinuityLeaseID != "" || route.ContinuityEnforcementSHA256 != "" {
+		return tpl, ErrConflict
+	}
+	tpl.Route = route
 	policy, err := provider.Policy.GuardedDirGeneration(route.Allocation.DomainID)
 	if err != nil {
 		return tpl, err
@@ -192,7 +266,7 @@ func (s *Server) serveDirLaneAttach(w http.ResponseWriter, r *http.Request, peer
 		return
 	}
 	s.mu.Lock()
-	tpl, ok := s.dirLaneTemplates[in.Route.Allocation.Host]
+	tpl, ok := s.dirLaneTemplates[laneTemplateKey{in.Route.Allocation.Host, in.Route.Allocation.GARMPoolID}]
 	s.mu.Unlock()
 	reader := in.ReaderEndpoint
 	if reader == "" {
@@ -230,7 +304,7 @@ func (s *Server) serveDirLaneAttach(w http.ResponseWriter, r *http.Request, peer
 // exists, every held runner must have an exact lane with live owner and fence.
 func (s *Server) laneReplenishmentReady(ctx context.Context, act admission.Tier1ActivationRecord, status admission.Tier1ActiveStatusReport) bool {
 	s.mu.Lock()
-	templates := make(map[string]GuardedDirWriterEnrollment, len(s.dirLaneTemplates))
+	templates := make(map[laneTemplateKey]GuardedDirWriterEnrollment, len(s.dirLaneTemplates))
 	for h, tpl := range s.dirLaneTemplates {
 		templates[h] = tpl
 	}
@@ -240,8 +314,8 @@ func (s *Server) laneReplenishmentReady(ctx context.Context, act admission.Tier1
 	}
 	groups := map[string]bool{}
 	for _, scope := range act.Spec.Scopes {
-		tpl, ok := templates[scope.Host]
-		if !ok || scope.StorageBackend != nativeidentity.DirStorageBackend || tpl.Provider.Stock.Pool != scope.PoolID || tpl.Fence == nil {
+		tpl, ok := templates[laneTemplateKey{scope.Host, scope.PoolID}]
+		if !ok || scope.StorageBackend != nativeidentity.DirStorageBackend || tpl.Route.Allocation.RepositoryID != scope.RepositoryID || tpl.Route.Allocation.GroupID != scope.GroupID || tpl.Fence == nil {
 			return false
 		}
 		groups[scope.GroupID] = true

@@ -1,0 +1,53 @@
+import { readFile } from "node:fs/promises";
+import { chromium, expect } from "@playwright/test";
+
+const fixture = JSON.parse(await readFile(process.argv[2], "utf8"));
+if (new URL(fixture.origin).hostname !== "127.0.0.1") throw new Error("Expected a disposable loopback fixture");
+const browser = await chromium.launch({
+  args: [`--ignore-certificate-errors-spki-list=${fixture.spki}`],
+  ...(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {}),
+});
+try {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(10_000);
+  await page.goto(fixture.origin);
+  await page.getByLabel("Admin read token").fill(fixture.read);
+  const overview = page.waitForResponse(response => new URL(response.url()).pathname === "/admin/api/v1/overview");
+  await page.getByRole("button", { name: "Connect read-only" }).click();
+  const response = await overview;
+  expect(response.status()).toBe(200);
+  const data = await response.json();
+  expect(data.global.allocated).toEqual({ cpu_millis: 0, ram_mib: 0, disk_mib: 0, runners: 0 });
+  await expect(page.getByRole("heading", { name: "Allocation overview" })).toBeVisible();
+  const fleet = page.getByRole("region", { name: "Fleet inventory" });
+  await fleet.getByText("Recent allocation receipts", { exact: true }).click();
+  for (const lane of fixture.lanes) {
+    const item = fleet.getByRole("listitem").filter({ has: page.getByText(`Job ${lane.job_id} · ${lane.host}`, { exact: true }) });
+    await expect(item).toContainText(lane.request_key);
+    await item.getByText("View retirement receipt", { exact: true }).click();
+    for (const key of ["stock_request_key", "original_sha256", "allocation_sha256", "release_id", "receipt_sha256", "checkpoint_sha256"]) {
+      await expect(item.getByText(lane.release[key], { exact: true }).first()).toBeVisible();
+    }
+    await expect(item.locator("time")).toHaveAttribute("datetime",lane.release.released_at);
+  }
+  await page.getByRole("button", { name: "Load timing snapshot" }).click();
+  const recorded = page.getByRole("region", { name: "Recorded runner assignments" });
+  await expect(recorded).toBeVisible();
+  const table = recorded.getByRole("table").first();
+  await expect(table.getByRole("row")).toHaveCount(4);
+  for (const j of fixture.jobs) {
+    const row = table.getByRole("row").filter({has:page.getByRole("rowheader",{name:String(j.Job),exact:true})});
+    await expect(row).toContainText(`${j.Workflow} · repository ${j.Repository}`);
+    await expect(row).toContainText(`${j.Run} · attempt ${j.Attempt}`);
+    await expect(row).toContainText(`${j.Host} · runner ${j.Runner}`);
+    await expect(row).toContainText(`${j.Profile} · revision ${j.Revision}`);
+    await expect(row).toContainText("Completed");
+    await row.getByText("CPU and memory", { exact: true }).click();
+    await expect(row).toContainText(`average ${j.AverageCPU} mCPU, interval peak ${j.PeakCPU} mCPU`);
+    await expect(row).toContainText(`time-weighted mean ${j.MeanRAM} B`);
+    await expect(row).toContainText(`sampled peak ${j.PeakRAM} B`);
+  }
+  console.log("Verified three retired jobs, CPU and RAM samples, three original retirement receipts and zero charged resources.");
+} finally {
+  await browser.close();
+}

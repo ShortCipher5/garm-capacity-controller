@@ -5,8 +5,8 @@ package nativeapi
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 	"golang.org/x/sys/unix"
 )
 
@@ -90,15 +91,19 @@ func (c *guardedDirCapsule) consume(phase, digest string) error {
 	if !hash(digest) {
 		return ErrNative
 	}
-	fd, err := unix.Openat(int(c.directory.Fd()), phase, unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_WRONLY, 0600)
+	return writeCapsuleRecord(c.directory, phase, []byte(digest+"\n"))
+}
+
+func writeCapsuleRecord(directory *os.File, phase string, record []byte) error {
+	fd, err := unix.Openat(int(directory.Fd()), phase, unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_WRONLY, 0600)
 	if err != nil {
 		return ErrNative
 	}
 	f := os.NewFile(uintptr(fd), phase)
-	_, writeErr := io.WriteString(f, digest+"\n")
+	_, writeErr := f.Write(record)
 	syncErr := f.Sync()
 	closeErr := f.Close()
-	if writeErr != nil || syncErr != nil || closeErr != nil || c.directory.Sync() != nil {
+	if writeErr != nil || syncErr != nil || closeErr != nil || directory.Sync() != nil {
 		return ErrNative
 	}
 	return nil
@@ -206,7 +211,7 @@ func (c *guardedDirCapsule) attach(ctx context.Context, a nativeidentity.DirAllo
 	if err != nil {
 		return nil, err
 	}
-	out := &GuardedDirClient{pidfd: fd, capsuleBroker: proof.BrokerAddress,
+	out := &GuardedDirClient{pidfd: fd, capsuleBroker: proof.BrokerAddress, capsuleJournal: c.directory,
 		capsuleShutdown: func(commitment string) error { return c.consume("shutdown", commitment) }, daemon: GuardedDirDaemon{PID: proof.PID, LXCVersion: spec.LXCVersion,
 			PoolSource: spec.Source, StorageSource: c.spec.StorageSource, CgroupRoot: proof.CgroupPath, Allocation: a,
 			OwnerBoundary: func(ctx context.Context) error { return c.check(ctx, false) }}}
@@ -234,12 +239,27 @@ func (c *guardedDirCapsule) attach(ctx context.Context, a nativeidentity.DirAllo
 // the writer has retained the original DELETE and kernel termination proof.
 // The old daemon's pidfd is the readback. This is not storage release proof:
 // the independent custodian still has to verify and withdraw the loop.
-func (c *GuardedDirClient) WithdrawCapsuleExport(ctx context.Context, terminal DirProcessTerminal) error {
-	if c == nil || c.capsuleShutdown == nil || ctx == nil || ctx.Err() != nil ||
+func (c *GuardedDirClient) WithdrawCapsuleExport(ctx context.Context, terminal DirProcessTerminal, head writeranchor.Head, signer ed25519.PrivateKey) error {
+	if c == nil || c.capsuleJournal == nil || !validExitHead(head) || len(signer) != ed25519.PrivateKeySize {
+		return ErrNative
+	}
+	return c.withdrawCapsuleExport(ctx, terminal, func() error {
+		return retainCapsuleExit(c.capsuleJournal, terminal, head, signer)
+	})
+}
+
+func (c *GuardedDirClient) withdrawCapsuleExport(ctx context.Context, terminal DirProcessTerminal, retain func() error) error {
+	if c == nil || c.capsuleShutdown == nil || ctx == nil || ctx.Err() != nil || retain == nil ||
 		!terminal.original.Valid() || !c.MatchesAllocation(terminal.original.PreStart.Allocation) {
 		return ErrNative
 	}
-	if !c.shutdownRequested {
+	c.shutdownMu.Lock()
+	defer c.shutdownMu.Unlock()
+	commitment := terminal.retained().TerminalRecord()
+	if c.shutdownTerminal != "" && c.shutdownTerminal != commitment {
+		return ErrNative
+	}
+	if c.shutdownTerminal == "" {
 		if c.scope(ctx) != nil {
 			return ErrNative
 		}
@@ -250,10 +270,10 @@ func (c *GuardedDirClient) WithdrawCapsuleExport(ctx context.Context, terminal D
 			return ErrNative
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPut, "http://native.invalid/internal/shutdown?force=false", nil)
-		if err != nil || c.capsuleShutdown(terminal.retained().TerminalRecord()) != nil {
+		if err != nil || c.capsuleShutdown(commitment) != nil {
 			return ErrNative
 		}
-		c.shutdownRequested = true
+		c.shutdownTerminal = commitment
 		// When the daemon exits it can close the socket before returning.
 		// Readback below checks the exact held process, even on lost ACK.
 		if response, err := c.transport.http.Do(req); err == nil {
@@ -274,7 +294,7 @@ func (c *GuardedDirClient) WithdrawCapsuleExport(ctx context.Context, terminal D
 		if n == 1 && fds[0].Revents&unix.POLLIN != 0 {
 			// Lease and physical retirement still come from the independent
 			// custodian. The pidfd only proves that this daemon ended.
-			return nil
+			return retain()
 		}
 		select {
 		case <-ctx.Done():

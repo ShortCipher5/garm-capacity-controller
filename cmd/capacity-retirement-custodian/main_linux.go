@@ -7,9 +7,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"io"
 	"net/http"
 	"net/netip"
@@ -23,19 +28,25 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 )
 
+type generationConfiguration struct {
+	Source          dircustody.GenerationSource `json:"source"`
+	Role            string                      `json:"role"`
+	WriterPublicKey string                      `json:"writer_public_key"`
+}
 type configuration struct {
-	Listen           string               `json:"listen"`
-	Journal          string               `json:"journal"`
-	HeadStore        string               `json:"head_store"`
-	ReceiptDirectory string               `json:"receipt_directory"`
-	Binding          writeranchor.Binding `json:"binding"`
-	OwnerSPKI        string               `json:"owner_spki_sha256"`
-	OwnerGeneration  string               `json:"owner_generation"`
-	ReaderSPKI       string               `json:"reader_spki_sha256"`
-	HeadAuthority    string               `json:"head_authority"`
-	HeadLineage      string               `json:"head_lineage"`
-	Pinned           writeranchor.Head    `json:"pinned_head"`
-	TLS              securefiles.TLSFiles `json:"tls"`
+	Generations      *generationConfiguration `json:"generations,omitempty"`
+	Listen           string                   `json:"listen"`
+	Journal          string                   `json:"journal"`
+	HeadStore        string                   `json:"head_store"`
+	ReceiptDirectory string                   `json:"receipt_directory"`
+	Binding          writeranchor.Binding     `json:"binding"`
+	OwnerSPKI        string                   `json:"owner_spki_sha256"`
+	OwnerGeneration  string                   `json:"owner_generation"`
+	ReaderSPKI       string                   `json:"reader_spki_sha256"`
+	HeadAuthority    string                   `json:"head_authority"`
+	HeadLineage      string                   `json:"head_lineage"`
+	Pinned           writeranchor.Head        `json:"pinned_head"`
+	TLS              securefiles.TLSFiles     `json:"tls"`
 }
 
 func decodeConfiguration(raw []byte) (configuration, error) {
@@ -68,6 +79,42 @@ func serve(ctx context.Context, c configuration) error {
 		return writeranchor.ErrUnavailable
 	}
 	enrolled := writeranchor.RetirementEnrollment{Binding: c.Binding, OwnerSPKISHA256: c.OwnerSPKI, OwnerGeneration: c.OwnerGeneration}
+	if g := c.Generations; g != nil {
+		key, err := hex.DecodeString(g.WriterPublicKey)
+		if err != nil || len(key) != ed25519.PublicKeySize || hex.EncodeToString(key) != g.WriterPublicKey || (g.Role != writeranchor.RetirementRoleNative && g.Role != writeranchor.RetirementRoleStorage) {
+			return writeranchor.ErrConflict
+		}
+		rotation := writeranchor.RetirementGenerationConfig{Journal: c.Journal, HeadStore: c.HeadStore, Receipts: c.ReceiptDirectory, Enrollment: enrolled,
+			HeadAuthority: c.HeadAuthority, HeadLineage: c.HeadLineage, OriginalHead: c.Pinned, Role: g.Role, WriterKey: key}
+		return g.Source.Run(ctx, func(call context.Context, e dircustody.HostGenerationEvidence) error {
+			var prev nativeidentity.DirAllocation
+			var proof writeranchor.GenerationTerminal
+			if e.Epoch > 1 {
+				old, err := dircustody.ReadHostGeneration(g.Source.HandoffDirectory, e.Epoch-1)
+				if err != nil || old.Result.Allocation.Digest() != e.Previous {
+					return writeranchor.ErrConflict
+				}
+				prev = old.Result.Allocation
+				proof, err = writeranchor.ReadGenerationTerminal(g.Source.HandoffDirectory, e.Epoch-1, prev, key)
+				if err != nil {
+					return err
+				}
+			}
+			journal, heads, err := rotation.OpenGeneration(call, e.Epoch, prev, e.Result.Allocation, proof)
+			if err != nil {
+				return err
+			}
+			defer journal.Close()
+			defer heads.Close()
+			current, err := g.Source.Current(call)
+			if err != nil || current.Result.Allocation != e.Result.Allocation {
+				return writeranchor.ErrConflict
+			}
+			owner := enrolled
+			owner.OwnerGeneration = e.Result.Allocation.OwnerIncarnation
+			return serveSegment(call, c, journal, heads, trust, owner)
+		})
+	}
 	journal, err := writeranchor.Open(ctx, c.Journal, c.Binding, true)
 	if err != nil {
 		return err
@@ -78,6 +125,9 @@ func serve(ctx context.Context, c configuration) error {
 		return err
 	}
 	defer heads.Close()
+	return serveSegment(ctx, c, journal, heads, trust, enrolled)
+}
+func serveSegment(ctx context.Context, c configuration, journal *writeranchor.Store, heads *writeranchor.ProvisionedRetirementHeads, trust *tls.Config, enrolled writeranchor.RetirementEnrollment) error {
 	srv, err := writeranchor.NewDurableRetirementServer(c.Listen, journal, trust, enrolled, heads, c.ReceiptDirectory, c.ReaderSPKI)
 	if err != nil {
 		return err

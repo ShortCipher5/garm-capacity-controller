@@ -49,6 +49,7 @@ func (h *Handler) serveFleetObservations(w http.ResponseWriter, r *http.Request)
 	}
 	for i := range points {
 		points[i].OSBindingSequence = 0
+		points[i].RunnerHostEpoch = nil
 	}
 	data, err := json.Marshal(points)
 	if err != nil || len(data) > 2<<20 {

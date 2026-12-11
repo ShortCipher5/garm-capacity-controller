@@ -15,11 +15,13 @@ type laneWaitReason string
 func (r laneWaitReason) Error() string { return string(r) }
 func (r laneWaitReason) Unwrap() error { return ErrDirLaneCapacityHeld }
 
-const laneWaitTable = `CREATE TABLE IF NOT EXISTS guarded_dir_lane_waits (
+const laneWaitTable = `CREATE TABLE guarded_dir_lane_waits (
  request_key TEXT PRIMARY KEY, operation_id TEXT NOT NULL, generation INTEGER NOT NULL,
  host TEXT NOT NULL, pool TEXT NOT NULL, repository_id INTEGER NOT NULL,
  workflow_id INTEGER NOT NULL, job_id INTEGER NOT NULL, reason TEXT NOT NULL,
  observed_at INTEGER NOT NULL) STRICT`
+
+var laneWaitCatalog = observationCatalog{"guarded_dir_lane_waits", []string{laneWaitTable}}
 
 type FleetLaneWait struct {
 	RequestKey   string    `json:"request_key"`
@@ -39,12 +41,12 @@ func (s *SQLiteStore) observeDirLaneWait(ctx context.Context, env Tier1WriterEnv
 		return
 	}
 	// An observation failure must not change the original authoritative refusal.
-	_ = s.transaction(ctx, func(tx *sql.Tx) error {
+	_ = s.observationTransaction(ctx, func(tx *sql.Tx) error {
 		act, auth, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, true)
 		if err != nil || auth.Generation != env.Generation || !laneOwnerAuthorized(act, in.Host, env.CallerFingerprint) {
 			return ErrGuardedDirLifecycle
 		}
-		if _, err := tx.Exec(laneWaitTable); err != nil {
+		if _, err := laneWaitCatalog.check(tx, true); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(`INSERT INTO guarded_dir_lane_waits
@@ -65,8 +67,7 @@ func (s *SQLiteStore) observeDirLaneWait(ctx context.Context, env Tier1WriterEnv
 
 func readFleetLaneWaits(tx *sql.Tx, hasReservations bool, now time.Time) (*[]FleetLaneWait, error) {
 	out := []FleetLaneWait{}
-	var exists bool
-	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='guarded_dir_lane_waits')").Scan(&exists); err != nil || !exists {
+	if exists, err := laneWaitCatalog.check(tx, false); err != nil || !exists {
 		return &out, err
 	}
 	query := `SELECT w.request_key,w.operation_id,w.host,w.pool,w.repository_id,w.workflow_id,w.job_id,w.reason,w.observed_at

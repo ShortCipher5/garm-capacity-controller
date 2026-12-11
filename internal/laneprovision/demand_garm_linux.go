@@ -5,8 +5,11 @@ package laneprovision
 import (
 	"context"
 	"encoding/json"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/capacitybroker"
 	"os"
 	"path/filepath"
+	"strconv"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
@@ -26,6 +29,7 @@ type DemandObserver interface {
 }
 
 type GarmDemandSource struct {
+	Select func(tier1writer.PlanningStateResponse, garmapi.DemandObservation, string, map[string]int64, time.Time) (capacitybroker.Assignment, time.Time, error)
 	// Demand observes queued workflow jobs from GARM. Locked jobs are
 	// already being placed and are not new demand.
 	Demand DemandObserver
@@ -96,6 +100,38 @@ func (s GarmDemandSource) Queued(ctx context.Context) ([]DemandItem, error) {
 	}
 	if len(out) == 0 && lookupError != nil {
 		return nil, HoldError{Class: "workflow_lookup_unavailable", Err: lookupError}
+	}
+	if s.Select != nil && len(out) > 0 {
+		view, err := s.Planning.ReadPlanningState(ctx)
+		if err != nil {
+			return nil, HoldError{Class: "authority_unavailable", Err: err}
+		}
+		definitions := make(map[string]int64, len(out))
+		indices := map[string]int{}
+		byNumeric := map[int64]string{}
+		for repo, numeric := range s.NumericByGarmRepo {
+			byNumeric[numeric] = repo
+		}
+		for i, item := range out {
+			id := byNumeric[item.RepositoryNumericID] + ":" + strconv.FormatInt(item.WorkflowJobID, 10)
+			indices[id] = i
+			definitions[id] = item.WorkflowDefinitionID
+		}
+		best, until, err := s.Select(view, obs, s.GroupID, definitions, time.Now().UTC())
+		if err != nil {
+			return nil, HoldError{Class: "authority_unavailable", Err: err}
+		}
+		if best.JobID == "" {
+			return nil, nil
+		}
+		i, ok := indices[best.JobID]
+		if !ok || view.State.Sequence <= 0 {
+			return nil, ErrHeld
+		}
+		item := out[i]
+		item.CandidatePoolIDs = []string{best.Pool}
+		item.PlannedHost, item.PlanningSequence, item.PlanUntil = best.Host, view.State.Sequence, until
+		return []DemandItem{item}, nil
 	}
 	return out, nil
 }

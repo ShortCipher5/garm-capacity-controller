@@ -4,6 +4,13 @@ Entry point for CJ to qualify guarded shared autoscaling on **two distinct dispo
 
 The manifest requires intake broker, host onboarding, and independent storage exclusion authority configuration for both hosts; omitting any of them on either host fails the manifest load. Readiness requires an explicitly ready exclusive egress path from each exact owner, an eligible onboarding result bound to that exact host, and an exclusion authority reporting `ready_for_exclusion_authority`. An observation-only exclusion authority never qualifies a host for the controlled live lane, and a readiness record alone never counts as installed turnover. The bundled Incus bridge reports `independent_egress_attachment_unavailable` even when the external signer is configured. nftables observations and namespace identities are diagnostic. The outcome verifier checks the reported v2 interval and exact ordering, the exact signed retirement receipt results (positive original loop removal, single-link removal and final close, and no surviving handle reference), and that each commissioned exclusion authority binding matches the turnover allocation for that host. CJ verifies the original signed receipts and commissions the actual network boundary separately. [Installed continuity gate](../../deploy/guarded-dir/INSTALL_HANDOFF.md#independent-egress-continuity-gate)
 
+For the unattended A/B/A and concurrent mixed-size cases, use the
+consolidated operator procedure. It covers candidate and binary pins,
+independent roles, zero-prestaging observations, per-job URLs, offline
+verification of original signed retirement receipts, and an isolated
+upgrade/rollback rehearsal. The two-job verifier below retains its original
+manifest contract. [Fleet console and disposable upgrade](../../deploy/guarded-dir/OPERATOR_RUNBOOK.md#fleet-console-and-disposable-upgrade)
+
 ## Evidence Separation
 
 | Evidence Class | Source | What It Proves |

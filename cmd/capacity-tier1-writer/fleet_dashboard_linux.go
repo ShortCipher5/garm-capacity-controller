@@ -19,9 +19,10 @@ import (
 )
 
 type writerFleetDashboardConfig struct {
-	Listener         writerJobUsageDashboardConfig  `json:"listener"`
-	WriteToken       string                         `json:"write_token_file,omitempty"`
-	HostObservations hostmetrics.FleetConfiguration `json:"host_observations,omitempty"`
+	BrokerProfileRecipesFile string                         `json:"broker_profile_recipes_file,omitempty"`
+	Listener                 writerJobUsageDashboardConfig  `json:"listener"`
+	WriteToken               string                         `json:"write_token_file,omitempty"`
+	HostObservations         hostmetrics.FleetConfiguration `json:"host_observations,omitempty"`
 }
 
 // The fleet credential is separately commissioned. A narrowly scoped job-usage
@@ -68,6 +69,16 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			return nil, errConfig
 		}
 	}
+	var recipes []adminview.BrokerProfileRecipe
+	if path := cfg.FleetDashboard.BrokerProfileRecipesFile; path != "" {
+		if !filepath.IsAbs(path) || writeSecret == "" {
+			return nil, errConfig
+		}
+		recipes, err = adminview.LoadBrokerProfileRecipes(path)
+		if err != nil {
+			return nil, err
+		}
+	}
 	// Compare roles against the actual credentials loaded for each listener.
 	wrap := func(handler *adminview.Handler, token string) (http.Handler, error) {
 		if len(jobToken) > 0 && subtle.ConstantTimeCompare([]byte(strings.TrimSpace(string(jobToken))), []byte(token)) == 1 {
@@ -81,7 +92,12 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			return nil, errConfig
 		}
 		handler.SetFleetPolicyGeneration(authority.Generation)
-		writer := &fleetPolicyHandler{store: store, generation: authority.Generation, operatorLeaf: activation.Spec.OperatorClientLeaf, tokenHash: sha256.Sum256([]byte("Bearer " + writeSecret))}
+		if len(recipes) > 0 {
+			if err := handler.SetBrokerProfileRecipes(recipes); err != nil {
+				return nil, err
+			}
+		}
+		writer := &fleetPolicyHandler{remap: handler.RemapActivePoolProfile, store: store, generation: authority.Generation, operatorLeaf: activation.Spec.OperatorClientLeaf, tokenHash: sha256.Sum256([]byte("Bearer " + writeSecret))}
 		mux := http.NewServeMux()
 		mux.Handle("/admin/api/v1/fleet-policy", writer)
 		mux.Handle("/admin/api/v1/fleet-policy/receipts/", writer)

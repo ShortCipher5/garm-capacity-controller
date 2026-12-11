@@ -91,9 +91,10 @@ func validAddr(address string) bool {
 //   - ReaderSPKI: VerifyCurrent, Current (writer / preflight readback)
 //   - PromoterSPKI: Promote, Current (operator / commissioning promotion)
 type ServerRoles struct {
-	OwnerSPKI    string
-	ReaderSPKI   string
-	PromoterSPKI string
+	AdditionalReaders []string
+	OwnerSPKI         string
+	ReaderSPKI        string
+	PromoterSPKI      string
 }
 
 func NewServer(address string, conf *tls.Config, svc *Service, roles ServerRoles) (*http.Server, error) {
@@ -104,11 +105,21 @@ func NewServer(address string, conf *tls.Config, svc *Service, roles ServerRoles
 		roles.OwnerSPKI == roles.ReaderSPKI || roles.OwnerSPKI == roles.PromoterSPKI || roles.ReaderSPKI == roles.PromoterSPKI {
 		return nil, ErrUnavailable
 	}
+	readers := map[string]bool{roles.ReaderSPKI: true}
+	if len(roles.AdditionalReaders) > 16 {
+		return nil, ErrUnavailable
+	}
+	for _, key := range roles.AdditionalReaders {
+		if !validHex32(key) || key == own || key == roles.OwnerSPKI || key == roles.PromoterSPKI || readers[key] {
+			return nil, ErrUnavailable
+		}
+		readers[key] = true
+	}
 	pinned.ClientCAs = pinned.RootCAs
 	pinned.ClientAuth = tls.RequireAndVerifyClientCert
 	pinned.VerifyConnection = func(state tls.ConnectionState) error {
 		key := verifiedPeerKey(&state)
-		if key == roles.OwnerSPKI || key == roles.ReaderSPKI || key == roles.PromoterSPKI {
+		if key == roles.OwnerSPKI || readers[key] || key == roles.PromoterSPKI {
 			return nil
 		}
 		return ErrUnavailable
@@ -144,7 +155,7 @@ func NewServer(address string, conf *tls.Config, svc *Service, roles ServerRoles
 		var out any
 		switch r.URL.Path {
 		case RouteCurrent:
-			if peer != roles.ReaderSPKI && peer != roles.PromoterSPKI && peer != roles.OwnerSPKI {
+			if !readers[peer] && peer != roles.PromoterSPKI && peer != roles.OwnerSPKI {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
@@ -155,7 +166,7 @@ func NewServer(address string, conf *tls.Config, svc *Service, roles ServerRoles
 			}
 			out, err = svc.Current(r.Context())
 		case RouteVerifyCurrent:
-			if peer != roles.OwnerSPKI && peer != roles.ReaderSPKI {
+			if peer != roles.OwnerSPKI && !readers[peer] {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}

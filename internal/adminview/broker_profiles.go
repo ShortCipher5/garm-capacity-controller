@@ -34,13 +34,16 @@ var recipeID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 // SetBrokerProfileRecipes must be called before serving requests. Policies are
 // already immutable compiler values; all caller-owned collections are copied.
 func (h *Handler) SetBrokerProfileRecipes(recipes []BrokerProfileRecipe) error {
-	if !h.management || len(recipes) == 0 || len(recipes) > 1000 || h.brokerProfiles != nil {
+	if (!h.management && h.fleetPolicyGeneration == 0) || len(recipes) == 0 || len(recipes) > 1000 || h.brokerProfiles != nil {
 		return ErrConfiguration
 	}
 	next := map[string]BrokerProfileRecipe{}
 	pools := map[string]bool{}
 	for _, r := range recipes {
 		if !recipeID.MatchString(r.ID) || len(r.TrustIdentity) != 64 || next[r.ID].ID != "" || pools[r.Request.Authority.PoolID] || r.Transport.Pool != r.Request.Authority.PoolID || r.Transport.Provider != r.Request.Authority.ProviderName || r.Request.Execution.Name != "" || len(r.Policies) == 0 || len(r.Policies) > 1000 || stockidentity.ValidateConfiguration(r.Transport) != nil {
+			return ErrConfiguration
+		}
+		if h.fleetPolicyGeneration > 0 && (r.Transport.ManagedServerKeyPin == "" || r.Transport.ManagedControllerID != r.Request.Authority.Controller) {
 			return ErrConfiguration
 		}
 		r.Transport.TLS = r.Transport.TLS.Clone()
@@ -128,7 +131,7 @@ func (h *Handler) serveBrokerProfiles(w http.ResponseWriter, r *http.Request) {
 			choices = append(choices, choice{brokerRecipeRevision(p), id, p.Request.Authority.PoolID})
 		}
 		sort.Slice(choices, func(i, j int) bool { return choices[i].ID < choices[j].ID })
-		_ = json.NewEncoder(w).Encode(map[string]any{"profiles": current, "recipes": choices, "writes_enabled": h.management && len(choices) > 0, "configuration_only": true})
+		_ = json.NewEncoder(w).Encode(map[string]any{"profiles": current, "recipes": choices, "writes_enabled": (h.management || h.fleetPolicyGeneration > 0) && len(choices) > 0, "configuration_only": true})
 	case http.MethodPost:
 		if !h.profileWriteAuthenticated(w, r) {
 			return
@@ -147,16 +150,10 @@ func (h *Handler) serveBrokerProfiles(w http.ResponseWriter, r *http.Request) {
 			fail(413, "request too large")
 			return
 		}
-		var input struct {
-			RecipeRevision string              `json:"recipe_revision"`
-			Recipe         string              `json:"recipe"`
-			Size           string              `json:"size_profile"`
-			Previous       int64               `json:"expected_sequence"`
-			Resources      admission.Resources `json:"resources"`
-		}
+		var input BrokerProfileSelection
 		d := json.NewDecoder(strings.NewReader(string(raw)))
 		d.DisallowUnknownFields()
-		if !uniqueJSON(raw) || d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF || input.Resources.CPU <= 0 || input.Resources.CPU%1000 != 0 || input.Resources.RAM <= 0 || input.Resources.Disk <= 0 || input.Resources.Runners != 1 || input.Previous < 0 || input.Previous > 9007199254740991 || !recipeID.MatchString(input.Size) {
+		if !uniqueJSON(raw) || d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF || !input.valid() {
 			fail(400, "invalid registration")
 			return
 		}
@@ -210,6 +207,43 @@ func (h *Handler) serveBrokerProfiles(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", "GET, POST")
 		fail(405, "GET or POST required")
 	}
+}
+
+type BrokerProfileSelection struct {
+	RecipeRevision string              `json:"recipe_revision"`
+	Recipe         string              `json:"recipe"`
+	Size           string              `json:"size_profile"`
+	Previous       int64               `json:"expected_sequence"`
+	Resources      admission.Resources `json:"resources"`
+}
+
+func (input BrokerProfileSelection) valid() bool {
+	return input.Resources.CPU > 0 && input.Resources.CPU%1000 == 0 && input.Resources.RAM > 0 && input.Resources.Disk > 0 && input.Resources.Runners == 1 && input.Previous >= 0 && input.Previous <= 9007199254740991 && recipeID.MatchString(input.Size)
+}
+
+// RemapActivePoolProfile is called exclusively by the enrolled operator route.
+// Browser input can only select a reviewed recipe and a saved, versioned size.
+func (h *Handler) RemapActivePoolProfile(ctx context.Context, env admission.Tier1WriterEnvelope, input BrokerProfileSelection) (int64, bool, error) {
+	if h.fleetPolicyGeneration == 0 || h.fleetPolicyGeneration != env.Generation || !input.valid() || input.Previous == 0 {
+		return 0, false, admission.ErrBrokerProfile
+	}
+	recipe, ok := h.brokerProfiles[input.Recipe]
+	if !ok || brokerRecipeRevision(recipe) != input.RecipeRevision {
+		return 0, false, admission.ErrBrokerConflict
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	observed, err := stockidentity.Observe(ctx, recipe.Transport)
+	if err != nil {
+		return 0, false, err
+	}
+	request := recipe.Request
+	request.SizeProfile, request.ExpectedProfileSequence, request.ExpectedResources = input.Size, input.Previous, input.Resources
+	if request.SourceIdentity == "" {
+		request.SourceIdentity = observed.SourceIdentity()
+	}
+	env.RequestDigest = input.RecipeRevision
+	return h.store.RemapActivePoolProfile(ctx, env, request, observed, recipe.Policies)
 }
 
 // ValidateBrokerProfileRecipes performs the same startup validation without

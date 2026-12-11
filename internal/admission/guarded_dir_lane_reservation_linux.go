@@ -164,7 +164,7 @@ const dirLaneReservationCols = "lane_id, controller, group_id, host, epoch, repo
 // original reservation (lost acknowledgement); the same lane id bound to
 // different work is a stale-ownership conflict. An independent host may stage
 // another eligible job only when its full profile fits all shared budgets.
-func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelope, in DirLaneReservation) (DirLaneReservation, bool, int64, error) {
+func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelope, in DirLaneReservation, planUntil ...time.Time) (DirLaneReservation, bool, int64, error) {
 	var out DirLaneReservation
 	if env.Role != Tier1RoleOwner || !in.Valid() {
 		return out, false, 0, fmt.Errorf("lane reserve invalid input (role=%s valid=%v): %w", env.Role, in.Valid(), ErrGuardedDirLifecycle)
@@ -173,6 +173,9 @@ func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelop
 	raw, replay, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState) ([]byte, error) {
 		if !laneOwnerAuthorized(act, in.Host, env.CallerFingerprint) || in.Controller != act.Spec.ControllerID {
 			return nil, ErrGuardedDirLifecycle
+		}
+		if len(planUntil) > 0 && !planUntil[0].IsZero() && !s.now().Before(planUntil[0]) {
+			return nil, ErrBrokerConflict
 		}
 		if err := initDirLaneReservations(tx); err != nil {
 			return nil, fmt.Errorf("lane reserve init: %w", err)

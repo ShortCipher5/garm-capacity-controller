@@ -241,11 +241,11 @@ func ReadHostGeneration(path string, epoch uint64) (HostGenerationEvidence, erro
 	if epoch == 0 {
 		return e, ErrHeld
 	}
-	file := filepath.Join(path, strconv.FormatUint(epoch, 10)+".json")
+	file := filepath.Join(path, "enrollment-"+strconv.FormatUint(epoch, 10)+".json")
 	if managedgarm.ValidateSupervisorFilePath(file) != nil {
 		return e, ErrHeld
 	}
-	raw, err := securefiles.Read(file, 16384)
+	raw, err := securefiles.ReadRootPublicGeneration(file)
 	if err != nil || json.Unmarshal(raw, &e) != nil || !bytes.Equal(raw, canonical(e)) || e.Epoch != epoch || !e.Valid() {
 		return HostGenerationEvidence{}, ErrHeld
 	}
@@ -273,6 +273,11 @@ func PrepareHostGeneration(ctx context.Context, in HostGenerationSpec) (Allocati
 		return zero, err
 	}
 	defer dir.Close()
+	if in.Epoch > 1 {
+		if err := archivePredecessor(ctx, in); err != nil {
+			return zero, err
+		}
+	}
 	spec, material, err := nativeBirthSpec(dir, in)
 	if err != nil {
 		return zero, err
@@ -352,19 +357,11 @@ func PrepareHostGeneration(ctx context.Context, in HostGenerationSpec) (Allocati
 		return zero, ErrHeld
 	}
 	evidence := canonical(e)
-	handoff, err := lockDirectory(in.HandoffDirectory)
-	if err != nil {
+	name := strconv.FormatUint(in.Epoch, 10)
+	if err := securefiles.PublishRootPublicGeneration(filepath.Join(in.HandoffDirectory, "enrollment-"+name+".json"), evidence); err != nil {
 		return zero, err
 	}
-	defer handoff.Close()
-	name := strconv.FormatUint(in.Epoch, 10) + ".json"
-	prior, err := readRecord(handoff, name)
-	if errors.Is(err, errRecordAbsent) {
-		err = writeRecord(handoff, name, evidence)
-	} else if err == nil && !bytes.Equal(prior, evidence) {
-		err = ErrHeld
-	}
-	if err != nil {
+	if err := securefiles.PublishRootPublicGeneration(filepath.Join(in.HandoffDirectory, name+".json"), canonical(result.Allocation)); err != nil {
 		return zero, err
 	}
 	return result, nil

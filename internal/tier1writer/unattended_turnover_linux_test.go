@@ -30,7 +30,7 @@ func openUnattendedDaemon(t *testing.T, x *tier1writer.UnattendedFixture, h *tie
 	marker := filepath.Join(root, "enrolled")
 	cfg := laneprovision.ProductionConfig{Controller: x.Controller, AllowedRepositories: map[string][]int64{x.Group: {h.Numeric}}, AllowedWorkflows: map[string][]int64{x.Group: {h.Workflow}}, RepositoryIDs: map[int64]string{h.Numeric: spec.RepositoryID},
 		PauseFile: filepath.Join(root, "pause"), DrainFile: filepath.Join(root, "drain"),
-		Hosts: []laneprovision.HostConfig{{Host: spec.Host, LeaseEndpoint: tpl.LaneLeaseEndpoint, LeaseServerKeySHA256: tpl.LaneLeaseServerKeySHA256, OwnerEndpoint: tpl.OwnerEndpoint,
+		Hosts: []laneprovision.HostConfig{{PoolScoped: h.PoolScoped, Host: spec.Host, LeaseEndpoint: tpl.LaneLeaseEndpoint, LeaseServerKeySHA256: tpl.LaneLeaseServerKeySHA256, OwnerEndpoint: tpl.OwnerEndpoint,
 			OwnerKey: tpl.Route.OwnerKey, StorageKey: tpl.Route.StorageKey, PolicyGeneration: tpl.Route.PolicyGeneration, ExclusionPolicySHA256: tpl.Route.ExclusionPolicySHA256,
 			FreeFloorBytes: tpl.Route.FreeFloor, OnboardedMarker: marker, Allocation: spec}}}
 	numericByRepo := map[string]int64{}
@@ -143,6 +143,7 @@ func TestUnattendedTwoHostThreeJobTurnover(t *testing.T) {
 	if err != nil || !boot.LaneReplenishmentReady || boot.RetirementCustodyReady {
 		t.Fatalf("template-only startup did not report a safe empty site: %+v %v", boot, err)
 	}
+	var receipts []tier1writer.GatewayDeleteResponse
 	names := []string{"runner-original", "runner-successor", "runner-third"}
 	hosts := []int{0, 1, 0}
 	runnerIDs := []int64{123, 456, 789}
@@ -213,6 +214,7 @@ func TestUnattendedTwoHostThreeJobTurnover(t *testing.T) {
 			}
 		}
 		first := retire(true)
+		receipts = append(receipts, first)
 		second := retire(true)
 		if first.Receipt != second.Receipt {
 			t.Fatal("duplicate release changed original tombstone")
@@ -243,6 +245,7 @@ func TestUnattendedTwoHostThreeJobTurnover(t *testing.T) {
 	if err != nil || state.Allocated.Global.Runners != 0 || x.Hosts[0].AllocationCount() != 2 || x.Hosts[1].AllocationCount() != 1 {
 		t.Fatalf("unexpected final balance %+v %v", state.Allocated, err)
 	}
+	checkRetiredTurnoverHistory(t, x, receipts)
 }
 
 // Both physical hosts are eligible for distinct queued jobs. The production
@@ -477,24 +480,48 @@ func TestUnattendedExpiredStagedGrantRequiresOriginalDemand(t *testing.T) {
 	if err := x.TryStockCreate(0, "runner-original"); err == nil {
 		t.Fatal("other repository unexpectedly accepted")
 	}
+	x.QueueLocked(0, 91, x.Hosts[1].Spec.RepositoryID)
+	if err := x.TryStockCreate(0, "runner-original"); err == nil {
+		t.Fatal("foreign queue lock unexpectedly accepted")
+	}
 	state, err = x.Server.Store().ReadBrokerGrantState(t.Context())
 	if err != nil || len(state.Grants) != 1 || state.Grants[0].ID != g.ID || state.Grants[0].PendingDirCreate || state.Grants[0].State != "unused" || !state.Grants[0].StagedDirStorage || state.Allocated.Global.Runners != 1 || h.AllocationCount() != 1 || x.PhysicalStarts(0) != 0 {
 		t.Fatalf("missing demand changed original charge or dispatched: %+v %v", state.Grants, err)
 	}
 	// Commit a fresh reconciliation after expiry. Revalidation must check
 	// today's policy and host binding even when issuance predates the barrier.
-	barrier, err := x.Server.Store().BeginReconciliation(t.Context())
-	if err != nil {
+	reconcile := func() {
+		t.Helper()
+		barrier, err := x.Server.Store().BeginReconciliation(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var inventory admission.InventorySnapshot
+		for _, host := range x.Hosts {
+			inventory.Hosts = append(inventory.Hosts, admission.HostObservation{Host: host.Spec.Host, ObservedAt: time.Now().UTC(), Healthy: true, GarmComplete: true, IncusComplete: true, OperationsComplete: true, Bounded: true})
+		}
+		if err := x.Server.Store().CompleteReconciliation(t.Context(), barrier, inventory); err != nil {
+			t.Fatal(err)
+		}
+	}
+	x.QueueLocked(0, 91, h.Spec.RepositoryID)
+	if err := x.Server.Store().SetHostMode(t.Context(), h.Spec.Host, "draining"); err != nil {
 		t.Fatal(err)
 	}
-	var inventory admission.InventorySnapshot
-	for _, host := range x.Hosts {
-		inventory.Hosts = append(inventory.Hosts, admission.HostObservation{Host: host.Spec.Host, ObservedAt: time.Now().UTC(), Healthy: true, GarmComplete: true, IncusComplete: true, OperationsComplete: true, Bounded: true})
+	reconcile()
+	if err := x.TryStockCreate(0, "runner-original"); err == nil {
+		t.Fatal("draining host accepted expired grant")
 	}
-	if err := x.Server.Store().CompleteReconciliation(t.Context(), barrier, inventory); err != nil {
+	state, err = x.Server.Store().ReadBrokerGrantState(t.Context())
+	if err != nil || len(state.Grants) != 1 || state.Grants[0].PendingDirCreate || x.PhysicalStarts(0) != 0 || state.Allocated.Global.Runners != 1 {
+		t.Fatalf("draining host was revalidated or released: %+v %v", state.Grants, err)
+	}
+	if err := x.Server.Store().SetHostMode(t.Context(), h.Spec.Host, "enabled"); err != nil {
 		t.Fatal(err)
 	}
-	x.Queue(0, 91)
+	reconcile()
+	// Stock GARM locks queued work to its own repository before CREATE.
+	x.QueueLocked(0, 91, h.Spec.RepositoryID)
 	h.HoldCommission(true)
 	if err := x.TryStockCreate(0, "runner-original"); err == nil {
 		t.Fatal("unavailable broker unexpectedly accepted stock CREATE")
@@ -564,5 +591,14 @@ func TestUnattendedDynamicExclusionNeedsIndependentAttestation(t *testing.T) {
 	x.Restart()
 	if restored := x.Server.GuardedDirRoutes(); len(restored) != 1 || restored[0] != routes[0] {
 		t.Fatal("writer restart changed the verified original policy")
+	}
+	issueQueuedLaneGrant(t, x)
+	h.SetCustodyPolicy(reported, wrong)
+	if err := x.TryStockCreate(0, "runner-original"); err == nil || x.PhysicalStarts(0) != 0 {
+		t.Fatal("policy drift after enrollment reached native CREATE")
+	}
+	state, err := x.Server.Store().ReadBrokerGrantState(t.Context())
+	if err != nil || len(state.Grants) != 1 || state.Grants[0].State != "unused" || state.Allocated.Global.Runners != 1 {
+		t.Fatalf("policy drift lost the staged charge: %+v %v", state.Grants, err)
 	}
 }

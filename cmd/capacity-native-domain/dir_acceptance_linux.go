@@ -58,7 +58,7 @@ func inspectDirAcceptance(ctx context.Context, config dirAcceptanceConfiguration
 	if err := nativedomain.VerifyPinnedExecutables(ctx, config.Daemon, config.Launcher, config.Policy.NativeSHA256, config.Policy.LauncherSHA256); err != nil {
 		return none, errDirAcceptance
 	}
-	images, err := nativeapi.OpenRunnerImages(ctx, config.Policy, map[string]string{pool.Fingerprint: config.RunnerImage}, config.ImageByteLimit)
+	images, err := nativeapi.OpenGuardedDirRunnerImage(ctx, policy, config.Allocation, config.RunnerImage, config.ImageByteLimit)
 	if err != nil {
 		return none, errDirAcceptance
 	}

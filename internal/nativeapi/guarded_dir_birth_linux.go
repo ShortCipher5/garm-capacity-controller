@@ -132,8 +132,9 @@ func birthGuardedDirPool(ctx context.Context, transport http.RoundTripper, domai
 
 // BootstrapRunnerImage imports the one approved local image into the
 // authenticated, fresh private daemon. It cannot reuse an existing upload.
-func (f FreshGuardedDirPool) BootstrapRunnerImage(ctx context.Context, p Policy, images *RunnerImages) error {
-	if ctx == nil || f.imageReady == nil || p.spec.Version != GuardedDirPolicyVersion ||
+func (f FreshGuardedDirPool) BootstrapRunnerImage(ctx context.Context, a nativeidentity.DirAllocation, p Policy, images *RunnerImages) error {
+	if ctx == nil || !a.Valid() || a.DomainID != p.DomainID() || a.PolicyDigest != p.Digest() || p.Host() != a.Host || p.Controller() != a.Controller ||
+		(f.capsule != nil && f.spec.allocation != a) || f.imageReady == nil || p.spec.Version != GuardedDirPolicyVersion ||
 		p.DomainID() != f.identity.DomainID() || images == nil || len(images.files) != 1 ||
 		!f.matchesArtifacts(p) || f.spec.Verify(ctx) != nil {
 		return ErrNative
@@ -141,26 +142,28 @@ func (f FreshGuardedDirPool) BootstrapRunnerImage(ctx context.Context, p Policy,
 	client := &http.Client{Transport: guardedDirBirthTransport{f.transport(), func(ctx context.Context) bool {
 		return f.spec.Verify(ctx) == nil
 	}}, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return ErrNative }}
-	for _, pool := range p.spec.Pools {
-		image := images.files[pool.Fingerprint]
-		if image.file == nil || pool.StoragePool != f.spec.Pool {
-			return ErrPolicy
-		}
-		st, err := image.file.Stat()
-		if err != nil || !os.SameFile(st, image.stat) || st.Size() != image.stat.Size() ||
-			st.Mode() != image.stat.Mode() || st.ModTime() != image.stat.ModTime() {
-			return ErrPolicy
-		}
-		raw, _, err := resourceExchange(ctx, client, http.MethodGet, "/1.0/images", "")
-		metadata, parseErr := object(raw)
-		if err != nil || parseErr != nil || !emptyResourceList(raw) ||
-			!bytes.HasPrefix(bytes.TrimSpace(metadata["metadata"]), []byte("[")) ||
-			f.consumeImage(nativeidentity.Fingerprint([]byte(p.Digest()+"\x00"+pool.Fingerprint))) != nil {
-			return ErrNative
-		}
-		if err := bootstrapRunnerImage(ctx, client, image.file, st.Size(), pool.Fingerprint, pool.Arch); err != nil {
-			return err
-		}
+	pool, ok := p.spec.Pools[a.GARMPoolID]
+	if !ok || pool.StoragePool != a.NativePool {
+		return ErrPolicy
+	}
+	image := images.files[pool.Fingerprint]
+	if image.file == nil || pool.StoragePool != f.spec.Pool {
+		return ErrPolicy
+	}
+	st, err := image.file.Stat()
+	if err != nil || !os.SameFile(st, image.stat) || st.Size() != image.stat.Size() ||
+		st.Mode() != image.stat.Mode() || st.ModTime() != image.stat.ModTime() {
+		return ErrPolicy
+	}
+	raw, _, err := resourceExchange(ctx, client, http.MethodGet, "/1.0/images", "")
+	metadata, parseErr := object(raw)
+	if err != nil || parseErr != nil || !emptyResourceList(raw) ||
+		!bytes.HasPrefix(bytes.TrimSpace(metadata["metadata"]), []byte("[")) ||
+		f.consumeImage(nativeidentity.Fingerprint([]byte(p.Digest()+"\x00"+pool.Fingerprint))) != nil {
+		return ErrNative
+	}
+	if err := bootstrapRunnerImage(ctx, client, image.file, st.Size(), pool.Fingerprint, pool.Arch); err != nil {
+		return err
 	}
 	f.imageReady.Store(true)
 	return nil

@@ -655,6 +655,17 @@ func (s *SQLiteStore) Close() error { s.closed.Store(true); return s.db.Close() 
 // Driver _txlock=immediate makes BeginTx acquire the write reservation before
 // reading budgets. Separate database handles/processes cannot write-skew.
 func (s *SQLiteStore) transaction(ctx context.Context, fn func(*sql.Tx) error) error {
+	return s.runTransaction(ctx, fn, false)
+}
+
+// observationTransaction is only for the exact-catalog optional journals.
+// A context rollback racing their commit cannot leave an uncertain capacity
+// mutation. Other commit failures retain the normal fail-closed handling.
+func (s *SQLiteStore) observationTransaction(ctx context.Context, fn func(*sql.Tx) error) error {
+	return s.runTransaction(ctx, fn, true)
+}
+
+func (s *SQLiteStore) runTransaction(ctx context.Context, fn func(*sql.Tx) error, observation bool) error {
 	if err := s.runtimePathCheck(); err != nil {
 		return err
 	}
@@ -688,6 +699,9 @@ func (s *SQLiteStore) transaction(ctx context.Context, fn func(*sql.Tx) error) e
 		return err
 	}
 	if err := tx.Commit(); err != nil {
+		if observation && ctx.Err() != nil && (errors.Is(err, ctx.Err()) || errors.Is(err, sql.ErrTxDone)) {
+			return ctx.Err()
+		}
 		s.poisoned.Store(true)
 		return fmt.Errorf("%w: SQLite commit outcome unavailable", ErrUncertain)
 	}
@@ -1179,6 +1193,7 @@ type SQLiteSnapshot struct {
 	LegacySourcePreparationCount int64
 	HostBindings                 map[string]HostBinding
 	HostRunnerStates             map[string]HostRunnerStates
+	RunnerHostEpochs             map[string]int64 `json:"-"`
 	LegacyUnboundHosts           []string
 	Ready                        bool
 	Epoch                        int64

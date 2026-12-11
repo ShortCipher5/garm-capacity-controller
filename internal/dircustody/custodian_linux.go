@@ -144,22 +144,23 @@ type HoldRecord struct {
 // StatusReport gives operators and preflight checks an inspectable view of
 // one allocation's storage custody state and exact hold reason when held.
 type StatusReport struct {
-	State              string             `json:"state"`
-	HoldReason         string             `json:"hold_reason,omitempty"`
-	LastOperation      string             `json:"last_operation,omitempty"`
-	Host               string             `json:"host"`
-	BootID             string             `json:"boot_id"`
-	PolicyGeneration   uint64             `json:"policy_generation,omitempty"`
-	PolicySHA256       string             `json:"policy_sha256"`
-	AllocationSHA256   string             `json:"allocation_sha256"`
-	OwnerIncarnation   string             `json:"owner_incarnation"`
-	LoopIndex          uint32             `json:"loop_index"`
-	DiskSequence       uint64             `json:"disk_sequence"`
-	DMName             string             `json:"dm_name,omitempty"`
-	DMUUID             string             `json:"dm_uuid,omitempty"`
-	DMDiskSequence     uint64             `json:"dm_disk_sequence,omitempty"`
-	CompletedAt        *time.Time         `json:"completed_at,omitempty"`
-	TerminalCheckpoint *writeranchor.Head `json:"terminal_checkpoint,omitempty"`
+	GenerationEvidence *HostGenerationEvidence `json:"generation_evidence,omitempty"`
+	State              string                  `json:"state"`
+	HoldReason         string                  `json:"hold_reason,omitempty"`
+	LastOperation      string                  `json:"last_operation,omitempty"`
+	Host               string                  `json:"host"`
+	BootID             string                  `json:"boot_id"`
+	PolicyGeneration   uint64                  `json:"policy_generation,omitempty"`
+	PolicySHA256       string                  `json:"policy_sha256"`
+	AllocationSHA256   string                  `json:"allocation_sha256"`
+	OwnerIncarnation   string                  `json:"owner_incarnation"`
+	LoopIndex          uint32                  `json:"loop_index"`
+	DiskSequence       uint64                  `json:"disk_sequence"`
+	DMName             string                  `json:"dm_name,omitempty"`
+	DMUUID             string                  `json:"dm_uuid,omitempty"`
+	DMDiskSequence     uint64                  `json:"dm_disk_sequence,omitempty"`
+	CompletedAt        *time.Time              `json:"completed_at,omitempty"`
+	TerminalCheckpoint *writeranchor.Head      `json:"terminal_checkpoint,omitempty"`
 }
 
 func readHostBootID() string {
@@ -188,15 +189,16 @@ func classifyWithdrawError(err error) string {
 }
 
 type Custodian struct {
-	enrollment Enrollment
-	directory  string
-	anchor     retainedAnchor
-	owner      ed25519.PublicKey
-	exclusion  ed25519.PublicKey
-	signing    ed25519.PrivateKey
-	platform   platformFence
-	bootID     func() string
-	withdraw   func(context.Context, nativeidentity.DirIncarnation, remotedisktelemetry.GuardedDirPaths, nativeidentity.DirProcessRetirement, nativeidentity.DirExclusion) error
+	generationEvidence *HostGenerationEvidence
+	enrollment         Enrollment
+	directory          string
+	anchor             retainedAnchor
+	owner              ed25519.PublicKey
+	exclusion          ed25519.PublicKey
+	signing            ed25519.PrivateKey
+	platform           platformFence
+	bootID             func() string
+	withdraw           func(context.Context, nativeidentity.DirIncarnation, remotedisktelemetry.GuardedDirPaths, nativeidentity.DirProcessRetirement, nativeidentity.DirExclusion) error
 }
 
 func validHash(s string) bool {
@@ -480,65 +482,27 @@ func (c *Custodian) retire(ctx context.Context, req RetireRequest) error {
 	// unrecorded outcome holds for reconciliation and never re-runs the
 	// destructive syscalls on uncertain identity.
 	var withdrawn WithdrawnRecord
-	withdrawnRaw, withdrawnErr := readRecord(f, "withdrawn.json")
-	resumeWithdraw := false
-	switch {
-	case withdrawnErr == nil:
-		if json.Unmarshal(withdrawnRaw, &withdrawn) != nil || withdrawn.Intent != recordDigest {
+	if _, err := readRecord(f, "withdrawn.json"); !errors.Is(err, errRecordAbsent) {
+		withdrawn, err = readWithdrawn(f, recordDigest, expectedHead)
+		if err != nil {
 			c.recordHold(f, "retirement_identity_mismatch", opName)
 			return ErrHeld
 		}
-	case !errors.Is(withdrawnErr, errRecordAbsent):
-		return ErrHeld
-	default:
-		resumeWithdraw = true
-	}
-	if resumeWithdraw {
-		attemptRaw, attemptErr := readRecord(f, "withdraw-attempt.json")
-		holdRaw, holdErr := readRecord(f, "withdraw-hold.json")
-		var attempt WithdrawAttemptRecord
-		var hold WithdrawHoldRecord
-		attemptOK := attemptErr == nil && json.Unmarshal(attemptRaw, &attempt) == nil && attempt.Intent == recordDigest
-		holdOK := holdErr == nil && json.Unmarshal(holdRaw, &hold) == nil && hold.Intent == recordDigest
-		if attemptErr != nil && !errors.Is(attemptErr, errRecordAbsent) {
+	} else {
+		seq, hold := nextWithdrawal(f, recordDigest)
+		if seq == 0 {
+			c.recordHold(f, hold, opName)
 			return ErrHeld
 		}
-		if holdErr != nil && !errors.Is(holdErr, errRecordAbsent) {
-			return ErrHeld
+		raw := canonical(WithdrawAttemptRecord{Intent: recordDigest, Seq: seq, StartedAt: time.Now().UTC()})
+		var err error
+		if seq == 1 {
+			err = writeRecord(f, "withdraw-attempt.json", raw)
+		} else {
+			err = replaceRecord(f, "withdraw-attempt.json", raw)
 		}
-		// The authority to retry belongs to the LATEST completed attempt: a
-		// prior storage_busy outcome authorizes exactly one further attempt,
-		// which is marked in-progress before any syscall. An attempt that
-		// entered withdrawal without a durable outcome holds regardless of any
-		// earlier busy record, so a failed outcome write can never resurrect
-		// stale busy authority.
-		seq := uint64(1)
-		switch {
-		case attemptOK && holdOK && hold.Seq == attempt.Seq && hold.Class == "storage_busy":
-			seq = attempt.Seq + 1
-			if err := replaceRecord(f, "withdraw-attempt.json", canonical(WithdrawAttemptRecord{Intent: recordDigest, Seq: seq, StartedAt: time.Now().UTC()})); err != nil {
-				c.recordHold(f, "withdraw_attempt_record_failed", opName)
-				return ErrHeld
-			}
-		case !attemptOK && !holdOK:
-			if err := writeRecord(f, "withdraw-attempt.json", canonical(WithdrawAttemptRecord{Intent: recordDigest, Seq: 1, StartedAt: time.Now().UTC()})); err != nil {
-				c.recordHold(f, "withdraw_attempt_record_failed", opName)
-				return ErrHeld
-			}
-		case attemptOK && !holdOK:
-			// The chain entered but its outcome was never recorded; an
-			// earlier busy record (if any) is stale for this attempt.
-			c.recordHold(f, "withdraw_outcome_unrecorded_requires_reconciliation", opName)
-			return ErrHeld
-		case attemptOK && holdOK && hold.Seq == attempt.Seq && hold.Class == "attempt_in_progress":
-			c.recordHold(f, "withdraw_outcome_unrecorded_requires_reconciliation", opName)
-			return ErrHeld
-		case attemptOK && holdOK && hold.Seq == attempt.Seq:
-			// A completed hard (non-busy) outcome for the latest attempt.
-			c.recordHold(f, "withdraw_failure_requires_reconciliation", opName)
-			return ErrHeld
-		default:
-			c.recordHold(f, "retirement_identity_mismatch", opName)
+		if err != nil {
+			c.recordHold(f, "withdraw_attempt_record_failed", opName)
 			return ErrHeld
 		}
 		if err := replaceRecord(f, "withdraw-hold.json", canonical(WithdrawHoldRecord{Intent: recordDigest, Seq: seq, Class: "attempt_in_progress", RecordedAt: time.Now().UTC()})); err != nil {
@@ -633,15 +597,15 @@ func (c *Custodian) receipt(ctx context.Context, req RetainedReceiptRequest) (na
 	return nativeidentity.DirStorageRetirementEnvelope{Statement: statement, Signature: signature(c.signing, nativeidentity.DirStorageRetirementVersion, statement)}, nil
 }
 
-// recover may finish publishing bookkeeping from an existing successful
-// terminal record. It cannot create that record or invoke physical teardown.
+// recover finishes bookkeeping from a durable successful withdrawal. It
+// never invokes physical teardown, even if an attempt was started.
 func (c *Custodian) recover(ctx context.Context, req RetainedReceiptRequest) error {
 	f, err := c.lock()
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	r, err := c.readTerminal(f, req)
+	r, err := c.recoverTerminalRecord(ctx, f, req)
 	if err != nil {
 		return err
 	}
@@ -674,9 +638,19 @@ func (c *Custodian) checkpoint(ctx context.Context, req RetainedReceiptRequest) 
 
 // Status reports the exact durable lifecycle state and hold reason (if any)
 // for the enrolled allocation without mutating state or performing teardown.
+// BindGenerationEvidence must run before serving; only an independently
+// imported record agreeing with this custodian's actual enrollment is valid.
+func (c *Custodian) BindGenerationEvidence(e HostGenerationEvidence) error {
+	if c == nil || !e.Valid() || e.Result.Allocation != c.enrollment.Allocation || e.Result.Paths != c.enrollment.Paths || e.Result.ExclusionPolicySHA256 != c.enrollment.PolicySHA256 {
+		return ErrHeld
+	}
+	c.generationEvidence = &e
+	return nil
+}
+
 func (c *Custodian) Status(ctx context.Context) (StatusReport, error) {
 	a := c.enrollment.Allocation
-	out := StatusReport{
+	out := StatusReport{GenerationEvidence: c.generationEvidence,
 		State:            "active",
 		Host:             a.Host,
 		BootID:           a.BootID,
@@ -741,55 +715,36 @@ func (c *Custodian) Status(ctx context.Context) (StatusReport, error) {
 				intent.Original.PreStart.Allocation == a && intent.PathDigest == c.enrollment.Paths.Digest() {
 				recordDigest := commitment("garm-dir-storage-intent/v1", terminalRecord{Original: intent.Original,
 					DeleteClaim: intent.DeleteClaim, DeleteID: intent.DeleteID, ProcessRecord: intent.ProcessRecord, PathDigest: intent.PathDigest})
-				_, withdrawnPresent := readRecord(f, "withdrawn.json")
-				if withdrawnPresent == nil {
-					out.State = "retiring_terminal_pending"
-				} else {
-					spend := c.spend("withdraw", recordDigest, c.enrollment.InitialHead)
-					expected := c.anchor.PredictSpend(spend)
-					switch {
-					case c.anchor.VerifyRetainedCurrent(ctx, expected) == nil:
-						out.State = "retiring_withdraw_pending"
-					case c.anchor.VerifyRetainedCurrent(ctx, c.enrollment.InitialHead) == nil:
-						out.State = "retiring_checkpoint_pending"
-					default:
+				spend := c.spend("withdraw", recordDigest, c.enrollment.InitialHead)
+				expected := c.anchor.PredictSpend(spend)
+				_, withdrawnErr := readRecord(f, "withdrawn.json")
+				if !errors.Is(withdrawnErr, errRecordAbsent) {
+					if _, err := readWithdrawn(f, recordDigest, expected); err != nil || c.anchor.VerifyRetainedCurrent(ctx, expected) != nil {
 						out.State = "held"
-						if out.HoldReason == "" {
-							out.HoldReason = "anchor_checkpoint_continuity_lost"
-						}
-						return out, nil
+						out.HoldReason = "retirement_identity_or_checkpoint_unverified"
+					} else {
+						out.State = "retiring_terminal_pending"
+						out.HoldReason = ""
 					}
+					return out, nil
 				}
-				// A classified withdraw failure decides resumability: only
-				// storage_busy may re-enter the syscall chain; every other
-				// class holds the charge for explicit reconciliation. An
-				// entered chain with no recorded outcome holds as well.
-				matched := false
-				if rawHold, err := readRecord(f, "withdraw-hold.json"); err == nil {
-					var wh WithdrawHoldRecord
-					if json.Unmarshal(rawHold, &wh) == nil && wh.Intent == recordDigest {
-						matched = true
-						switch wh.Class {
-						case "storage_busy":
-							out.HoldReason = wh.Class
-						case "attempt_in_progress":
-							out.State = "held"
-							out.HoldReason = "withdraw_outcome_unrecorded_requires_reconciliation"
-						default:
-							out.State = "held"
-							out.HoldReason = "withdraw_failure_requires_reconciliation"
-						}
-					}
-				} else if errors.Is(err, errRecordAbsent) {
-					if _, attemptErr := readRecord(f, "withdraw-attempt.json"); attemptErr == nil {
-						matched = true
-						out.State = "held"
-						out.HoldReason = "withdraw_outcome_unrecorded_requires_reconciliation"
-					}
+				switch {
+				case c.anchor.VerifyRetainedCurrent(ctx, expected) == nil:
+					out.State = "retiring_withdraw_pending"
+				case c.anchor.VerifyRetainedCurrent(ctx, c.enrollment.InitialHead) == nil:
+					out.State = "retiring_checkpoint_pending"
+				default:
+					out.State = "held"
+					out.HoldReason = "anchor_checkpoint_continuity_lost"
+					return out, nil
 				}
-				if !matched && out.State != "held" {
-					// Stale diagnostic holds from other operations must not
-					// obscure a resumable retirement phase.
+				seq, reason := nextWithdrawal(f, recordDigest)
+				switch {
+				case seq == 0:
+					out.State, out.HoldReason = "held", reason
+				case seq > 1:
+					out.HoldReason = "storage_busy"
+				default:
 					out.HoldReason = ""
 				}
 				return out, nil

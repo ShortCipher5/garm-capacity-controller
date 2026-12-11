@@ -20,6 +20,7 @@ import (
 	"syscall"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircapsule"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
@@ -40,20 +41,21 @@ type ownerListenerConfig struct {
 }
 
 type config struct {
-	Enable        bool                 `json:"enable_disposable_authority"`
-	Capsule       dircapsule.Config    `json:"enrollment"`
-	SignerSeed    string               `json:"signer_seed_file"`
-	ProofTLS      securefiles.TLSFiles `json:"proof_tls"`
-	ProofListen   string               `json:"proof_listen"`
-	BrokerSPKI    string               `json:"broker_reader_spki_sha256"`
-	WriterSPKI    string               `json:"writer_reader_spki_sha256"`
-	RelayTLS      securefiles.TLSFiles `json:"relay_client_tls"`
-	FenceTLS      securefiles.TLSFiles `json:"generation_fence_tls"`
-	StockTLS      securefiles.TLSFiles `json:"stock_tls"`
-	StockEndpoint string               `json:"stock_endpoint"`
-	StockSPKI     string               `json:"stock_spki_sha256"`
-	NativeOwner   *ownerListenerConfig `json:"native_owner,omitempty"`
-	StockProvider string               `json:"stock_provider"`
+	GenerationSource *dircustody.GenerationSource `json:"generation_source,omitempty"`
+	Enable           bool                         `json:"enable_disposable_authority"`
+	Capsule          dircapsule.Config            `json:"enrollment"`
+	SignerSeed       string                       `json:"signer_seed_file"`
+	ProofTLS         securefiles.TLSFiles         `json:"proof_tls"`
+	ProofListen      string                       `json:"proof_listen"`
+	BrokerSPKI       string                       `json:"broker_reader_spki_sha256"`
+	WriterSPKI       string                       `json:"writer_reader_spki_sha256"`
+	RelayTLS         securefiles.TLSFiles         `json:"relay_client_tls"`
+	FenceTLS         securefiles.TLSFiles         `json:"generation_fence_tls"`
+	StockTLS         securefiles.TLSFiles         `json:"stock_tls"`
+	StockEndpoint    string                       `json:"stock_endpoint"`
+	StockSPKI        string                       `json:"stock_spki_sha256"`
+	NativeOwner      *ownerListenerConfig         `json:"native_owner,omitempty"`
+	StockProvider    string                       `json:"stock_provider"`
 }
 
 func privatePath(path string) bool {
@@ -171,7 +173,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		}
 		owner = &dircapsule.OwnerListener{Listen: cfg.NativeOwner.Listen, TLS: trust, OwnerSPKI: cfg.NativeOwner.OwnerSPKI, SettlementSPKI: cfg.NativeOwner.SettlementSPKI}
 	}
-	return dircapsule.Serve(ctx, cfg.Capsule, dircapsule.Inputs{
+	inputs := dircapsule.Inputs{
 		Owner:     owner,
 		StateRoot: stateRoot,
 		IDs:       filepath.Join(stateRoot, "subordinate-ids"),
@@ -182,7 +184,23 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			ManagedControllerID: cfg.Capsule.Allocation.Controller,
 			Provider:            cfg.StockProvider, Pool: cfg.Capsule.Allocation.GARMPoolID,
 		},
-	})
+	}
+	if cfg.GenerationSource != nil {
+		if cfg.NativeOwner == nil {
+			return errConfig
+		}
+		return cfg.GenerationSource.Run(ctx, func(ctx context.Context, e dircustody.HostGenerationEvidence) error {
+			generation, err := cfg.Capsule.ForGeneration(e)
+			if err != nil {
+				return err
+			}
+			trusted := inputs
+			trusted.Stock.ManagedControllerID = generation.Allocation.Controller
+			trusted.Stock.Pool = generation.Allocation.GARMPoolID
+			return dircapsule.Serve(ctx, generation, trusted)
+		})
+	}
+	return dircapsule.Serve(ctx, cfg.Capsule, inputs)
 }
 
 func main() {

@@ -177,7 +177,8 @@ func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, two
 	return setupTier1PoolSizes(t, backend, bridge, twoDir, len(thirdDir) == 1 && thirdDir[0], nil)
 }
 
-func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir bool, poolBSize *admission.Profile) *activeWriterFixture {
+func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir bool, poolBSize *admission.Profile, sharedHost ...bool) *activeWriterFixture {
+	shared := len(sharedHost) == 1 && sharedHost[0]
 	t.Helper()
 	ctx := context.Background()
 	twoDir = backend == nativeidentity.DirStorageBackend && twoDir
@@ -219,7 +220,9 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 	}
 	if twoDir {
 		cfg.Hosts["host-b"] = cfg.Hosts["host-a"]
-		cfg.Pools[f.poolB] = admission.Pool{Budget: budget, Hosts: []string{"host-b"}}
+		if !shared {
+			cfg.Pools[f.poolB] = admission.Pool{Budget: budget, Hosts: []string{"host-b"}}
+		}
 	}
 	if threeDir {
 		cfg.Hosts["host-c"] = cfg.Hosts["host-a"]
@@ -262,6 +265,10 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 		policySpec.EgressDigest = strings.Repeat("8", 64)
 		poolSpec.ZFSDataset = ""
 		policySpec.Pools = map[string]nativeapi.Pool{f.poolA: poolSpec}
+		if shared {
+			policySpec.CommissionedPoolSet = true
+			policySpec.Pools[f.poolB] = poolSpec
+		}
 	}
 	policy, err := nativeapi.NewPolicy(policySpec)
 	if backend == nativeidentity.DirStorageBackend {
@@ -721,7 +728,9 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 			group.ProfileLimits = map[string]int64{"small": 2, sizeName: 1}
 		}
 		policyB, hostB := policy, "host-a"
-		if twoDir {
+		if shared {
+			domainBindingB = domainBinding.Sequence
+		} else if twoDir {
 			policyB, hostB = f.dirOwnerB.Policy, "host-b"
 			brokerPolicy.Groups[0].Hosts = append(brokerPolicy.Groups[0].Hosts, hostB)
 		}

@@ -1,0 +1,20 @@
+[Unit]
+Description=Initialize the original guarded generation fence once
+ConditionPathExists=/etc/garm-dir-fence/commissioned
+ConditionPathExists=!/var/lib/garm-dir-fence/journal/fence.db
+ConditionPathExists=!/var/lib/garm-dir-fence-head/head.db
+Before=garm-dir-fence.service
+Wants=garm-dir-fence.service
+
+[Service]
+Type=oneshot
+User=garm-dir-fence
+Group=garm-dir-fence
+RemainAfterExit=yes
+UMask=0077
+ExecStart=/usr/libexec/garm-capacity/capacity-dir-fence provision /etc/garm-dir-fence/fence.json
+ProtectSystem=strict
+ReadWritePaths=/var/lib/garm-dir-fence /var/lib/garm-dir-fence-head
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=

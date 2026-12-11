@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/brokerinput"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
@@ -248,7 +249,7 @@ func run(ctx context.Context, cfg configuration, checkOnly bool) error {
 			clear(token)
 		}
 		demand = laneprovision.GarmDemandSource{
-			Demand: garmDemand, Planning: writer, Status: writer,
+			Demand: garmDemand, Planning: writer, Status: writer, Select: brokerinput.SelectStockLane,
 			GroupID: gd.GroupID, NumericByGarmRepo: numericByGarm,
 			Definitions: func(ctx context.Context, garmID string, job int64) (int64, error) {
 				return ghClient.QueuedWorkflowDefinitionID(ctx, garmID, job, numericByGarm[garmID])

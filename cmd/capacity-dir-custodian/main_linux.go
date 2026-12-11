@@ -27,20 +27,23 @@ import (
 const usage = "capacity-dir-custodian allocate|provision|preflight|status|serve [--allow-experimental-dir-platform-custody] CONFIG"
 
 type configuration struct {
-	EnableCustody       bool                       `json:"enable_custody"`
-	Enrollment          dircustody.Enrollment      `json:"enrollment"`
-	PlatformEnforcement *dircustody.PlatformConfig `json:"platform_enforcement,omitempty"`
-	Journal             string                     `json:"journal_directory"`
-	Listen              string                     `json:"listen"`
-	TLS                 securefiles.TLSFiles       `json:"server_tls"`
-	AnchorTLS           securefiles.TLSFiles       `json:"anchor_tls"`
-	Anchor              writeranchor.ClientConfig  `json:"anchor"`
-	AnchorOwner         string                     `json:"anchor_client_spki_sha256"`
-	OwnerClient         string                     `json:"owner_client_spki_sha256"`
-	ReaderClient        string                     `json:"reader_client_spki_sha256"`
-	OwnerPublic         string                     `json:"owner_receipt_public_key_hex"`
-	Enforcer            string                     `json:"enforcer_public_key_hex"`
-	SigningSeed         string                     `json:"storage_receipt_seed_file"`
+	LeaseOnly           string `json:"lease_client_spki_sha256,omitempty"`
+	generation          *dircustody.HostGenerationEvidence
+	GenerationSource    *dircustody.GenerationSource `json:"generation_source,omitempty"`
+	EnableCustody       bool                         `json:"enable_custody"`
+	Enrollment          dircustody.Enrollment        `json:"enrollment"`
+	PlatformEnforcement *dircustody.PlatformConfig   `json:"platform_enforcement,omitempty"`
+	Journal             string                       `json:"journal_directory"`
+	Listen              string                       `json:"listen"`
+	TLS                 securefiles.TLSFiles         `json:"server_tls"`
+	AnchorTLS           securefiles.TLSFiles         `json:"anchor_tls"`
+	Anchor              writeranchor.ClientConfig    `json:"anchor"`
+	AnchorOwner         string                       `json:"anchor_client_spki_sha256"`
+	OwnerClient         string                       `json:"owner_client_spki_sha256"`
+	ReaderClient        string                       `json:"reader_client_spki_sha256"`
+	OwnerPublic         string                       `json:"owner_receipt_public_key_hex"`
+	Enforcer            string                       `json:"enforcer_public_key_hex"`
+	SigningSeed         string                       `json:"storage_receipt_seed_file"`
 }
 
 type preflightReport struct {
@@ -177,7 +180,12 @@ func serve(ctx context.Context, c configuration, allowPlatformCustody bool) erro
 			return err
 		}
 	}
-	server, err := dircustody.NewServer(c.Listen, trust, custodian, c.OwnerClient, c.ReaderClient)
+	if c.generation != nil {
+		if err := custodian.BindGenerationEvidence(*c.generation); err != nil {
+			return err
+		}
+	}
+	server, err := dircustody.NewServer(c.Listen, trust, custodian, c.OwnerClient, c.ReaderClient, c.LeaseOnly)
 	if err != nil {
 		return err
 	}
@@ -321,7 +329,31 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	case "status":
 		return runStatus(ctx, cfg, out)
 	default:
-		return serve(ctx, cfg, allowPlatform)
+		if cfg.GenerationSource == nil {
+			return serve(ctx, cfg, allowPlatform)
+		}
+		if !allowPlatform || !cfg.EnableCustody {
+			return dircustody.ErrHeld
+		}
+		return cfg.GenerationSource.Run(ctx, func(ctx context.Context, e dircustody.HostGenerationEvidence) error {
+			next := cfg
+			var err error
+			next.generation = &e
+			next.Enrollment.InitialHead, err = cfg.GenerationSource.RetirementHead(e, cfg.Anchor.Binding, writeranchor.RetirementRoleStorage, cfg.Enrollment.InitialHead)
+			if err != nil {
+				return err
+			}
+			next.Anchor.ExpectedEpoch = next.Enrollment.InitialHead.Epoch
+			next.Enrollment.Allocation = e.Result.Allocation
+			next.Enrollment.Paths = e.Result.Paths
+			next.Enrollment.PolicySHA256 = e.Result.ExclusionPolicySHA256
+			next.PlatformEnforcement = &e.Platform
+			next.Journal, err = dircustody.EnsureFencedCustodyEnrollment(cfg.Journal, next.Enrollment)
+			if err != nil {
+				return err
+			}
+			return serve(ctx, next, true)
+		})
 	}
 }
 

@@ -18,7 +18,7 @@ func TestFleetHistoryReadUsesLedgerAndReadAuthorization(t *testing.T) {
 	at := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
 	if err := store.RecordFleetObservations(ctx, 0, at, map[string]admission.FleetObservation{
 		"host-a": {ObservedAt: at, RunnerObservedAt: &at, RunnerStates: &admission.HostRunnerStates{Held: 1}},
-	}); err != nil {
+	}, admission.FleetObservationRetention); err != nil {
 		t.Fatal(err)
 	}
 	path := fleetObservationPath + "host-a"

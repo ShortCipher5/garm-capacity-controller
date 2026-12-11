@@ -46,7 +46,7 @@ type Server struct {
 	siteAssignments     *garmapi.DemandClient
 	placementPressure   PlacementPressureReader
 	guardedDir          map[string]GuardedDirWriterEnrollment
-	dirLaneTemplates    map[string]GuardedDirWriterEnrollment
+	dirLaneTemplates    map[laneTemplateKey]GuardedDirWriterEnrollment
 	dirLaneProvisioners map[string]struct{}
 	serverLeafFP        string
 	tlsConfig           *tls.Config
@@ -361,12 +361,31 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "role_forbidden", "allocator role required")
 			return
 		}
-		state, charges, err := s.store.ReadBrokerPlanningState(r.Context())
+		var state admission.BrokerGrantState
+		var charges []admission.BrokerPlanningCharge
+		var work []admission.LanePlanningWork
+		var err error
+		var routes map[string]LanePlanningRoute
+		if role == admission.Tier1RoleOwner {
+			state, charges, work, err = s.store.ReadNewLanePlanningState(r.Context())
+			routes = map[string]LanePlanningRoute{}
+			s.mu.Lock()
+			for k, t := range s.dirLaneTemplates {
+				routes[k.pool] = LanePlanningRoute{Host: k.host, Group: t.Route.Allocation.GroupID, Workflows: append([]int64(nil), t.AllowedWorkflowIDs...)}
+			}
+			s.mu.Unlock()
+		} else {
+			state, charges, err = s.store.ReadBrokerPlanningState(r.Context())
+		}
 		if err != nil {
 			mapAdmissionError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, PlanningStateResponse{Generation: auth.Generation, State: state, Charges: charges})
+		workflowBound := make(map[string]bool, len(act.Spec.Scopes))
+		for _, scope := range act.Spec.Scopes {
+			workflowBound[scope.PoolID] = act.Spec.GuardsDirPool(scope.PoolID)
+		}
+		writeJSON(w, http.StatusOK, PlanningStateResponse{Generation: auth.Generation, State: state, Charges: charges, LaneWork: work, LaneRoutes: routes, WorkflowBoundPools: workflowBound})
 
 	case RouteGrantState:
 		if r.Method != http.MethodGet {

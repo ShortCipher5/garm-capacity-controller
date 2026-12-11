@@ -51,7 +51,20 @@ func (h *Handler) serveBrokerPolicy(w http.ResponseWriter, r *http.Request) {
 			profiles = append(profiles, name)
 		}
 		sort.Strings(profiles)
-		raw, err := json.Marshal(map[string]any{"eligible_profiles": profiles, "eligible_hosts": hosts, "group_charges": charged, "policy": state.Policy, "status": projectBrokerStatus(state, time.Now()), "advisory_only": true, "writes_enabled": h.management || h.fleetPolicyGeneration > 0})
+		var workflowBound []string
+		if h.fleetPolicyGeneration > 0 {
+			act, authority, err := h.store.LookupTier1Activation(r.Context())
+			if err != nil || authority.Generation != h.fleetPolicyGeneration || authority.Status != "active" {
+				fail(503, "active writer scope unavailable")
+				return
+			}
+			for _, sc := range act.Spec.Scopes {
+				if act.Spec.GuardsDirPool(sc.PoolID) {
+					workflowBound = append(workflowBound, sc.PoolID)
+				}
+			}
+		}
+		raw, err := json.Marshal(map[string]any{"workflow_bound_pools": workflowBound, "eligible_profiles": profiles, "eligible_hosts": hosts, "group_charges": charged, "policy": state.Policy, "status": projectBrokerStatus(state, time.Now()), "advisory_only": true, "writes_enabled": h.management || h.fleetPolicyGeneration > 0})
 		if err != nil || len(raw) > 2<<20 {
 			fail(503, "policy comparison unavailable")
 			return

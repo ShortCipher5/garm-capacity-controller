@@ -103,3 +103,20 @@ func (c *ContinuityClient) VerifyStart(ctx context.Context, binding ContinuityBi
 	}
 	return nil
 }
+
+// ForPin reuses only the trusted transport. Each enrolled original has a
+// distinct immutable lease, under the same separately pinned public key.
+func (c *ContinuityClient) ForPin(pin ContinuityPin) (*ContinuityClient, error) {
+	if c == nil || !pin.Valid() || c.pin.PublicKeyHex != pin.PublicKeyHex {
+		return nil, ErrContinuityBroken
+	}
+	return &ContinuityClient{transport: c.transport, pin: pin}, nil
+}
+func (c *AuthorityClient) ForContinuity(pin ContinuityPin) (*AuthorityClient, error) {
+	if c == nil || !pin.Valid() || len(c.continuity) != 1 || c.continuity[0].PublicKeyHex != pin.PublicKeyHex {
+		return nil, ErrContinuityBroken
+	}
+	clone := *c
+	clone.continuity = []ContinuityPin{pin}
+	return &clone, nil
+}

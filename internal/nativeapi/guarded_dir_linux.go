@@ -38,15 +38,17 @@ type GuardedDirDaemon struct {
 }
 
 type GuardedDirClient struct {
-	transport         *Client
-	daemon            GuardedDirDaemon
-	executable        *os.File
-	pidfd             int
-	attachmentLive    func(context.Context, string) error
-	capsuleBroker     string
-	capsuleShutdown   func(string) error
-	shutdownRequested bool
-	mu                sync.Mutex
+	transport        *Client
+	daemon           GuardedDirDaemon
+	executable       *os.File
+	pidfd            int
+	attachmentLive   func(context.Context, string) error
+	capsuleBroker    string
+	capsuleShutdown  func(string) error
+	capsuleJournal   *os.File
+	shutdownMu       sync.Mutex
+	shutdownTerminal string
+	mu               sync.Mutex
 }
 
 func dirDaemonExecutable(pid int, expectedUID uint32) (*os.File, os.FileInfo, error) {

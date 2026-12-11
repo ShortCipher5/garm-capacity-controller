@@ -324,5 +324,5 @@ func (o *GuardedDirNativeOwner) originalScope(ctx context.Context) bool {
 	}
 	defer o.mu.Unlock()
 	return o.config.Allocation.StorageLayout == nativeidentity.DirCapsuleLayout &&
-		o.retirement.hasTerminal && o.config.Keeper.VerifyRetainedCurrent(ctx, o.config.Head) == nil
+		o.retirement.exportExited && o.config.Keeper.VerifyRetainedCurrent(ctx, o.config.Head) == nil
 }

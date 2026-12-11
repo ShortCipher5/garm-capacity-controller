@@ -913,3 +913,40 @@ func TestContentionDoesNotExhaustReserveBudget(t *testing.T) {
 		t.Fatalf("headroom recovered: %+v %v", report, err)
 	}
 }
+
+func TestAdditionalPoolKeepsPrimaryOperationIDsAndSelectsExactStockPool(t *testing.T) {
+	root := t.TempDir()
+	cfg := prodTestConfig(root, "same", "other")
+	primary, secondary := cfg.Hosts[0], cfg.Hosts[1]
+	secondary.Host = primary.Host
+	secondary.Allocation.Host = primary.Host
+	secondary.PoolScoped = true
+	cfg.Hosts = []HostConfig{primary, secondary}
+	if cfg.Validate() != nil {
+		t.Fatal("two separately bound local pools denied")
+	}
+	group := primary.Allocation.GroupID
+	first := primary.key(cfg.Controller, group)
+	first.Epoch = 1
+	second := secondary.key(cfg.Controller, group)
+	second.Epoch = 1
+	old := LaneKey{Controller: cfg.Controller, GroupID: group, Host: primary.Host, Epoch: 1}
+	if first.id() != old.id() || first.dirID() != old.dirID() || second.id() == old.id() || second.dirID() == old.dirID() {
+		t.Fatal("operation identity collision or upgrade changed id")
+	}
+	w := &fakeLaneWriter{reserved: map[string]admission.DirLaneReservation{}, charges: map[string]string{}, superseded: map[string]string{}}
+	d := &fakeDemand{queued: []DemandItem{{GroupID: group, RepositoryNumericID: 101, WorkflowDefinitionID: 9001, WorkflowJobID: 451, CandidatePoolIDs: []string{secondary.Allocation.GARMPoolID}}}}
+	a := &fakeAllocator{}
+	fx, err := NewProductionEffects(cfg, w, d, a.run, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewProvisioner(filepath.Join(root, "lanes"), fx, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := p.DriveDemand(context.Background(), cfg, d)
+	if err != nil || report.Ready == nil || *report.Ready != second || a.calls != 1 || a.specs[0].GARMPoolID != second.Pool {
+		t.Fatalf("selected lane %#v %v", report, err)
+	}
+}

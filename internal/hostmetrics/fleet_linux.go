@@ -18,8 +18,9 @@ import (
 // FleetConfiguration enrolls independently reviewed SSH host keys and OS
 // signing keys. Browser requests cannot trigger probes or configure these pins.
 type FleetConfiguration struct {
-	Hosts    map[string]FleetOSSource `json:"hosts,omitempty"`
-	KeyFiles map[string]string        `json:"ssh_key_files,omitempty"`
+	RetentionDays int                      `json:"retention_days,omitempty"`
+	Hosts         map[string]FleetOSSource `json:"hosts,omitempty"`
+	KeyFiles      map[string]string        `json:"ssh_key_files,omitempty"`
 }
 
 type FleetOSSource struct {
@@ -35,7 +36,7 @@ type fleetOSReader struct {
 }
 
 func (c FleetConfiguration) sources() (map[string]fleetOSReader, error) {
-	if len(c.Hosts) > 64 || len(c.KeyFiles) > 64 {
+	if c.RetentionDays < 0 || c.RetentionDays > int(admission.FleetObservationRetention/(24*time.Hour)) || len(c.Hosts) > 64 || len(c.KeyFiles) > 64 {
 		return nil, ErrConfiguration
 	}
 	for key, path := range c.KeyFiles {
@@ -89,6 +90,10 @@ func StartFleetObservations(ctx context.Context, config FleetConfiguration, stor
 	if err := store.InitFleetObservations(ctx, generation); err != nil {
 		return nil, err
 	}
+	retention := admission.FleetObservationRetention
+	if config.RetentionDays > 0 {
+		retention = time.Duration(config.RetentionDays) * 24 * time.Hour
+	}
 	run, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -97,7 +102,7 @@ func StartFleetObservations(ctx context.Context, config FleetConfiguration, stor
 		defer ticker.Stop()
 		for run.Err() == nil {
 			poll, stop := context.WithTimeout(run, defaultSweepTimeout)
-			err := collectFleetObservations(poll, sources, store, generation)
+			err := collectFleetObservations(poll, sources, store, generation, retention)
 			stop()
 			if err != nil && log != nil && run.Err() == nil {
 				log("fleet history observation unavailable")
@@ -112,7 +117,7 @@ func StartFleetObservations(ctx context.Context, config FleetConfiguration, stor
 	return func() { cancel(); <-done }, nil
 }
 
-func collectFleetObservations(ctx context.Context, sources map[string]fleetOSReader, store *admission.SQLiteStore, generation uint64) error {
+func collectFleetObservations(ctx context.Context, sources map[string]fleetOSReader, store *admission.SQLiteStore, generation uint64, retention time.Duration) error {
 	// Fence remote reads as well as persistence after active writer handover.
 	if generation != 0 {
 		_, auth, err := store.LookupTier1Activation(ctx)
@@ -121,13 +126,14 @@ func collectFleetObservations(ctx context.Context, sources map[string]fleetOSRea
 		}
 	}
 	ledgerAt := time.Now().UTC()
-	state, err := store.ReadSnapshot(ctx)
+	state, err := store.ReadFleetRunnerSnapshot(ctx)
 	if err != nil {
 		return err
 	}
 	points := make(map[string]admission.FleetObservation, len(state.Config.Hosts))
 	for host, states := range state.HostRunnerStates {
-		points[host] = admission.FleetObservation{RunnerObservedAt: &ledgerAt, RunnerStates: &states}
+		epoch := state.RunnerHostEpochs[host]
+		points[host] = admission.FleetObservation{RunnerObservedAt: &ledgerAt, RunnerHostEpoch: &epoch, RunnerStates: &states}
 	}
 	var mu sync.Mutex
 	var pending sync.WaitGroup
@@ -154,5 +160,5 @@ func collectFleetObservations(ctx context.Context, sources map[string]fleetOSRea
 		point.ObservedAt = at
 		points[host] = point
 	}
-	return store.RecordFleetObservations(ctx, generation, at, points)
+	return store.RecordFleetObservations(ctx, generation, at, points, retention)
 }

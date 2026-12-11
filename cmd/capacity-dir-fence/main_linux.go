@@ -18,18 +18,20 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirfence"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
+	"path/filepath"
 )
 
 const usage = "capacity-dir-fence provision|preflight|serve [--allow-experimental-dir-fence] PRIVATE_CONFIG"
 
 type configuration struct {
-	GenerationImport *struct {
+	AdditionalReaders []string `json:"additional_reader_spki_sha256,omitempty"`
+	GenerationImport  *struct {
+		ServiceUID       uint32                   `json:"service_uid"`
 		HandoffDirectory string                   `json:"handoff_directory"`
 		Scope            dirfence.ScopeEnrollment `json:"scope"`
 	} `json:"generation_import,omitempty"`
@@ -129,8 +131,11 @@ func serve(ctx context.Context, cfg configuration) error {
 	if !cfg.EnableFence {
 		return dirfence.ErrUnavailable
 	}
-	paths := []string{cfg.JournalPath, cfg.TLS.CA, cfg.TLS.Certificate, cfg.TLS.Key}
-	if cfg.HeadStorePath != "" {
+	paths := []string{cfg.TLS.CA, cfg.TLS.Certificate, cfg.TLS.Key}
+	if cfg.GenerationImport == nil {
+		paths = append(paths, cfg.JournalPath)
+	}
+	if cfg.GenerationImport == nil && cfg.HeadStorePath != "" {
 		paths = append(paths, cfg.HeadStorePath)
 	}
 	for _, p := range paths {
@@ -155,7 +160,7 @@ func serve(ctx context.Context, cfg configuration) error {
 	}
 	defer svc.Close()
 	srv, err := dirfence.NewServer(cfg.Listen, trust, svc, dirfence.ServerRoles{
-		OwnerSPKI:    cfg.OwnerSPKI,
+		AdditionalReaders: cfg.AdditionalReaders, OwnerSPKI: cfg.OwnerSPKI,
 		ReaderSPKI:   cfg.ReaderSPKI,
 		PromoterSPKI: cfg.PromoterSPKI,
 	})
@@ -187,22 +192,24 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if !ok || ctx.Err() != nil {
 		return dirfence.ErrUnavailable
 	}
-	if sub != "preflight" && os.Geteuid() != 0 {
-		return dirfence.ErrUnavailable
-	}
+
 	var cfg configuration
 	if err := load(cfgPath, &cfg); err != nil {
 		return err
 	}
+	if sub != "preflight" && os.Geteuid() != 0 && (cfg.GenerationImport == nil || cfg.GenerationImport.ServiceUID != uint32(os.Geteuid())) {
+		return dirfence.ErrUnavailable
+	}
 	if cfg.GenerationImport != nil {
-		if !cfg.EnableFence || cfg.Initial != (nativeidentity.DirAllocation{}) || cfg.PinnedHead != (writeranchor.Head{}) || cfg.HeadStorePath == "" || cfg.HeadBinding == cfg.Binding {
+		if cfg.GenerationImport.ServiceUID == 0 || cfg.GenerationImport.ServiceUID != uint32(os.Geteuid()) || !cfg.EnableFence || cfg.Initial != (nativeidentity.DirAllocation{}) || cfg.PinnedHead != (writeranchor.Head{}) || cfg.HeadStorePath == "" || cfg.HeadBinding == cfg.Binding {
 			return dirfence.ErrConflict
 		}
-		evidence, err := dircustody.ReadHostGeneration(cfg.GenerationImport.HandoffDirectory, 1)
-		if err != nil || !cfg.GenerationImport.Scope.Matches(evidence.Result.Allocation) {
+		raw, err := securefiles.ReadRootPublicRecord(filepath.Join(cfg.GenerationImport.HandoffDirectory, "1.json"))
+		var initial nativeidentity.DirAllocation
+		if err != nil || json.Unmarshal(raw, &initial) != nil || !cfg.GenerationImport.Scope.Matches(initial) {
 			return dirfence.ErrConflict
 		}
-		cfg.Initial = evidence.Result.Allocation
+		cfg.Initial = initial
 		if sub != "provision" {
 			cfg.PinnedHead, err = dirfence.ImportedHead(ctx, dirfence.OpenConfig{JournalPath: cfg.JournalPath, HeadStorePath: cfg.HeadStorePath, StateDir: cfg.StateDir, Binding: cfg.Binding, HeadBinding: cfg.HeadBinding}, cfg.Initial)
 			if err != nil {

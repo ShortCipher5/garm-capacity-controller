@@ -180,6 +180,7 @@ func (m *certMaterial) writeCA(path string) {
 }
 
 type hostFixture struct {
+	peers           map[string]*certMaterial
 	name            string
 	index           int
 	suffix          string
@@ -520,6 +521,7 @@ func (r *renderer) buildHost(name, suffix string, index int) *hostFixture {
 			fatal(err)
 		}
 		pubKeys[role.role] = hex.EncodeToString(pub)
+		writePrivateFile(filepath.Join(r.out, "hosts", name, "roles", role.role, "signer.seed"), []byte(hex.EncodeToString(priv.Seed())+"\n"))
 		writePrivateFile(r.mapPath(role.path, "shared"), []byte(hex.EncodeToString(priv.Seed())+"\n"))
 	}
 
@@ -569,7 +571,7 @@ func (r *renderer) buildHost(name, suffix string, index int) *hostFixture {
 
 	set("<64-HEX-OWNER-ED25519-PUB>", pubKeys["owner-receipt"])
 	set("<64-HEX-HOST-A-OWNER-ED25519-PUB>", pubKeys["owner-receipt"])
-	set("<64-HEX-WRITER-ED25519-PUB>", pubKeys["writer"])
+
 	set("<64-HEX-STORAGE-ED25519-PUB>", pubKeys["storage-receipt"])
 	set("<64-HEX-HOST-A-STORAGE-ED25519-PUB>", pubKeys["storage-receipt"])
 	set("<64-HEX-ENFORCER-ED25519-PUB>", pubKeys["enforcer"])
@@ -676,6 +678,7 @@ func (r *renderer) certTree(h *hostFixture) {
 	if err != nil {
 		fatal(err)
 	}
+	v["<64-HEX-WRITER-ED25519-PUB>"] = hex.EncodeToString(createKey.Public().(ed25519.PublicKey))
 	writePrivateFile(fix("/etc/garm-tier1-writer/create-"+sfx+".seed"), []byte(hex.EncodeToString(createKey.Seed())+"\n"))
 	v["<64-HEX-WRITER-SERVER-LEAF>"] = sha256Hex(writerSrv.cert.Raw)
 	writerCA.writeCA(fix("/etc/garm-tier1-writer/ca.pem"))
@@ -803,6 +806,13 @@ func (r *renderer) certTree(h *hostFixture) {
 	v["<managed-stock-server-SPKI-sha256>"] = spkiPin(garmSrv)
 	v["<fence-server-SPKI-sha256>"] = spkiPin(fenceSrv)
 
+	h.peers = map[string]*certMaterial{"fence-ca": fenceCA, "fence-server": fenceSrv, "fence-reader": fenceReader,
+		"custody-ca": custodyCA, "custody-server": custodySrv, "custody-owner": ownerClient, "custody-reader": readerClient, "custody-lease": leaseClient,
+		"intake-ca": intakeCA, "intake-server": intakeSrv, "intake-reader": intakeReader, "intake-commissioner": commissionerClient,
+		"proof-ca": continuityCA, "proof-server": continuitySrv, "proof-writer": continuityReader,
+		"owner-ca": ownerCA, "owner-server": ownerSrv, "owner-writer": writerToOwner, "writer-client": writerClient,
+		"exclusion-ca": exclusionCA, "exclusion-server": exclusionSrv,
+		"stock-ca": garmCA, "stock-server": garmSrv}
 	githubReader := map[string]any{"kind": "garm-disposable-github-reader-fixture", "host": name}
 	githubRaw, err := json.Marshal(githubReader)
 	if err != nil {
@@ -865,6 +875,7 @@ func (r *renderer) render() {
 	r.renderWriterOperator()
 	r.renderManifest(onboardingPaths)
 	r.renderEgressManifestDigests()
+	r.renderLaneGenerationServices()
 	r.renderIndex()
 }
 
@@ -986,7 +997,7 @@ func (r *renderer) renderLaneProvisioner() {
 		birth := map[string]any{"enable_host_generation": false, "handoff_directory": filepath.Join(dir, "generation-handoff"), "storage_platform": h.platform, "device_registry": filepath.Join(dir, "device-registry"), "device_pin_root": "/sys/fs/bpf/garm-dir", "peer_uid": 65410 + h.index, "repository_numeric_id": h.repoNumericID,
 			"state_directory": filepath.Join(dir, "birth-state"), "storage": host.Allocation, "native_policy": h.policy,
 			"base_certificate_file": priv("base-native.pem"), "base_key_file": priv("base-native.key"), "onboarding_config": host.OnboardingConfig, "onboarding_sha256": host.OnboardingSHA256,
-			"writer": map[string]any{"endpoint": "https://127.0.0.1:9440", "server_leaf_fingerprint": h.values["<64-HEX-WRITER-SERVER-LEAF>"],
+			"writer": map[string]any{"public_key": h.values["<64-HEX-WRITER-ED25519-PUB>"], "endpoint": "https://127.0.0.1:9440", "server_leaf_fingerprint": h.values["<64-HEX-WRITER-SERVER-LEAF>"],
 				"tls": map[string]string{"ca": priv("writer-ca.pem"), "certificate": priv("writer.pem"), "key": priv("writer.key")}},
 			"fence": map[string]any{"endpoint": endpoint, "server_spki_sha256": h.values["<64-HEX-FENCE-A-SPKI>"], "tls": map[string]string{"ca": priv("fence-ca.pem"), "certificate": priv("promoter.pem"), "key": priv("promoter.key")}}}
 		braw, berr := json.MarshalIndent(birth, "", "  ")

@@ -16,10 +16,12 @@ import (
 
 // Counter points are optional historical observations, outside all charge,
 // grant and retirement calculations. The latest 241 are retained per runner.
-const dirCounterSchema = `CREATE TABLE IF NOT EXISTS guarded_dir_counter_points (
+const dirCounterSchema = `CREATE TABLE guarded_dir_counter_points (
  request_key TEXT NOT NULL REFERENCES guarded_dir_charges(request_key), original_sha TEXT NOT NULL,
  sequence INTEGER PRIMARY KEY, after_at TEXT NOT NULL, payload TEXT NOT NULL CHECK(length(payload)<=1024),
  UNIQUE(request_key,after_at)) STRICT`
+
+var dirCounterCatalog = observationCatalog{"guarded_dir_counter_points", []string{dirCounterSchema}}
 
 type DirCounterTarget struct {
 	Original   nativeidentity.DirIncarnation
@@ -70,7 +72,7 @@ func (s *SQLiteStore) RecordDirCounter(ctx context.Context, route GuardedDirRout
 	if !s.ActiveTier1WriterBound() {
 		return ErrGuardedDirLifecycle
 	}
-	return s.transaction(ctx, func(tx *sql.Tx) error {
+	return s.observationTransaction(ctx, func(tx *sql.Tx) error {
 		current, err := s.dirCounterTarget(tx, route, generation)
 		now := s.now()
 		if err != nil || current != target || p.Before.IsZero() || p.Before.After(p.After) ||
@@ -82,7 +84,7 @@ func (s *SQLiteStore) RecordDirCounter(ctx context.Context, route GuardedDirRout
 		if err != nil || p.Before.Before(startClaim) {
 			return ErrGuardedDirLifecycle
 		}
-		if _, err := tx.ExecContext(ctx, dirCounterSchema); err != nil {
+		if _, err := dirCounterCatalog.check(tx, true); err != nil {
 			return err
 		}
 		key := target.RequestKey
@@ -119,6 +121,9 @@ func (s *SQLiteStore) RecordDirCounter(ctx context.Context, route GuardedDirRout
 func dirAllocationUsage(ctx context.Context, tx *sql.Tx, key string, original nativeidentity.DirIncarnation, fact guardedDirJobFact) (*cihealth.ObservedAllocationUsage, error) {
 	if fact.CompletedAt.IsZero() {
 		return nil, nil
+	}
+	if exists, err := dirCounterCatalog.check(tx, false); err != nil || !exists {
+		return nil, err
 	}
 	rows, err := tx.QueryContext(ctx, "SELECT payload FROM guarded_dir_counter_points WHERE request_key=? AND original_sha=? ORDER BY sequence LIMIT ?", key, original.Digest(), contract.MaxAllocationWindowPoints+1)
 	if err != nil {

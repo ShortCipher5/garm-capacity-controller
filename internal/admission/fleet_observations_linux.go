@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"slices"
 	"time"
 
@@ -23,6 +22,8 @@ const sqliteFleetObservations = `CREATE TABLE fleet_observations (
 
 const sqliteFleetTimeIndex = `CREATE INDEX fleet_observations_time ON fleet_observations(observed_ms)`
 
+var fleetObservationCatalog = observationCatalog{"fleet_observations", []string{sqliteFleetObservations, sqliteFleetTimeIndex}}
+
 // FleetObservation keeps independently collected OS measurements and the
 // controller's own recorded runner states distinct. Absent signals have no
 // measurement for this observation. Ledger summaries do not establish live jobs.
@@ -30,6 +31,7 @@ type FleetObservation struct {
 	ObservedAt        time.Time                `json:"sampled_at"`
 	OS                *hostinventory.OSMetrics `json:"os,omitempty"`
 	OSBindingSequence int64                    `json:"os_binding_sequence,omitempty"`
+	RunnerHostEpoch   *int64                   `json:"runner_host_epoch,omitempty"`
 	RunnerStates      *HostRunnerStates        `json:"runner_states,omitempty"`
 	RunnerObservedAt  *time.Time               `json:"runner_observed_at,omitempty"`
 }
@@ -56,10 +58,63 @@ func (p FleetObservation) valid() bool {
 			}
 		}
 	}
+	if p.RunnerHostEpoch != nil && (*p.RunnerHostEpoch < 0 || p.RunnerStates == nil) {
+		return false
+	}
 	if p.RunnerStates == nil && p.RunnerObservedAt != nil {
 		return false
 	}
 	return true
+}
+
+// An initially unbound host has epoch zero until its first immutable binding
+// or removal. A reused unbound alias also needs a new epoch.
+func fleetRunnerEpochs(tx *sql.Tx, hosts map[string]Host, bindings map[string]HostBinding) (map[string]int64, error) {
+	epochs := make(map[string]int64, len(hosts))
+	hasUnbound := false
+	for host := range hosts {
+		epochs[host] = bindings[host].Sequence
+		if epochs[host] == 0 {
+			hasUnbound = true
+		}
+	}
+	// Each immutable binding carries an audit sequence newer than any
+	// previous removal of the same alias.
+	if !hasUnbound {
+		return epochs, nil
+	}
+	rows, err := tx.Query(`SELECT request_key, max(sequence) FROM audit WHERE kind IN ('host_draft_removed','host_decommissioned') GROUP BY request_key`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var host string
+		var seq int64
+		if err := rows.Scan(&host, &seq); err != nil {
+			return nil, err
+		}
+		if existing, ok := epochs[host]; ok && existing == 0 {
+			epochs[host] = seq
+		}
+	}
+	return epochs, rows.Err()
+}
+
+func (p *FleetObservation) keepCurrent(binding, epoch int64, legacyRead bool) bool {
+	if p.OS != nil && p.OSBindingSequence != binding {
+		p.OS, p.OSBindingSequence = nil, 0
+	}
+	// Older combined samples were co-collected from a snapshot with the
+	// verified OS binding. A legacy runner-only row has no such proof.
+	matches := p.RunnerHostEpoch != nil && *p.RunnerHostEpoch == epoch
+	if p.RunnerHostEpoch == nil {
+		matches = epoch == 0 || legacyRead && p.OS != nil && p.OSBindingSequence == epoch
+	}
+	if p.RunnerStates != nil && !matches {
+		p.RunnerStates, p.RunnerObservedAt, p.RunnerHostEpoch = nil, nil, nil
+	}
+	return p.OS != nil || p.RunnerStates != nil
 }
 
 func (s *SQLiteStore) verifyFleetObserverTx(tx *sql.Tx, generation uint64) error {
@@ -77,44 +132,40 @@ func (s *SQLiteStore) verifyFleetObserverTx(tx *sql.Tx, generation uint64) error
 // InitFleetObservations installs an optional history catalog independently of
 // schema generations used to fence admission and writer authority.
 func (s *SQLiteStore) InitFleetObservations(ctx context.Context, generation uint64) error {
-	return s.transaction(ctx, func(tx *sql.Tx) error {
+	return s.observationTransaction(ctx, func(tx *sql.Tx) error {
 		if err := s.verifyFleetObserverTx(tx, generation); err != nil {
 			return err
 		}
-		for _, object := range []struct{ name, ddl string }{
-			{"fleet_observations", sqliteFleetObservations}, {"fleet_observations_time", sqliteFleetTimeIndex},
-		} {
-			var ddl string
-			err := tx.QueryRow("SELECT sql FROM main.sqlite_schema WHERE name=?", object.name).Scan(&ddl)
-			switch {
-			case errors.Is(err, sql.ErrNoRows):
-				if _, err := tx.Exec(object.ddl); err != nil {
-					return err
-				}
-			case err != nil || ddl != object.ddl:
-				return ErrDenied
-			}
-		}
-		return nil
+		_, err := fleetObservationCatalog.check(tx, true)
+		return err
 	})
 }
 
 // RecordFleetObservations adds one observation per host and UTC minute. A
 // detached alias cannot receive new samples, and a fenced writer cannot write
 // history. This transaction performs neither remote I/O nor capacity mutations.
-func (s *SQLiteStore) RecordFleetObservations(ctx context.Context, generation uint64, at time.Time, batch map[string]FleetObservation) error {
-	if at.IsZero() || at.UnixMilli() <= 0 {
+func (s *SQLiteStore) RecordFleetObservations(ctx context.Context, generation uint64, at time.Time, batch map[string]FleetObservation, retention time.Duration) error {
+	if at.IsZero() || at.UnixMilli() <= 0 || retention < 24*time.Hour || retention > FleetObservationRetention {
 		return ErrDenied
 	}
-	return s.transaction(ctx, func(tx *sql.Tx) error {
+	return s.observationTransaction(ctx, func(tx *sql.Tx) error {
 		if err := s.verifyFleetObserverTx(tx, generation); err != nil {
 			return err
+		}
+		if installed, err := fleetObservationCatalog.check(tx, false); err != nil {
+			return err
+		} else if !installed {
+			return ErrDenied
 		}
 		config, _, _, _, err := sqliteMetadata(tx)
 		if err != nil {
 			return err
 		}
 		bindings, err := sqliteHostBindings(tx, config)
+		if err != nil {
+			return err
+		}
+		epochs, err := fleetRunnerEpochs(tx, config.Hosts, bindings)
 		if err != nil {
 			return err
 		}
@@ -125,11 +176,8 @@ func (s *SQLiteStore) RecordFleetObservations(ctx context.Context, generation ui
 			if !point.ObservedAt.Equal(at) || !point.valid() {
 				return ErrDenied
 			}
-			if point.OS != nil && point.OSBindingSequence != bindings[host].Sequence {
-				point.OS, point.OSBindingSequence = nil, 0
-				if point.RunnerStates == nil {
-					continue
-				}
+			if !point.keepCurrent(bindings[host].Sequence, epochs[host], false) {
+				continue
 			}
 			raw, err := json.Marshal(point)
 			if err != nil {
@@ -142,7 +190,7 @@ func (s *SQLiteStore) RecordFleetObservations(ctx context.Context, generation ui
 		}
 		_, err = tx.Exec(`DELETE FROM fleet_observations WHERE rowid IN (
  SELECT rowid FROM fleet_observations WHERE observed_ms < ? ORDER BY observed_ms LIMIT 5000
-)`, at.Add(-FleetObservationRetention).UnixMilli())
+)`, at.Add(-retention).UnixMilli())
 		return err
 	})
 }
@@ -153,8 +201,7 @@ func (s *SQLiteStore) FleetHistory(ctx context.Context, host string, since, unti
 	}
 	points := []FleetObservation{}
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		var installed bool
-		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='fleet_observations' AND type='table')").Scan(&installed); err != nil || !installed {
+		if installed, err := fleetObservationCatalog.check(tx, false); err != nil || !installed {
 			return err
 		}
 		config, _, _, _, err := sqliteMetadata(tx)
@@ -168,7 +215,11 @@ func (s *SQLiteStore) FleetHistory(ctx context.Context, host string, since, unti
 		if err != nil {
 			return err
 		}
-		rows, err := tx.Query(`SELECT payload FROM fleet_observations WHERE host=? AND minute BETWEEN ? AND ?
+		epochs, err := fleetRunnerEpochs(tx, map[string]Host{host: config.Hosts[host]}, bindings)
+		if err != nil {
+			return err
+		}
+		rows, err := tx.Query(`SELECT minute,observed_ms,payload FROM fleet_observations WHERE host=? AND minute BETWEEN ? AND ?
  AND observed_ms BETWEEN ? AND ? ORDER BY minute DESC LIMIT ?`, host, since.Unix()/60, until.Unix()/60, since.UnixMilli(), until.UnixMilli(), limit)
 		if err != nil {
 			return err
@@ -177,17 +228,15 @@ func (s *SQLiteStore) FleetHistory(ctx context.Context, host string, since, unti
 		for rows.Next() {
 			var raw []byte
 			var point FleetObservation
-			if err := rows.Scan(&raw); err != nil {
+			var minute, observedMS int64
+			if err := rows.Scan(&minute, &observedMS, &raw); err != nil {
 				return err
 			}
-			if json.Unmarshal(raw, &point) != nil || !point.valid() {
+			if json.Unmarshal(raw, &point) != nil || !point.valid() || point.ObservedAt.UnixMilli() != observedMS || point.ObservedAt.Unix()/60 != minute {
 				return ErrDenied
 			}
-			if point.OS != nil && point.OSBindingSequence != bindings[host].Sequence {
-				point.OS, point.OSBindingSequence = nil, 0
-				if point.RunnerStates == nil {
-					continue
-				}
+			if !point.keepCurrent(bindings[host].Sequence, epochs[host], true) {
+				continue
 			}
 			points = append(points, point)
 		}

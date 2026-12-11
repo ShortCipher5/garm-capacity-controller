@@ -5,6 +5,7 @@ package brokerinput
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -73,7 +74,7 @@ func activeGrantCycleWithIssuer(ctx context.Context, writer *tier1writer.Client,
 	if err != nil {
 		return GrantCycleResult{}, 0, err
 	}
-	if _, _, err = enrolledCycle(planState.State, planState.Charges, observation, sourceIdentity, opt, ttl); err != nil {
+	if _, _, err = enrolledCycle(activeIdleTargets(planState, observation), planState.Charges, observation, sourceIdentity, opt, ttl); err != nil {
 		return GrantCycleResult{}, 0, err
 	}
 
@@ -101,7 +102,7 @@ func activeGrantCycleWithIssuer(ctx context.Context, writer *tier1writer.Client,
 		return GrantCycleResult{}, 0, err
 	}
 	opt.Now = time.Now().UTC()
-	plan, batch, err := enrolledCycle(planState.State, planState.Charges, observation, sourceIdentity, opt, ttl)
+	plan, batch, err := enrolledCycle(activeIdleTargets(planState, observation), planState.Charges, observation, sourceIdentity, opt, ttl)
 	if err != nil {
 		return GrantCycleResult{}, 0, err
 	}
@@ -392,4 +393,33 @@ func (s *ActiveService) Run(ctx context.Context) error {
 		case <-timer.C:
 		}
 	}
+}
+
+// Stock minimum idle is production demand only on commissioned routes that
+// can create an ordinary spare runner. A workflow-bound route cannot attach
+// guarded storage to that spare before it has a real approved queued job.
+func activeIdleTargets(view tier1writer.PlanningStateResponse, observed garmapi.DemandObservation) admission.BrokerGrantState {
+	state := view.State
+	minimum := map[string]uint64{}
+	for _, p := range observed.Pools {
+		minimum[p.ID] = p.MinIdleRunners
+	}
+	state.Policy.Repositories = slices.Clone(state.Policy.Repositories)
+	for i, r := range state.Policy.Repositories {
+		r.Pools = slices.Clone(r.Pools)
+		for j, p := range r.Pools {
+			bound, known := view.WorkflowBoundPools[p.ID]
+			if !known {
+				continue
+			}
+			if bound {
+				p.WarmIdle = 0
+			} else {
+				p.WarmIdle = max(p.WarmIdle, int64(min(uint64(p.MaxRunners), minimum[p.ID])))
+			}
+			r.Pools[j] = p
+		}
+		state.Policy.Repositories[i] = r
+	}
+	return state
 }

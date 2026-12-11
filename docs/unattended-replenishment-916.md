@@ -88,6 +88,22 @@ journals, check the protected authority for that exact operation and keep
 the lane held. Never reset a journal or release a slot based on elapsed time,
 a missing registration or an empty queue.
 
+An unused grant for staged storage keeps its charge after expiry. The writer
+can bind that same grant to an authenticated stock CREATE after observing the
+original queued repository job, eligible pool, pending stock instance, current
+custody and shared capacity. Stock GARM can hold the job lock for that
+repository while creating its runner. A foreign lock or competing candidate
+for a repository-locked job keeps the lane held. Once the writer records the
+stock registration, retries must present that same original command. A recorded
+dispatch uses its original recovery path. Retirement still requires a positive
+receipt for the same allocation.
+
+For a new allocation, the writer checks the fixed policy revision and the
+custodian's independently reported allocation and measured exclusion digest.
+The custodian signs that exact policy and allocation in its short-lived lease.
+The writer verifies the binding again for grant issuance, placement and native
+start. Restart restores the previously enrolled route from the ledger.
+
 ## Scope boundaries (from #916)
 
 - Reuse: demand/eligibility (`brokerinput`, `capacitybroker`), capacity
@@ -178,10 +194,18 @@ Terminal/held states (all preserve any existing charge):
 ## Cross-host check (acceptance)
 
 With hosts A and B enrolled and two approved repos sharing cap 1:
-A runs job 1 and releases; A is then marked ineligible for new allocations;
-job 2 must run on B with no pre-staged replacement. Negative: A's
-retirement unproven -> B stays pending even when eligible. Mirrored in CI
-fixtures (no live hosts) and proven installed separately.
+The two independent host journals share a one-runner group. The fixture runs
+jobs on A, B and A. It withholds retirement evidence before each release and
+checks that a waiting eligible host cannot take the occupied slot. All three
+GitHub completions use the same authenticated test endpoint.
+
+The admin-ui workflow sets `GARM_TURNOVER_BROWSER_ASSETS` to the built React
+assets and runs `TestUnattendedTwoHostThreeJobTurnover`. Chromium opens the
+real dashboard on that writer's SQLite ledger. It checks the final zero
+balance, all three release records, and each completed job's host, numeric
+runner, profile revision and measured CPU and RAM. The owner fixture supplies
+the counter samples and the custody fixture supplies signed storage evidence.
+Physical-host qualification is tracked separately.
 
 ## Rollout gate evidence (separate milestone)
 

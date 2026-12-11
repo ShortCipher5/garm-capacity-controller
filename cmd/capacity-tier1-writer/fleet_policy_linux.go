@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
@@ -28,6 +29,7 @@ type fleetPolicyStore interface {
 }
 
 type fleetPolicyHandler struct {
+	remap        func(context.Context, admission.Tier1WriterEnvelope, adminview.BrokerProfileSelection) (int64, bool, error)
 	store        fleetPolicyStore
 	generation   uint64
 	operatorLeaf string
@@ -97,6 +99,7 @@ func (h *fleetPolicyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Policy      *admission.BrokerPolicy            `json:"policy,omitempty"`
 		Host        *admission.PolicyChange            `json:"host_change,omitempty"`
 		Repository  *admission.ActiveRepositoryChange  `json:"repository_change,omitempty"`
+		Mapping     *adminview.BrokerProfileSelection  `json:"pool_mapping,omitempty"`
 		Profile     *admission.ActiveSizeProfileChange `json:"profile,omitempty"`
 	}
 	if gatewayrpc.Decode(http.MaxBytesReader(w, r.Body, 262144), &req) != nil {
@@ -104,7 +107,7 @@ func (h *fleetPolicyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var count int
-	for _, present := range []bool{req.Profile != nil, req.Policy != nil, req.Host != nil, req.Repository != nil} {
+	for _, present := range []bool{req.Profile != nil, req.Policy != nil, req.Host != nil, req.Repository != nil, req.Mapping != nil} {
 		if present {
 			count++
 		}
@@ -122,6 +125,12 @@ func (h *fleetPolicyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var replay bool
 	var err error
 	switch {
+	case req.Mapping != nil:
+		if h.remap == nil {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
+		seq, replay, err = h.remap(r.Context(), env, *req.Mapping)
 	case req.Host != nil:
 		seq, replay, err = h.store.MutateActiveHost(r.Context(), env, *req.Host)
 	case req.Repository != nil:
@@ -135,7 +144,7 @@ func (h *fleetPolicyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, admission.ErrPolicyConflict), errors.Is(err, admission.ErrBrokerConflict), errors.Is(err, admission.ErrTier1WriterAuthority), errors.Is(err, admission.ErrTier1OperationConflict):
 			w.WriteHeader(http.StatusConflict)
-		case errors.Is(err, admission.ErrHostActivation), errors.Is(err, admission.ErrRepositoryResumeUnavailable), errors.Is(err, admission.ErrRepositoryNotLinked), errors.Is(err, admission.ErrRepositoryUnlinkBlocked), errors.Is(err, admission.ErrGroupMembership), errors.Is(err, admission.ErrDenied), errors.Is(err, admission.ErrProfile), errors.Is(err, admission.ErrProfileRetired):
+		case errors.Is(err, admission.ErrBrokerProfile), errors.Is(err, admission.ErrHostActivation), errors.Is(err, admission.ErrRepositoryResumeUnavailable), errors.Is(err, admission.ErrRepositoryNotLinked), errors.Is(err, admission.ErrRepositoryUnlinkBlocked), errors.Is(err, admission.ErrGroupMembership), errors.Is(err, admission.ErrDenied), errors.Is(err, admission.ErrProfile), errors.Is(err, admission.ErrProfileRetired):
 			w.WriteHeader(http.StatusUnprocessableEntity)
 		default:
 			w.WriteHeader(http.StatusServiceUnavailable)

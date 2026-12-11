@@ -92,6 +92,15 @@ func TestProtectedPolicyPinsImageAndCanonicalBootPayload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	multi := dirSpec
+	multi.Pools = map[string]Pool{a.Pool: dirPool, "other-registered-pool": dirPool}
+	if _, err := NewGuardedDirPolicy(multi); err == nil {
+		t.Fatal("implicit multi-pool dir policy accepted")
+	}
+	multi.CommissionedPoolSet = true
+	if set, err := NewGuardedDirPolicy(multi); err != nil || set.Digest() == dirPolicy.Digest() {
+		t.Fatal("commissioned pool identities omitted from native policy", err)
+	}
 	dirPrepared, err := dirPolicy.Compile(a, string(body))
 	if err != nil {
 		t.Fatal(err)

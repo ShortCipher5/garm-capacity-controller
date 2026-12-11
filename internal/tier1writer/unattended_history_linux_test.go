@@ -1,0 +1,130 @@
+//go:build linux
+
+package tier1writer
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
+)
+
+type turnoverHistoryJob struct {
+	params     fixtureJobParams
+	begin, end time.Time
+}
+
+type turnoverHistorySource struct {
+	mu        sync.Mutex
+	jobs      []turnoverHistoryJob
+	repos     []demandrepair.CIRepository
+	exact     *demandrepair.CIHealthSource
+	dashboard *demandobserver.CIHealthSource
+}
+
+func newTurnoverHistorySource(t *testing.T, repos []demandrepair.CIRepository) *turnoverHistorySource {
+	t.Helper()
+	h := &turnoverHistorySource{repos: repos}
+	api := httptest.NewTLSServer(http.HandlerFunc(h.serve))
+	t.Cleanup(api.Close)
+	roots := x509.NewCertPool()
+	roots.AddCert(api.Certificate())
+	base := t.TempDir()
+	ca, token := filepath.Join(base, "ca.pem"), filepath.Join(base, "read.token")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: api.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(token, []byte("fixture-token"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := demandobserver.Config{Enabled: true, IntervalSeconds: 60, MaxBackoffSeconds: 60, InitialFrom: time.Now().UTC().Add(-time.Hour), CheckpointPath: "unused", GitHubEndpoint: api.URL, GitHubAuthority: "github.example", GitHubCAFile: ca, GitHubTokenFile: token}
+	input := demandobserver.CIHealthInput{Enabled: true}
+	for _, r := range repos {
+		cfg.Repositories = append(cfg.Repositories, r.Repository)
+		input.Repositories = append(input.Repositories, demandobserver.CIHealthRepositoryPin{GarmID: r.GarmID, GitHubID: r.GitHubID})
+	}
+	git, err := demandrepair.NewCIHealthGitHub(api.URL, cfg.GitHubAuthority, "test", func(context.Context, string) (string, error) { return "fixture-token", nil }, &tls.Config{RootCAs: roots}, cfg.Repositories)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(git.Close)
+	h.exact, err = demandrepair.NewCIHealthSource(git, repos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.dashboard, err = demandobserver.NewCIHealthSource(cfg, input)
+	if err != nil || h.dashboard.SourceID() != h.exact.SourceID() {
+		t.Fatalf("shared authenticated source: %v", err)
+	}
+	t.Cleanup(h.dashboard.Close)
+	return h
+}
+
+func (h *turnoverHistorySource) serve(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer fixture-token" {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, repo := range h.repos {
+		base := fmt.Sprintf("/repos/%s/%s", repo.Owner, repo.Name)
+		ref := map[string]any{"id": repo.GitHubID, "full_name": repo.Owner + "/" + repo.Name}
+		if r.URL.Path == base {
+			writeJSON(w, 200, ref)
+			return
+		}
+		runs := []map[string]any{}
+		for _, j := range h.jobs {
+			p := j.params
+			if p.RepositoryGarmID != repo.GarmID {
+				continue
+			}
+			runPath := fmt.Sprintf("%s/actions/runs/%d", base, p.RunID)
+			attempt := fmt.Sprintf("%s/attempts/%d", runPath, p.Attempt)
+			jobPath := fmt.Sprintf("%s/actions/jobs/%d", base, p.JobID)
+			run := map[string]any{"id": p.RunID, "workflow_id": p.WorkflowID, "run_attempt": p.Attempt, "repository": ref, "status": "completed", "conclusion": "success", "created_at": j.begin.Add(-time.Second), "run_started_at": j.begin, "updated_at": j.end}
+			job := map[string]any{"id": p.JobID, "run_id": p.RunID, "run_attempt": p.Attempt, "runner_id": p.RunnerID, "runner_name": p.RunnerName, "status": "completed", "conclusion": "success", "started_at": j.begin, "completed_at": j.end, "name": "fixture job"}
+			switch r.URL.Path {
+			case attempt, runPath:
+				writeJSON(w, 200, run)
+				return
+			case attempt + "/jobs":
+				writeJSON(w, 200, map[string]any{"total_count": 1, "jobs": []any{job}})
+				return
+			case jobPath:
+				origin := "https://" + r.Host
+				job["url"], job["run_url"] = origin+jobPath, origin+runPath
+				writeJSON(w, 200, job)
+				return
+			}
+			if r.URL.Query().Has("created") && r.URL.Query().Get("status") == "" {
+				runs = append(runs, run)
+			}
+		}
+		if r.URL.Path == base+"/actions/runs" {
+			writeJSON(w, 200, map[string]any{"total_count": len(runs), "workflow_runs": runs})
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNotFound)
+}
+
+func (x *UnattendedFixture) TurnoverSource() (*demandobserver.CIHealthSource, []fixtureJobParams) {
+	var out []fixtureJobParams
+	for _, job := range x.history.jobs {
+		out = append(out, job.params)
+	}
+	return x.history.dashboard, out
+}

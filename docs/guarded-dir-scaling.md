@@ -82,7 +82,7 @@ Use two distinct disposable logical hosts with ext4 system volumes and two priva
 3. Run `capacity-native-domain --check-dir-allocation "$DIR_OBSERVATION_RECORD"`. Expect `observation_only` and the exact allocation digest and current outer free bytes. Recheck with a stale boot or a replaced path record and expect rejection. A readable observation leaves writes held.
 4. For the observation phase use a private offline v32 ledger. Take a consistent export with `capacity-ledger backup --source "$FIXTURE_LEDGER" --destination "$OFFLINE_LEDGER"`. The current diagnostic does not open the active v33 writer ledger. Use the offline source and protected allocation config with `capacity-ledger assess-dir-headroom --source "$OFFLINE_LEDGER" --config "$DIR_CONFIG" --witness "$DIR_WITNESS"`. Inspect the physical available bytes, group limit, group and host charges, and policy revision. Remove the witness argument and expect unknown headroom with the same charges. Never copy a live WAL database file in isolation.
 
-The installed binary also provides `capacity-native-domain --check-dir-acceptance "$DIR_ACCEPTANCE_RECORD"`. The canonical root-owned 0444 JSON contains the same `allocation` and `paths` as the earlier observation, the exact single-pool guarded dir `policy`, the reviewed absolute `incusd` and `launcher` paths, the protected `runner_image` path and the positive `image_byte_limit`. The command requires the staged allocation and policy to agree on host, scope, project, pool, and digest. It reads the actual pinned executable and image bytes and observes the local ext4 and loop identity. Expect `observation_only` and explicit write holds. A mismatch returns an error before any startup, image import or pool operation.
+The installed binary also provides `capacity-native-domain --check-dir-acceptance "$DIR_ACCEPTANCE_RECORD"`. The canonical root-owned 0444 JSON contains the same `allocation` and `paths` as the earlier observation, the exact commissioned guarded dir `policy`, the reviewed absolute `incusd` and `launcher` paths, the protected `runner_image` path and the positive `image_byte_limit`. The command requires the staged allocation and policy to agree on host, scope, project, pool, and digest. It reads the actual pinned executable and image bytes and observes the local ext4 and loop identity. Expect `observation_only` and explicit write holds. A mismatch returns an error before any startup, image import or pool operation.
 
 ### Guarded write phase after the prerequisites exist
 
@@ -136,3 +136,19 @@ Pause the affected group and stop new claims or provider placement first. Preser
 4. **Runnable candidate packaging and installed acceptance (`cmd/capacity-native-domain --dir-owner-config`, `cmd/capacity-dir-intake-broker`, `deploy/guarded-dir/`, `qualification/guardeddir/`)**:
    - Default-off templates, narrow service identities, AppArmor profile, static systemd units, read-only preflight (`--check-dir-owner-config`, `capacity-dir-custodian preflight`, `capacity-dir-fence preflight`, `capacity-dir-intake-broker preflight`), operator rollback script (`deploy/guarded-dir/rollback-dir-scaling.sh`), and the disposable two-host, two-repo, cap-1 acceptance entry point (`qualification/guardeddir/run_acceptance.py`).
    - `run_acceptance.py` keeps readiness (`--mode preflight` -> `disposable_installed_readiness`, `result: "ready" | "held"`, always `executed: false, passed: false`) strictly separate from observed runtime outcomes (`--mode init-outcome-template` + `--mode verify-outcome` -> `disposable_installed_outcome_verification`), requiring real observed two-repo cap-1 turnover plus `lost_ack` and `restart_restore` evidence and rejecting mock, unfilled, stale, partial, out-of-order, or mismatched records.
+
+### Serving multiple native pools on one host
+
+For a shared host domain, set `commissioned_pool_set: true` in the guarded-dir
+native policy. List each approved GARM pool UUID under `pools`, with its exact
+image, architecture, flavor and protected runner image descriptor. Commission
+each pool's normal activation scope, broker size profile and writer lane
+template for the same physical host. Use the same complete native policy on
+the host and writer so their domain and policy digests agree.
+
+Each pool-scoped lane instance uses its own journal, birth service, storage
+allocation and custody endpoints. The writer matches the selected host, pool,
+repository, group and allowed workflow to the corresponding template and
+restores that same template after restart. The owner opens only the image for
+its exact allocation. The host's available slots and the configured group and
+profile limits govern when the next queued job can start.

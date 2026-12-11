@@ -3,10 +3,13 @@
 package nativedevice
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"os"
 	"path/filepath"
 	"strings"
@@ -201,4 +204,57 @@ func VerifyDirDaemonFilter(ctx context.Context, spec DirDaemonPinSpec) error {
 		return ErrDevice
 	}
 	return ctx.Err()
+}
+
+// RetireDirDaemonFilter removes only the captured link of a verified retired
+// generation in an empty service cgroup. Keep an immutable intent across a
+// dropped acknowledgement so a foreign or reused bpffs object is never removed.
+func RetireDirDaemonFilter(ctx context.Context, pin DirDaemonPinSpec, registry string) error {
+	if ctx == nil || ctx.Err() != nil || os.Geteuid() != 0 || !pin.Valid() || secure(registry) != nil {
+		return ErrDevice
+	}
+	root := filepath.Join(registry, pin.BirthID)
+	if secure(root) != nil {
+		return ErrDevice
+	}
+	want, err := json.Marshal(pin)
+	if err != nil {
+		return ErrDevice
+	}
+	original, err := securefiles.Read(filepath.Join(root, "dir-devices-complete.json"), 16384)
+	if err != nil || !bytes.Equal(original, want) {
+		return ErrDevice
+	}
+	intent := filepath.Join(root, "dir-devices-retire.json")
+	existing, err := securefiles.Read(intent, 16384)
+	if err != nil {
+		if _, err := os.Lstat(intent); !errors.Is(err, os.ErrNotExist) {
+			return ErrDevice
+		}
+		if VerifyDirDaemonFilter(ctx, pin) != nil || writeNew(intent, want) != nil {
+			return ErrDevice
+		}
+	} else if !bytes.Equal(existing, want) {
+		return ErrDevice
+	}
+	if _, err := os.Lstat(pin.PinPath); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	procs, err := os.ReadFile(filepath.Join(pin.CgroupPath, "cgroup.procs"))
+	if err != nil || len(bytes.TrimSpace(procs)) > 0 {
+		return ErrDevice
+	}
+	entries, err := os.ReadDir(pin.CgroupPath)
+	if err != nil {
+		return ErrDevice
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			return ErrDevice
+		}
+	}
+	if VerifyDirDaemonFilter(ctx, pin) != nil || os.Remove(pin.PinPath) != nil {
+		return ErrDevice
+	}
+	return nil
 }

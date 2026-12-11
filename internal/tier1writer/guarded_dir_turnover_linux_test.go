@@ -7,13 +7,13 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -201,16 +201,17 @@ func (o *turnoverDirOwner) Retire(ctx context.Context, generation uint64, i nati
 }
 
 type fixtureJobParams struct {
-	RepositoryGarmID string
-	GitHubID         int64
-	WorkflowID       int64
-	RunID            int64
-	Attempt          int64
-	JobID            int64
-	RunnerID         int64
-	RunnerName       string
-	Owner            string
-	Name             string
+	AllocationDigest, OriginalDigest, StageRequest string
+	RepositoryGarmID                               string
+	GitHubID                                       int64
+	WorkflowID                                     int64
+	RunID                                          int64
+	Attempt                                        int64
+	JobID                                          int64
+	RunnerID                                       int64
+	RunnerName                                     string
+	Owner                                          string
+	Name                                           string
 }
 
 // muxTurnoverDirOwner serves several one-shot turnover owners from one native
@@ -280,6 +281,13 @@ func defaultFixtureJob(f *activeWriterFixture) fixtureJobParams {
 
 func observeFixtureDirJob(t *testing.T, store *admission.SQLiteStore, pin admission.GuardedDirRoute, p fixtureJobParams, generation uint64, sampler ...*Server) func(*admission.SQLiteStore) {
 	t.Helper()
+	repo := demandrepair.Repository{GarmID: p.RepositoryGarmID, Host: "github.example", Owner: p.Owner, Name: p.Name}
+	history := newTurnoverHistorySource(t, []demandrepair.CIRepository{{Repository: repo, GitHubID: p.GitHubID}})
+	return history.observe(t, store, pin, p, generation, sampler...)
+}
+
+func (h *turnoverHistorySource) observe(t *testing.T, store *admission.SQLiteStore, pin admission.GuardedDirRoute, p fixtureJobParams, generation uint64, sampler ...*Server) func(*admission.SQLiteStore) {
+	t.Helper()
 	begin := time.Now().UTC()
 	if len(sampler) == 1 {
 		for range 2 {
@@ -289,45 +297,10 @@ func observeFixtureDirJob(t *testing.T, store *admission.SQLiteStore, pin admiss
 		}
 	}
 	end := time.Now().UTC()
-	attempt := fmt.Sprintf("/repos/%s/%s/actions/runs/%d/attempts/%d", p.Owner, p.Name, p.RunID, p.Attempt)
-	jobPath := fmt.Sprintf("/repos/%s/%s/actions/jobs/%d", p.Owner, p.Name, p.JobID)
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer fixture-token" {
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
-		job := map[string]any{"id": p.JobID, "run_id": p.RunID, "run_attempt": p.Attempt, "runner_id": p.RunnerID, "runner_name": p.RunnerName,
-			"status": "completed", "conclusion": "success", "started_at": begin, "completed_at": end}
-		switch r.URL.Path {
-		case attempt:
-			writeJSON(w, 200, map[string]any{"id": p.RunID, "workflow_id": p.WorkflowID, "run_attempt": p.Attempt, "repository": map[string]any{"id": p.GitHubID, "full_name": p.Owner + "/" + p.Name},
-				"status": "in_progress", "run_started_at": begin})
-		case attempt + "/jobs":
-			writeJSON(w, 200, map[string]any{"total_count": 1, "jobs": []any{job}})
-		case jobPath:
-			origin := "https://" + r.Host
-			job["url"], job["run_url"] = origin+jobPath, fmt.Sprintf("%s/repos/%s/%s/actions/runs/%d", origin, p.Owner, p.Name, p.RunID)
-			writeJSON(w, 200, job)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	})
-	src := httptest.NewTLSServer(handler)
-	defer src.Close()
-	roots := x509.NewCertPool()
-	roots.AddCert(src.Certificate())
-	repo := demandrepair.Repository{GarmID: p.RepositoryGarmID, Host: "github.example", Owner: p.Owner, Name: p.Name}
-	git, err := demandrepair.NewCIHealthGitHub(src.URL, repo.Host, "test", func(context.Context, string) (string, error) {
-		return "fixture-token", nil
-	}, &tls.Config{RootCAs: roots}, []demandrepair.Repository{repo})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer git.Close()
-	s, err := demandrepair.NewCIHealthSource(git, []demandrepair.CIRepository{{Repository: repo, GitHubID: p.GitHubID}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	h.mu.Lock()
+	h.jobs = append(h.jobs, turnoverHistoryJob{params: p, begin: begin, end: end})
+	h.mu.Unlock()
+	s, repo := h.exact, demandrepair.Repository{GarmID: p.RepositoryGarmID, Host: "github.example", Owner: p.Owner, Name: p.Name}
 	target, err := store.ReadGuardedDirJobTarget(t.Context(), pin, generation)
 	if err != nil {
 		t.Fatalf("job target (gen %d): %v", generation, err)
@@ -347,13 +320,15 @@ func observeFixtureDirJob(t *testing.T, store *admission.SQLiteStore, pin admiss
 	return func(reopened *admission.SQLiteStore) {
 		t.Helper()
 		rows, _, err := reopened.GuardedDirJobHistory(t.Context(), scope, demandrepair.CIRepository{Repository: repo, GitHubID: p.GitHubID}, time.Now())
-		if err != nil || len(rows) != 1 || rows[0].Job.JobID != p.JobID || rows[0].Job.Attempt.Attempt != p.Attempt || rows[0].Job.Attempt.RunID != p.RunID ||
-			rows[0].Host != pin.Allocation.Host || rows[0].RunnerID != p.RunnerID || rows[0].CompletedAt.IsZero() {
+		i := slices.IndexFunc(rows, func(row admission.DirJobHistoryRow) bool {
+			return row.Job.JobID == p.JobID && row.Job.Attempt.RunID == p.RunID
+		})
+		if err != nil || i < 0 || rows[i].Job.Attempt.Attempt != p.Attempt || rows[i].Host != pin.Allocation.Host || rows[i].RunnerID != p.RunnerID || rows[i].CompletedAt.IsZero() {
 			t.Fatalf("retired original job attribution lost: %+v, %v", rows, err)
 		}
 		if len(sampler) == 1 {
-			m := rows[0].Usage
-			if m == nil || m.Job != rows[0].Job || m.Semantics != cihealth.DedicatedAllocationMetric || m.Samples != 2 ||
+			m := rows[i].Usage
+			if m == nil || m.Job != rows[i].Job || m.Semantics != cihealth.DedicatedAllocationMetric || m.Samples != 2 ||
 				m.CPU == nil || m.CPU.AverageMilliCPU == 0 || m.CPU.PeakIntervalMilliCPU != m.CPU.AverageMilliCPU || m.RAMMean == nil || m.RAMMean.Bytes != 256 || m.RAM == nil || m.RAM.SampleMax != 256 || !m.Partial {
 				t.Fatalf("retired exact allocation metrics: %+v", m)
 			}

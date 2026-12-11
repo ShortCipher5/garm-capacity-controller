@@ -28,15 +28,18 @@ const GuardedDirNativeVersion = nativeidentity.DirIncusVersion
 const GuardedDirPolicyVersion = "garm-native-dir-policy/v1"
 
 type PolicySpec struct {
-	EgressDigest   string          `json:"egress_digest,omitempty"`
-	Version        string          `json:"version"`
-	Controller     string          `json:"controller"`
-	Host           string          `json:"host"`
-	DomainID       string          `json:"domain_id"`
-	NativeSHA256   string          `json:"native_sha256"`
-	LauncherSHA256 string          `json:"launcher_sha256"`
-	ServerVersion  string          `json:"server_version"`
-	Pools          map[string]Pool `json:"pools"`
+	// A commissioned set shares a host domain and owner identity. Every
+	// guarded-dir daemon is still bound to exactly one allocation and pool.
+	CommissionedPoolSet bool            `json:"commissioned_pool_set,omitempty"`
+	EgressDigest        string          `json:"egress_digest,omitempty"`
+	Version             string          `json:"version"`
+	Controller          string          `json:"controller"`
+	Host                string          `json:"host"`
+	DomainID            string          `json:"domain_id"`
+	NativeSHA256        string          `json:"native_sha256"`
+	LauncherSHA256      string          `json:"launcher_sha256"`
+	ServerVersion       string          `json:"server_version"`
+	Pools               map[string]Pool `json:"pools"`
 }
 type Pool struct {
 	Flavor      string `json:"flavor"`
@@ -66,9 +69,9 @@ func newPolicy(spec PolicySpec, dir bool) (Policy, error) {
 	expectedVersion := NativeVersion
 	allowed := spec.Version == PolicyVersion || spec.Version == ProtectedPolicyVersion || spec.Version == EgressPolicyVersion || spec.Version == PartitionPolicyVersion
 	if dir {
-		expectedVersion, allowed = GuardedDirNativeVersion, spec.Version == GuardedDirPolicyVersion && len(spec.Pools) == 1
+		expectedVersion, allowed = GuardedDirNativeVersion, spec.Version == GuardedDirPolicyVersion && (len(spec.Pools) == 1 || spec.CommissionedPoolSet && len(spec.Pools) <= 128)
 	}
-	if !allowed || spec.ServerVersion != expectedVersion || !label(spec.Controller) || !label(spec.Host) || !hash(spec.DomainID) || !hash(spec.NativeSHA256) || !hash(spec.LauncherSHA256) || len(spec.Pools) == 0 || len(spec.Pools) > 256 {
+	if (!dir && spec.CommissionedPoolSet) || !allowed || spec.ServerVersion != expectedVersion || !label(spec.Controller) || !label(spec.Host) || !hash(spec.DomainID) || !hash(spec.NativeSHA256) || !hash(spec.LauncherSHA256) || len(spec.Pools) == 0 || len(spec.Pools) > 256 {
 		return Policy{}, ErrPolicy
 	}
 	if spec.Version == EgressPolicyVersion || spec.Version == PartitionPolicyVersion || dir {

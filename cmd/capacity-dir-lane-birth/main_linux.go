@@ -8,6 +8,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -33,9 +34,10 @@ import (
 )
 
 type writerConfig struct {
-	Endpoint string               `json:"endpoint"`
-	Pin      string               `json:"server_leaf_fingerprint"`
-	TLS      securefiles.TLSFiles `json:"tls"`
+	PublicKey string               `json:"public_key"`
+	Endpoint  string               `json:"endpoint"`
+	Pin       string               `json:"server_leaf_fingerprint"`
+	TLS       securefiles.TLSFiles `json:"tls"`
 }
 type fenceConfig struct {
 	Endpoint string               `json:"endpoint"`
@@ -87,7 +89,11 @@ func run(ctx context.Context, mode, path string) error {
 	if err := load(path, &c); err != nil {
 		return err
 	}
-	if !filepath.IsAbs(c.HandoffDirectory) || c.HandoffDirectory == c.StateDirectory || c.HandoffDirectory == c.Storage.ReservationDir || c.Platform.Boundary != dircustody.PlatformBoundaryName || c.Platform.DaemonDevicePin.CgroupPath == "" || !filepath.IsAbs(c.DeviceRegistry) || !filepath.IsAbs(c.DevicePinRoot) || c.RepositoryNumericID <= 0 || c.PeerUID == 0 || !filepath.IsAbs(c.StateDirectory) || c.StateDirectory != filepath.Clean(c.StateDirectory) || c.StateDirectory == c.Storage.ReservationDir || dircustody.ValidateAllocateSpec(c.Storage) != nil || live && !c.Enabled {
+	terminalKey, err := hex.DecodeString(c.Writer.PublicKey)
+	if err != nil || len(terminalKey) != ed25519.PublicKeySize || hex.EncodeToString(terminalKey) != c.Writer.PublicKey {
+		return lanebirth.ErrHeld
+	}
+	if c.Platform.LoopReservationDir == c.Storage.LoopReservationDir || !filepath.IsAbs(c.HandoffDirectory) || c.HandoffDirectory == c.StateDirectory || c.HandoffDirectory == c.Storage.ReservationDir || c.Platform.Boundary != dircustody.PlatformBoundaryName || c.Platform.DaemonDevicePin.CgroupPath == "" || !filepath.IsAbs(c.DeviceRegistry) || !filepath.IsAbs(c.DevicePinRoot) || c.RepositoryNumericID <= 0 || c.PeerUID == 0 || !filepath.IsAbs(c.StateDirectory) || c.StateDirectory != filepath.Clean(c.StateDirectory) || c.StateDirectory == c.Storage.ReservationDir || dircustody.ValidateAllocateSpec(c.Storage) != nil || live && !c.Enabled {
 		return lanebirth.ErrHeld
 	}
 	for _, p := range []string{c.BaseKey, c.BaseCertificate, c.OnboardingFile, c.Writer.TLS.Key, c.Writer.TLS.Certificate, c.Writer.TLS.CA, c.Fence.TLS.Key, c.Fence.TLS.Certificate, c.Fence.TLS.CA} {
@@ -182,7 +188,7 @@ func run(ctx context.Context, mode, path string) error {
 		}
 		return nil
 	}
-	platform := lanebirth.Platform{PoolScoped: c.PoolScoped, Writer: w, Fence: f, RepositoryNumericID: c.RepositoryNumericID, Spec: dircustody.HostGenerationSpec{HandoffDirectory: c.HandoffDirectory, Platform: c.Platform, DeviceRegistry: c.DeviceRegistry, DevicePinRoot: c.DevicePinRoot, StateDirectory: c.StateDirectory, Storage: c.Storage, Policy: c.Policy, BaseCertificate: cert, BaseKey: key}, Prepare: dircustody.PrepareHostGeneration}
+	platform := lanebirth.Platform{WriterPublicKey: terminalKey, PoolScoped: c.PoolScoped, Writer: w, Fence: f, RepositoryNumericID: c.RepositoryNumericID, Spec: dircustody.HostGenerationSpec{HandoffDirectory: c.HandoffDirectory, Platform: c.Platform, DeviceRegistry: c.DeviceRegistry, DevicePinRoot: c.DevicePinRoot, StateDirectory: c.StateDirectory, Storage: c.Storage, Policy: c.Policy, BaseCertificate: cert, BaseKey: key}, Prepare: dircustody.PrepareHostGeneration}
 	return lanebirth.Serve(ctx, l, c.PeerUID, ready, platform.Birth)
 }
 

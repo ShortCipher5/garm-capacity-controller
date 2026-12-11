@@ -15,7 +15,7 @@ Passing mocks, skipped checks, or local Go race tests **never** qualify a host o
 | `local_go_race_test` | `go test -race ./...` (enforced non-skipped in `.github/workflows/ci.yml`) | Storage custodian lifecycle, DM-linear table validation, exclusion authority continuity & reboot holds, onboarding coexistence logic, rollout allowlists, pause/drain, positive & negative two-repo cap-1 fixtures | **NO** |
 | `mock_unit_test` | `python3 -B -m unittest discover -s qualification/guardeddir -p 'test_*.py' -v` | Acceptance runner & verifier reject mocks, skips, missing host capabilities, and out-of-order turnover | **NO** |
 | `disposable_installed_readiness` | `qualification/guardeddir/run_acceptance.py --mode preflight` on disposable Debian 13 hosts | Read-only host readiness across onboarding, coexistence, AppArmor/BPF, custodian, exclusion authority, fence, intake broker, and writer (`executed: false, passed: false`) | **NO** (readiness gate only) |
-| `disposable_installed_observed` -> `disposable_installed_outcome_verification` | Real two-host, two-repo, cap-1 GitHub turnover + `run_acceptance.py --mode verify-outcome` | Real GitHub job assignment, mediated intake closure, settlement, physical storage retirement, exactly-once charge release, second-repo start strictly after release, plus `lost_ack` and `restart_restore` | **YES** (CJ-owned installed gate) |
+| `disposable_installed_observed` -> `disposable_installed_outcome_verification` | Real two-host, two-repo, cap-1 GitHub turnover + `run_acceptance.py --mode verify-outcome` | Real GitHub job assignment, mediated intake closure, settlement, physical storage retirement, exactly-once charge release, second-repo start strictly after release, plus `lost_ack` and `restart_restore` | **YES for the two-job pilot** (CJ authenticates the artifacts) |
 
 ---
 
@@ -92,7 +92,7 @@ If a host cannot coexist safely without disturbing required services (for exampl
 
 The acceptance manifest must name, for **both** hosts: `acceptance_record`, `owner_config`, `custodian_config`, `fence_config`, `onboarding_config`, and `exclusion_config` (plus the intake broker config). Missing any of them on either host fails the manifest load; a failed, skipped, ineligible, wrong-host, or observation-only onboarding/exclusion result holds that host. Readiness alone never counts as installed turnover.
 
-The manifest also binds installed acceptance to the exact reviewed candidate: `expected_revision` (the reviewed 40-hex source revision) and `binary_digests` (the reviewed SHA-256 of every installed guarded-dir binary). Outcome verification requires the observed `environment.git_sha` to equal `expected_revision` and every observed installed binary digest to equal the reviewed manifest digest, and binds each host's observations to the original allocation and the actual writer placement/release receipts and the custodian terminal receipt (`controller_receipts`). A stale or mismatched build, an incomplete receipt binding, or a fixture presented as an installed result never qualifies. The verification report records that the installed topology passed; it is separate from any proof that CI ran.
+The manifest also binds installed acceptance to the exact reviewed candidate: `expected_revision` (the reviewed 40-hex source revision) and `binary_digests` (the reviewed SHA-256 of each of the six binaries required by that verifier). Outcome verification requires the observed `environment.git_sha` to equal `expected_revision` and every observed installed binary digest to equal the reviewed manifest digest, and binds each host's observations to the original allocation and the actual writer placement/release receipts and the custodian terminal receipt (`controller_receipts`). A stale or mismatched build, an incomplete receipt binding, or a fixture presented as an installed result never qualifies. The verification report records that the installed topology passed; it is separate from any proof that CI ran.
 
 Run strictly read-only readiness across both disposable hosts and the writer:
 ```sh
@@ -135,16 +135,57 @@ python3 qualification/guardeddir/run_acceptance.py \
 
 ## Fleet console and disposable upgrade
 
-Use an immutable checkout of the reviewed candidate. Record the full commit with
-`git rev-parse HEAD`, the writer generation, activation lineage, kernel, Incus
-and GARM versions and SHA-256 of each built binary. Keep both hosts and both
-repositories disposable. Use dedicated repo pools and numeric workflow
-allowlists. Bring independently commissioned custody, owner, fence, broker
-and monitor identities through their original enrollment paths.
+The disposable operator owns this gate. Use one private evidence directory per
+candidate and one subdirectory per run. Keep raw receipts, the ledger copy and
+authenticated API responses in access-controlled storage. Post the commit,
+CI links, case outcomes and a restricted evidence reference to #919. Preserve
+the original bytes when producing a redacted copy for review.
+
+### Pin the installation
+
+Obtain the full 40-character SHA and exact-head CI run URLs from the reviewed
+candidate in #919. Compare it independently with the following output from
+the clean checkout used to build the installation. A branch or PR head can
+move between qualification and rollout.
+
+```sh
+set -eu
+test "$(git rev-parse HEAD)" = "$REVIEWED_SHA"
+test -z "$(git status --porcelain)"
+git rev-parse HEAD
+go version
+node --version
+```
+
+For each machine and role, retain its build artifact manifest and the result
+of `sha256sum -c` against that independently reviewed manifest on the machine
+that loads it. Record the digest of the installed `web/dist` file tree, every
+executable named by an effective service unit or helper, the stock GARM
+provider, Incus image fingerprint, approved Actions runner archive, rendered
+units, AppArmor/BPF policy and public configuration. Inspect the running
+process executable and effective unit after restart. Keep credential values
+and private keys out of these records. The legacy manifest accepts exactly
+the six binary names in `run_acceptance.py:REQUIRED_BINARIES`. Keep the
+additional inventory, including the lane provisioner and lane birth service,
+with the unattended run.
+
+Use two disposable Debian 13 hosts, Linux 6.12, cgroup v2, outer and inner
+ext4, stock Incus 7.0.2, GARM v0.2.2 and the approved runner 2.338.2 archive
+for each host architecture. Record host/boot and physical device identities,
+clock synchronization, a sample UTC offset/error bound for each host, the
+writer activation lineage, generation, qualification ID and controller ID.
+The two private GitHub repositories need distinct stock pools with allowlisted
+numeric repository and workflow IDs. Install storage, host inventory,
+independent process/custody/egress and dry-run checks on both hosts using
+the earlier sections and the linked handoff. Map each signer to its enrolled
+public key, mTLS leaf and service principal. Verify journal separation from
+the writer restore domain. Record the operator, independent reviewer, UTC
+test window, job URLs and approvals for these disposable resources.
 
 1. Build the React assets using Node 22.12+ in `web/` with `npm ci`
    and `npm run build`. Install the contents of `dist/` as read-only files.
-   Build `capacity-tier1-writer`, `capacity-dir-lane-provisioner` and the
+   Build `capacity-tier1-writer`, `capacity-dir-lane-provisioner`,
+   `capacity-dir-lane-birth` and the
    other guarded binaries from the same revision. Use the API and safe setup
    sequence above to inspect a prepared host, verify the connector, enroll
    disabled, then review its capacity before commissioning.
@@ -185,37 +226,167 @@ and monitor identities through their original enrollment paths.
    browser must present the already enrolled operator client certificate
    during TLS negotiation. The UI requests the separate write token for
    each change. A stale writer generation holds publication and writes.
-4. Review the ledger overview, host observations, group limits, runner-size
-   mappings and workflow coverage. A fresh snapshot alone does not qualify
-   host effects. Verify the readiness manifest and both host identities using
-   the installed procedure above. For unattended acceptance start with no
-   ready allocation on either host. Queue A, B, A across the two repos at
-   cap one. For each job retain its numeric job/run/attempt, original stock
-   runner, profile revision, physical host, generation, reservation, start,
-   intake closure, storage retirement, unique release and the next admission.
-   Check the ordering and absence of a second physical create. Repeat with
-   simultaneous differently sized jobs and a multi-slot ceiling. Exercise a
-   stopped host, pause/drain, writer and provisioner restart, lost ACK and a
-   withheld retirement receipt. The existing pilot outcome verifier covers
-   the original two-host evidence; retain the extra third-job and mixed-size
-   evidence for independent review.
-5. For an upgrade, pause new admissions and stop the lane pollers. Let active
-   jobs settle and inspect held reservations, original receipts and writer
-   operation IDs. Record existing binary digests, configs, scope hashes and
-   lineage. Verify clean shutdown and preserve all separately journaled host
-   custody and authority history. Take a consistent SQLite snapshot using
-   the supported backup procedure for the exact schema. Keep copies outside
-   the live writer and host restore domains. Test read-only recovery on a new
-   disposable path. Never overwrite the live database with an archive.
-6. Stage binaries and UI assets together, check configuration and start
-   observation first. Confirm the same activation, original charges, scoped
-   repo/pool bindings, identity and receipts before resuming. On failed
-   checks return to pause, preserve the new evidence, and follow the
-   rollback script and writer fencing procedure. Reverting binary files
-   requires schema and journal compatibility. If compatibility or
-   post-backup history is uncertain, keep the original writer fenced and
-   the capacity charged. A disposable restore is not approval to activate
-   a historical ledger.
+
+### Commission and capture baseline
+
+Through Add Server, inspect both hosts, complete the prerequisite/connector
+handoff and resume an interrupted setup. Link both repositories and verify
+their stock pool IDs and original registration receipts using authenticated
+stock reads. Create the shared group, profiles and immutable profile/pool
+mappings. Save the preview, applied policy revision, actor role, resulting
+audit entry and any rejected stale edit. Check permitted writes with the
+enrolled operator certificate and separate write token. A reader-only
+session must be able to inspect the same state and must receive a refusal
+on a management write. Exercise host and repository pause, drain and resume,
+safe unlink/detach dependency refusals while work exists, and operator
+removal of the disposable bindings only after originals have settled.
+
+Run the pilot procedure in §4 separately with its own output directory and
+record the actual preflight holds, candidate SHA and verification output.
+Its verifier checks the observed two-job record. The unattended cases below
+use the lane configuration with zero ready allocations. Archive the rendered
+`tier1-writer-lanes.json`, host lane configuration digests, gateway
+`guarded_dir_lane_pools`, current enrollment and verified case-specific
+policy revision. Run `capacity-dir-lane-provisioner check CONFIG` and
+`capacity-dir-lane-birth check CONFIG` on each host. Verify the protected
+birth socket's enrolled non-root provisioner UID, root-owned platform
+configuration, current writer reservation and independently committed fence.
+Capture how the owner, custodian, exclusion and intake services consume
+that exact generation and how the independent egress path binds it. Follow
+the installed continuity gate for the selected attachment. A missing
+producer or unqualified attachment blocks the affected case. Save its
+classified hold and leave the slot charged if capacity was reserved.
+Inspect both host journals and the writer before releasing
+the first demand. Show zero warm idle, zero staged lane replacements, zero
+charged runners, an empty work queue, and independently qualified custody
+and egress for the host roles. Capture host inventory and headroom and
+GARM pool/runner inventory on both sides. Every later original must be
+traceable to an actual writer reservation *before* the host births storage.
+Manual per-job allocation, preloading replacement owners or substituting a
+fresh identity after a failed phase invalidates this run.
+
+### Exercise and verify the installed cases
+
+| Case | Operator action | Required observation |
+| --- | --- | --- |
+| A1 → B → A2, shared cap one | Submit an allowlisted job to repository A. Queue B while A1 owns the slot, then queue A2 while B owns it. Each job must finish on the intended registered host/pool. | Archive three completed GitHub job URLs, three distinct original registrations, physical creates/starts, signed retirement chains and unique releases. Check B's first reservation follows A1's release and A2's follows B's release. No provisioner creates in the waiting interval. A2 uses a fresh generation on the first host. Both pools and the group finish at zero. |
+| Concurrent mixed sizes and multiple slots | On the same commissioned topology configure two slots and two differently sized profiles. Start one job of each size concurrently across repositories. Queue a third request that exceeds a configured constraint while both are active. | Record actual overlap, policy/profile revisions and per-host, per-pool and group charges before/during/after each change. Compute totals in CPU millis, RAM MiB, disk MiB and runners. Show both original screen and ledger observations, the binding headroom/limit, the wait reason, no duplicate charge at reservation-to-placement transfer and admission only when the remaining budget fits. |
+| Independent limits | Exercise constrained host headroom, a group ceiling and the applicable repository/profile runner maximum one at a time. Use competing approved work to exercise the configured priority/weight and minimum-idle rule where available. | Record config, eligible set, decision reason and resulting allocation for each case. Preserve physical headroom and any already running job when a limit is reduced or a higher priority arrives. A policy or metric the candidate cannot apply is an uncovered item. |
+| Unavailable host, pause and drain | With two hosts eligible, withdraw the disposable host's availability or current observation. Pause new placements during work, then drain an occupied host or repository. Resume after reconciliation. | Capture refusal/alternate eligible placement and the original job's completion. The writer retains unresolved charges. Existing idle registrations may still take work until authenticated stock drain completes. Verify the new placement after a successful resume. |
+| Lost acknowledgement, restart and blocked retirement | On the authorized disposable setup interrupt a reply after the independent effect commits, restart the writer and one provisioner from their durable stores, and withhold an original terminal storage receipt. Restore the same approved evidence path. | Compare operation ID, physical birth and writer reservation before/after replay. Demonstrate one allocation and one permanent charge. The competing job stays queued through restart and withheld proof. After exact reconciliation observe a single release, successor eligibility and a replay that adds zero release rows. |
+| Independent role boundaries | Run the installed owner, guest, broker, writer and non-root provisioner role checks for device/storage exclusion, mediated intake, generation fencing and original settlement. Exercise authority outage, incomplete continuity, stale original and lost receipt, using the procedures in INSTALL_HANDOFF.md. | Record each role, operation, expected decision and direct result against the original namespace/device/generation. Startup or retirement that lacks current independent evidence must hold. Keep distinct signatures from the actual owner, custodian, independent exclusion, fence and egress authorities. |
+
+For A1, B, A2 and each mixed-size job retain the following evidence in its
+own folder. A screenshot alone cannot show chronology across independent
+roles.
+
+| Record | Collect from the original authority |
+| --- | --- |
+| Job and attempt | Use the approved GitHub reader to fetch the numbered run attempt and its jobs. Save the source, owner/repo, repository numeric ID, workflow ID, run ID, attempt number, job ID, status, runner ID/name, timestamps and authenticated attempt/job HTML URLs. Match the exact job and runner after a retry and after runner deletion. Keep the stock GARM repository UUID, pool ID, provider, registration and instance record. |
+| Allocation | Capture writer reserve/grant/placement and host birth/enrollment receipts with controller, group, host, pool, boot/domain/owner generation, original and allocation SHA-256, lane request key, charged stock request key, immutable profile revision, resources and decision sequence. Staged and consumed request keys can differ. Join by allocated original and stock command. |
+| START through release | Retain physical CREATE/START claims and operations, single assignment, authenticated completion, broker settlement and independent continuous egress checkpoint, STOP/DELETE claims, owner's terminal and custodian's signed storage retirement plus independently retained policy/checkpoint. Capture one release row and its unique writer audit sequence, digest and UTC release time. Use writer sequence for ordering decisions when UTC precision overlaps. Record successive signed journal heads and host observations that rule out an extra physical create. |
+| Fleet metrics | Capture server identity, signed source, sampling interval, UTC timestamps, age, units and history for CPU/load, RAM used/available, disk used/free and supported I/O/pressure. Compare a reading with a contemporaneous read on that enrolled host. In the console exercise fresh, aging, unavailable and recovered sources. Record reserved totals separately from measured values, and provisioning, active, idle, draining, held and released counts against ledger/GARM. |
+| Workflow analytics | While queued/running and again after retirement inspect the exact job links, profile and host. Exercise all five filters (repo, workflow, host, runner size and UTC date). Record queue wait/coverage, execution duration, mean/p50/p95 and their counts. Compare exact-job CPU average/peak and RAM average/peak with the retained original cgroup series, its units, number of accepted intervals and covered execution time. Allow sufficient runtime for multiple samples. Record direct disk I/O only where a collector attributes it to this original. Record unavailable/partial coverage and the sizing rule's applicability. |
+| Operator evidence | Retain a private transcript of approved readbacks and decisions, and the correlated action log. Track each case as passed, failed, blocked or unsupported, with exact artifacts, reason, residual charge and reviewer. Preserve denial and restart receipts. Document the stock credential handoff, timestamps and recovery outcome without storing credentials in the report. |
+
+An installed reviewer independently verifies the GitHub read, stock
+registration, constructor, current pins and signed host receipts. Use the
+offline check below on all three cap-one originals and both overlapping
+mixed-size originals. Sign off the separately observed installed cases in
+#919 only after checking the actual sources.
+
+### Verify the archived original receipts
+
+On a trusted Linux operator workstation use the standalone, consistent
+v33 ledger copy from the procedure below. The checker opens it read-only
+and immutable. Keep this copy isolated from all services. For each completed
+original, create a separate private `independent-binding.json` using the
+following fields. Acquire the pins directly from their original authorities.
+
+| JSON fields | Exact source |
+| --- | --- |
+| `request_key` | **Charged stock request key** from the original writer placement. The lane's pre-grant request key can differ. |
+| `original_sha256` | START/incarnation digest corroborated by the enrolled owner. |
+| `owner_public_key`, `custodian_public_key` | Distinct enrolled **Ed25519 public key bytes**, 64 lowercase hex digits each. TLS fingerprints identify different keys. |
+| `policy_generation`, `exclusion_policy_sha256` | Independently retained measured exclusion-policy generation and digest in force for that original. |
+| `checkpoint` | Object with numeric `epoch` and hex `checkpoint_sha256` from the original independently journaled terminal custody checkpoint. Use the retained entry for this release even when the host has since advanced. |
+
+From the candidate checkout build the checker once with the reviewed Go
+toolchain and a C compiler. Run it for each set of independently enrolled
+bindings and archive its exit status and output.
+
+```sh
+CGO_ENABLED=1 go build -o "$PRIVATE_TOOLS/checkrelease" ./qualification/guardeddir/checkrelease
+"$PRIVATE_TOOLS/checkrelease" "$REVIEW_LEDGER" "$ORIGINAL_CASE/independent-binding.json"
+```
+
+The checker reads the release bytes, digest and timestamp and checks the
+unique release audit entry. It reuses the native signature verifier on the
+owner's retained terminal and on the matching process and storage evidence
+at that historical instant. Compare the emitted original, stock request,
+release digest, audit sequence and timestamp to the case timeline. The
+operator separately authenticates GitHub and stock identities, intake/egress
+continuity, physical host effects, the origin of the ledger and independent
+pins. A historical receipt check cannot authorize a new release.
+
+### Upgrade, recovery rehearsal and rollback
+
+1. Record pre-upgrade executable and UI manifests, policy/profile and scope
+   revisions, writer lineage/generation, live reservations and operation IDs,
+   host journals, credential version references and current independent
+   anchor heads. Pause new admissions through the operator CLI, stop lane
+   polling and fence competing gateways/collectors/queued replays. Let active
+   originals settle under the original owners. Account for every pending
+   operation and charge, including held capacity. On an old unbound lane,
+   complete drain on the original version before attempting the upgrade.
+2. With writer shutdown verified, archive the **current active v33** using
+   a consistent SQLite snapshot plus its lineage file. For example, an
+   operator with authorized local read access can use a new private directory
+   on separate backup storage. `BACKUP_ROOT` below is an existing secure
+   directory. Use a trusted path without spaces or SQL metacharacters for
+   this example. Preserve authoritative host-side journals, policy, public
+   pins and external fence/custody checkpoints separately under their owners.
+
+   ```sh
+   set -eu
+   umask 077
+   snapdir=$(mktemp -d "$BACKUP_ROOT/guarded-v33.XXXXXXXX")
+   sqlite3 -readonly "$STOPPED_WRITER_DB" ".backup '$snapdir/writer.db'"
+   sqlite3 -readonly "$snapdir/writer.db" 'PRAGMA user_version; PRAGMA integrity_check; PRAGMA foreign_key_check;'
+   sha256sum "$snapdir/writer.db"
+   ```
+
+   Require schema 33, integrity `ok` and zero foreign-key violations. Recover
+   that snapshot to a **new isolated path** on a network-isolated review
+   machine, check its hash, repeat the read-only queries above and reconcile
+   the known originals and releases against the retained host journals.
+   This copy can carry the active lineage marker. Physically prevent it from
+   serving or replaying work. A historical copy cannot establish later
+   custody or dispatch. Keep evidence of both the readback and fencing test.
+3. For a separately supported **offline v32** input, run
+   `capacity-ledger backup --source OLD --destination NEW_BACKUP` and
+   `capacity-ledger restore --source NEW_BACKUP --destination NEW_RESTORE --old-writers-fenced`
+   after independently fencing writers. Use fresh private destinations. Those
+   artifacts remain runtime-disabled. `rollback-dir-scaling.sh --offline-v32-ledger`
+   accepts the offline input only. Use the active v33 procedure above for the
+   fleet writer.
+4. Stage the matched binaries/assets, check config, start the original writer
+   lineage under pause, then read the same receipt, charge, route and
+   generation from the upgraded services. Verify inventory freshness, role
+   boundaries and the dashboard on both hosts before authorizing new lanes.
+   Capture before/after versions, observed schema, retained history, queued
+   work and one approved post-upgrade original. Verify external authority
+   journals remain on the same lineage.
+5. Exercise rollback by pausing first with the script in §5. Keep original
+   guests/owners, receipts and independent journals until exact reconciliation.
+   Rehearse the old binary's ability to read its config, schema, indexes and
+   journal versions **on the isolated disposable copy**. A rejected downgrade
+   is a valid hold and must be recorded as a limitation. Restore old binaries
+   and matched UI/config on the same canonical state only after a demonstrated
+   compatibility check and accounting for all post-upgrade effects. If
+   uncertain, keep admissions paused, preserve the new ledger and anchors,
+   and use the compatible forward build to drain. An archive, restore or
+   schema version edit cannot be used to resume an older writer.
 
 [Writer migration and fencing](../../docs/tier1-production-writer.md) ·
 [SQLite backup and restore](../../docs/backup-restore.md) ·

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirfence"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
@@ -40,6 +41,7 @@ import (
 // physical host effects are fixtures. The writer opens its activated SQLite
 // database, authenticates each client and performs all accounting.
 type UnattendedFixture struct {
+	history            *turnoverHistorySource
 	fixturePKI         sync.Mutex
 	f                  *activeWriterFixture
 	t                  *testing.T
@@ -52,6 +54,7 @@ type UnattendedFixture struct {
 }
 
 type UnattendedHost struct {
+	PoolScoped        bool
 	broker            atomic.Pointer[dirintake.Broker]
 	signer            ed25519.PrivateKey
 	Template          GuardedDirWriterEnrollment
@@ -95,19 +98,31 @@ func (h *UnattendedHost) VerifyClosed(ctx context.Context, target admission.Guar
 }
 
 func NewUnattendedFixture(t *testing.T, size ...admission.Profile) *UnattendedFixture {
+	return newUnattendedFixture(t, false, size...)
+}
+func NewSharedHostUnattendedFixture(t *testing.T, size admission.Profile) *UnattendedFixture {
+	return newUnattendedFixture(t, true, size)
+}
+func newUnattendedFixture(t *testing.T, shared bool, size ...admission.Profile) *UnattendedFixture {
 	t.Helper()
 	var poolBSize *admission.Profile
 	if len(size) > 0 {
 		poolBSize = &size[0]
 	}
-	f := setupTier1PoolSizes(t, nativeidentity.DirStorageBackend, "bridge", true, false, poolBSize)
+	f := setupTier1PoolSizes(t, nativeidentity.DirStorageBackend, "bridge", true, false, poolBSize, shared)
 	x := &UnattendedFixture{t: t, f: f, Controller: f.controllerID, Group: f.groupID}
 	rollout := &GuardedDirRolloutPolicy{Mode: GuardedDirModeCommissionedLive, AllowedRepositoryIDs: []int64{30, 31}, AllowedWorkflowIDs: []int64{40, 41}, AdmittedHosts: map[string]GuardedDirHostAdmission{}}
 	for idx, host := range []string{"host-a", "host-b"} {
+		if shared {
+			host = "host-a"
+		}
 		rollout.AdmittedHosts[host] = GuardedDirHostAdmission{Host: host, HostMode: dircustody.HostModeDedicated, OnboardingConfigSHA256: strings.Repeat("1", 64), Eligible: true, Commissioned: true}
 		cfg, policy, trust, pool, repo, git := f.lifecycleOwner.Connection, f.lifecycleOwner.Policy, f.dirOwnerTLS, f.poolA, f.repoA, "repo"
 		if idx == 1 {
-			cfg, policy, trust, pool, repo, git = f.dirOwnerB.Connection, f.dirOwnerB.Policy, f.dirOwnerTLSB, f.poolB, f.repoB, "repo-b"
+			pool, repo, git = f.poolB, f.repoB, "repo-b"
+			if !shared {
+				cfg, policy, trust = f.dirOwnerB.Connection, f.dirOwnerB.Policy, f.dirOwnerTLSB
+			}
 		}
 		cfg.StorageBackend = nativeidentity.DirStorageBackend
 		obs, err := nativeidentity.ObserveOwnerEpoch(t.Context(), cfg)
@@ -115,7 +130,7 @@ func NewUnattendedFixture(t *testing.T, size ...admission.Profile) *UnattendedFi
 			t.Fatal(err)
 		}
 		e := obs.Record()
-		h := &UnattendedHost{config: cfg, trust: trust, fx: x, Numeric: int64(30 + idx), Workflow: int64(40 + idx)}
+		h := &UnattendedHost{PoolScoped: shared, config: cfg, trust: trust, fx: x, Numeric: int64(30 + idx), Workflow: int64(40 + idx)}
 		h.Spec = dircustody.AllocateSpec{Host: host, Controller: f.controllerID, GroupID: f.groupID, RepositoryID: repo, GARMPoolID: pool,
 			AllocationID: strings.Repeat("1", 64), NativeServerKey: e.NativeServerKey, NativeOrigin: e.NativeOrigin, NativeScope: e.NativeScope, DomainID: e.DomainID,
 			PolicyDigest: e.PolicyDigest, OwnerIncarnation: e.Incarnation, OwnerScopeSHA256: e.ScopeSHA256, NativeProject: "default", NativePool: "storage",
@@ -124,6 +139,7 @@ func NewUnattendedFixture(t *testing.T, size ...admission.Profile) *UnattendedFi
 		material := func(b byte) ed25519.PrivateKey { return ed25519.NewKeyFromSeed(bytes.Repeat([]byte{b}, 32)) }
 		ownerKey, storageKey := material(7), material(9)
 		pin := admission.GuardedDirRoute{OwnerKey: hex.EncodeToString(ownerKey.Public().(ed25519.PublicKey)), StorageKey: hex.EncodeToString(storageKey.Public().(ed25519.PublicKey)), FreeFloor: 1 << 20, PolicyGeneration: 3, ExclusionPolicySHA256: strings.Repeat("3", 64)}
+		pin.Allocation = nativeidentity.DirAllocation{Controller: f.controllerID, GroupID: f.groupID, Host: host, GARMPoolID: pool, RepositoryID: repo}
 		h.SetCustodyPolicy(pin.ExclusionPolicySHA256, pin.ExclusionPolicySHA256)
 		cs, ct, _ := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			send := func(value any) {
@@ -378,6 +394,18 @@ func (x *UnattendedFixture) Queue(repo int, jobID int64) {
 	jobs[repo] = jobID
 	x.QueueBoth(jobs[0], jobs[1])
 }
+func (x *UnattendedFixture) QueueLocked(repo int, jobID int64, lockOwner string) {
+	x.Queue(repo, jobID)
+	jobs := *x.f.laneJobs.Load()
+	locked := make(map[string]any, len(jobs[0])+1)
+	for k, v := range jobs[0] {
+		locked[k] = v
+	}
+	locked["locked_by"] = lockOwner
+	rows := []map[string]any{locked}
+	x.f.laneJobs.Store(&rows)
+}
+
 func (x *UnattendedFixture) QueueBoth(jobA, jobB int64) {
 	items := []map[string]any{}
 	now := time.Now().UTC().Add(-time.Minute)
@@ -445,13 +473,21 @@ func (x *UnattendedFixture) StartJob(repo int, jobID int64, name string, runnerI
 	}
 	o := h.current.Load()
 	o.wantRunnerID, o.wantJobID = runnerID, jobID
-	params := fixtureJobParams{RepositoryGarmID: a.RepositoryID, GitHubID: h.Numeric, WorkflowID: h.Workflow, JobID: jobID, RunID: jobID + 100, Attempt: 2, RunnerID: runnerID, RunnerName: name, Owner: "example", Name: git}
+	params := fixtureJobParams{AllocationDigest: a.Digest(), OriginalDigest: o.original.Load().Digest(), StageRequest: a.RequestKey, RepositoryGarmID: a.RepositoryID, GitHubID: h.Numeric, WorkflowID: h.Workflow, JobID: jobID, RunID: jobID + 100, Attempt: 2, RunnerID: runnerID, RunnerName: name, Owner: "example", Name: git}
 	pin := x.Server.dirEntry(a.RequestKey).Route
 	commission, err := x.Server.Store().ReadGuardedDirBrokerCommission(ctx, pin, 1)
 	if err != nil || len(commission) == 0 {
 		t.Fatalf("missing durable protected broker receipt for %s: %v", name, err)
 	}
-	readHistory := observeFixtureDirJob(t, x.Server.Store(), pin, params, 1, x.Server)
+	if x.history == nil {
+		var repos []demandrepair.CIRepository
+		for idx, host := range x.Hosts {
+			repoName := []string{"repo", "repo-b"}[idx]
+			repos = append(repos, demandrepair.CIRepository{Repository: demandrepair.Repository{GarmID: host.Spec.RepositoryID, Host: "github.example", Owner: "example", Name: repoName}, GitHubID: host.Numeric})
+		}
+		x.history = newTurnoverHistorySource(t, repos)
+	}
+	readHistory := x.history.observe(t, x.Server.Store(), pin, params, 1, x.Server)
 	return result.Handle, func(proof bool) GatewayDeleteResponse {
 		o.closed.Store(true)
 		h.enableProof.Store(proof)
@@ -474,6 +510,7 @@ func (x *UnattendedFixture) StartJob(repo int, jobID int64, name string, runnerI
 		if proof && name == "runner-original" {
 			f.dirStockOriginalRetired.Store(true)
 		}
+
 		return response
 	}
 }

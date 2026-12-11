@@ -139,8 +139,14 @@ func WriteSignedMetricsRequest(in io.Reader, out io.Writer, seedFile string) err
 		return ErrSignedMetrics
 	}
 	defer clear(raw)
-	seed, err := hex.AppendDecode(nil, bytes.TrimSuffix(raw, []byte{'\n'}))
-	if err != nil || len(seed) != ed25519.SeedSize || !bytes.Equal(bytes.TrimSuffix(raw, []byte{'\n'}), hex.AppendEncode(nil, seed)) {
+	encoded := bytes.TrimSuffix(raw, []byte{'\n'})
+	for _, b := range encoded {
+		if b >= 'A' && b <= 'F' {
+			return ErrSignedMetrics
+		}
+	}
+	seed, err := hex.AppendDecode(nil, encoded)
+	if err != nil || len(seed) != ed25519.SeedSize {
 		clear(seed)
 		return ErrSignedMetrics
 	}

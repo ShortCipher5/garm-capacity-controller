@@ -31,7 +31,7 @@ func (s *SQLiteStore) ReadFleetPolicyReceipt(ctx context.Context, generation uin
 		var body, hash string
 		err = tx.QueryRowContext(ctx, `SELECT operation_id,generation,audit_sequence,op_kind,response_json,response_hash
 			FROM tier1_writer_operations WHERE operation_id=? AND generation=? AND role=? AND caller_fingerprint=?
-			AND state='committed' AND op_kind IN ('replace_broker_policy','mutate_size_profile','mutate_host_policy','mutate_repository_claims')`, id, generation, Tier1RoleOperator, caller).
+			AND state='committed' AND op_kind IN ('replace_broker_policy','mutate_size_profile','mutate_host_policy','mutate_repository_claims','remap_active_pool_profile')`, id, generation, Tier1RoleOperator, caller).
 			Scan(&result.OperationID, &result.Generation, &result.AuditSequence, &result.Kind, &body, &hash)
 		if err == nil && (result.AuditSequence <= 0 || evidenceDigest([]byte(body)) != hash) {
 			return ErrUncertain

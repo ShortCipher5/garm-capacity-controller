@@ -4,6 +4,7 @@ package writeranchor
 
 import (
 	"context"
+	"golang.org/x/sys/unix"
 	"syscall"
 )
 
@@ -30,6 +31,25 @@ type ProvisionedRetirementHeads struct {
 }
 
 func OpenProvisionedRetirementHeads(ctx context.Context, path string, enrolled RetirementEnrollment, authority, lineage string, pinned Head, retirementJournal *Store) (*ProvisionedRetirementHeads, error) {
+	return openProvisionedRetirementHeads(ctx, path, enrolled, authority, lineage, pinned, retirementJournal, separateRetirementDevices)
+}
+
+func separateRetirementDevices(journal, heads *Store) bool {
+	left, lok := journal.file.Sys().(*syscall.Stat_t)
+	right, rok := heads.file.Sys().(*syscall.Stat_t)
+	if !lok || !rok || left == nil || right == nil || left.Dev == right.Dev {
+		return false
+	}
+	for _, p := range []string{journal.path, heads.path} {
+		var fs unix.Statfs_t
+		if unix.Statfs(p, &fs) != nil || fs.Type == unix.TMPFS_MAGIC {
+			return false
+		}
+	}
+	return true
+}
+
+func openProvisionedRetirementHeads(ctx context.Context, path string, enrolled RetirementEnrollment, authority, lineage string, pinned Head, retirementJournal *Store, separateDevices func(*Store, *Store) bool) (*ProvisionedRetirementHeads, error) {
 	if ctx == nil || ctx.Err() != nil || !pinned.valid() || retirementJournal == nil ||
 		retirementJournal.binding != enrolled.Binding || !retirementJournal.current() {
 		return nil, ErrUnavailable
@@ -46,9 +66,7 @@ func OpenProvisionedRetirementHeads(ctx context.Context, path string, enrolled R
 	if err != nil {
 		return nil, err
 	}
-	left, leftOK := retirementJournal.file.Sys().(*syscall.Stat_t)
-	right, rightOK := heads.file.Sys().(*syscall.Stat_t)
-	if !leftOK || !rightOK || left == nil || right == nil || left.Dev == right.Dev {
+	if !separateDevices(retirementJournal, heads) {
 		_ = heads.Close()
 		return nil, ErrUnavailable
 	}

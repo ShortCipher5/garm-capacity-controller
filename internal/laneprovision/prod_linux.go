@@ -58,11 +58,14 @@ type PriorLookup func(key LaneKey) (string, error)
 // The exact repository, workflow definition and queued job are bound
 // together: a job id is not a workflow definition id.
 type DemandItem struct {
-	CandidatePoolIDs     []string `json:"candidate_pool_ids,omitempty"`
-	GroupID              string   `json:"group_id"`
-	RepositoryNumericID  int64    `json:"repository_numeric_id"`
-	WorkflowDefinitionID int64    `json:"workflow_definition_id"`
-	WorkflowJobID        int64    `json:"workflow_job_id"`
+	PlannedHost          string    `json:"planned_host,omitempty"`
+	PlanningSequence     int64     `json:"planning_sequence,omitempty"`
+	PlanUntil            time.Time `json:"plan_until,omitzero"`
+	CandidatePoolIDs     []string  `json:"candidate_pool_ids,omitempty"`
+	GroupID              string    `json:"group_id"`
+	RepositoryNumericID  int64     `json:"repository_numeric_id"`
+	WorkflowDefinitionID int64     `json:"workflow_definition_id"`
+	WorkflowJobID        int64     `json:"workflow_job_id"`
 }
 
 // DemandSource reports admitted queued demand and lanes the writer already
@@ -293,6 +296,7 @@ func (e *ProductionEffects) Reserve(ctx context.Context, key LaneKey, laneID str
 		return nil, HoldError{Class: "authority_unavailable", Err: err}
 	}
 	res, err := e.writer.ReserveDirLane(ctx, tier1writer.GuardedDirLaneReserveRequest{
+		PlanningSequence: item.PlanningSequence, PlanUntil: item.PlanUntil,
 		MutationHeader: tier1writer.MutationHeader{
 			OperationID: laneReserveOperationID(laneID), Generation: planning.Generation,
 		},
@@ -376,7 +380,7 @@ func (e *ProductionEffects) SelectDemand(ctx context.Context, key LaneKey) (Dema
 }
 
 func (e *ProductionEffects) admits(key LaneKey, host HostConfig, item DemandItem) bool {
-	return item.GroupID == key.GroupID && item.WorkflowJobID > 0 &&
+	return (item.PlannedHost == "" || item.PlannedHost == key.Host) && item.GroupID == key.GroupID && item.WorkflowJobID > 0 &&
 		containsInt64(e.cfg.AllowedRepositories[key.GroupID], item.RepositoryNumericID) &&
 		containsInt64(e.cfg.AllowedWorkflows[key.GroupID], item.WorkflowDefinitionID) &&
 		(len(host.AllowedWorkflowIDs) == 0 || slices.Contains(host.AllowedWorkflowIDs, item.WorkflowDefinitionID)) &&
@@ -743,3 +747,6 @@ func (s DemandFileSource) Released(ctx context.Context) ([]LaneKey, error) {
 // AllocationID is the stable public request key shared with the trusted
 // host generation producer. It is not evidence of an existing reservation.
 func (key LaneKey) AllocationID() string { return laneAllocationID(key) }
+
+// ReservationID is the writer lane identifier bound to the same durable key.
+func (key LaneKey) ReservationID() string { return key.id() }
