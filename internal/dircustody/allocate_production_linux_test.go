@@ -126,12 +126,9 @@ func TestFindBoundLoopScanRealDevices(t *testing.T) {
 // mkfsSuperblockFixture builds a fake mkfs that stamps the ext4 superblock
 // identity (magic and UUID) the production re-verification reads, so the
 // resume leg exercises verifyBackingIdentity positively instead of failing on
-// a blank file. It skips when python3 is unavailable.
+// a blank file. Callers ensure python3 exists first.
 func mkfsSuperblockFixture(t *testing.T, root string) (string, string) {
 	t.Helper()
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("superblock-stamping fake mkfs requires python3")
-	}
 	path := filepath.Join(root, "mkfs.ext4")
 	body := []byte(`#!/usr/bin/env python3
 import sys
@@ -171,7 +168,16 @@ with open(target, "r+b") as f:
 // operation from the durable backing record instead of re-creating it.
 func TestAllocateStorageProductionEntryFreshAndResume(t *testing.T) {
 	root := allocTempRoot(t)
-	mkfsPath, mkfsSHA := mkfsSuperblockFixture(t, root)
+	// Prefer a superblock-stamping fake mkfs so the resume leg re-verifies
+	// positively; without python3 the resume leg asserts the fail-closed
+	// hold instead (blank backing is unverifiable, never re-created).
+	stamping := true
+	mkfsPath, mkfsSHA := mkfsFixture(t, root)
+	if _, err := exec.LookPath("python3"); err == nil {
+		mkfsPath, mkfsSHA = mkfsSuperblockFixture(t, root)
+	} else {
+		stamping = false
+	}
 	spec := makeAllocSpec(t, root, "prod-entry", mkfsPath, mkfsSHA)
 	overrideLoopSysfsDir(t, t.TempDir())
 
@@ -220,8 +226,12 @@ func TestAllocateStorageProductionEntryFreshAndResume(t *testing.T) {
 		t.Fatal("resumed allocation without loop support must hold")
 	}
 	second := assertHold(true)
-	if second.Reason == "backing_record_corrupt" || second.Reason == "backing_identity_mismatch_requires_reconciliation" {
-		t.Fatalf("resumed allocation abandoned its original backing identity: %q", second.Reason)
+	if stamping {
+		if second.Reason == "backing_record_corrupt" || second.Reason == "backing_identity_mismatch_requires_reconciliation" {
+			t.Fatalf("resumed allocation abandoned its original backing identity: %q", second.Reason)
+		}
+	} else if second.Reason != "backing_identity_mismatch_requires_reconciliation" {
+		t.Fatalf("blank backing must hold as unverifiable identity, got %q", second.Reason)
 	}
 	ents, err := os.ReadDir(spec.BackingDirectory)
 	if err != nil {
