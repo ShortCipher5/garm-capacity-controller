@@ -1,75 +1,109 @@
 name: production-entry-child
 on:
-  push:
-  pull_request:
   workflow_dispatch:
     inputs:
       sha:
-        description: 'Exact candidate SHA to check out and verify'
+        description: 'Exact immutable candidate commit SHA (40 lowercase hex) to verify'
         required: true
         type: string
 permissions:
   contents: read
 jobs:
-  # Hosted probe: keeps the honest block on GitHub-hosted runners (their
-  # kernel is not the pinned 6.12.x) and runs the gate automatically if a
-  # future hosted image matches. It never touches a privileged runner.
-  hosted-probe:
-    if: github.event_name != 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 6
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
-        with:
-          go-version: 'stable'
-          cache: false
-      - name: Probe the environment and require the pinned kernel
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "uname: $(uname -sr)"
-          echo "filesystem: $(stat -f -c %T "$PWD")"
-          if ! uname -sr | grep -q ' 6\.12\.'; then
-            echo "BLOCKED: the production allocator pins Linux 6.12.x; this runner reports: $(uname -sr)" >&2
-            echo "Passing evidence requires the disposable-vm job (exact-SHA dispatch on the Debian 13 / 6.12.x runner) or deploy/guarded-dir/verify_production_entry_child.sh on the disposable VM." >&2
-            exit 1
-          fi
-          sudo ./deploy/guarded-dir/verify_production_entry_child.sh
-
-  # Disposable VM gate: trusted, exact-SHA dispatch ONLY — never triggered by
-  # PR code, so no untrusted code reaches the privileged disposable runner.
-  # CJ registers the isolated Debian 13 full VM (pinned 6.12.x kernel, ext4)
-  # with the labels below, then dispatches this workflow with the candidate
-  # SHA. Wrong kernel, missing child or a skipped child fails the job.
-  disposable-vm:
-    if: github.event_name == 'workflow_dispatch'
+  # Trusted validation and candidate execution on the isolated disposable
+  # guest. This job targets the `production-entry-gate` GitHub Environment:
+  # a required reviewer approves the pending run after checking the candidate
+  # SHA in the dispatch summary, and only then does the job start. Every step
+  # runs REVIEWED DEFAULT-BRANCH code (checked out from the workflow ref)
+  # except the single candidate execution step, which receives no token and
+  # runs only the compiled test binary. API resolvability is never treated
+  # as approval. If the environment or the isolated runner cannot be enforced
+  # in this repository, do not dispatch: the gate stays disabled.
+  disposable-gate:
+    environment: production-entry-gate
     runs-on: [self-hosted, disposable, debian13, linux-6.12]
-    timeout-minutes: 10
+    timeout-minutes: 12
+    env:
+      EXPECTED_SHA: ${{ inputs.sha }}
     steps:
-      - name: Record the environment
-        run: |
-          set -euo pipefail
-          echo "checkout sha: ${{ inputs.sha }}"
-          echo "uname: $(uname -sr)"
-          echo "filesystem: $(stat -f -c %T "$PWD")"
-          id -u
-      - name: Verify the pinned environment
-        shell: bash
-        run: |
-          set -euo pipefail
-          uname -sr | grep -q ' 6\.12\.' || { echo "REFUSED: kernel is not 6.12.x" >&2; exit 1; }
-          [ "$(stat -f -c %T "$PWD")" = "ext2/ext3" ] || { echo "REFUSED: working tree is not ext4" >&2; exit 1; }
-          [ "$(id -u)" = "0" ] || { echo "REFUSED: not root" >&2; exit 1; }
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Check out the reviewed default-branch gate code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: ${{ inputs.sha }}
+      - name: Record the independently approved candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/evidence/approvals"
+          printf '%s' "$EXPECTED_SHA" > "$RUNNER_TEMP/evidence/approvals/run-${GITHUB_RUN_ID}"
+          python3 deploy/guarded-dir/production_entry_gate.py validate \
+            --sha "$EXPECTED_SHA" --repository "$GITHUB_REPOSITORY" \
+            --evidence-dir "$RUNNER_TEMP/evidence"
+      - name: Verify the guest environment with trusted code
+        run: python3 deploy/guarded-dir/production_entry_gate.py verify-env
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
         with:
           go-version: '1.26.11'
           cache: false
-      - name: Run the exact production allocation entry child
-        run: ./deploy/guarded-dir/verify_production_entry_child.sh
+      - name: Check out the approved candidate in an isolated directory
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.sha }}
+          path: candidate
+      - name: Prove the candidate checkout matches the approved SHA
+        working-directory: candidate
+        run: python3 "$GITHUB_WORKSPACE/deploy/guarded-dir/production_entry_gate.py" verify-checkout --sha "$EXPECTED_SHA"
+      - name: Run the exact production allocation entry child (no token)
+        working-directory: candidate
+        env:
+          GH_TOKEN: ""
+          GITHUB_TOKEN: ""
+        run: |
+          set -euo pipefail
+          ../deploy/guarded-dir/verify_production_entry_child.sh 2>&1 | tee "$RUNNER_TEMP/evidence/child.log"
+      - name: Upload the gate evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449eee92b4880f1c6695b
+        with:
+          name: production-entry-gate-evidence
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
+
+  # Trusted reporting on an ordinary hosted runner. Only this job receives
+  # status-writing permission; it runs reviewed default-branch code, verifies
+  # the child evidence itself, and binds the published status to the approved
+  # SHA. The candidate never receives this token and never controls reporting.
+  report:
+    needs: disposable-gate
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write
+    env:
+      EXPECTED_SHA: ${{ inputs.sha }}
+    steps:
+      - name: Check out the reviewed default-branch gate code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Download the gate evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: production-entry-gate-evidence
+          path: ${{ runner.temp }}/evidence
+      - name: Verify the child evidence and publish the bound status
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 deploy/guarded-dir/production_entry_gate.py verify-child --log "$RUNNER_TEMP/evidence/child.log"
+          state="$(python3 deploy/guarded-dir/production_entry_gate.py status-state --log "$RUNNER_TEMP/evidence/child.log")"
+          gh api "repos/${GITHUB_REPOSITORY}/statuses/${EXPECTED_SHA}" \
+            -f state="$state" \
+            -f context="production-entry-child/vm" \
+            -f description="exact production allocation entry child on Debian 13 / 6.12.x / ext4" \
+            -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          echo "published ${state} status for tested commit ${EXPECTED_SHA}"

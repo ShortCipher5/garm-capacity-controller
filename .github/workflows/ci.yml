@@ -68,6 +68,11 @@ jobs:
         if: matrix.go-version == 'stable'
         timeout-minutes: 10
         run: python3 -B -m unittest discover -s deploy/guarded-dir -p 'test_*.py' -v
+      - name: Verify the production entry gate helpers and workflow wiring (CI-safe)
+        if: matrix.go-version == 'stable'
+        run: |
+          python3 -B -m unittest discover -s deploy/guarded-dir -p 'test_production_entry_gate.py' -v
+          python3 -B -m unittest discover -s deploy/guarded-dir -p 'test_workflow_wiring.py' -v
       - run: go vet ./...
       - name: Run Go race suite and require guarded stock recovery, custody, rollout, and turnover
         shell: bash
