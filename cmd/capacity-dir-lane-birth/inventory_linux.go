@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"net"
@@ -143,4 +144,21 @@ func runInventory(ctx context.Context, mode, path string) error {
 		return nil
 	}
 	return err
+}
+
+func discoverInventory(ctx context.Context, path string) error {
+	if os.Geteuid() != 0 || managedgarm.ValidateSupervisorFilePath(path) != nil {
+		return dirinventory.ErrIncomplete
+	}
+	var cfg inventoryConfig
+	if err := load(path, &cfg); err != nil {
+		return err
+	}
+	rules, err := dirphysicalinventory.DiscoverServices(ctx)
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(rules)
 }

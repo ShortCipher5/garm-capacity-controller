@@ -8,8 +8,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
- "os"
- "time"
+	"os"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
@@ -146,18 +146,39 @@ func (p Platform) birth(ctx context.Context, key string, publish func(string, wr
 // ObserveReleases publishes the original signed terminal even when no
 // successor is queued. Readers of the handoff need no writer credential.
 func (p Platform) ObserveReleases(ctx context.Context) {
- tick:=time.NewTicker(5*time.Second);defer tick.Stop()
- for {select{case <-ctx.Done():return;case <-tick.C:
- sample,cancel:=context.WithTimeout(ctx,8*time.Second);p.observeRelease(sample);cancel()
- }}
+	tick := time.NewTicker(5 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			sample, cancel := context.WithTimeout(ctx, 8*time.Second)
+			p.observeRelease(sample)
+			cancel()
+		}
+	}
 }
-func(p Platform) observeRelease(ctx context.Context){
- current,err:=p.Fence.Current(ctx);a:=current.Allocation
- if err!=nil||!current.Valid()||a.Host!=p.Spec.Storage.Host||a.Controller!=p.Spec.Storage.Controller||a.GARMPoolID!=p.Spec.Storage.GARMPoolID{return}
- _,err=writeranchor.ReadGenerationTerminal(p.Spec.HandoffDirectory,current.Epoch,a,p.WriterPublicKey)
- if !errors.Is(err,os.ErrNotExist){return}
- status,err:=p.Writer.InstalledStatus(ctx);if err!=nil||!status.Activated||status.Fenced||status.ControllerID!=a.Controller{return}
- row,err:=p.reservation(ctx,status.Generation,a.RequestKey,"released");if err!=nil||row.Epoch!=current.Epoch{return}
- t,err:=p.Writer.ReadDirLaneTerminal(ctx,tier1writer.GuardedDirLaneTerminalRequest{Generation:status.Generation,Allocation:a.Digest()})
- if err==nil&&t.Verify(current.Epoch,a,p.WriterPublicKey){_ = writeranchor.PublishGenerationTerminal(p.Spec.HandoffDirectory,t)}
+func (p Platform) observeRelease(ctx context.Context) {
+	current, err := p.Fence.Current(ctx)
+	a := current.Allocation
+	if err != nil || !current.Valid() || a.Host != p.Spec.Storage.Host || a.Controller != p.Spec.Storage.Controller || a.GARMPoolID != p.Spec.Storage.GARMPoolID {
+		return
+	}
+	_, err = writeranchor.ReadGenerationTerminal(p.Spec.HandoffDirectory, current.Epoch, a, p.WriterPublicKey)
+	if !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	status, err := p.Writer.InstalledStatus(ctx)
+	if err != nil || !status.Activated || status.Fenced || status.ControllerID != a.Controller {
+		return
+	}
+	row, err := p.reservation(ctx, status.Generation, a.RequestKey, "released")
+	if err != nil || row.Epoch != current.Epoch {
+		return
+	}
+	t, err := p.Writer.ReadDirLaneTerminal(ctx, tier1writer.GuardedDirLaneTerminalRequest{Generation: status.Generation, Allocation: a.Digest()})
+	if err == nil && t.Verify(current.Epoch, a, p.WriterPublicKey) {
+		_ = writeranchor.PublishGenerationTerminal(p.Spec.HandoffDirectory, t)
+	}
 }

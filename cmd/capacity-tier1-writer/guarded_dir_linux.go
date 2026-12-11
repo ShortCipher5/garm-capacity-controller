@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircapsule"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
@@ -65,7 +66,7 @@ type writerGuardedDirConfig struct {
 	CreateSeed           string                           `json:"create_seed_file,omitempty"`
 }
 
-func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, configs []writerGuardedDirConfig, rollout *tier1writer.GuardedDirRolloutPolicy, garm writerGarmConfig, controller string, registerLanes bool) error {
+func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, configs []writerGuardedDirConfig, rollout *tier1writer.GuardedDirRolloutPolicy, garm writerGarmConfig, controller string, registerLanes bool, jobs *demandobserver.CIHealthSource) error {
 	trust, err := securefiles.LoadTLS(garm.TLS)
 	if err != nil {
 		return err
@@ -278,6 +279,9 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 			}
 			entry.ObserveInitialCommission = config.InitialCommissioning.Observe
 		}
+		if jobs != nil {
+			entry.QueuedWorkflowDefinitionID = jobs.QueuedWorkflowDefinitionID
+		}
 		if config.Provider != nil {
 			entry.AllowedWorkflowIDs = config.Provider.AllowedWorkflowIDs
 		}
@@ -303,7 +307,7 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 	return nil
 }
 
-func startWriterGuardedDirJobs(parent context.Context, server *tier1writer.Server, configs []writerGuardedDirConfig, config writerJobLifecycleConfig) (func(), error) {
+func startWriterGuardedDirJobs(parent context.Context, server *tier1writer.Server, configs []writerGuardedDirConfig, config writerJobLifecycleConfig, source *demandobserver.CIHealthSource) (func(), error) {
 	store := server.Store()
 	active, authority, err := store.LookupTier1Activation(parent)
 	if err != nil || authority.Status != "active" {
@@ -334,15 +338,10 @@ func startWriterGuardedDirJobs(parent context.Context, server *tier1writer.Serve
 			return nil, errWriterJobLifecycle
 		}
 	}
-	source, err := openWriterLifecycleSource(config)
-	if err != nil {
-		return nil, err
-	}
 	life, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		defer source.Close()
 		cursors := map[string]int64{}
 		timer := time.NewTimer(0)
 		defer timer.Stop()

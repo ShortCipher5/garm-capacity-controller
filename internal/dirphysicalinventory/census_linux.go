@@ -11,9 +11,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -78,6 +80,30 @@ func hostProcesses(ctx context.Context, slices []string, rules []ProcessPolicy) 
 	if e != nil {
 		return nil, e
 	}
+	return scanHostProcesses(ctx, slices, allowed, nil)
+}
+
+// DiscoverServices emits a candidate for independent operator review. It
+// never writes or activates policy. Run inside the installed inventory unit's
+// own systemd cgroup, on the clean original host before physical birth.
+func DiscoverServices(ctx context.Context) ([]ProcessPolicy, error) {
+	seen := map[[2]string]string{}
+	if _, e := scanHostProcesses(ctx, nil, nil, seen); e != nil {
+		return nil, e
+	}
+	result := make([]ProcessPolicy, 0, len(seen))
+	for k, h := range seen {
+		result = append(result, ProcessPolicy{Cgroup: k[0], Executable: k[1], SHA256: h})
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].Cgroup == result[j].Cgroup {
+			return result[i].Executable < result[j].Executable
+		}
+		return result[i].Cgroup < result[j].Cgroup
+	})
+	return result, CheckServices(result)
+}
+func scanHostProcesses(ctx context.Context, slices []string, allowed, candidate map[[2]string]string) (map[int]process, error) {
 	entries, e := items("/proc", 32768)
 	if e != nil {
 		return nil, e
@@ -147,7 +173,7 @@ func hostProcesses(ctx context.Context, slices []string, rules []ProcessPolicy) 
 		if e != nil {
 			return nil, held
 		}
-		out[id] = process{id, uint32(uid), group, path, ns, fields[19]}
+
 		managed := false
 		for _, slice := range slices {
 			if inGroup(group, slice) {
@@ -155,7 +181,11 @@ func hostProcesses(ctx context.Context, slices []string, rules []ProcessPolicy) 
 				break
 			}
 		}
+		if e := noVirtualMachineFD(base + "/fd"); e != nil {
+			return nil, e
+		}
 		if managed {
+			out[id] = process{id, uint32(uid), group, path, ns, fields[19]}
 			continue
 		}
 		// The host's initial PID namespace and any site-enrolled isolated
@@ -165,9 +195,10 @@ func hostProcesses(ctx context.Context, slices []string, rules []ProcessPolicy) 
 		if strings.Contains(exe, "incusd") || strings.Contains(exe, "qemu") || strings.HasPrefix(exe, "lxc-") || strings.Contains(exe, "libvirt") || strings.Contains(exe, "firecracker") || strings.Contains(exe, "cloud-hypervisor") {
 			return nil, held
 		}
-		want, ok := allowed[[2]string{group, path}]
-		if !ok {
-			return nil, held
+		k := [2]string{group, path}
+		want, ok := allowed[k]
+		if candidate == nil && !ok {
+			return nil, fmt.Errorf("%w: unreviewed service %s executable %s", held, group, path)
 		}
 		fd, e := os.Open(base + "/exe")
 		if e != nil {
@@ -196,15 +227,19 @@ func hostProcesses(ctx context.Context, slices []string, rules []ProcessPolicy) 
 			cached[key] = got
 		}
 		fd.Close()
-		if got != want {
+		if candidate != nil {
+			if old, ok := candidate[k]; ok && old != got {
+				return nil, held
+			}
+			candidate[k] = got
+		} else if got != want {
 			return nil, held
-		}
-		if e := noVirtualMachineFD(base + "/fd"); e != nil {
-			return nil, e
 		}
 	}
 	self, e := os.Readlink("/proc/self/ns/pid")
-	if e != nil || self != pidns {
+	initMount, e1 := os.Readlink("/proc/1/ns/mnt")
+	selfMount, e2 := os.Readlink("/proc/self/ns/mnt")
+	if e != nil || self != pidns || e1 != nil || e2 != nil || initMount != selfMount {
 		return nil, held
 	}
 	return out, nil

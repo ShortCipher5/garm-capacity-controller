@@ -11,6 +11,16 @@ qualification is a separate deployment gate.
 
 Build the guarded binaries with CGO enabled or export the `native-owner-artifacts`
 Docker target. Run the existing `deploy/guarded-dir/renderdisposable` renderer.
+By default it renders one repository pool on each of two servers. Pass
+`--four-routes` to render both repositories on both servers. In that layout
+`four-pool-routes.json` lists the four pool registrations, their physical hosts,
+and the commissioning and provisioner files for each installation. Each pool
+has its own native daemon identity, mTLS clients, generation fence, journal and
+retirement keepers. Pools on one machine share its physical inventory, device
+registry and host budget. Stock GARM must register all four pools with their
+original repository and candidate labels. Set the common group's runner cap to
+one if only a single runner may be charged across both machines.
+
 Use the following files from its output for the unattended configuration.
 
 - `tier1-writer-lanes.json` contains a host template for each pool and zero

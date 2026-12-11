@@ -7,6 +7,8 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirfence"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirinventory"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirphysicalinventory"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/laneprovision"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"os"
@@ -34,6 +36,8 @@ func (r *renderer) renderLaneGenerationServices() {
 	writer := readGenerationDoc(writerPath)
 	entries := writer["guarded_dir"].([]any)
 	var birthLeaves []string
+	inventoryServers := map[string]map[string]any{}
+	inventoryClients := map[string]dirinventory.ClientConfig{}
 	gateway := readGenerationDoc(filepath.Join(r.out, "gateway-lanes.json"))
 	stockRead := gateway["garm"].(map[string]any)
 	authorities := map[string]admission.StockProviderAuthority{}
@@ -84,7 +88,7 @@ func (r *renderer) renderLaneGenerationServices() {
 		readers := []string{}
 		sources := map[string]dircustody.GenerationSource{}
 		writerKey := h.values["<64-HEX-WRITER-ED25519-PUB>"]
-		for _, role := range []string{"owner", "storage", "exclusion", "intake", "egress", "native-keeper", "storage-keeper"} {
+		for _, role := range []string{"owner", "storage", "exclusion", "intake", "egress", "native-keeper", "storage-keeper", "inventory"} {
 			leaf := fenceOwner
 			if role != "owner" {
 				leaf = makeLeaf("fence-ca", role, false)
@@ -255,6 +259,20 @@ func (r *renderer) renderLaneGenerationServices() {
 		prepare := map[string]any{"host": reader, "policy": h.policy, "request": request, "stock": map[string]any{"endpoint": stockRead["endpoint"], "server_spki_sha256": stockRead["proxy_server_key_pin"], "tls": stockRead["tls"]}}
 		writeGenerationDoc(filepath.Join(dir, "prepare-dir-birth.json"), prepare)
 
+		inventory := inventoryServers[a.Host]
+		if inventory == nil {
+			ca := issueCA("physical-inventory-" + a.Host)
+			server := issueLeaf(ca, "inventory-server-"+a.Host, true)
+			client := issueLeaf(ca, "writer-inventory-"+a.Host, false)
+			inventory = map[string]any{"enable_inventory": false, "listen": addr(9457), "host": a.Host, "host_identity_sha256": machine,
+				"reader_leaf": sha256Hex(client.cert.Raw), "server_tls": files("inventory", "server", ca, server),
+				"system_services": []dirphysicalinventory.ProcessPolicy{{Cgroup: "/init.scope", Executable: "/usr/lib/systemd/systemd", SHA256: deterministicHex32("disposable-systemd", a.Host)}},
+				"routes":          []any{}}
+			inventoryServers[a.Host] = inventory
+			inventoryClients[a.Host] = dirinventory.ClientConfig{Endpoint: url(9457), ServerSPKI: spkiPin(server), Host: a.Host, HostIdentitySHA256: machine, TLS: files("writer-inventory", "reader", ca, client)}
+		}
+		inventory["routes"] = append(inventory["routes"].([]any), map[string]any{"birth_config": birthPath, "generation_source": sources["inventory"], "lxc_version": capsule["lxc_version"]})
+
 		platform := birth["storage_platform"].(map[string]any)
 		platform["daemon_device_pin"] = map[string]any{"cgroup_path": "/sys/fs/cgroup/" + slice}
 		writeGenerationDoc(birthPath, birth)
@@ -300,6 +318,10 @@ func (r *renderer) renderLaneGenerationServices() {
 		writeGenerationDoc(filepath.Join(roleDir("owner"), "owner-lanes.json"), owner)
 		writeGenerationDoc(filepath.Join(roleDir("storage"), "custody-lanes.json"), custody)
 	}
+	for physical, config := range inventoryServers {
+		writeGenerationDoc(filepath.Join(r.out, "hosts", physical, "roles", "inventory", "inventory-lanes.json"), config)
+	}
+	writer["guarded_dir_inventory"] = inventoryClients
 	writer["dir_lane_provisioners"] = birthLeaves
 	writeGenerationDoc(writerPath, writer)
 }

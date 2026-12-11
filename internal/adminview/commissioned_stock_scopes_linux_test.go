@@ -98,6 +98,16 @@ func stockCommissioningJourney(t *testing.T, fresh bool) {
 		{"2d36b32e-9775-4a8d-b583-8aae70817cd8", "67f3f68b-5cbf-467a-b940-b76cabb2e225", "beta", 102},
 	}
 	github := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && r.Header.Get("Authorization") == "Bearer fixture-github-read" {
+			switch r.URL.Path {
+			case "/repos/team/alpha/actions/jobs/701":
+				fmt.Fprint(w, `{"id":701,"status":"queued","labels":["linux"],"run_id":7001}`)
+				return
+			case "/repos/team/alpha/actions/runs/7001":
+				fmt.Fprint(w, `{"id":7001,"workflow_id":123,"repository":{"id":101}}`)
+				return
+			}
+		}
 		for _, s := range scopes {
 			if r.Method == "GET" && r.URL.Path == "/repos/team/"+s.name && r.Header.Get("Authorization") == "Bearer fixture-github-read" {
 				fmt.Fprintf(w, `{"id":%d,"name":%q,"full_name":%q,"owner":{"login":"team","id":99}}`, s.github, s.name, "team/"+s.name)
@@ -433,7 +443,14 @@ func stockCommissioningJourney(t *testing.T, fresh bool) {
 		if err := h.store.ReplaceBrokerPolicy(t.Context(), policy); err == nil {
 			t.Fatal("v32 general policy editor enabled a held stock route")
 		}
-		activateNewStockFixture(t, h, read, write, ledger, identity, controller, jobs, prepared, browser, func() {
+		roots := x509.NewCertPool()
+		roots.AddCert(github.Certificate())
+		githubJobs, err := demandrepair.NewGitHub(github.URL, "github.com", "fixture-read", func(context.Context, string) (string, error) { return "fixture-github-read", nil }, &tls.Config{RootCAs: roots}, gc.Repositories)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer githubJobs.Close()
+		activateNewStockFixture(t, h, read, write, ledger, identity, controller, jobs, prepared, browser, githubJobs, func() {
 			req, err := http.NewRequest("PUT", stock.URL+"/api/v1/pools/"+scopes[0].pool, strings.NewReader(`{"enabled":true}`))
 			if err != nil {
 				t.Fatal(err)

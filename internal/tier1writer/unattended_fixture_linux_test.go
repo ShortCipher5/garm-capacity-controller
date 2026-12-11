@@ -277,6 +277,7 @@ func (x *UnattendedFixture) Restart() {
 	}
 	x.Allocator, x.Gateway = client(f.allocatorTLS), client(f.gatewayTLS)
 	for _, h := range x.Hosts {
+		h.Template.QueuedWorkflowDefinitionID = x.history.dashboard.QueuedWorkflowDefinitionID
 		h.ownerClient = client(h.trust)
 		h.Client = h.ownerClient
 		if first := h.first; first != nil {

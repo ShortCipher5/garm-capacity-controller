@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
@@ -437,8 +438,16 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 		}
 	}
 
+	var guardedDirSource *demandobserver.CIHealthSource
+	if cfg.GuardedDirJobs != nil {
+		guardedDirSource, err = openWriterLifecycleSource(*cfg.GuardedDirJobs)
+		if err != nil {
+			return err
+		}
+		defer guardedDirSource.Close()
+	}
 	if cfg.guardedDirEnabled {
-		if err := installGuardedDirWriter(ctx, srv, cfg.GuardedDir, cfg.GuardedDirRollout, cfg.Garm, cfg.Controller, len(cfg.DirLaneProvisioners) > 0); err != nil {
+		if err := installGuardedDirWriter(ctx, srv, cfg.GuardedDir, cfg.GuardedDirRollout, cfg.Garm, cfg.Controller, len(cfg.DirLaneProvisioners) > 0, guardedDirSource); err != nil {
 			return err
 		}
 		stopInventory, err := startWriterGuardedDirInventory(ctx, srv.Store(), cfg)
@@ -448,7 +457,7 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 		defer stopInventory()
 	}
 	if cfg.GuardedDirJobs != nil {
-		stopJobs, err := startWriterGuardedDirJobs(ctx, srv, cfg.GuardedDir, *cfg.GuardedDirJobs)
+		stopJobs, err := startWriterGuardedDirJobs(ctx, srv, cfg.GuardedDir, *cfg.GuardedDirJobs, guardedDirSource)
 		if err != nil {
 			return err
 		}

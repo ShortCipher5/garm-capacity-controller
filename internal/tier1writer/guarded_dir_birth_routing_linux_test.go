@@ -55,6 +55,51 @@ func (f *interruptPromotedFence) VerifyCurrent(ctx context.Context, a nativeiden
 	return nil
 }
 
+func TestFirstBirthWriterChecksActualParentWorkflowAndReplays(t *testing.T) {
+	ctx := t.Context()
+	x := tier1writer.NewBirthUnattendedFixture(t, func(c, g, h string) string {
+		return (laneprovision.LaneKey{Controller: c, GroupID: g, Host: h, Epoch: 1}).AllocationID()
+	})
+	h := x.Hosts[0]
+	x.Queue(0, 91)
+	plan, err := h.Client.ReadPlanningState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := laneprovision.LaneKey{Controller: x.Controller, GroupID: x.Group, Host: h.Spec.Host, Epoch: 1}
+	req := tier1writer.GuardedDirLaneReserveRequest{
+		PlanningSequence: plan.State.Sequence, PlanUntil: time.Now().UTC().Add(time.Minute), BackingBytes: h.Spec.AllocatedBytes,
+		MutationHeader: tier1writer.MutationHeader{Generation: plan.Generation, OperationID: tier1writer.DeterministicOperationID("first-birth-parent", key.AllocationID())},
+		Reservation: admission.DirLaneReservation{LaneID: key.ReservationID(), Controller: key.Controller, GroupID: key.GroupID, Host: key.Host, Epoch: 1,
+			RepositoryNumericID: h.Numeric, WorkflowDefinitionID: h.Workflow, WorkflowJobID: 91, Pool: h.Spec.GARMPoolID, RequestKey: key.AllocationID()},
+	}
+	// Use the enrolled peer directly. Its submitted row and the GARM queue
+	// remain identical while only GitHub's independent parent run changes.
+	other := x.Hosts[1]
+	for _, run := range [][2]int64{{other.Numeric, h.Workflow}, {h.Numeric, other.Workflow}} {
+		x.SetQueuedRunMetadata(0, 91, run[0], run[1])
+		if _, err := h.Client.ReserveDirLane(ctx, req); err == nil {
+			t.Fatal("writer accepted a queued GARM job for an incorrect GitHub repository or workflow")
+		}
+		s, err := x.Server.Store().ReadBrokerGrantState(ctx)
+		rows, readErr := x.Server.Store().ReadDirLaneReservations(ctx, x.Group)
+		if err != nil || readErr != nil || len(rows) != 0 || len(s.Grants) != 0 || s.Allocated.Global.Runners != 0 || h.AllocationCount() != 0 {
+			t.Fatalf("unverified workflow acquired capacity %+v %+v %v %v", rows, s.Allocated, err, readErr)
+		}
+	}
+	x.SetQueuedRunMetadata(0, 91, h.Numeric, h.Workflow)
+	first, err := h.Client.ReserveDirLane(ctx, req)
+	if err != nil || first.Replayed || first.Reservation.WorkflowJobID != 91 {
+		t.Fatalf("corrected original did not reserve %+v %v", first, err)
+	}
+	x.SetQueuedRunMetadata(0, 91, other.Numeric, other.Workflow)
+	x.Restart()
+	replayed, err := h.Client.ReserveDirLane(ctx, req)
+	if err != nil || !replayed.Replayed || replayed.Reservation != first.Reservation || replayed.Sequence != first.Sequence {
+		t.Fatalf("lost original receipt after workflow change %+v %v", replayed, err)
+	}
+}
+
 func TestFirstBirthIncompleteAttachmentRetainsOriginalAcrossRestarts(t *testing.T) {
 	ctx := t.Context()
 	x := tier1writer.NewBirthUnattendedFixture(t, func(c, g, h string) string {

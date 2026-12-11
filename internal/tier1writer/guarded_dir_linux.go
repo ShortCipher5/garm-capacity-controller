@@ -38,27 +38,27 @@ const (
 )
 
 type GuardedDirWriterEnrollment struct {
-	ObserveInitialCommission func(context.Context) (dircommission.Observation, error)
+	ObserveInitialCommission   func(context.Context) (dircommission.Observation, error)
 	QueuedWorkflowDefinitionID func(context.Context, string, int64, int64) (int64, error)
-	GenerationContinuity     *dircapsule.GenerationContinuity
-	GenerationIntake         *dirintake.AuthorityClient
-	Provider                 *GuardedDirProviderEnrollment
-	Rollout                  *GuardedDirRolloutPolicy
-	RepositoryNumericID      int64
-	AllowedWorkflowIDs       []int64
-	RetainedOnly             bool
-	OriginalOwner            GuardedDirProviderOwner
-	Intake                   GuardedDirIntakeReader
-	RequireContinuity        bool
-	RequirePolicyPins        bool
-	ContinuityPin            dirintake.ContinuityPin
-	Continuity               *dirintake.ContinuityClient
-	Fence                    GuardedDirGenerationFence
-	Route                    admission.GuardedDirRoute
-	Lease                    *dircustody.Client
-	Reader                   *dircustody.Client
-	OwnerEndpoint            string
-	OwnerTLS                 *tls.Config
+	GenerationContinuity       *dircapsule.GenerationContinuity
+	GenerationIntake           *dirintake.AuthorityClient
+	Provider                   *GuardedDirProviderEnrollment
+	Rollout                    *GuardedDirRolloutPolicy
+	RepositoryNumericID        int64
+	AllowedWorkflowIDs         []int64
+	RetainedOnly               bool
+	OriginalOwner              GuardedDirProviderOwner
+	Intake                     GuardedDirIntakeReader
+	RequireContinuity          bool
+	RequirePolicyPins          bool
+	ContinuityPin              dirintake.ContinuityPin
+	Continuity                 *dirintake.ContinuityClient
+	Fence                      GuardedDirGenerationFence
+	Route                      admission.GuardedDirRoute
+	Lease                      *dircustody.Client
+	Reader                     *dircustody.Client
+	OwnerEndpoint              string
+	OwnerTLS                   *tls.Config
 	// LaneTLS is the writer-side mTLS identity used to reach a host's
 	// custodian lease/reader APIs at runtime. Onboarding templates set it;
 	// the lane-attach RPC pairs it with the provisioner's pinned endpoints.

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedsource"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
@@ -72,7 +73,7 @@ func (b *commissioningBrowser) step(t *testing.T, phase, host, repo, pool string
 	}
 }
 
-func activateNewStockFixture(t *testing.T, h *Handler, read, write, ledger, identity, controller string, scopes []stockScopeFixture, pins []admission.StockRouteActivationPin, browser *commissioningBrowser, enableStock func()) {
+func activateNewStockFixture(t *testing.T, h *Handler, read, write, ledger, identity, controller string, scopes []stockScopeFixture, pins []admission.StockRouteActivationPin, browser *commissioningBrowser, githubJobs *demandrepair.GitHubClient, enableStock func()) {
 	t.Helper()
 	ctx := t.Context()
 	group := "55001111-1111-4111-8111-111111111111"
@@ -331,9 +332,9 @@ func activateNewStockFixture(t *testing.T, h *Handler, read, write, ledger, iden
 	// A distinct native stock administrator enables the original staged pool.
 	// Its managed observation is still required even after the writer policy changes.
 	r := recipes[0]
-	lane := tier1writer.GuardedDirWriterEnrollment{Provider: &tier1writer.GuardedDirProviderEnrollment{Stock: r.Transport}, Route: admission.GuardedDirRoute{Allocation: nativeidentity.DirAllocation{Controller: controller, RepositoryID: sc.RepositoryID}}}
+	lane := tier1writer.GuardedDirWriterEnrollment{QueuedWorkflowDefinitionID: githubJobs.QueuedWorkflowDefinitionID, Provider: &tier1writer.GuardedDirProviderEnrollment{Stock: r.Transport}, Route: admission.GuardedDirRoute{Allocation: nativeidentity.DirAllocation{Controller: controller, RepositoryID: sc.RepositoryID}}}
 	job := admission.DirLaneReservation{LaneID: priv("first scoped lane"), Controller: controller, GroupID: sc.GroupID, Host: sc.Host, Pool: sc.PoolID, Epoch: 1, RequestKey: sc.RequestKey, RepositoryNumericID: sc.RepositoryNumericID, WorkflowDefinitionID: 123, WorkflowJobID: jobID}
-	disabledCheck, err := lane.ObservePendingBirthJob(ctx, first)
+	disabledCheck, err := lane.ObservePendingBirthJob(ctx, first, job)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +342,14 @@ func activateNewStockFixture(t *testing.T, h *Handler, read, write, ledger, iden
 		t.Fatal("disabled native stock pool eligible for first job")
 	}
 	enableStock()
-	queued, err := lane.ObservePendingBirthJob(ctx, first)
+	wrongWorkflow := job
+	wrongWorkflow.WorkflowDefinitionID++
+	if check, err := lane.ObservePendingBirthJob(ctx, first, wrongWorkflow); err == nil {
+		if _, ok := check(first, wrongWorkflow, time.Now()); ok {
+			t.Fatal("wrong GitHub parent qualified")
+		}
+	}
+	queued, err := lane.ObservePendingBirthJob(ctx, first, job)
 	if err != nil {
 		t.Fatal(err)
 	}
