@@ -7,6 +7,7 @@ export default defineConfig({
   use: {
     baseURL: "https://127.0.0.1:4173",
     browserName: "chromium",
+    launchOptions: process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {},
     ignoreHTTPSErrors: false,
     viewport: { width: 1440, height: 1100 },
   },
