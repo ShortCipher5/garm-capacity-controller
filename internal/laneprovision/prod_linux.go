@@ -54,10 +54,15 @@ type PriorLookup func(key LaneKey) (string, error)
 
 // DemandItem is one admitted, approved, queued workflow demand. Queue order
 // is oldest first; allocation always takes the oldest item for the group.
+// DemandItem is one admitted, approved, queued workflow demand. Queue order
+// is oldest first; allocation always takes the oldest item for the group.
+// The exact repository, workflow definition and queued job are bound
+// together: a job id is not a workflow definition id.
 type DemandItem struct {
-	GroupID             string `json:"group_id"`
-	RepositoryNumericID int64  `json:"repository_numeric_id"`
-	WorkflowID          int64  `json:"workflow_id"`
+	GroupID              string `json:"group_id"`
+	RepositoryNumericID  int64  `json:"repository_numeric_id"`
+	WorkflowDefinitionID int64  `json:"workflow_definition_id"`
+	WorkflowJobID        int64  `json:"workflow_job_id"`
 }
 
 // DemandSource reports admitted queued demand and lanes the writer already
@@ -273,7 +278,8 @@ func (e *ProductionEffects) Reserve(ctx context.Context, key LaneKey, laneID str
 		},
 		Reservation: admission.DirLaneReservation{
 			LaneID: laneID, Controller: key.Controller, GroupID: key.GroupID, Host: key.Host, Epoch: key.Epoch,
-			RepositoryNumericID: item.RepositoryNumericID, WorkflowID: item.WorkflowID,
+			RepositoryNumericID: item.RepositoryNumericID, WorkflowDefinitionID: item.WorkflowDefinitionID,
+			WorkflowJobID: item.WorkflowJobID,
 		},
 	})
 	if err != nil {
@@ -285,6 +291,10 @@ func (e *ProductionEffects) Reserve(ctx context.Context, key LaneKey, laneID str
 	rec, _ := json.Marshal(map[string]any{
 		"lane_id": laneID, "group_id": key.GroupID, "epoch": key.Epoch, "generation": res.Reservation.Generation,
 		"state": res.Reservation.State, "reserved_at": time.Now().UTC(),
+		// The durable reserved identity: later phases and restart resume
+		// this exact work even if the queue changes.
+		"repository_numeric_id": item.RepositoryNumericID, "workflow_definition_id": item.WorkflowDefinitionID,
+		"workflow_job_id": item.WorkflowJobID,
 	})
 	return rec, nil
 }
@@ -342,18 +352,29 @@ func (e *ProductionEffects) oldestDemand(ctx context.Context, group string) (Dem
 }
 
 // Allocate runs the host-local storage allocation for the lane's exact
-// operation identity. The spec substitutes the per-lane identity fields into
-// the operator-rendered template.
-func (e *ProductionEffects) Allocate(ctx context.Context, key LaneKey) (json.RawMessage, error) {
+// operation identity. The durable reservation record — not a fresh queue
+// read — supplies the repository, workflow definition and job, so a queue
+// reorder or removal between phases and across restart cannot switch the
+// operation to different work.
+func (e *ProductionEffects) Allocate(ctx context.Context, key LaneKey, reservation json.RawMessage) (json.RawMessage, error) {
 	host, ok := e.hostConfig(key.Host)
 	if !ok {
 		return nil, HoldError{Class: "ineligible", Err: ErrIneligible}
 	}
-	item, err := e.oldestDemand(ctx, key.GroupID)
-	if err != nil {
-		return nil, err
+	var reserved struct {
+		RepositoryNumericID  int64 `json:"repository_numeric_id"`
+		WorkflowDefinitionID int64 `json:"workflow_definition_id"`
+		WorkflowJobID        int64 `json:"workflow_job_id"`
 	}
-	repoUUID := e.cfg.RepositoryIDs[item.RepositoryNumericID]
+	if err := json.Unmarshal(reservation, &reserved); err != nil ||
+		reserved.RepositoryNumericID <= 0 || reserved.WorkflowDefinitionID <= 0 || reserved.WorkflowJobID <= 0 {
+		return nil, HoldError{Class: "reservation_identity_missing", Err: errors.New("durable reservation identity missing or incomplete")}
+	}
+	if !containsInt64(e.cfg.AllowedRepositories[key.GroupID], reserved.RepositoryNumericID) ||
+		!containsInt64(e.cfg.AllowedWorkflows[key.GroupID], reserved.WorkflowDefinitionID) {
+		return nil, HoldError{Class: "policy_denied", Err: errors.New("reserved work left the approved allowlists")}
+	}
+	repoUUID := e.cfg.RepositoryIDs[reserved.RepositoryNumericID]
 	if repoUUID == "" {
 		return nil, HoldError{Class: "policy_denied", Err: errors.New("repository not onboarded")}
 	}
@@ -363,6 +384,7 @@ func (e *ProductionEffects) Allocate(ctx context.Context, key LaneKey) (json.Raw
 	spec.GroupID = key.GroupID
 	spec.Host = key.Host
 	spec.RepositoryID = repoUUID
+	_ = reserved
 	res, err := e.allocate(ctx, spec)
 	if err != nil {
 		return nil, HoldError{Class: "allocation_phase_hold", Err: err}
@@ -594,7 +616,7 @@ func (s DemandFileSource) read() (demandFile, error) {
 		return demandFile{}, ErrHeld
 	}
 	for _, item := range out.Queued {
-		if item.GroupID == "" || item.RepositoryNumericID <= 0 || item.WorkflowID <= 0 {
+		if item.GroupID == "" || item.RepositoryNumericID <= 0 || item.WorkflowDefinitionID <= 0 || item.WorkflowJobID <= 0 {
 			return demandFile{}, ErrHeld
 		}
 	}

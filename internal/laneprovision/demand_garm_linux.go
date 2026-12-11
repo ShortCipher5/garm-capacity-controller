@@ -44,6 +44,10 @@ type GarmDemandSource struct {
 	// queued jobs to the rollout-approved numeric repository ID. Rendered
 	// from the same onboarding config as ProductionConfig.RepositoryIDs.
 	NumericByGarmRepo map[string]int64
+	// Definitions resolves the authoritative numeric workflow definition ID
+	// for a queued job. A job id is not a workflow definition id; without
+	// this binding the work is not admissible.
+	Definitions func(ctx context.Context, garmRepoID string, jobID int64) (int64, error)
 	// ReadyLanes returns this daemon's ready lanes with their exact
 	// allocation request keys, for writer-verified release checks.
 	ReadyLanes func(ctx context.Context) ([]ReadyLaneBinding, error)
@@ -64,7 +68,7 @@ type ReadyLaneBinding struct {
 }
 
 func (s GarmDemandSource) Queued(ctx context.Context) ([]DemandItem, error) {
-	if s.Demand == nil || s.GroupID == "" || len(s.NumericByGarmRepo) == 0 {
+	if s.Demand == nil || s.GroupID == "" || len(s.NumericByGarmRepo) == 0 || s.Definitions == nil {
 		return nil, ErrHeld
 	}
 	obs, err := s.Demand.Observe(ctx)
@@ -80,16 +84,18 @@ func (s GarmDemandSource) Queued(ctx context.Context) ([]DemandItem, error) {
 		if !ok {
 			continue // not a rollout-approved repository
 		}
+		definitionID, err := s.Definitions(ctx, job.RepositoryID, job.WorkflowJobID)
+		if err != nil || definitionID <= 0 {
+			continue // workflow definition unresolvable: not admissible
+		}
 		out = append(out, DemandItem{
-			GroupID:             s.GroupID,
-			RepositoryNumericID: numeric,
-			// The admitted work is bound by the observed workflow job id; the
-			// writer enforces the numeric workflow-definition allowlist at
-			// admission through the enrollment rollout policy.
-			WorkflowID: job.WorkflowJobID,
+			GroupID:              s.GroupID,
+			RepositoryNumericID:  numeric,
+			WorkflowDefinitionID: definitionID,
+			WorkflowJobID:        job.WorkflowJobID,
 		})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].WorkflowID < out[j].WorkflowID })
+	sort.Slice(out, func(i, j int) bool { return out[i].WorkflowJobID < out[j].WorkflowJobID })
 	return out, nil
 }
 

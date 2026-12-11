@@ -86,7 +86,7 @@ func (f *fakeEffects) Release(_ context.Context, key LaneKey, laneID string) err
 	return nil
 }
 
-func (f *fakeEffects) Allocate(_ context.Context, key LaneKey) (json.RawMessage, error) {
+func (f *fakeEffects) Allocate(_ context.Context, key LaneKey, _ json.RawMessage) (json.RawMessage, error) {
 	if err := f.attempt("allocating"); err != nil {
 		return nil, err
 	}

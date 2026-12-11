@@ -62,7 +62,8 @@ func (f *fakeLaneWriter) ReserveDirLane(ctx context.Context, req tier1writer.Gua
 	in := req.Reservation
 	if row, ok := f.reserved[in.LaneID]; ok {
 		if row.State == "reserved" && row.GroupID == in.GroupID && row.Epoch == in.Epoch &&
-			row.RepositoryNumericID == in.RepositoryNumericID && row.WorkflowID == in.WorkflowID {
+			row.RepositoryNumericID == in.RepositoryNumericID && row.WorkflowDefinitionID == in.WorkflowDefinitionID &&
+			row.WorkflowJobID == in.WorkflowJobID {
 			return tier1writer.GuardedDirLaneReserveResponse{Reservation: row}, nil
 		}
 		return tier1writer.GuardedDirLaneReserveResponse{}, errors.New("dir_held")
@@ -145,12 +146,19 @@ func stagedTestAllocation(spec dircustody.AllocateSpec) dircustody.AllocationRes
 // fakeAllocator returns a staged allocation identity derived from the spec so
 // identity assertions stay exact.
 type fakeAllocator struct {
-	calls int
-	err   error
+	calls    int
+	err      error
+	failNext int
+	specs    []dircustody.AllocateSpec
 }
 
 func (f *fakeAllocator) run(ctx context.Context, spec dircustody.AllocateSpec) (dircustody.AllocationResult, error) {
 	f.calls++
+	f.specs = append(f.specs, spec)
+	if f.failNext > 0 {
+		f.failNext--
+		return dircustody.AllocationResult{}, dircustody.ErrHeld
+	}
 	if f.err != nil {
 		return dircustody.AllocationResult{}, f.err
 	}
@@ -221,7 +229,7 @@ func TestProductionEffectsDriveThroughWriterAPI(t *testing.T) {
 	cfg := prodTestConfig(root, "host-a")
 	writer := &fakeLaneWriter{charges: map[string]string{}, superseded: map[string]string{}, reserved: map[string]admission.DirLaneReservation{}}
 	alloc := &fakeAllocator{}
-	demand := &fakeDemand{queued: []DemandItem{{GroupID: "88888888-8888-4888-8888-888888888888", RepositoryNumericID: 101, WorkflowID: 9001}}}
+	demand := &fakeDemand{queued: []DemandItem{{GroupID: "88888888-8888-4888-8888-888888888888", RepositoryNumericID: 101, WorkflowDefinitionID: 9001, WorkflowJobID: 7001}}}
 	fx, err := NewProductionEffects(cfg, writer, demand, alloc.run, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -276,7 +284,7 @@ func TestLaneProvisionProductionEntrySharedCapOneTurnover(t *testing.T) {
 	writer := &fakeLaneWriter{charges: map[string]string{}, superseded: map[string]string{}, reserved: map[string]admission.DirLaneReservation{}}
 	alloc := &fakeAllocator{}
 	demand := &fakeDemand{queued: []DemandItem{
-		{GroupID: "88888888-8888-4888-8888-888888888888", RepositoryNumericID: 101, WorkflowID: 9001},
+		{GroupID: "88888888-8888-4888-8888-888888888888", RepositoryNumericID: 101, WorkflowDefinitionID: 9001, WorkflowJobID: 7001},
 	}}
 	var prov *Provisioner
 	fx, err := NewProductionEffects(cfg, writer, demand, alloc.run, func(key LaneKey) (string, error) {
@@ -306,7 +314,7 @@ func TestLaneProvisionProductionEntrySharedCapOneTurnover(t *testing.T) {
 	demand.queued = demand.queued[1:]
 	// Job 2 (repo 102) queues behind the shared cap: B must NOT start while A
 	// holds the only slot, even though B is eligible.
-	demand.queued = append(demand.queued, DemandItem{GroupID: "88888888-8888-4888-8888-888888888888", RepositoryNumericID: 102, WorkflowID: 9001})
+	demand.queued = append(demand.queued, DemandItem{GroupID: "88888888-8888-4888-8888-888888888888", RepositoryNumericID: 102, WorkflowDefinitionID: 9001, WorkflowJobID: 7001})
 	report, err = prov.DriveDemand(ctx, cfg, demand)
 	if err != nil {
 		t.Fatal(err)
@@ -376,7 +384,7 @@ func TestLaneProvisionProductionEntrySharedCapOneTurnover(t *testing.T) {
 	demand.queued = demand.queued[1:]
 
 	// Job 3 (repo 101) queues behind B's live charge.
-	demand.queued = append(demand.queued, DemandItem{GroupID: "88888888-8888-4888-8888-888888888888", RepositoryNumericID: 101, WorkflowID: 9001})
+	demand.queued = append(demand.queued, DemandItem{GroupID: "88888888-8888-4888-8888-888888888888", RepositoryNumericID: 101, WorkflowDefinitionID: 9001, WorkflowJobID: 7001})
 	report, err = prov.DriveDemand(ctx, cfg, demand)
 	if err != nil {
 		t.Fatal(err)
@@ -411,7 +419,7 @@ func TestLaneProvisionProductionEntrySharedCapOneTurnover(t *testing.T) {
 func TestProductionEffectsHoldClasses(t *testing.T) {
 	root := t.TempDir()
 	cfg := prodTestConfig(root, "host-a")
-	demand := &fakeDemand{queued: []DemandItem{{GroupID: "88888888-8888-4888-8888-888888888888", RepositoryNumericID: 101, WorkflowID: 9001}}}
+	demand := &fakeDemand{queued: []DemandItem{{GroupID: "88888888-8888-4888-8888-888888888888", RepositoryNumericID: 101, WorkflowDefinitionID: 9001, WorkflowJobID: 7001}}}
 
 	newFx := func(writer *fakeLaneWriter, alloc *fakeAllocator) *ProductionEffects {
 		fx, err := NewProductionEffects(cfg, writer, demand, alloc.run, nil)
@@ -430,7 +438,13 @@ func TestProductionEffectsHoldClasses(t *testing.T) {
 
 	// Allocation phase hold propagates classified.
 	fx = newFx(&fakeLaneWriter{charges: map[string]string{}, superseded: map[string]string{}, reserved: map[string]admission.DirLaneReservation{}}, &fakeAllocator{err: dircustody.ErrHeld})
-	if _, err := fx.Allocate(context.Background(), key); Classify(err) != "allocation_phase_hold" {
+	reserved, err := json.Marshal(map[string]any{
+		"repository_numeric_id": 101, "workflow_definition_id": 9001, "workflow_job_id": 7001,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.Allocate(context.Background(), key, reserved); Classify(err) != "allocation_phase_hold" {
 		t.Fatalf("allocate hold class = %q", Classify(err))
 	}
 
@@ -454,7 +468,7 @@ func TestProductionEffectsHoldClasses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fx.Allocate(context.Background(), key); Classify(err) != "no_admitted_demand" {
+	if _, err := fx.Allocate(context.Background(), key, nil); Classify(err) != "reservation_identity_missing" {
 		t.Fatalf("missing demand class = %q", Classify(err))
 	}
 }
@@ -502,12 +516,12 @@ func TestDemandFileSourceStrictDecodes(t *testing.T) {
 	if _, err := src.Queued(context.Background()); err == nil {
 		t.Fatal("missing demand file accepted")
 	}
-	write(`{"queued": [{"group_id": "88888888-8888-4888-8888-888888888888", "repository_numeric_id": 101, "workflow_id": 9001}], "released": []}`)
+	write(`{"queued": [{"group_id": "88888888-8888-4888-8888-888888888888", "repository_numeric_id": 101, "workflow_definition_id": 9001, "workflow_job_id": 7001}], "released": []}`)
 	queued, err := src.Queued(context.Background())
 	if err != nil || len(queued) != 1 || queued[0].RepositoryNumericID != 101 {
 		t.Fatalf("queued = %v err=%v", queued, err)
 	}
-	write(`{"queued": [{"group_id": "88888888-8888-4888-8888-888888888888", "repository_numeric_id": 0, "workflow_id": 9001}], "released": []}`)
+	write(`{"queued": [{"group_id": "88888888-8888-4888-8888-888888888888", "repository_numeric_id": 0, "workflow_definition_id": 9001, "workflow_job_id": 7001}], "released": []}`)
 	if _, err := src.Queued(context.Background()); err == nil {
 		t.Fatal("non-positive repository ID accepted")
 	}
@@ -536,7 +550,7 @@ func TestLaneProvisionTwoProvisionersContendOneSlot(t *testing.T) {
 	cfgA := prodTestConfig(root, "host-a")
 	cfgB := prodTestConfig(root, "host-b")
 	group := "88888888-8888-4888-8888-888888888888"
-	demand := &fakeDemand{queued: []DemandItem{{GroupID: group, RepositoryNumericID: 101, WorkflowID: 9001}}}
+	demand := &fakeDemand{queued: []DemandItem{{GroupID: group, RepositoryNumericID: 101, WorkflowDefinitionID: 9001, WorkflowJobID: 7001}}}
 
 	newProvisioner := func(cfg ProductionConfig, name string) *Provisioner {
 		fx, err := NewProductionEffects(cfg, sharedContentionWriter, demand, sharedContentionAlloc.run, nil)
@@ -679,6 +693,9 @@ func TestLaneProvisionGarmDemandClosedLoop(t *testing.T) {
 		src := GarmDemandSource{
 			Demand: observer, Planning: writer, Retained: retained, GroupID: group,
 			NumericByGarmRepo: map[string]int64{garmRepo: 101},
+			Definitions: func(ctx context.Context, repo string, jobID int64) (int64, error) {
+				return 9001, nil
+			},
 			ReadyLanes: func(ctx context.Context) ([]ReadyLaneBinding, error) {
 				if p == nil {
 					return nil, nil
@@ -744,5 +761,50 @@ func TestLaneProvisionGarmDemandClosedLoop(t *testing.T) {
 	}
 	if writer.attachCalls != 2 || alloc.calls != 2 {
 		t.Fatalf("staging counts = attach=%d alloc=%d, want 2", writer.attachCalls, alloc.calls)
+	}
+}
+
+// TestLaneProvisionReservedIdentitySurvivesQueueChange proves the durable
+// reservation binds the exact admitted work: when the queue is reordered or
+// the original job disappears between phases and across restart, allocation
+// resumes the reserved repository, workflow definition and job — or holds.
+func TestLaneProvisionReservedIdentitySurvivesQueueChange(t *testing.T) {
+	root := t.TempDir()
+	cfg := prodTestConfig(root, "host-a")
+	group := "88888888-8888-4888-8888-888888888888"
+	itemA := DemandItem{GroupID: group, RepositoryNumericID: 101, WorkflowDefinitionID: 9001, WorkflowJobID: 7001}
+	itemB := DemandItem{GroupID: group, RepositoryNumericID: 102, WorkflowDefinitionID: 9001, WorkflowJobID: 7002}
+	demand := &fakeDemand{queued: []DemandItem{itemA}}
+	writer := &fakeLaneWriter{charges: map[string]string{}, superseded: map[string]string{}, reserved: map[string]admission.DirLaneReservation{}}
+	alloc := &fakeAllocator{failNext: 1}
+	fx, err := NewProductionEffects(cfg, writer, demand, alloc.run, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov, err := NewProvisioner(filepath.Join(root, "lanes"), fx, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := LaneKey{Controller: "controller-a", GroupID: group, Host: "host-a", Epoch: 1}
+
+	// First drive reserves job A then fails inside allocation.
+	if _, err := prov.Drive(context.Background(), key); !errors.Is(err, ErrHeld) {
+		t.Fatalf("first drive err = %v, want held after allocate failure", err)
+	}
+	// The queue changes completely: job A disappears, job B arrives.
+	demand.queued = []DemandItem{itemB}
+	// Resume: the durable reserved identity (job A) drives allocation, not
+	// the new queue head.
+	if _, err := prov.Drive(context.Background(), key); err != nil {
+		t.Fatal(err)
+	}
+	if len(alloc.specs) != 2 {
+		t.Fatalf("allocator calls = %d, want 2", len(alloc.specs))
+	}
+	if got := alloc.specs[1].RepositoryID; got != cfg.RepositoryIDs[101] {
+		t.Fatalf("resumed allocation switched work: repository = %s, want reserved repo %s", got, cfg.RepositoryIDs[101])
+	}
+	if alloc.specs[0].AllocationID != alloc.specs[1].AllocationID {
+		t.Fatal("resumed allocation changed the operation identity")
 	}
 }

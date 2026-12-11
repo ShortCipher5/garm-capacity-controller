@@ -59,6 +59,9 @@ type garmDemandConfig struct {
 	TLS           securefiles.TLSFiles `json:"tls"`
 	Providers     []string             `json:"providers"`
 	RepositoryIDs []string             `json:"repository_ids"`
+	// GroupID is the approved shared-cap group this daemon serves; it must
+	// be present in lane.allowed_repositories.
+	GroupID string `json:"group_id"`
 }
 
 type writerConfig struct {
@@ -149,7 +152,10 @@ func run(ctx context.Context, cfg configuration) error {
 		}
 		demand = laneprovision.GarmDemandSource{
 			Demand: garmDemand, Planning: writer, Retained: retained,
-			GroupID: "", NumericByGarmRepo: numericByGarm,
+			GroupID: gd.GroupID, NumericByGarmRepo: numericByGarm,
+			Definitions: func(ctx context.Context, garmRepoID string, jobID int64) (int64, error) {
+				return 0, errors.New("workflow definition resolution requires the demand observer integration; not configured")
+			},
 			ReadyLanes: func(ctx context.Context) ([]laneprovision.ReadyLaneBinding, error) {
 				if provisioner == nil {
 					return nil, nil

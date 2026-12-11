@@ -123,8 +123,10 @@ type Effects interface {
 	Reserve(ctx context.Context, key LaneKey, laneID string) (json.RawMessage, error)
 	Release(ctx context.Context, key LaneKey, laneID string) error
 	// Allocate runs dircustody.AllocateStorage with durable phase intent and
-	// returns the exact allocation result bytes.
-	Allocate(ctx context.Context, key LaneKey) (json.RawMessage, error)
+	// returns the exact allocation result bytes. It receives the durable
+	// reservation record so the exact reserved repository, workflow
+	// definition and job drive the allocation even if the queue changes.
+	Allocate(ctx context.Context, key LaneKey, reservation json.RawMessage) (json.RawMessage, error)
 	// EnrollGeneration chains the fresh generation for this allocation.
 	EnrollGeneration(ctx context.Context, key LaneKey, allocation json.RawMessage) (json.RawMessage, error)
 	// AttachRoute attaches the guarded-dir writer route with policy pins.
@@ -243,7 +245,7 @@ func (p *Provisioner) Drive(ctx context.Context, key LaneKey) (LaneState, error)
 		next string
 	}{
 		{"reserving", func() (json.RawMessage, error) { return p.fx.Reserve(ctx, key, key.id()) }, "allocating"},
-		{"allocating", func() (json.RawMessage, error) { return p.fx.Allocate(ctx, key) }, "enrolling"},
+		{"allocating", func() (json.RawMessage, error) { return p.fx.Allocate(ctx, key, st.Records["reserving"]) }, "enrolling"},
 		{"enrolling", func() (json.RawMessage, error) { return p.fx.EnrollGeneration(ctx, key, st.Records["allocating"]) }, "attaching"},
 		{"attaching", func() (json.RawMessage, error) {
 			return p.fx.AttachRoute(ctx, key, st.Records["allocating"], st.Records["enrolling"])

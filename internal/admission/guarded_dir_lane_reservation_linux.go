@@ -22,23 +22,24 @@ var ErrDirLaneCapacityHeld = errors.New("guarded dir lane capacity held by anoth
 // enrollment or attach runs, and it transfers to the placement charge
 // without double-counting when the lane's grant is issued.
 type DirLaneReservation struct {
-	LaneID              string `json:"lane_id"`
-	Controller          string `json:"controller"`
-	GroupID             string `json:"group_id"`
-	Host                string `json:"host"`
-	Epoch               uint64 `json:"epoch"`
-	RepositoryNumericID int64  `json:"repository_numeric_id"`
-	WorkflowID          int64  `json:"workflow_id"`
-	Pool                string `json:"pool,omitempty"`
-	RequestKey          string `json:"request_key,omitempty"`
-	State               string `json:"state,omitempty"`
-	Generation          uint64 `json:"generation,omitempty"`
-	Sequence            int64  `json:"sequence,omitempty"`
+	LaneID               string `json:"lane_id"`
+	Controller           string `json:"controller"`
+	GroupID              string `json:"group_id"`
+	Host                 string `json:"host"`
+	Epoch                uint64 `json:"epoch"`
+	RepositoryNumericID  int64  `json:"repository_numeric_id"`
+	WorkflowDefinitionID int64  `json:"workflow_definition_id"`
+	WorkflowJobID        int64  `json:"workflow_job_id"`
+	Pool                 string `json:"pool,omitempty"`
+	RequestKey           string `json:"request_key,omitempty"`
+	State                string `json:"state,omitempty"`
+	Generation           uint64 `json:"generation,omitempty"`
+	Sequence             int64  `json:"sequence,omitempty"`
 }
 
 func (r DirLaneReservation) Valid() bool {
 	return nonZeroDigest(r.LaneID) && r.Controller != "" && validLaneGroupID(r.GroupID) && r.Host != "" &&
-		r.Epoch >= 1 && r.RepositoryNumericID > 0 && r.WorkflowID > 0
+		r.Epoch >= 1 && r.RepositoryNumericID > 0 && r.WorkflowDefinitionID > 0 && r.WorkflowJobID > 0
 }
 
 // validLaneGroupID accepts the canonical 36-char lowercase UUID form used
@@ -61,7 +62,8 @@ func validLaneGroupID(s string) bool {
 
 func (r DirLaneReservation) sameWork(other DirLaneReservation) bool {
 	return r.Controller == other.Controller && r.GroupID == other.GroupID && r.Host == other.Host &&
-		r.Epoch == other.Epoch && r.RepositoryNumericID == other.RepositoryNumericID && r.WorkflowID == other.WorkflowID
+		r.Epoch == other.Epoch && r.RepositoryNumericID == other.RepositoryNumericID &&
+		r.WorkflowDefinitionID == other.WorkflowDefinitionID && r.WorkflowJobID == other.WorkflowJobID
 }
 
 const dirLaneReservationTable = `CREATE TABLE guarded_dir_lane_reservations (
@@ -69,7 +71,8 @@ const dirLaneReservationTable = `CREATE TABLE guarded_dir_lane_reservations (
  controller TEXT NOT NULL, group_id TEXT NOT NULL, host TEXT NOT NULL,
  epoch INTEGER NOT NULL CHECK(epoch>=1),
  repository_numeric_id INTEGER NOT NULL CHECK(repository_numeric_id>0),
- workflow_id INTEGER NOT NULL CHECK(workflow_id>0),
+ workflow_definition_id INTEGER NOT NULL CHECK(workflow_definition_id>0),
+ workflow_job_id INTEGER NOT NULL CHECK(workflow_job_id>0),
  pool TEXT NOT NULL DEFAULT '', request_key TEXT NOT NULL DEFAULT '',
  state TEXT NOT NULL CHECK(state IN ('reserved','consumed','released')),
  generation INTEGER NOT NULL,
@@ -106,11 +109,11 @@ func initDirLaneReservations(tx *sql.Tx) error {
 func scanDirLaneReservation(row interface{ Scan(...any) error }) (DirLaneReservation, error) {
 	var r DirLaneReservation
 	err := row.Scan(&r.LaneID, &r.Controller, &r.GroupID, &r.Host, &r.Epoch,
-		&r.RepositoryNumericID, &r.WorkflowID, &r.Pool, &r.RequestKey, &r.State, &r.Generation, &r.Sequence)
+		&r.RepositoryNumericID, &r.WorkflowDefinitionID, &r.WorkflowJobID, &r.Pool, &r.RequestKey, &r.State, &r.Generation, &r.Sequence)
 	return r, err
 }
 
-const dirLaneReservationCols = "lane_id, controller, group_id, host, epoch, repository_numeric_id, workflow_id, pool, request_key, state, generation, recorded_seq"
+const dirLaneReservationCols = "lane_id, controller, group_id, host, epoch, repository_numeric_id, workflow_definition_id, workflow_job_id, pool, request_key, state, generation, recorded_seq"
 
 // ReserveDirLane atomically claims the shared group slot for one lane. A
 // retry by the same lane with the same epoch and admitted work recovers the
@@ -137,9 +140,9 @@ func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelop
 		case !errors.Is(err, sql.ErrNoRows):
 			return nil, fmt.Errorf("lane reserve scan: %w", err)
 		}
-		if _, err := tx.Exec("INSERT INTO guarded_dir_lane_reservations ("+dirLaneReservationCols+") VALUES(?,?,?,?,?,?,?,?,?,'reserved',?,0)",
-			in.LaneID, in.Controller, in.GroupID, in.Host, in.Epoch, in.RepositoryNumericID, in.WorkflowID,
-			in.Pool, in.RequestKey, auth.Generation); err != nil {
+		if _, err := tx.Exec("INSERT INTO guarded_dir_lane_reservations ("+dirLaneReservationCols+") VALUES(?,?,?,?,?,?,?,?,?,?,'reserved',?,0)",
+			in.LaneID, in.Controller, in.GroupID, in.Host, in.Epoch, in.RepositoryNumericID,
+			in.WorkflowDefinitionID, in.WorkflowJobID, in.Pool, in.RequestKey, auth.Generation); err != nil {
 			if strings.Contains(err.Error(), "UNIQUE constraint failed") {
 				return nil, ErrDirLaneCapacityHeld
 			}

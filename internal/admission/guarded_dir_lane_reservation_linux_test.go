@@ -84,7 +84,8 @@ func openDirLaneReservationStore(t *testing.T) (*SQLiteStore, Tier1WriterEnvelop
 func laneReservationFixture(laneID string, epoch uint64, repo, workflow int64) DirLaneReservation {
 	return DirLaneReservation{
 		LaneID: laneID, Controller: "lane-fixture", GroupID: "88888888-8888-4888-8888-888888888888",
-		Host: "host-a", Epoch: epoch, RepositoryNumericID: repo, WorkflowID: workflow,
+		Host: "host-a", Epoch: epoch, RepositoryNumericID: repo,
+		WorkflowDefinitionID: workflow, WorkflowJobID: int64(7000 + epoch),
 	}
 }
 
@@ -231,7 +232,7 @@ func TestDirLaneReservationConcurrentClaim(t *testing.T) {
 			lane := DirLaneReservation{
 				LaneID: fmt.Sprintf("a1b2%060x", i+1), Controller: "lane-fixture",
 				GroupID: "88888888-8888-4888-8888-888888888888", Host: "host-a",
-				Epoch: 1, RepositoryNumericID: int64(101 + i), WorkflowID: 9001,
+				Epoch: 1, RepositoryNumericID: int64(101 + i), WorkflowDefinitionID: 9001, WorkflowJobID: int64(7000 + i),
 			}
 			// Each contender presents its own deterministic operation id, as a
 			// real provisioner does; contention resolves on the unique index.
