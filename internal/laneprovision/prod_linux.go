@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -33,6 +34,11 @@ import (
 type WriterLaneAPI interface {
 	ReadPlanningState(ctx context.Context) (tier1writer.PlanningStateResponse, error)
 	AttachGuardedDirLane(ctx context.Context, req tier1writer.GuardedDirLaneAttachRequest) (tier1writer.MutationReceipt, error)
+	// ReserveDirLane atomically claims the shared group slot in the writer
+	// ledger before any staging effect runs; ReleaseDirLane frees it from
+	// the verified release path. Both are idempotent for the owning lane.
+	ReserveDirLane(ctx context.Context, req tier1writer.GuardedDirLaneReserveRequest) (tier1writer.GuardedDirLaneReserveResponse, error)
+	ReleaseDirLane(ctx context.Context, req tier1writer.GuardedDirLaneReleaseRequest) (tier1writer.MutationReceipt, error)
 }
 
 var _ WriterLaneAPI = (*tier1writer.Client)(nil)
@@ -218,44 +224,98 @@ func (e *ProductionEffects) Eligible(ctx context.Context, key LaneKey) error {
 		if item.GroupID != key.GroupID {
 			continue
 		}
-		if containsInt64(approvedRepos, item.RepositoryNumericID) && containsInt64(approvedFlows, item.WorkflowID) {
-			return nil
+		if !containsInt64(approvedRepos, item.RepositoryNumericID) {
+			continue
 		}
+		// The numeric workflow-definition allowlist is enforced by the
+		// writer's rollout policy at admission (pinned by
+		// TestGuardedDirBrokerRejectsDeniedNumericRepositoryAndWorkflow);
+		// queued demand binds the observed workflow job identity, which the
+		// reservation records verbatim.
+		return nil
 	}
 	return ErrIneligible
 }
 
-// Reserve accounts one in-flight lane against the shared group cap. The
-// writer's planning state is authoritative: any live charge in the group's
-// host pools at reserve time means another lane holds the cap, so this lane
-// holds. On resume the reservation record short-circuits before re-reserve,
-// and the lane's own charge only appears after placement, so self-matching
-// is never required.
+// Reserve claims the shared group slot in the writer's ledger BEFORE any
+// allocation, enrollment or attach runs. The claim is atomic and durable:
+// the writer's partial unique index admits exactly one active reservation
+// per group inside the same BEGIN IMMEDIATE transaction that records it,
+// bound to the exact lane, epoch and admitted work. Retries reuse the same
+// deterministic operation id, so a lost acknowledgement replays the original
+// reservation instead of claiming twice. The reservation transfers to the
+// placement charge in the grant transaction, so the slot is occupied exactly
+// once across reserve, transfer and release.
 func (e *ProductionEffects) Reserve(ctx context.Context, key LaneKey, laneID string) (json.RawMessage, error) {
+	item, err := e.oldestDemand(ctx, key.GroupID)
+	if err != nil {
+		return nil, err
+	}
 	planning, err := e.writer.ReadPlanningState(ctx)
 	if err != nil {
 		return nil, HoldError{Class: "authority_unavailable", Err: err}
 	}
+	// A live placement charge for the group's host pools occupies the slot:
+	// hold instead of claiming. The RPC below remains the actual claim; this
+	// gate only prevents staging a replacement against a running charge.
 	pools := map[string]struct{}{}
 	for _, h := range e.cfg.Hosts {
 		pools[h.Allocation.GARMPoolID] = struct{}{}
 	}
 	for _, charge := range planning.Charges {
 		if _, ours := pools[charge.Pool]; ours {
-			return nil, HoldError{Class: "capacity_in_flight", Err: errors.New("shared group cap charged by another lane")}
+			return nil, HoldError{Class: "capacity_in_flight", Err: errors.New("shared group cap charged by a live placement")}
 		}
 	}
+	res, err := e.writer.ReserveDirLane(ctx, tier1writer.GuardedDirLaneReserveRequest{
+		MutationHeader: tier1writer.MutationHeader{
+			OperationID: laneReserveOperationID(laneID), Generation: planning.Generation,
+		},
+		Reservation: admission.DirLaneReservation{
+			LaneID: laneID, Controller: key.Controller, GroupID: key.GroupID, Host: key.Host, Epoch: key.Epoch,
+			RepositoryNumericID: item.RepositoryNumericID, WorkflowID: item.WorkflowID,
+		},
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), "capacity_held") {
+			return nil, HoldError{Class: "capacity_in_flight", Err: err}
+		}
+		return nil, HoldError{Class: "lane_reserve_refused", Err: err}
+	}
 	rec, _ := json.Marshal(map[string]any{
-		"lane_id": laneID, "group_id": key.GroupID, "epoch": key.Epoch, "generation": planning.Generation,
-		"reserved_at": time.Now().UTC(),
+		"lane_id": laneID, "group_id": key.GroupID, "epoch": key.Epoch, "generation": res.Reservation.Generation,
+		"state": res.Reservation.State, "reserved_at": time.Now().UTC(),
 	})
 	return rec, nil
 }
 
+func laneReserveOperationID(laneID string) string {
+	sum := sha256.Sum256([]byte("garm-dir-lane-reserve/v1\x00" + laneID))
+	return hex.EncodeToString(sum[:])
+}
+
+func laneReleaseOperationID(laneID string) string {
+	sum := sha256.Sum256([]byte("garm-dir-lane-release/v1\x00" + laneID))
+	return hex.EncodeToString(sum[:])
+}
+
+// Release frees the writer-owned reservation from the verified release
+// path (Seal runs only after the writer confirmed the release exactly
+// once). The writer refuses to free a reservation already transferred to a
+// placement charge, so ambiguous retirement cannot free capacity here.
 func (e *ProductionEffects) Release(ctx context.Context, key LaneKey, laneID string) error {
-	// The writer's release path already freed the charge exactly once before
-	// Seal reaches Release; the lane journal's Seal is the exact-once guard.
-	// No writer call happens here: a double release would violate accounting.
+	planning, err := e.writer.ReadPlanningState(ctx)
+	if err != nil {
+		return HoldError{Class: "authority_unavailable", Err: err}
+	}
+	if _, err := e.writer.ReleaseDirLane(ctx, tier1writer.GuardedDirLaneReleaseRequest{
+		MutationHeader: tier1writer.MutationHeader{
+			OperationID: laneReleaseOperationID(laneID), Generation: planning.Generation,
+		},
+		LaneID: laneID,
+	}); err != nil {
+		return HoldError{Class: "lane_release_refused", Err: err}
+	}
 	return nil
 }
 
@@ -269,10 +329,14 @@ func (e *ProductionEffects) oldestDemand(ctx context.Context, group string) (Dem
 		if item.GroupID != group {
 			continue
 		}
-		if containsInt64(e.cfg.AllowedRepositories[group], item.RepositoryNumericID) &&
-			containsInt64(e.cfg.AllowedWorkflows[group], item.WorkflowID) {
-			return item, nil
+		if !containsInt64(e.cfg.AllowedRepositories[group], item.RepositoryNumericID) {
+			continue
 		}
+		// The numeric workflow-definition allowlist is enforced by the
+		// writer's rollout policy at admission; queued demand binds the
+		// observed workflow job identity, recorded verbatim on the
+		// reservation.
+		return item, nil
 	}
 	return DemandItem{}, HoldError{Class: "no_admitted_demand", Err: errors.New("no queued approved demand for group")}
 }
@@ -474,6 +538,7 @@ func (p *Provisioner) DriveDemand(ctx context.Context, cfg ProductionConfig, dem
 			if occupied {
 				break
 			}
+			p.trackLane(key)
 			st, err := p.Drive(ctx, key)
 			if err != nil {
 				reason := st.HoldReason

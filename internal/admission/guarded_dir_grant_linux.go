@@ -68,6 +68,9 @@ func (s *SQLiteStore) ActiveIssueGuardedDirGrant(ctx context.Context, env Tier1W
 		if err != nil {
 			return nil, err
 		}
+		if err := consumeDirLaneReservation(tx, a.GroupID, a.Host); err != nil {
+			return nil, err
+		}
 		charges, err := sqliteAllocationsWithGrants(tx, cfg, reservations, inventory, released)
 		if err != nil {
 			return nil, err

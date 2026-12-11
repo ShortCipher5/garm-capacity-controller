@@ -336,7 +336,7 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 	switch r.URL.Path {
 	case RouteGuardedDirRecord, RouteGuardedDirRelease, RouteGuardedDirRetained, RouteGuardedDirCreateClaim, RouteGuardedDirBootstrapClaim, RouteGuardedDirPreStart:
 	case RouteGuardedDirBootstrapRecord, RouteGuardedDirBootstrapRetained, RouteGuardedDirStartClaim, RouteGuardedDirDrainTarget, RouteGuardedDirRetirementClaim:
-	case RouteGuardedDirLaneAttach:
+	case RouteGuardedDirLaneAttach, RouteGuardedDirLaneReserve, RouteGuardedDirLaneRelease:
 		// Runtime replenishment is an owner-domain lifecycle operation with
 		// its own provisioner-pin check inside the handler.
 	case RouteGuardedDirGrant:
@@ -350,8 +350,15 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 		writeError(w, http.StatusForbidden, "role_forbidden", "guarded dir role required")
 		return true
 	}
-	if r.URL.Path == RouteGuardedDirLaneAttach {
+	switch r.URL.Path {
+	case RouteGuardedDirLaneAttach:
 		s.serveDirLaneAttach(w, r, peer)
+		return true
+	case RouteGuardedDirLaneReserve:
+		s.serveDirLaneReserve(w, r, peer)
+		return true
+	case RouteGuardedDirLaneRelease:
+		s.serveDirLaneRelease(w, r, peer)
 		return true
 	}
 	env := func(h MutationHeader, body any) admission.Tier1WriterEnvelope {
