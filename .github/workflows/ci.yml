@@ -102,6 +102,10 @@ jobs:
               (mod + "qualification/custodywitness", "TestCheckStableCheckpoint"): [],
               (mod + "internal/dircustody", "TestDirCustodianWithdrawHoldDurability"): [],
               (mod + "internal/dircustody", "TestAllocateStorageAbruptExitAfterBind"): [],
+              (mod + "internal/dircustody", "TestProductionAllocEffectsFullyWired"): [],
+              (mod + "internal/dircustody", "TestFindBoundLoopScanEmptyEnumerationProvesAbsence"): [],
+              (mod + "internal/dircustody", "TestFindBoundLoopScanUnreadableEnumerationIsIncomplete"): [],
+              (mod + "internal/dircustody", "TestAllocateStorageProductionEntryFreshAndResume"): [],
           }
           test_output = defaultdict(list)
           for line in sys.stdin:

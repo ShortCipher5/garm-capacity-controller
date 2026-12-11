@@ -17,6 +17,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unsafe"
@@ -231,10 +233,11 @@ type allocEffects struct {
 // productionAllocEffects builds the real syscall-backed effects.
 func productionAllocEffects() allocEffects {
 	return allocEffects{
-		createFile: createBackingFile,
-		adoptFile:  adoptBackingFile,
-		verifyFile: verifyBackingIdentity,
-		bindLoop:   bindBackingLoop,
+		createFile:    createBackingFile,
+		adoptFile:     adoptBackingFile,
+		verifyFile:    verifyBackingIdentity,
+		bindLoop:      bindBackingLoop,
+		findBoundLoop: findBoundLoopScan,
 		loopBoundTo: func(loopIndex uint32, rec backingRecord) (bool, uint64, error) {
 			path := fmt.Sprintf("/dev/loop%d", loopIndex)
 			fd, err := unix.Openat2(unix.AT_FDCWD, path, &unix.OpenHow{
@@ -254,10 +257,7 @@ func productionAllocEffects() allocEffects {
 			if errno != 0 {
 				return false, 0, ErrHeld
 			}
-			bound := info.Inode == rec.BackingFile.Inode &&
-				unix.Major(info.Device) == rec.BackingFile.DeviceMajor && unix.Minor(info.Device) == rec.BackingFile.DeviceMinor &&
-				info.Offset == 0 && info.Sizelimit == 0 && info.Number == loopIndex
-			return bound, seq, nil
+			return loopStatusMatchesBacking(info, rec, loopIndex), seq, nil
 		},
 		unbindLoop: func(ctlFD, loopFD int, loopIndex uint32) {
 			_ = unix.IoctlSetInt(loopFD, unix.LOOP_CLR_FD, 0)
@@ -567,6 +567,98 @@ func bindBackingLoop(ctx context.Context, backingFD int) (uint32, uint64, int, i
 		return 0, 0, -1, -1, ErrHeld
 	}
 	return loopIndex, diskSeq, ctlFD, lfd, nil
+}
+
+// loopBlockSysfsDir enumerates the kernel-authoritative set of allocated loop
+// block devices. The production scan derives completeness from this set, so a
+// found=false result is authoritative; tests override it with fixtures.
+var loopBlockSysfsDir = "/sys/class/block"
+
+// loopStatusMatchesBacking reports whether a live loop status carries exactly
+// the recorded backing identity: same backing inode and device, no offset or
+// size limit, and the status belongs to the loop index we opened.
+func loopStatusMatchesBacking(info *unix.LoopInfo64, rec backingRecord, loopIndex uint32) bool {
+	return info.Inode == rec.BackingFile.Inode &&
+		unix.Major(info.Device) == rec.BackingFile.DeviceMajor && unix.Minor(info.Device) == rec.BackingFile.DeviceMinor &&
+		info.Offset == 0 && info.Sizelimit == 0 && info.Number == loopIndex
+}
+
+// enumerateLoopIndices returns the sorted indices of every loop block device
+// the kernel currently reports. It returns an error when the enumeration
+// itself cannot be read, so callers can fail closed on an incomplete scan.
+func enumerateLoopIndices() ([]uint32, error) {
+	ents, err := os.ReadDir(loopBlockSysfsDir)
+	if err != nil {
+		return nil, ErrHeld
+	}
+	var indices []uint32
+	for _, ent := range ents {
+		name := ent.Name()
+		if !strings.HasPrefix(name, "loop") {
+			continue
+		}
+		n, err := strconv.ParseUint(name[len("loop"):], 10, 32)
+		if err != nil {
+			// loop-control, partition-style names (loop0p1) and any
+			// non-index entry do not identify a base loop device.
+			continue
+		}
+		indices = append(indices, uint32(n))
+	}
+	sort.Slice(indices, func(i, j int) bool { return indices[i] < indices[j] })
+	return indices, nil
+}
+
+// probeLoopBinding positively determines whether one loop device binds the
+// exact recorded backing identity. ENXIO from the status ioctl is positive
+// evidence that this device is unbound; every other failure leaves the
+// device's state unknown and fails the scan closed.
+func probeLoopBinding(index uint32, rec backingRecord) (bound bool, diskseq uint64, err error) {
+	fd, err := unix.Openat2(unix.AT_FDCWD, fmt.Sprintf("/dev/loop%d", index), &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		return false, 0, ErrHeld
+	}
+	defer unix.Close(fd)
+	info, err := unix.IoctlLoopGetStatus64(fd)
+	if err != nil {
+		if errors.Is(err, unix.ENXIO) {
+			return false, 0, nil
+		}
+		return false, 0, ErrHeld
+	}
+	if !loopStatusMatchesBacking(info, rec, index) {
+		return false, 0, nil
+	}
+	var seq uint64
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.BLKGETDISKSEQ, uintptr(unsafe.Pointer(&seq))); errno != 0 || seq == 0 {
+		return false, 0, ErrHeld
+	}
+	return true, seq, nil
+}
+
+// findBoundLoopScan positively proves whether any allocated loop device binds
+// the exact recorded backing identity (crash after bind, before the durable
+// binding record). found=false is returned only after a complete scan of the
+// kernel-enumerated device set; any unreadable or unverifiable device makes
+// the scan incomplete so the caller holds instead of binding a second device.
+func findBoundLoopScan(rec backingRecord) (uint32, uint64, bool, error) {
+	indices, err := enumerateLoopIndices()
+	if err != nil {
+		return 0, 0, false, err
+	}
+	for _, idx := range indices {
+		bound, seq, err := probeLoopBinding(idx, rec)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		if bound {
+			return idx, seq, true, nil
+		}
+	}
+	return 0, 0, false, nil
 }
 
 // AllocateStorage reserves a dedicated ext4 backing image, binds it exclusively
