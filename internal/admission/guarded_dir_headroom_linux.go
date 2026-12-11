@@ -105,6 +105,15 @@ func (s *SQLiteStore) assessGuardedDir(ctx context.Context, a nativeidentity.Dir
 		if !fitsBounded(group.Runners, 1, g.Limit.Runners) {
 			out.GroupRunnerStatus = "configured_group_runner_limit_reached"
 		}
+		if id := groups.subdivision[a.GARMPoolID]; id != "" {
+			used, ok := groups.charged(id, total)
+			if !ok {
+				return ErrDenied
+			}
+			if !fitsBounded(used.Runners, 1, groups.groups[id].Limit.Runners) {
+				out.GroupRunnerStatus = "configured_group_runner_limit_reached"
+			}
+		}
 		if _, existing := r[a.RequestKey]; existing {
 			out.HeadroomStatus = "original_request_already_recorded"
 			return nil

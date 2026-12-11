@@ -226,7 +226,7 @@ func sharedCapacityBlocker(s capacitybroker.Snapshot, post allocatorHeldView, id
 		return reason
 	}
 	for _, host := range p.Hosts {
-		if s.Groups != nil && !s.Groups.Allows(s.Groups.ByPool[id], host) {
+		if s.Groups != nil && !s.Groups.AllowsPool(id, host) {
 			continue
 		}
 		h := s.Hosts[host]

@@ -7,18 +7,21 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/x509"
+	"log"
 	"net/http"
 	"path/filepath"
 	"strings"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/hostmetrics"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
 )
 
 type writerFleetDashboardConfig struct {
-	Listener   writerJobUsageDashboardConfig `json:"listener"`
-	WriteToken string                        `json:"write_token_file,omitempty"`
+	Listener         writerJobUsageDashboardConfig  `json:"listener"`
+	WriteToken       string                         `json:"write_token_file,omitempty"`
+	HostObservations hostmetrics.FleetConfiguration `json:"host_observations,omitempty"`
 }
 
 // The fleet credential is separately commissioned. A narrowly scoped job-usage
@@ -97,7 +100,13 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		stopHistory()
 		return nil, err
 	}
-	return func() { stop(); stopHistory() }, nil
+	stopFleetHistory, err := hostmetrics.StartFleetObservations(ctx, cfg.FleetDashboard.HostObservations, store, authority.Generation, func(event string) { log.Print(event) })
+	if err != nil {
+		stop()
+		stopHistory()
+		return nil, err
+	}
+	return func() { stop(); stopFleetHistory(); stopHistory() }, nil
 }
 
 func readOnlyFleetDashboard(handler http.Handler, token string, current func(context.Context) bool) http.Handler {

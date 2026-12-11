@@ -34,6 +34,10 @@ func signer(t *testing.T) ssh.Signer {
 	return s
 }
 func server(t *testing.T, output string, forced ...bool) (Config, KeyResolver, *atomic.Int32) {
+	return inventoryTestServer(t, output, nil, forced...)
+}
+
+func inventoryTestServer(t *testing.T, output string, metricSigner ed25519.PrivateKey, forced ...bool) (Config, KeyResolver, *atomic.Int32) {
 	t.Helper()
 	host, user := signer(t), signer(t)
 	auths := &atomic.Int32{}
@@ -82,6 +86,9 @@ func server(t *testing.T, output string, forced ...bool) (Config, KeyResolver, *
 				if headroom {
 					want = hostinventory.HeadroomCommand
 				}
+				if metricSigner != nil {
+					want = hostinventory.SignedMetricsCommand
+				}
 				if ssh.Unmarshal(req.Payload, &command) != nil || command.Command != want {
 					req.Reply(false, nil)
 					return
@@ -91,10 +98,20 @@ func server(t *testing.T, output string, forced ...bool) (Config, KeyResolver, *
 				if e != nil {
 					return
 				}
-				if len(forced) == 0 && string(script) != probeScript {
+				if metricSigner == nil && len(forced) == 0 && string(script) != probeScript {
 					t.Error("unreviewed command script")
 				}
-				if headroom {
+				if metricSigner != nil {
+					load := uint64(123)
+					wire, err := hostinventory.EncodeSignedMetrics(strings.TrimSuffix(string(script), "\n"), hostinventory.OSMetrics{
+						ObservedUnixMillis: time.Now().UnixMilli(), Load1Milli: &load,
+					}, metricSigner)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					_, _ = stream.Write(wire)
+				} else if headroom {
 					if len(script) != 0 {
 						t.Error("unexpected headroom input")
 					}

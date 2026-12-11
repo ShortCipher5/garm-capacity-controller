@@ -45,15 +45,16 @@ type Allocation struct {
 	Allocated admission.Resources `json:"allocated"`
 }
 type Host struct {
-	BackendBindingStatus string                `json:"backend_binding_status"`
-	Drain                retirement.Assessment `json:"drain_assessment"`
-	ID                   string                `json:"id"`
-	Mode                 string                `json:"mode"`
-	Healthy              bool                  `json:"last_observed_healthy"`
-	Fresh                bool                  `json:"observation_fresh"`
-	ObservedAt           time.Time             `json:"observed_at"`
-	AdmissionPaused      bool                  `json:"new_claims_paused"`
-	CPUCapMillis         int64                 `json:"cpu_cap_millis,omitempty"`
+	BackendBindingStatus      string                `json:"backend_binding_status"`
+	MonitoringBindingSequence int64                 `json:"monitoring_binding_sequence,omitempty"`
+	Drain                     retirement.Assessment `json:"drain_assessment"`
+	ID                        string                `json:"id"`
+	Mode                      string                `json:"mode"`
+	Healthy                   bool                  `json:"last_observed_healthy"`
+	Fresh                     bool                  `json:"observation_fresh"`
+	ObservedAt                time.Time             `json:"observed_at"`
+	AdmissionPaused           bool                  `json:"new_claims_paused"`
+	CPUCapMillis              int64                 `json:"cpu_cap_millis,omitempty"`
 	// Detected is the last discovered physical capacity for this host, when
 	// onboarding discovery recorded it. Absent means not discovered; it is
 	// display data and never an admission input.
@@ -84,6 +85,7 @@ type Overview struct {
 	UnplannedReservationCount    int64                   `json:"legacy_unplanned_reservations"`
 	LegacySourcePreparationCount int64                   `json:"legacy_source_preparations"`
 	GarmManagementAvailable      bool                    `json:"garm_management_available"`
+	StockRepositoryHandoffIDs    []string                `json:"stock_repository_handoff_ids,omitempty"`
 	StockRepositoryHandoffID     string                  `json:"stock_repository_handoff_id,omitempty"`
 	RepositoryCatalogAvailable   bool                    `json:"repository_catalog_available,omitempty"`
 	CIHealthAvailable            bool                    `json:"ci_health_available,omitempty"`
@@ -147,6 +149,7 @@ type Handler struct {
 	tier2StockStage             *tier2StockStageControl
 	tier2DormantGroup           *tier2DormantGroupControl
 	tier2RepoOrigin             *tier2RepoOriginControl
+	stockScopes                 map[string]commissionedStockScope
 	stockRepositoryHandoff      *stockRepositoryHandoffControl
 	onboardingHash              [32]byte
 	runnerDiskHealth            RunnerDiskHealthSource
@@ -207,9 +210,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	usagePath := strings.HasPrefix(r.URL.Path, "/admin/api/v1/usage/")
-	// Only the usage GET handler accepts a strict allowlist of query parameters.
+	fleetHistoryPath := strings.HasPrefix(r.URL.Path, fleetObservationPath)
+	// History GET handlers accept strict allowlists of query parameters.
 	// Credentials are never accepted in URLs.
-	if r.URL.RawQuery != "" && !(usagePath && r.Method == http.MethodGet) {
+	if r.URL.RawQuery != "" && !((usagePath || fleetHistoryPath) && r.Method == http.MethodGet) {
 		fail(http.StatusBadRequest)
 		return
 	}
@@ -396,6 +400,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveUsage(w, r)
 		return
 	}
+	if fleetHistoryPath {
+		h.serveFleetObservations(w, r)
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/admin/api/") {
 		if r.URL.Path != "/admin/api/v1/overview" {
 			fail(http.StatusNotFound)
@@ -431,6 +439,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		view.FleetPolicyGeneration = h.fleetPolicyGeneration
 		view.ManagementEnabled = h.management
 		view.GarmManagementAvailable = h.garm != nil
+		view.StockRepositoryHandoffIDs = h.commissionedRepositoryIDs("")
 		if h.stockRepositoryHandoff != nil {
 			view.StockRepositoryHandoffID = h.stockRepositoryHandoff.handoff.RepositoryID()
 		}
@@ -517,11 +526,15 @@ func overview(state admission.SQLiteSnapshot, provision bool, now time.Time) (Ov
 		age := now.Sub(host.ObservedAt)
 		fresh := age >= 0 && age <= state.Config.MaxObservationAge
 		bindingStatus := backendBindingStatus(state, id)
+		var monitorSequence int64
+		if bindingStatus == "bound_observation" {
+			monitorSequence = state.HostBindings[id].Sequence
+		}
 		var runnerStates *admission.HostRunnerStates
 		if counts, ok := state.HostRunnerStates[id]; ok {
 			runnerStates = &counts
 		}
-		result.Hosts = append(result.Hosts, Host{BackendBindingStatus: bindingStatus, Drain: drain, ID: id, Mode: host.Mode, Healthy: host.Healthy, Fresh: fresh, ObservedAt: host.ObservedAt, AdmissionPaused: bindingStatus != "bound_observation" || !provision || !state.Ready || host.Mode != "enabled" || !host.Healthy || !fresh, CPUCapMillis: host.CPUCapMillis, Detected: host.Detected, Metadata: host.Metadata, RunnerStates: runnerStates, Allocation: Allocation{host.Budget, state.Allocated.Hosts[id]}})
+		result.Hosts = append(result.Hosts, Host{BackendBindingStatus: bindingStatus, MonitoringBindingSequence: monitorSequence, Drain: drain, ID: id, Mode: host.Mode, Healthy: host.Healthy, Fresh: fresh, ObservedAt: host.ObservedAt, AdmissionPaused: bindingStatus != "bound_observation" || !provision || !state.Ready || host.Mode != "enabled" || !host.Healthy || !fresh, CPUCapMillis: host.CPUCapMillis, Detected: host.Detected, Metadata: host.Metadata, RunnerStates: runnerStates, Allocation: Allocation{host.Budget, state.Allocated.Hosts[id]}})
 	}
 	sort.Slice(result.Hosts, func(i, j int) bool { return result.Hosts[i].ID < result.Hosts[j].ID })
 	for id, pool := range state.Config.Pools {

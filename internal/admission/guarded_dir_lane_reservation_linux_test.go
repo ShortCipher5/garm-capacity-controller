@@ -11,6 +11,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -174,6 +175,20 @@ func TestDirLaneReservationAtomicClaimAndRecovery(t *testing.T) {
 		t.Fatalf("stale ownership err = %v, want lifecycle refusal", err)
 	}
 
+	// A refused request leaves a bounded observation with its original operation ID.
+	if err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+		v := fleetSummary(tx, true, s.now())
+		if v == nil || v.Waits == nil || len(*v.Waits) != 1 {
+			t.Fatalf("missing wait observation: %+v", v)
+		}
+		w := (*v.Waits)[0]
+		if w.OperationID != envB.OperationID || w.RequestKey != b.RequestKey || w.Reason == "" || w.JobID != strconv.FormatInt(b.WorkflowJobID, 10) {
+			t.Fatalf("wait observation is not the refused request: %+v", w)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	// Transfer: consuming A's reservation in a grant-shaped transaction
 	// hands the slot to the placement charge. From here the charge occupies
 	// the slot until its verified release, so the consumed row can never be

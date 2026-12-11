@@ -274,7 +274,7 @@ func (s *SQLiteStore) ClaimNativeRetirement(ctx context.Context, owner NativeOwn
 	}
 	return out, nil
 }
-func nativeRetirementClaim(tx *sql.Tx, id string) (NativeRetirementClaim, error) {
+func nativeRetirementClaimRow(tx *sql.Tx, id string) (NativeRetirementClaim, error) {
 	var c NativeRetirementClaim
 	var permit, step, raw, hash string
 	var seq int64
@@ -288,16 +288,33 @@ func nativeRetirementClaim(tx *sql.Tx, id string) (NativeRetirementClaim, error)
 	if e != nil || canon != raw || digest != hash || c.ID != id || !bindingFingerprint(id) || c.PermitID != permit || c.Step != step || (step != NativeRetireStop && step != NativeRetireDelete) || c.ClaimedAt.IsZero() || !nativeAuditMatches(tx, seq, "native_retirement_claimed", permit+":"+step) {
 		return c, ErrRetirementAuthority
 	}
-	v, h, e := nativeRetirementIntent(tx, permit)
-	if e != nil || h != c.IntentDigest || c.ClaimedAt.Before(v.RequestedAt) {
-		return c, ErrRetirementAuthority
+	return c, nil
+}
+
+// validateRetirementClaimIntent accepts a claim row and intent independently
+// validated within the same SQLite snapshot.
+func validateRetirementClaimIntent(c NativeRetirementClaim, v NativeRetirementIntent, h string) error {
+	if c.PermitID != v.PermitID || h != c.IntentDigest || c.ClaimedAt.Before(v.RequestedAt) {
+		return ErrRetirementAuthority
 	}
-	expectedDigest, e := NativeRetirementRequestDigest(v, step)
+	expectedDigest, e := NativeRetirementRequestDigest(v, c.Step)
 	if e != nil || expectedDigest != c.RequestDigest {
+		return ErrRetirementAuthority
+	}
+	return nil
+}
+
+func nativeRetirementClaim(tx *sql.Tx, id string) (NativeRetirementClaim, error) {
+	c, e := nativeRetirementClaimRow(tx, id)
+	if e != nil {
+		return c, e
+	}
+	v, h, e := nativeRetirementIntent(tx, c.PermitID)
+	if e != nil || validateRetirementClaimIntent(c, v, h) != nil {
 		return c, ErrRetirementAuthority
 	}
-	if step == NativeRetireDelete {
-		previous, e := nativeRetirementClaimByStep(tx, permit, NativeRetireStop)
+	if c.Step == NativeRetireDelete {
+		previous, e := nativeRetirementClaimByStep(tx, c.PermitID, NativeRetireStop)
 		if e != nil {
 			return c, e
 		}

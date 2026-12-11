@@ -1,0 +1,16 @@
+[Unit]
+Description=GARM trusted host generation preparation
+After=local-fs.target network-online.target
+ConditionPathExists=/etc/garm-dir-lane-birth/commissioned
+
+[Service]
+Type=exec
+User=root
+UMask=0077
+ExecStartPre=/usr/libexec/garm-capacity/capacity-dir-lane-birth check /etc/garm-dir-lane-birth/config.json
+ExecStart=/usr/libexec/garm-capacity/capacity-dir-lane-birth serve /etc/garm-dir-lane-birth/config.json
+StateDirectory=garm-dir-lane-birth
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+StandardOutput=journal
+StandardError=journal

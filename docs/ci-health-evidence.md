@@ -141,3 +141,23 @@ that publisher first and then restore the earlier assets. During a mixed
 deployment, older assets omit the request header and a timing-only publisher
 omits the enrichment. These changes preserve private timing history and
 usage retention. The production gateway currently publishes timing only.
+
+### Guarded directory fleet history
+
+The fleet writer uses a separate source for dedicated-runner measurements.
+Its pinned mTLS owner verifies the running Incus instance around each read
+of the payload cgroup held since START. The writer timestamps both ends of
+the request, checks the canonical stock registration and retains only the
+latest 241 readings per original. A completed GitHub job with matching
+original assignment can display readings that fell wholly inside that exact
+job window, including after runner retirement. A missing dimension stays
+unavailable. Disk is unsupported for this source. This measures the runner
+allocation, including listener and init overhead.
+
+The authenticated GitHub Actions job observation and stock registration
+establish the original runner, job, workflow, attempt and measured window.
+The signed directory intake enrollment restricts allowed workflows. It
+does not identify the workflow file revision, job definition, matrix leg or
+external-builder behavior of each job. Use the individual execution's sizing
+review when checking a profile. Cross-run numeric suggestions require those
+additional independent facts. See [timing and retention](ci-health-timing.md).

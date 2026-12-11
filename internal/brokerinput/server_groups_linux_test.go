@@ -381,3 +381,57 @@ func TestMixedSizeGroupsRaceForLastSharedHostHeadroom(t *testing.T) {
 		t.Fatalf("winners %d charges %+v groups %+v", winners, after.Allocated, attributed)
 	}
 }
+
+func TestScalingSubdivisionRestrictsPlannerWithinSharedParent(t *testing.T) {
+	ctx := t.Context()
+	pools := []scPool{{scPoolA, scRepoA, false}, {scPoolB, scRepoB, false}}
+	stock, trust, source := scStock(t, pools, []string{scPoolA, scPoolA, scPoolB, scPoolB}, nil)
+	budget := admission.Resources{CPU: 4000, RAM: 4000, Disk: 4000, Runners: 4}
+	s, _ := sizedSharedCapacityStore(t, stock, trust, pools, nil, map[string]admission.Resources{"shared": budget, "other": budget}, nil)
+	p, err := s.BrokerPolicy(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const parent = "33333333-3333-4333-8333-333333333333"
+	const child = "44444444-4444-4444-8444-444444444444"
+	p.Groups = []admission.ServerGroup{
+		{ID: parent, Name: "Builders", Hosts: []string{"shared", "other"}, Repositories: []string{scRepoA, scRepoB}, Pools: []string{}, Limit: admission.Resources{CPU: 3000, RAM: 3000, Disk: 3000, Runners: 3}},
+		{ID: child, ParentID: parent, Name: "A builds", Hosts: []string{"shared"}, Repositories: []string{scRepoA}, Pools: []string{}, Limit: budget, ProfileLimits: map[string]int64{"small": 1}},
+	}
+	if err = s.ReplaceBrokerPolicy(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	obs, err := source.Observe(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, charges, err := s.ReadBrokerPlanningState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, batch, err := enrolledCycle(state, charges, obs, source.SourceIdentity(), capacitybroker.Options{Now: time.Now(), MaxAge: time.Minute, MaxAssignments: 8}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := map[string]int{}
+	for _, a := range plan.Assignments {
+		count[a.Pool]++
+		if a.Pool == scPoolA && a.Host != "shared" {
+			t.Fatalf("nested host bypass: %+v", a)
+		}
+	}
+	if count[scPoolA] != 1 || count[scPoolB] != 2 || len(plan.RemainingJobs) != 1 {
+		t.Fatalf("unexpected mixed plan %+v", plan)
+	}
+	if _, err := s.IssueBrokerGrants(ctx, batch); err != nil {
+		t.Fatal(err)
+	}
+	after, _, err := s.ReadBrokerPlanningState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups, ok := after.Policy.GroupCharges(after.Allocated)
+	if !ok || groups[parent] != after.Allocated.Global || groups[parent].Runners != 3 || groups[child] != scSize {
+		t.Fatalf("nested charge %+v %+v", groups, after.Allocated)
+	}
+}

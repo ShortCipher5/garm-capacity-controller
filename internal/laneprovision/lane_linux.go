@@ -47,11 +47,13 @@ type LaneKey struct {
 	// freezes that journal, and epoch N+1 is the next lane. Nothing pre-stages
 	// a future epoch; each epoch is created only by admitted demand.
 	Epoch uint64 `json:"epoch"`
+	// Pool is present on independently commissioned additional host pools. The original host route keeps its canonical #917 key.
+	Pool string `json:"pool,omitempty"`
 }
 
 func (k LaneKey) valid() bool {
 	return k.Controller != "" && k.GroupID != "" && k.Host != "" && k.Epoch >= 1 &&
-		!strings.ContainsRune(k.Controller, 0) && !strings.ContainsRune(k.GroupID, 0) && !strings.ContainsRune(k.Host, 0)
+		!strings.ContainsRune(k.Controller, 0) && !strings.ContainsRune(k.GroupID, 0) && !strings.ContainsRune(k.Host, 0) && !strings.ContainsRune(k.Pool, 0)
 }
 
 func (k LaneKey) id() string {

@@ -40,6 +40,14 @@ test("active writer browser manages placements and recovers the original policy 
       await expect(page.getByRole("heading",{name:"Allocation overview"})).toBeVisible();
     }
     await connect();
+    const history=page.locator('#servers [data-host="host-a"] .fleet-observation-panel');
+    await history.getByText("Whole-server and runner history",{exact:true}).click();
+    const os=history.getByRole("region",{name:"Whole-server observation history"});
+    await expect(os.getByText("37.5 %",{exact:true})).toBeVisible();
+    await expect(os.getByRole("group",{name:"CPU non-idle history chart"})).toBeVisible();
+    await os.getByRole("combobox",{name:"Server metric"}).selectOption("read");
+    await expect(os.getByText("2 MiB/s",{exact:true})).toBeVisible();
+    await expect(history.getByRole("region",{name:"Recorded runner history"}).getByText("0 slots",{exact:true})).toBeVisible();
     const manager=page.locator("#management");
     await manager.getByLabel("Policy control").selectOption("host_metadata");
     await manager.getByLabel("Operator label").fill("Scheduled fleet");

@@ -32,7 +32,7 @@ func (o *GuardedDirNativeOwner) AllocationCounters(ctx context.Context, original
 		return none, ErrUnavailable
 	}
 	defer o.mu.Unlock()
-	if !original.Valid() || original != o.guest.Original() || o.config.Allocation.StorageLayout != nativeidentity.DirCapsuleLayout ||
+	if !original.Valid() || original != o.guest.Original() || !o.config.Allocation.Staged() ||
 		o.config.Keeper.VerifyRetainedCurrent(ctx, o.config.Head) != nil {
 		return none, ErrUnavailable
 	}

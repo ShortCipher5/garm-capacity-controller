@@ -111,8 +111,10 @@ func TestActiveFleetBrowser(t *testing.T) {
 		t.Fatalf("unexpected persisted size catalog: %+v (%v)", profiles, err)
 	}
 	state, err := store.ReadBrokerGrantState(ctx)
-	if err != nil || len(state.Policy.Groups) != 1 || !slices.ContainsFunc(state.Policy.Groups, func(group admission.ServerGroup) bool {
+	if err != nil || len(state.Policy.Groups) != 2 || !slices.ContainsFunc(state.Policy.Groups, func(group admission.ServerGroup) bool {
 		return group.ID == activation.Spec.Scopes[0].GroupID && group.Limit.CPU == 1500 && group.Limit.Disk == 8192
+	}) || !slices.ContainsFunc(state.Policy.Groups, func(group admission.ServerGroup) bool {
+		return group.ParentID == activation.Spec.Scopes[0].GroupID && group.Name == "Build queue" && len(group.Pools) == 1 && group.Limit.Runners == 1
 	}) {
 		t.Fatalf("unexpected persisted group policy: %+v (%v)", state.Policy, err)
 	}

@@ -210,6 +210,7 @@ func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelop
 		return json.Marshal(in)
 	})
 	if err != nil {
+		s.observeDirLaneWait(ctx, env, in, err)
 		return DirLaneReservation{}, false, 0, err
 	}
 	if json.Unmarshal(raw, &out) != nil {
@@ -296,9 +297,15 @@ func checkDirLaneCapacity(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1Write
 	}
 	p := shared.profiles[r.Pool]
 	g := BrokerGrantSpec{Authority: scope.Authority, Host: r.Host, HostBindingSequence: bindings[r.Host].Sequence, Resources: p.Resources, Execution: p.Execution, ExpiresAt: now.Add(time.Minute)}
-	if !shared.permitsHost(r.Pool, r.Host, g.HostBindingSequence, config) || !brokerGrantPlacementFits(g, config, bindings, allocated, now) ||
-		!shared.permitsGroup(r.Pool, r.Host, allocated, p.Resources) || !shared.permitsCharge(r.Pool, p.Resources, 1, allocated.Pools[r.Pool].Runners) {
-		return ErrDirLaneCapacityHeld
+	switch {
+	case !shared.permitsHost(r.Pool, r.Host, g.HostBindingSequence, config):
+		return laneWaitReason("host_eligibility")
+	case !brokerGrantPlacementFits(g, config, bindings, allocated, now):
+		return laneWaitReason("placement_budget")
+	case !shared.permitsGroup(r.Pool, r.Host, allocated, p.Resources):
+		return laneWaitReason("group_budget")
+	case !shared.permitsCharge(r.Pool, p.Resources, 1, allocated.Pools[r.Pool].Runners):
+		return laneWaitReason("repository_or_pool_limit")
 	}
 	var duplicate bool
 	err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM guarded_dir_lane_reservations WHERE request_key=? OR (repository_numeric_id=? AND workflow_job_id=?))", r.RequestKey, r.RepositoryNumericID, r.WorkflowJobID).Scan(&duplicate)

@@ -99,7 +99,7 @@ type GarmChange struct {
 // SetGarmManager is startup-only. A separate opt-in controls remote writes even
 // when local ledger policy writes are enabled. Discovery still needs read auth.
 func (h *Handler) SetGarmManager(manager GarmManager, writes bool) error {
-	if manager == nil || (writes && !h.management) {
+	if manager == nil || (writes && (!h.management || len(h.stockScopes) > 0)) {
 		return ErrConfiguration
 	}
 	h.garm = manager

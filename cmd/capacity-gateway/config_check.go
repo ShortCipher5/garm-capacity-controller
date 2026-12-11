@@ -437,7 +437,7 @@ func checkStaticConfig(c configuration, provision bool) error {
 	if a.EnableExperimentalOnboardingProbes && a.IncusOnboarding == nil {
 		return fail()
 	}
-	if _, ok := tier2StockStagePin(a); !ok {
+	if _, ok := tier2StockStagePin(a); !ok || !validNativeRepositoryScopes(a) {
 		return fail()
 	}
 	if !validTier2RepoOriginConfig(a) {

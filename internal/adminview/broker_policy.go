@@ -82,11 +82,15 @@ func (h *Handler) serveBrokerPolicy(w http.ResponseWriter, r *http.Request) {
 			fail(400, "invalid advisory policy")
 			return
 		}
-		commissionedRepo := ""
-		if h.stockRepositoryHandoff != nil {
-			commissionedRepo = h.stockRepositoryHandoff.handoff.RepositoryID()
+		if len(h.stockScopes) > 0 {
+			err = h.store.ReplaceBrokerPolicyForHandoffs(r.Context(), p, h.commissionedRepositoryIDs(""))
+		} else {
+			id := ""
+			if h.stockRepositoryHandoff != nil {
+				id = h.stockRepositoryHandoff.handoff.RepositoryID()
+			}
+			err = h.store.ReplaceBrokerPolicyForHandoff(r.Context(), p, id)
 		}
-		err = h.store.ReplaceBrokerPolicyForHandoff(r.Context(), p, commissionedRepo)
 		if errors.Is(err, admission.ErrRepositoryUnlinkBlocked) {
 			fail(422, "use repository lifecycle to unlink a saved repository; a detached pool needs zero limits and settled reservations, inventory and grants")
 			return

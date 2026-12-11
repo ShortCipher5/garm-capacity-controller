@@ -63,10 +63,11 @@ type AllocateSpec struct {
 // AllocationResult is the durable, verified storage reservation returned before
 // guest start and persisted outside the controller rollback domain.
 type AllocationResult struct {
-	Allocation   nativeidentity.DirAllocation        `json:"allocation"`
-	Paths        remotedisktelemetry.GuardedDirPaths `json:"paths"`
-	ReservedAt   time.Time                           `json:"reserved_at"`
-	DeviceMapper bool                                `json:"use_device_mapper"`
+	ExclusionPolicySHA256 string                              `json:"exclusion_policy_sha256,omitempty"`
+	Allocation            nativeidentity.DirAllocation        `json:"allocation"`
+	Paths                 remotedisktelemetry.GuardedDirPaths `json:"paths"`
+	ReservedAt            time.Time                           `json:"reserved_at"`
+	DeviceMapper          bool                                `json:"use_device_mapper"`
 }
 
 // allocationIntent is the durable intent written BEFORE any physical write.

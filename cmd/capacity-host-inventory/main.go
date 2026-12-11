@@ -16,6 +16,9 @@ func run(args []string, original string, in io.Reader, out io.Writer) error {
 	if original == hostinventory.HeadroomCommand {
 		return hostinventory.WriteHeadroomRequest(in, out)
 	}
+	if original == hostinventory.SignedMetricsCommand {
+		return hostinventory.WriteSignedMetricsRequest(in, out, os.Getenv("GARM_HOST_METRICS_SIGNING_SEED_FILE"))
+	}
 	if original != "/bin/sh -s" {
 		return fmt.Errorf("unsupported inventory request")
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -76,7 +77,7 @@ func (d unattendedDaemon) drive(t *testing.T) laneprovision.DriveReport {
 	return report
 }
 
-func issueQueuedLaneGrant(t *testing.T, x *tier1writer.UnattendedFixture) {
+func issueQueuedLaneGrant(t *testing.T, x *tier1writer.UnattendedFixture, ttl ...time.Duration) {
 	t.Helper()
 	service, err := brokerinput.NewActiveService(x.Allocator, x.Demand, capacitybroker.Options{MaxAge: time.Minute, MaxAssignments: 100}, time.Minute, time.Minute)
 	if err != nil {
@@ -93,6 +94,9 @@ func issueQueuedLaneGrant(t *testing.T, x *tier1writer.UnattendedFixture) {
 		if len(batch.Grants) > 1 {
 			batch.Grants = batch.Grants[:1]
 			batch.ID = tier1writer.DeterministicOperationID("dir-grant-batch", batch.ID)
+		}
+		if len(ttl) == 1 {
+			batch.Grants[0].ExpiresAt = time.Now().UTC().Add(ttl[0])
 		}
 		result, err := x.Allocator.IssueGuardedDirGrant(ctx, tier1writer.GuardedDirGrantRequest{MutationHeader: tier1writer.MutationHeader{Generation: gen, OperationID: batch.ID}, Batch: batch})
 		done <- reply{len(result.Grants), err}
@@ -440,5 +444,125 @@ func TestUnattendedDrainingHostWaitsForReconciliation(t *testing.T) {
 	reconcile(true)
 	if r := d.drive(t); r.Ready == nil || r.Ready.Host != "host-a" || x.Hosts[0].AllocationCount() != 1 {
 		t.Fatalf("fresh healthy host did not resume: %+v", r)
+	}
+}
+
+func TestUnattendedExpiredStagedGrantRequiresOriginalDemand(t *testing.T) {
+	x := tier1writer.NewUnattendedFixture(t)
+	h := x.Hosts[0]
+	d := openUnattendedDaemon(t, x, h, t.TempDir())
+	if err := os.WriteFile(d.cfg.Hosts[0].OnboardedMarker, []byte("commissioned"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	x.Queue(0, 91)
+	if r := d.drive(t); r.Ready == nil {
+		t.Fatal("expected original reserved lane")
+	}
+	issueQueuedLaneGrant(t, x, 750*time.Millisecond)
+	state, err := x.Server.Store().ReadBrokerGrantState(t.Context())
+	if err != nil || len(state.Grants) != 1 {
+		t.Fatalf("original staged grant: %+v %v", state.Grants, err)
+	}
+	g := state.Grants[0]
+	time.Sleep(time.Until(g.Spec.ExpiresAt) + time.Millisecond)
+	if g.RedeemableAt(time.Now()) {
+		t.Fatal("grant did not expire")
+	}
+	x.Restart()
+	x.Queue(0, 93)
+	if err := x.TryStockCreate(0, "runner-original"); err == nil {
+		t.Fatal("altered job unexpectedly accepted")
+	}
+	x.Queue(1, 91)
+	if err := x.TryStockCreate(0, "runner-original"); err == nil {
+		t.Fatal("other repository unexpectedly accepted")
+	}
+	state, err = x.Server.Store().ReadBrokerGrantState(t.Context())
+	if err != nil || len(state.Grants) != 1 || state.Grants[0].ID != g.ID || state.Grants[0].PendingDirCreate || state.Grants[0].State != "unused" || !state.Grants[0].StagedDirStorage || state.Allocated.Global.Runners != 1 || h.AllocationCount() != 1 || x.PhysicalStarts(0) != 0 {
+		t.Fatalf("missing demand changed original charge or dispatched: %+v %v", state.Grants, err)
+	}
+	// Commit a fresh reconciliation after expiry. Revalidation must check
+	// today's policy and host binding even when issuance predates the barrier.
+	barrier, err := x.Server.Store().BeginReconciliation(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inventory admission.InventorySnapshot
+	for _, host := range x.Hosts {
+		inventory.Hosts = append(inventory.Hosts, admission.HostObservation{Host: host.Spec.Host, ObservedAt: time.Now().UTC(), Healthy: true, GarmComplete: true, IncusComplete: true, OperationsComplete: true, Bounded: true})
+	}
+	if err := x.Server.Store().CompleteReconciliation(t.Context(), barrier, inventory); err != nil {
+		t.Fatal(err)
+	}
+	x.Queue(0, 91)
+	h.HoldCommission(true)
+	if err := x.TryStockCreate(0, "runner-original"); err == nil {
+		t.Fatal("unavailable broker unexpectedly accepted stock CREATE")
+	}
+	state, err = x.Server.Store().ReadBrokerGrantState(t.Context())
+	if err != nil || !state.Grants[0].PendingDirCreate || state.Grants[0].Superseded() || state.Grants[0].ID != g.ID || x.PhysicalStarts(0) != 0 {
+		t.Fatalf("original revalidation and registration were not durably joined: %+v %v", state.Grants, err)
+	}
+	x.Restart()
+	h.HoldCommission(false)
+	if err := x.TryStockCreate(0, "runner-third"); err == nil || x.PhysicalStarts(0) != 0 {
+		t.Fatal("different authentic registration took the original revalidation")
+	}
+	_, retire := x.StartJob(0, 91, "runner-original", 123)
+	if err := x.TryStockCreate(0, "runner-original"); err == nil || x.PhysicalStarts(0) != 1 {
+		t.Fatal("duplicate dispatched CREATE unexpectedly ran")
+	}
+	retire(false)
+	state, err = x.Server.Store().ReadBrokerGrantState(t.Context())
+	if err != nil || len(state.Grants) != 1 || state.Grants[0].ID != g.ID || state.Grants[0].State != "consumed" || state.Allocated.Global.Runners != 1 || h.AllocationCount() != 1 || x.PhysicalStarts(0) != 1 {
+		t.Fatalf("revalidation did not use and retain the exact original: %+v %v", state.Grants, err)
+	}
+	retire(true)
+	state, err = x.Server.Store().ReadBrokerGrantState(t.Context())
+	if err != nil || state.Allocated.Global.Runners != 0 || len(state.Grants) != 1 || state.Grants[0].ID != g.ID {
+		t.Fatalf("release lost original grant history: %+v %v", state.Grants, err)
+	}
+}
+
+type proposalPolicy struct {
+	*tier1writer.Client
+	digest string
+}
+
+func (w *proposalPolicy) AttachGuardedDirLane(ctx context.Context, req tier1writer.GuardedDirLaneAttachRequest) (tier1writer.MutationReceipt, error) {
+	req.Route.ExclusionPolicySHA256 = w.digest
+	return w.Client.AttachGuardedDirLane(ctx, req)
+}
+
+func TestUnattendedDynamicExclusionNeedsIndependentAttestation(t *testing.T) {
+	x := tier1writer.NewUnattendedFixture(t)
+	h := x.Hosts[0]
+	reported, wrong := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	w := &proposalPolicy{h.Client, wrong}
+	d := openUnattendedDaemon(t, x, h, t.TempDir(), w)
+	if err := os.WriteFile(d.cfg.Hosts[0].OnboardedMarker, []byte("commissioned"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	x.Queue(0, 91)
+	h.SetCustodyPolicy(reported, reported)
+	assertHeld := func() {
+		t.Helper()
+		if r := d.drive(t); r.Ready != nil || len(x.Server.GuardedDirRoutes()) != 0 || h.AllocationCount() != 1 {
+			t.Fatalf("unverified policy enrolled: %+v", r)
+		}
+	}
+	assertHeld()
+	w.digest = reported
+	h.SetCustodyPolicy(reported, wrong)
+	assertHeld()
+	h.SetCustodyPolicy(reported, reported)
+	r := d.drive(t)
+	routes := x.Server.GuardedDirRoutes()
+	if r.Ready == nil || len(routes) != 1 || routes[0].ExclusionPolicySHA256 != reported || h.AllocationCount() != 1 {
+		t.Fatalf("verified per-allocation policy failed to enroll: %+v", r)
+	}
+	x.Restart()
+	if restored := x.Server.GuardedDirRoutes(); len(restored) != 1 || restored[0] != routes[0] {
+		t.Fatal("writer restart changed the verified original policy")
 	}
 }

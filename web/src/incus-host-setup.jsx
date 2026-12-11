@@ -1,4 +1,4 @@
-import React, {useEffect, useRef, useState} from "react";
+import React, {useEffect, useMemo, useRef, useState} from "react";
 
 const states = {
   missing: "Incus is absent. Install the Debian 13 Incus package and dependencies, then initialize only if the new daemon is pristine.",
@@ -693,11 +693,13 @@ export function ReviewedRepositoryOrigin({target, blocked, attempt, onAttempt, i
   </section>;
 }
 
+const stockRequestTarget = target => target.commissionedRepository ? {target:target.target_id, repository_id:target.commissionedRepository} : {target:target.target_id};
+
 const hasStockHandoff = target => typeof target?.target_id==="string" && target.repository_handoff_target===target.target_id;
 
 function readStockHandoff(value, target, status) {
   const numericGitHubID=id=>typeof id==="string" && /^[1-9][0-9]{0,18}$/.test(id);
-  if (value?.target!==target.target_id || value.status!==status || !linkUUID(value.link_id) || !linkUUID(value.repository_id) ||
+  if (value?.target!==target.target_id || value.status!==status || (target.commissionedRepository && value.repository_id!==target.commissionedRepository) || !linkUUID(value.link_id) || !linkUUID(value.repository_id) ||
       !numericGitHubID(value.github_id) || !numericGitHubID(value.github_owner_id) || !safeGitHubSegment(value.owner) ||
       !safeGitHubSegment(value.name) || !positiveInt(value.credential_id) || !stockStageLabel(value.credential_name) ||
       !stockStageLabel(value.forge_endpoint) || !Number.isFinite(linkUTC(value.credential_updated_at)) ||
@@ -725,7 +727,8 @@ function StockRepositoryHandoff({target, blocked}) {
     const timer=setTimeout(()=>controller.abort(),12000);
     setBusy(true);setReview(null);setLinked(null);setApproved(false);setMessage("");
     try {
-      const body=action==="confirm"?{target:target.target_id,review_token:valid.data.review_token,confirm:true}:{target:target.target_id};
+      const body=stockRequestTarget(target);
+      if(action==="confirm")Object.assign(body,{review_token:valid.data.review_token,confirm:true});
       const response=await fetch("/admin/api/v1/incus-setup/repository-handoff/"+action,{
         method:"POST",signal:controller.signal,redirect:"error",cache:"no-store",credentials:"omit",
         headers:{Authorization:"Bearer "+credential,"Content-Type":"application/json",Accept:"application/json"},body:JSON.stringify(body)});
@@ -776,7 +779,7 @@ const hasStockStage = target => typeof target?.target_id==="string" && /^[A-Za-z
 const stockStageLabel = value => typeof value==="string" && value.length<=128 && value.trim()===value && /^[ -~]+$/.test(value);
 
 function readStockStageReview(value,target,startedAt) {
-  if (!startedAt || value?.target!==target.target_id || value.status!=="reviewed_disabled_only" ||
+  if (!startedAt || value?.target!==target.target_id || value.status!=="reviewed_disabled_only" || (target.commissionedRepository && target.commissionedRepository!==value.repository) ||
       !linkUUID(value.repository) || !linkUUID(value.stage_id) ||
       !stockStageLabel(value.provider) || !stockStageLabel(value.forge) ||
       ![value.review_token,value.repository_fingerprint,value.spec_fingerprint].every(validReviewDigest)) return null;
@@ -795,7 +798,7 @@ function readStockStageReview(value,target,startedAt) {
 }
 
 function readStockStageReceipt(value,target,expected) {
-  if (value?.target!==target.target_id || value.status!=="historical_disabled_stage" ||
+  if (value?.target!==target.target_id || value.status!=="historical_disabled_stage" || (target.commissionedRepository && target.commissionedRepository!==value.repository) ||
       ![value.repository,value.stage_id,value.pool].every(linkUUID) || !stockStageLabel(value.provider) ||
       (expected && (value.repository!==expected.repository || value.provider!==expected.provider ||
         value.stage_id!==expected.stageID))) return null;
@@ -876,7 +879,8 @@ function ReviewedDisabledStage({target,blocked,attempt,onAttempt,group=false}) {
     if(action==="confirm")onAttempt(target.target_id,{stage:"unknown",expected});
     const timer=setTimeout(()=>controller.abort(),14000);
     try {
-      const body=action==="confirm"?{target:target.target_id,review_token:valid.token,confirm:true}:{target:target.target_id};
+      const body=stockRequestTarget(target);
+      if(action==="confirm")Object.assign(body,{review_token:valid.token,confirm:true});
       const response=await fetch("/admin/api/v1/incus-setup/"+path+"/"+action,{
         method:"POST",signal:controller.signal,redirect:"error",cache:"no-store",credentials:"omit",
         headers:{Authorization:"Bearer "+credential,"Content-Type":"application/json",Accept:"application/json"},body:JSON.stringify(body)});
@@ -905,7 +909,7 @@ function ReviewedDisabledStage({target,blocked,attempt,onAttempt,group=false}) {
   return <section aria-label={name}>
     <h5>{name}</h5>
     {group?<p>Review the exact disabled pool and existing group. This records inactive intent only. It does not change active group policy, enable the pool, start runners or grant placement.</p>
-    :<><p>Guided staging requires an original repository receipt already verified in the controller’s journal. A repository created manually in Stock GARM cannot use this step, even with its returned UUID. Manage it separately in Stock GARM.</p><p>Review the pinned repository, provider and pool template before creating a disabled pool. This never enables the pool, starts runners, adds a group membership or grants placement.</p></>}
+    :<><p>{hasStockHandoff(target)?"First verify and link the exact native registration using the repository handoff above.":"Guided staging requires an original repository receipt already verified in the controller’s journal. A repository created manually in Stock GARM cannot use this step, even with its returned UUID. Manage it separately in Stock GARM."}</p><p>Review the pinned repository, provider and pool template before creating a disabled pool. This never enables the pool, starts runners, adds a group membership or grants placement.</p></>}
     <label>{group?"Group intent management token":"Stock pool management token"} <input type="password" autoComplete="off" spellCheck={false} ref={token} disabled={busy}/></label>
     {!attempt&&<button type="button" disabled={busy||blocked} onClick={()=>send("review")}>{group?"Review inactive group intent":"Review disabled Stock pool"}</button>}
     {valid&&<>
@@ -957,6 +961,15 @@ export function IncusHostSetup({onDiscoveryHint}) {
     };
   },[]);
   const target=targets.find(t=>t.target_id===id);
+  const [scopeSelection,setScopeSelection]=useState(null);
+  const scopeIDs=target?.repository_handoff_ids;
+  const selectedRepository=scopeSelection?.target===id && Array.isArray(scopeIDs) && scopeIDs.includes(scopeSelection.repository) ? scopeSelection.repository : "";
+  const stockTarget=useMemo(()=>{
+    if(scopeIDs===undefined)return target;
+    if(!selectedRepository || !linkUUID(selectedRepository))return null;
+    return {...target,commissionedRepository:selectedRepository};
+  },[target,scopeIDs,selectedRepository]);
+  const stockKey=selectedRepository ? id+"/"+selectedRepository : id;
   const cleanBaseline=target?.clean_baseline_profile===true;
   const cleanReviewWindow=review?.cleanReviewWindow;
   const held=target?.unresolved_installation_hold===true;
@@ -1188,9 +1201,14 @@ export function IncusHostSetup({onDiscoveryHint}) {
       status={bridgeStatus} approved={bridgeApproved} onApprove={setBridgeApproved} onSend={send}/>}
     {hasRepoOrigin(target)&&<ReviewedRepositoryOrigin key={"origin-"+target.target_id} target={target} blocked={busy||target.running===true||held||bridgeUnresolved}
       attempt={Object.hasOwn(originAttempts,target.target_id)?originAttempts[target.target_id]:null} onAttempt={(targetID,attempt)=>setOriginAttempts(previous=>({...previous,[targetID]:attempt}))}/>}
-    {hasStockHandoff(target)&&<StockRepositoryHandoff key={"handoff-"+target.target_id} target={target} blocked={busy||target.running===true||held||bridgeUnresolved}/>}
-    {hasStockStage(target)&&<ReviewedDisabledStage key={target.target_id} target={target} blocked={busy||target.running===true||held||bridgeUnresolved}
-      attempt={Object.hasOwn(stockAttempts,target.target_id)?stockAttempts[target.target_id]:null} onAttempt={(targetID,attempt)=>setStockAttempts(previous=>({...previous,[targetID]:attempt}))}/>}
+    {Array.isArray(scopeIDs)&&<label>Commissioned native repository
+      <select value={selectedRepository} onChange={e=>setScopeSelection({target:id,repository:e.target.value})}>
+        <option value="">Select a repository</option>
+        {scopeIDs.filter(linkUUID).map(repo=><option key={repo} value={repo}>{repo}</option>)}
+      </select></label>}
+    {hasStockHandoff(stockTarget)&&<StockRepositoryHandoff key={"handoff-"+stockKey} target={stockTarget} blocked={busy||target.running===true||held||bridgeUnresolved}/>}
+    {hasStockStage(stockTarget)&&<ReviewedDisabledStage key={"stage-"+stockKey} target={stockTarget} blocked={busy||target.running===true||held||bridgeUnresolved}
+      attempt={stockAttempts[stockKey]} onAttempt={(_,attempt)=>setStockAttempts(previous=>({...previous,[stockKey]:attempt}))}/>}
     {hasGroupStage(target)&&<ReviewedDisabledStage group key={"group-"+target.target_id} target={target} blocked={busy||target.running===true||held||bridgeUnresolved}
       attempt={Object.hasOwn(groupAttempts,target.target_id)?groupAttempts[target.target_id]:null} onAttempt={(targetID,attempt)=>setGroupAttempts(previous=>({...previous,[targetID]:attempt}))}/>}
     {hasDormantLinkage(target)&&<DormantLinkage key={target.target_id} target={target} blocked={busy||target.running===true||held||bridgeUnresolved}

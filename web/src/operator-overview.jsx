@@ -96,13 +96,20 @@ export function SetupGuide({ data }) {
   </ol></section>;
 }
 
+const waitReason = {
+  host_eligibility: "The selected server is ineligible for this pool. Review its enrollment and runner profile mapping.",
+  placement_budget: "The runner did not fit the current placement limits. Review host mode, health, reserved headroom and available capacity.",
+  group_budget: "The shared group could not fit this runner. Inspect group usage and held allocations.",
+  repository_or_pool_limit: "The repository or pool could not accept another runner of this size. Review the configured runner limits.",
+};
+
 const laneStatus = {
   reserved: "Capacity reserved. The writer is waiting for the allocation and grant to be matched.",
   consumed: "Allocation charged. Capacity stays in use through verified retirement.",
   released: "The original retirement returned capacity to the shared budget.",
 };
 
-export function FleetSummary({ data }) {
+export function FleetSummary({ data, historyAvailable, activity }) {
   const summary = data.fleet_summary;
   const sections = [
     ["Servers", data.hosts.length, "#servers"],
@@ -117,8 +124,24 @@ export function FleetSummary({ data }) {
   return <section className="card fleet-summary" aria-label="Fleet inventory">
     <dl>{sections.map(([label,value,href]) => <div key={label}><dt><a href={href} aria-label={`Inspect ${label.toLowerCase()}`}>{label}</a></dt>
       <dd>{Number.isSafeInteger(value) && value >= 0 ? value : "Unavailable"}</dd></div>)}</dl>
+    {historyAvailable && (activity
+      ? <p>GitHub jobs observed · {activity.queued} queued · {activity.running} running. <a href="#ci-health">View included workflows</a></p>
+      : <p><a href="#ci-health">Read workflow activity</a> to see observed queued and running jobs.</p>)}
     {covered && <p>Runner slots · {counts.map(k => [k, data.hosts.reduce((sum,h) => sum+h.runner_states[k],0)])
       .filter(([k,n]) => k !== "other" || n > 0).map(([k,n]) => `${n} ${k}`).join(" · ")}</p>}
+    {summary?.recent_waits?.length > 0 && <section aria-label="Recent placement refusals">
+      <h3>Waiting for placement</h3>
+      <p className="muted">These were the writer's decisions at the times shown. A job may have since been cancelled upstream.</p>
+      {summary.recent_waits.map(w => <article key={w.request_key}>
+        <strong>Job {w.job_id} · {w.host}</strong>
+        <p>{Object.hasOwn(waitReason,w.reason) ? waitReason[w.reason] : "Review the placement decision."}</p>
+        <a href={`#wait-${w.operation_id}`} onClick={()=>{const row=document.getElementById(`wait-${w.operation_id}`);if(row) row.open=true;}}>View original decision for job {w.job_id}</a>
+        <details id={`wait-${w.operation_id}`}><summary>Decision at <time dateTime={w.observed_at}>{new Date(w.observed_at).toLocaleString()}</time></summary>
+          <p>Repository {w.repository_id} · workflow {w.workflow_id} · pool {w.pool}</p>
+          <p>Operation <code>{w.operation_id}</code> · request <code>{w.request_key}</code></p>
+        </details>
+      </article>)}
+    </section>}
     {Array.isArray(summary?.recent_lanes) && <details><summary>Recent allocation receipts</summary>
       {summary.recent_lanes.length === 0 ? <p>No unattended allocations recorded.</p> : <ul>
         {summary.recent_lanes.map(lane => <li key={lane.request_key}><strong>Job {lane.job_id} · {lane.host}</strong>

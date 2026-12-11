@@ -60,9 +60,10 @@ type RetireRequest struct {
 }
 
 type LeaseRequest struct {
-	PreStart  *nativeidentity.DirPreStart `json:"pre_start,omitempty"`
-	Challenge string                      `json:"challenge"`
-	Exclusion json.RawMessage             `json:"exclusion_receipt"`
+	AttestExclusionPolicy bool                        `json:"attest_exclusion_policy,omitempty"`
+	PreStart              *nativeidentity.DirPreStart `json:"pre_start,omitempty"`
+	Challenge             string                      `json:"challenge"`
+	Exclusion             json.RawMessage             `json:"exclusion_receipt"`
 }
 
 type LeaseReply struct {
@@ -367,6 +368,13 @@ func (c *Custodian) lease(ctx context.Context, req LeaseRequest) (LeaseReply, er
 	lease := nativeidentity.DirLeaseStatement{Version: nativeidentity.DirLeaseVersion, StorageBackend: nativeidentity.DirStorageBackend,
 		AllocationSHA256: e.Allocation.Digest(), PreStartSHA256: preStart, Challenge: req.Challenge,
 		ObservedAt: now, ExpiresAt: ends}
+	if req.AttestExclusionPolicy {
+		if e.PolicyGeneration == 0 || !validHash(e.PolicySHA256) {
+			return out, ErrHeld
+		}
+		lease.PolicyGeneration = e.PolicyGeneration
+		lease.PolicySHA256 = e.PolicySHA256
+	}
 	headroom := nativeidentity.DirHeadroomStatement{Version: nativeidentity.DirHeadroomVersion, StorageBackend: nativeidentity.DirStorageBackend,
 		AllocationSHA256: e.Allocation.Digest(), BackingDirectory: e.Allocation.BackingDirectory, AvailableBytes: sample.AvailableBytes,
 		Challenge: req.Challenge, ObservedAt: sample.ObservedAt, ExpiresAt: ends}

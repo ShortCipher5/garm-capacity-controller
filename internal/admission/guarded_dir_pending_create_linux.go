@@ -69,10 +69,10 @@ func dirPendingCreateIdentity(env Tier1WriterEnvelope, pin GuardedDirRoute, stoc
 // It admits no runner and can be retried only for the same original.
 func (s *SQLiteStore) BeginGuardedDirStockRegistration(ctx context.Context, env Tier1WriterEnvelope, request PlacementRequest,
 	grantID string, subject Tier1GatewayCreateIdentity, pin GuardedDirRoute, source stockjit.ProtectedBootstrap,
-	owner nativeidentity.OwnerEpochObservation) error {
+	owner nativeidentity.OwnerEpochObservation, revalidation ...GuardedDirGrantRevalidation) error {
 	origin := stockProviderOrigin{Authority: subject.Authority, CommandDigest: subject.StockCommandDigest}
 	stock, err := dirStockRegistrationOrigin(request, origin, pin, source)
-	if err != nil || !s.ActiveTier1WriterBound() || !pin.Valid() || pin.Allocation.StorageLayout != nativeidentity.DirCapsuleLayout ||
+	if err != nil || !s.ActiveTier1WriterBound() || !pin.Valid() || len(revalidation) > 1 ||
 		env.Role != Tier1RoleGateway || env.OperationID != Tier1GatewayCreateOperationID(subject.Authority, subject.RunnerName) ||
 		subject.RunnerName != request.Execution.Name || !validStockOrigin(origin, request) || !nonZeroDigest(grantID) {
 		return ErrGuardedDirLifecycle
@@ -110,6 +110,14 @@ func (s *SQLiteStore) BeginGuardedDirStockRegistration(ctx context.Context, env 
 		if err == nil && previous != identity || err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return ErrGuardedDirLifecycle
 		}
+		if previous == "" && len(revalidation) == 0 && pin.Allocation.StorageLayout != nativeidentity.DirCapsuleLayout {
+			return ErrGuardedDirLifecycle
+		}
+		if len(revalidation) == 1 {
+			if err := s.revalidateStagedGrant(tx, env, act, auth, origin, request, stock, pin, grantID, revalidation[0]); err != nil {
+				return err
+			}
+		}
 		grants, err := sqliteBrokerGrants(tx)
 		if err != nil {
 			return err
@@ -122,7 +130,7 @@ func (s *SQLiteStore) BeginGuardedDirStockRegistration(ctx context.Context, env 
 			return err
 		}
 		i := slices.IndexFunc(grants, func(g BrokerGrant) bool { return g.ID == grantID })
-		if i < 0 || !grants[i].EvidenceBound || !grants[i].redeemableAt(now, previous != "") ||
+		if i < 0 || !grants[i].EvidenceBound || !grants[i].redeemableAt(now, previous != "" || len(revalidation) == 1) ||
 			!grantProfileMatches(grants[i].Spec, request, subject.Authority) {
 			return ErrBrokerGrant
 		}
@@ -147,6 +155,36 @@ func pendingDirGrant(tx *sql.Tx, stock GuardedDirStockOrigin, identity string) (
 	return grantID, nil
 }
 
+// Capsules always require their durable registration. Other staged layouts
+// require one once revalidation has dedicated their grant to a stock CREATE.
+func requiredPendingDirGrant(tx *sql.Tx, pin GuardedDirRoute, stock *GuardedDirStockOrigin, identity string) (string, error) {
+	required := pin.Allocation.StorageLayout == nativeidentity.DirCapsuleLayout
+	if !required && stock == nil {
+		return "", nil
+	}
+	installed, err := dirPendingCreateSchema(tx, false)
+	if err != nil {
+		return "", err
+	}
+	if !installed {
+		if required {
+			return "", ErrGuardedDirLifecycle
+		}
+		return "", nil
+	}
+	if !required {
+		err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM guarded_dir_pending_creates p
+ JOIN guarded_dir_grant_links l USING(grant_id) WHERE l.request_key=? OR p.request_key=?)`, pin.Allocation.RequestKey, stock.RequestKey).Scan(&required)
+		if err != nil || !required {
+			return "", err
+		}
+	}
+	if stock == nil || identity == "" {
+		return "", ErrGuardedDirLifecycle
+	}
+	return pendingDirGrant(tx, *stock, identity)
+}
+
 func guardedDirGrantPending(tx *sql.Tx, grantID string) (bool, error) {
 	installed, err := dirPendingCreateSchema(tx, false)
 	if err != nil || !installed {
@@ -162,22 +200,22 @@ func markPendingDirGrants(tx *sql.Tx, grants []BrokerGrant) error {
 	if err != nil || !installed {
 		return err
 	}
-	rows, err := tx.Query(`SELECT p.grant_id FROM guarded_dir_pending_creates p
+	rows, err := tx.Query(`SELECT p.grant_id,p.request_key FROM guarded_dir_pending_creates p
  JOIN broker_grants g ON g.grant_id=p.grant_id WHERE g.state='unused'`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	pending := make(map[string]bool)
+	pending := make(map[string]string)
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var id, requestKey string
+		if err := rows.Scan(&id, &requestKey); err != nil {
 			return err
 		}
-		pending[id] = true
+		pending[id] = requestKey
 	}
 	for i := range grants {
-		grants[i].PendingDirCreate = pending[grants[i].ID]
+		grants[i].PendingDirRequestKey, grants[i].PendingDirCreate = pending[grants[i].ID]
 	}
 	return rows.Err()
 }

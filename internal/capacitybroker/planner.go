@@ -72,6 +72,8 @@ type Charge struct {
 type GroupHeadroom struct {
 	// ByHost retains the single-group wire format. SharedHosts contains
 	// only hosts with multiple eligible group IDs.
+	Subdivisions     map[string]string   `json:",omitempty"`
+	SubdivisionHosts map[string][]string `json:",omitempty"`
 	SharedHosts      map[string][]string `json:",omitempty"`
 	ByHost           map[string]string
 	ByPool           map[string]string
@@ -84,6 +86,15 @@ func (g *GroupHeadroom) Allows(group, host string) bool {
 		return slices.Contains(ids, group)
 	}
 	return g.ByHost[host] == group
+}
+
+// PoolGroups describes the outer limit and optional nested scaling limit.
+func (g *GroupHeadroom) PoolGroups(pool string) [2]string {
+	return [2]string{g.ByPool[pool], g.Subdivisions[pool]}
+}
+func (g *GroupHeadroom) AllowsPool(pool, host string) bool {
+	sub := g.Subdivisions[pool]
+	return g.Allows(g.ByPool[pool], host) && (sub == "" || slices.Contains(g.SubdivisionHosts[sub], host))
 }
 
 type Snapshot struct {
@@ -245,13 +256,35 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 		if s.Groups == nil {
 			return true
 		}
-		k := groupProfile{s.Groups.ByPool[pool], s.Pools[pool].SizeProfile}
-		remaining, limited := s.Groups.ProfileRemaining[k.group][k.profile]
-		return !limited || plannedByProfile[k] < remaining
+		for _, group := range s.Groups.PoolGroups(pool) {
+			k := groupProfile{group, s.Pools[pool].SizeProfile}
+			if remaining, limited := s.Groups.ProfileRemaining[group][k.profile]; limited && plannedByProfile[k] >= remaining {
+				return false
+			}
+		}
+		return true
 	}
 	if groups := s.Groups; groups != nil {
 		if len(groups.Remaining) > 128 || len(groups.ByPool) > len(s.Pools) || len(groups.ByHost)+len(groups.SharedHosts) > len(s.Hosts) {
 			return Plan{}, ErrSnapshot
+		}
+		for pool, group := range groups.Subdivisions {
+			if groups.ByPool[pool] == "" || groups.ByPool[pool] == group || len(groups.SubdivisionHosts[group]) == 0 {
+				return Plan{}, ErrSnapshot
+			}
+			if _, ok := groups.Remaining[group]; !ok {
+				return Plan{}, ErrSnapshot
+			}
+		}
+		for group, hosts := range groups.SubdivisionHosts {
+			if _, ok := groups.Remaining[group]; !ok || len(hosts) == 0 || len(hosts) > len(s.Hosts) {
+				return Plan{}, ErrSnapshot
+			}
+			for _, host := range hosts {
+				if _, ok := s.Hosts[host]; !ok {
+					return Plan{}, ErrSnapshot
+				}
+			}
 		}
 		for g, limits := range groups.ProfileRemaining {
 			if _, ok := groups.Remaining[g]; !ok || len(limits) > 128 {
@@ -302,8 +335,15 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 		if groups == nil {
 			return true
 		}
-		id := groups.ByPool[pool]
-		return groups.Allows(id, host) && (id == "" || fits(plannedByGroup[id], size, groups.Remaining[id]))
+		if !groups.AllowsPool(pool, host) {
+			return false
+		}
+		for _, id := range groups.PoolGroups(pool) {
+			if id != "" && !fits(plannedByGroup[id], size, groups.Remaining[id]) {
+				return false
+			}
+		}
+		return true
 	}
 	global := Resources{}
 	hosts := map[string]Resources{}
@@ -462,7 +502,8 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 							pools[id] < p.MaxRunners && repos[p.Repository][3] < r.MaxRunners && fits(global, p.Size, s.Global) {
 							h := p.Hosts[0]
 							group := s.Groups.ByPool[id]
-							if group != "" && s.Groups.Allows(group, h) && s.Hosts[h].AcceptNew &&
+							sub := s.Groups.Subdivisions[id]
+							if group != "" && s.Groups.AllowsPool(id, h) && (sub == "" || fits(plannedByGroup[sub], p.Size, s.Groups.Remaining[sub])) && s.Hosts[h].AcceptNew &&
 								fits(hosts[h], p.Size, s.Hosts[h].Budget) {
 								headroom := s.Groups.Remaining[group]
 								withoutRunnerCap := headroom
@@ -493,7 +534,10 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 				}
 			}
 			if s.Groups != nil {
-				if id := s.Groups.ByPool[selected]; id != "" {
+				for _, id := range s.Groups.PoolGroups(selected) {
+					if id == "" {
+						continue
+					}
 					plannedByGroup[id], _ = add(plannedByGroup[id], p.Size)
 					plannedByProfile[groupProfile{id, p.SizeProfile}] += p.Size[3]
 				}

@@ -156,7 +156,7 @@ func tier2LinkGroup(tx *sql.Tx, in Tier2DormantPoolLinkRequest) (bool, error) {
 		return false, ErrTier2LinkConflict
 	}
 	index, err := indexGroups(p)
-	if err != nil || index.groups[in.GroupID].ID == "" {
+	if err != nil || index.groups[in.GroupID].ID == "" || index.groups[in.GroupID].ParentID != "" {
 		return false, ErrTier2LinkManual
 	}
 	hostKnown := len(index.byHost[in.Enrollment.HostID]) > 0
@@ -166,6 +166,9 @@ func tier2LinkGroup(tx *sql.Tx, in Tier2DormantPoolLinkRequest) (bool, error) {
 		return false, ErrTier2LinkConflict
 	}
 	for _, g := range p.Groups {
+		if g.ParentID != "" {
+			continue
+		}
 		for _, repository := range g.Repositories {
 			if repository == in.Stock.RepositoryID && g.ID != in.GroupID {
 				return false, ErrTier2LinkConflict

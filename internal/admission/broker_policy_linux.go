@@ -81,16 +81,32 @@ func (s *SQLiteStore) BrokerPolicy(ctx context.Context) (BrokerPolicy, error) {
 // response must be reconciled by reading; replay with the old revision cannot
 // overwrite an intervening edit, including an edit that restores old values.
 func (s *SQLiteStore) ReplaceBrokerPolicy(ctx context.Context, p BrokerPolicy) error {
-	return s.replaceBrokerPolicy(ctx, p, "", false)
+	return s.replaceBrokerPolicy(ctx, p, nil, false)
 }
 
 // ReplaceBrokerPolicyForHandoff keeps the commissioned native registration on
 // the verified link path, alongside the persisted identity checks.
 func (s *SQLiteStore) ReplaceBrokerPolicyForHandoff(ctx context.Context, p BrokerPolicy, commissionedRepo string) error {
-	return s.replaceBrokerPolicy(ctx, p, commissionedRepo, true)
+	var ids []string
+	if commissionedRepo != "" {
+		ids = []string{commissionedRepo}
+	}
+	return s.replaceBrokerPolicy(ctx, p, ids, true)
 }
 
-func (s *SQLiteStore) replaceBrokerPolicy(ctx context.Context, p BrokerPolicy, commissionedRepo string, management bool) error {
+func (s *SQLiteStore) ReplaceBrokerPolicyForHandoffs(ctx context.Context, p BrokerPolicy, commissionedRepos []string) error {
+	// A discovery result may name an additional native repository. Only the
+	// independently verified link endpoint may introduce it into policy.
+	protected := slices.Clone(commissionedRepos)
+	for _, r := range p.Repositories {
+		if !slices.Contains(commissionedRepos, r.ID) {
+			protected = append(protected, r.ID)
+		}
+	}
+	return s.replaceBrokerPolicy(ctx, p, protected, true)
+}
+
+func (s *SQLiteStore) replaceBrokerPolicy(ctx context.Context, p BrokerPolicy, commissionedRepos []string, management bool) error {
 	if err := ValidateBrokerPolicy(p); err != nil {
 		return err
 	}
@@ -98,11 +114,11 @@ func (s *SQLiteStore) replaceBrokerPolicy(ctx context.Context, p BrokerPolicy, c
 		return ErrDenied
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		return s.replaceBrokerPolicyTx(ctx, tx, p, commissionedRepo, management, nil)
+		return s.replaceBrokerPolicyTx(ctx, tx, p, commissionedRepos, management, nil)
 	})
 }
 
-func (s *SQLiteStore) replaceBrokerPolicyTx(ctx context.Context, tx *sql.Tx, p BrokerPolicy, commissionedRepo string, management bool, activation *Tier1ActivationSpec) error {
+func (s *SQLiteStore) replaceBrokerPolicyTx(ctx context.Context, tx *sql.Tx, p BrokerPolicy, commissionedRepos []string, management bool, activation *Tier1ActivationSpec) error {
 	if p.Revision >= 9007199254740990 {
 		return ErrDenied
 	}
@@ -143,7 +159,7 @@ func (s *SQLiteStore) replaceBrokerPolicyTx(ctx context.Context, tx *sql.Tx, p B
 			return err
 		}
 	}
-	if err := checkStockRepositoryPolicyEdit(ctx, tx, old, p, commissionedRepo); err != nil {
+	if err := checkStockRepositoryPolicyEdit(ctx, tx, old, p, commissionedRepos); err != nil {
 		return err
 	}
 	if err = checkGroupEdit(tx, old, p, s.now()); err != nil {

@@ -6,8 +6,9 @@ import {BrokerPolicyReview} from './broker-policy-review.jsx';
 import {BrokerStatus} from "./broker-status.jsx";
 import React, { useEffect, useRef, useState } from 'react';
 import { saveBrokerPolicy, validateBrokerSaveInput } from './broker-policy-client.js';
-export function BrokerPolicy({ fleetGeneration, readPolicy, readPlan, readGarm }) {
+export function BrokerPolicy({ fleetGeneration, verifiedNativeLinks, readPolicy, readPlan, readGarm }) {
   const commissioned = Boolean(fleetGeneration);
+  const fixedAssignments=commissioned || verifiedNativeLinks;
   const [comparisonStale,setComparisonStale]=useState(false), [savedPolicy,setSavedPolicy]=useState(null);
   const [view,setView]=useState(null), [message,setMessage]=useState(''), [busy,setBusy]=useState(false), [blocked,setBlocked]=useState(true);
   const active=useRef(null), alive=useRef(true), token=useRef(null);
@@ -45,28 +46,28 @@ export function BrokerPolicy({ fleetGeneration, readPolicy, readPlan, readGarm }
     <AllocatorPlan readPlan={readPlan} policyRevision={savedPolicy?.revision} ledgerSequence={view?.status?.sequence} policyStale={comparisonStale} />
     {view&&<form onSubmit={save}>{!view.writes_enabled&&<p>Read-only mode: explore unsaved changes locally. No save is available. Allocation previews still use saved policy, not this draft.</p>}<p>Last loaded revision {savedPolicy?.revision}{comparisonStale ? ' (not verified as current; reload required)' : ''}</p><fieldset disabled={busy||blocked}>
       {commissioned
-        ? <p>Commissioning fixes repository and pool IDs, server groups, and their membership for this active writer. You can change group names, resource ceilings, priorities, fairness weights and warm idle targets here. A membership change requires a new writer activation.</p>
-        : <RegisteredPools read={readGarm} policy={view.policy} disabled={busy||blocked} onAdd={repositories=>edit(()=>repositories)}/>}
+        ? <p>The active writer uses commissioned repository, pool and server assignments. You can add scaling groups within those assignments and edit their membership, names and limits. Changing the commissioned routes requires a new writer activation.</p>
+        : verifiedNativeLinks ? <p>Review the native registration in Add Server, then open <a href="#garm-management">Repository lifecycle</a> to link its verified pool.</p> : <RegisteredPools read={readGarm} policy={view.policy} disabled={busy||blocked} onAdd={repositories=>edit(()=>repositories)}/>}
       {view.policy.repositories.map((r,i)=>{const idleTotal=warmIdleDraftTotal(r.pools);const persisted=savedPolicy?.repositories.some(repo=>repo.id===r.id) && view.policy.repositories.findIndex(repo=>repo.id===r.id)===i;return <div className="card" key={i}>
         <h3>Repository row {i + 1}</h3>
-        <label>GARM repository UUID<input required readOnly={commissioned || persisted} value={r.id} onChange={e=>repo(i,'id',e.target.value)}/></label>
+        <label>GARM repository UUID<input required readOnly={fixedAssignments || persisted} value={r.id} onChange={e=>repo(i,'id',e.target.value)}/></label>
         <label>Scheduling priority<input type="number" min="0" max="1000000" required value={r.priority ?? 0} onChange={e=>repo(i,'priority',e.target.value===''?'':Number(e.target.value))}/></label>
         <label>Fairness weight<input type="number" min="1" max="4294967295" required value={r.weight} onChange={e=>repo(i,'weight',e.target.value===''?'':Number(e.target.value))}/></label>
         <label>Repository runner cap<input type="number" min="0" max="1000000" required value={r.max_runners} onChange={e=>repo(i,'max_runners',e.target.value===''?'':Number(e.target.value))}/></label>
         {r.pools.map((p,j)=><div key={j}>
           <h4>Pool row {j + 1}</h4>
-          <label>GARM pool UUID<input required readOnly={commissioned} value={p.id} onChange={e=>pool(i,j,'id',e.target.value)}/></label>
+          <label>GARM pool UUID<input required readOnly={fixedAssignments} value={p.id} onChange={e=>pool(i,j,'id',e.target.value)}/></label>
           <label>Pool runner cap<input type="number" min="0" max={r.max_runners===''?undefined:r.max_runners} required value={p.max_runners} onChange={e=>pool(i,j,'max_runners',e.target.value===''?'':Number(e.target.value))}/></label>
           <label>Warm idle target<input type="number" min="0" max={p.max_runners===''?undefined:p.max_runners} required value={p.warm_idle} onChange={e=>pool(i,j,'warm_idle',e.target.value===''?'':Number(e.target.value))}/></label>
-          <button type="button" disabled={commissioned} onClick={()=>repo(i,'pools',r.pools.filter((_,x)=>x!==j))}>Remove pool from draft policy</button>
+          <button type="button" disabled={fixedAssignments} onClick={()=>repo(i,'pools',r.pools.filter((_,x)=>x!==j))}>Remove pool from draft policy</button>
         </div>)}
         <p>Draft soft pool idle targets combined: {idleTotal ?? 'not available until pool values are valid'}. This is not a guaranteed repository idle floor.</p>
-        <button type="button" disabled={commissioned} onClick={()=>repo(i,'pools',[...r.pools,{id:'',max_runners:0,warm_idle:0}])}>Add pool</button>
+        <button type="button" disabled={fixedAssignments} onClick={()=>repo(i,'pools',[...r.pools,{id:'',max_runners:0,warm_idle:0}])}>Add pool</button>
         {persisted
           ? <a href="#garm-management">Review repository pause, drain and unlink</a>
-          : <button type="button" disabled={commissioned} onClick={()=>edit(rows=>rows.filter((_,j)=>j!==i))}>Remove repository from draft policy</button>}
+          : <button type="button" disabled={fixedAssignments} onClick={()=>edit(rows=>rows.filter((_,j)=>j!==i))}>Remove repository from draft policy</button>}
       </div>;})}
-      <button type="button" disabled={commissioned} onClick={()=>edit(rows=>[...rows,{id:'',weight:1,max_runners:0,pools:[]}])}>Add repository</button>
+      <button type="button" disabled={fixedAssignments} onClick={()=>edit(rows=>[...rows,{id:'',weight:1,max_runners:0,pools:[]}])}>Add repository</button>
       <ServerGroups commissioned={commissioned} view={view} savedPolicy={savedPolicy} stale={comparisonStale} change={groups=>{setMessage('');setView(v=>({...v,policy:{...v.policy,groups}}));}}/>
       <BrokerPolicyReview saved={savedPolicy} draft={view.policy} stale={comparisonStale}/>
       {view.writes_enabled&&<><label>Separate management token<input type="password" autoComplete="off" ref={token}/></label>

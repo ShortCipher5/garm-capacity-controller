@@ -61,6 +61,7 @@ type GuardedDirWriterEnrollment struct {
 	CreateSigner                                                    ed25519.PrivateKey
 	ObservePool                                                     func(context.Context, admission.StockProviderAuthority) (stockidentity.Observation, error)
 	owner                                                           nativeidentity.Configuration
+	attestLanePolicy                                                bool
 }
 
 func (e GuardedDirWriterEnrollment) policyPinsReady() bool {
@@ -483,12 +484,7 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 			failed()
 			return true
 		}
-		reply, err := lane.Lease.Lease(ctx, in.LeaseRequest)
-		if err != nil {
-			failed()
-			return true
-		}
-		lease, headroom, err := verifyDirPlacementWitness(lane.Route, reply, in.LeaseRequest.Challenge)
+		reply, lease, headroom, err := lane.custodyWitness(ctx, in.LeaseRequest)
 		if err != nil {
 			failed()
 			return true
@@ -808,11 +804,21 @@ func (c *Client) ReleaseGuardedDir(ctx context.Context, request GuardedDirReleas
 }
 
 func dirPlacementWitness(ctx context.Context, lane GuardedDirWriterEnrollment, in dircustody.LeaseRequest) (nativeidentity.DirCustodyLease, nativeidentity.DirHeadroomEvidence, error) {
+	_, lease, sample, err := lane.custodyWitness(ctx, in)
+	return lease, sample, err
+}
+
+func (lane GuardedDirWriterEnrollment) custodyWitness(ctx context.Context, in dircustody.LeaseRequest) (dircustody.LeaseReply, nativeidentity.DirCustodyLease, nativeidentity.DirHeadroomEvidence, error) {
+	in.AttestExclusionPolicy = lane.attestLanePolicy
 	reply, err := lane.Lease.Lease(ctx, in)
 	if err != nil {
-		return nativeidentity.DirCustodyLease{}, nativeidentity.DirHeadroomEvidence{}, err
+		return reply, nativeidentity.DirCustodyLease{}, nativeidentity.DirHeadroomEvidence{}, err
 	}
-	return verifyDirPlacementWitness(lane.Route, reply, in.Challenge)
+	lease, headroom, err := verifyDirPlacementWitness(lane.Route, reply, in.Challenge)
+	if err == nil && lane.attestLanePolicy && !lease.AttestsExclusionPolicy(lane.Route.PolicyGeneration, lane.Route.ExclusionPolicySHA256) {
+		err = ErrConflict
+	}
+	return reply, lease, headroom, err
 }
 
 func verifyDirPlacementWitness(pin admission.GuardedDirRoute, reply dircustody.LeaseReply, challenge string) (nativeidentity.DirCustodyLease, nativeidentity.DirHeadroomEvidence, error) {

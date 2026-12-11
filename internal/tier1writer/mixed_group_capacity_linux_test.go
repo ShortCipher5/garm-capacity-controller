@@ -38,6 +38,38 @@ func TestActiveWriterConcurrentMixedSizeGroup(t *testing.T) {
 		_, err := client.IssueGrants(ctx, DeterministicOperationID("issue", key), state.Generation, batch)
 		return err
 	}
+	activation, auth, err := server.Store().LookupTier1Activation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subEnv := func(key string) admission.Tier1WriterEnvelope {
+		return admission.Tier1WriterEnvelope{OperationID: DeterministicOperationID("scaling-group", key), Generation: auth.Generation, Role: admission.Tier1RoleOperator, CallerFingerprint: activation.Spec.OperatorClientLeaf}
+	}
+	const subID = "8494e95b-8485-4347-b258-2a03550fabee"
+	draft := read().State.Policy
+	draft.Groups = append(draft.Groups, admission.ServerGroup{ID: subID, ParentID: draft.Groups[0].ID, Name: "Small builds", Hosts: []string{"host-a"}, Repositories: []string{}, Pools: []string{f.poolA}, Limit: draft.Groups[0].Limit, ProfileLimits: map[string]int64{"small": 1}})
+	seq, replay, err := server.Store().ReplaceActiveBrokerPolicy(ctx, subEnv("add"), draft)
+	if err != nil || replay || seq <= 0 {
+		t.Fatalf("subgroup add: %d %t %v", seq, replay, err)
+	}
+	if repeated, replay, err := server.Store().ReplaceActiveBrokerPolicy(ctx, subEnv("add"), draft); err != nil || !replay || repeated != seq {
+		t.Fatalf("subgroup replay: %d %t %v", repeated, replay, err)
+	}
+	moveMember := func(pool, host, key string) (int64, bool, error) {
+		policy := read().State.Policy
+		policy.Groups[1].Pools = []string{pool}
+		policy.Groups[1].Hosts = []string{host}
+		return server.Store().ReplaceActiveBrokerPolicy(ctx, subEnv(key), policy)
+	}
+	if _, _, err := moveMember(f.poolA, "not-enrolled", "unknown host"); !errors.Is(err, admission.ErrDenied) {
+		t.Fatalf("unknown nested host: %v", err)
+	}
+	if _, _, err := moveMember(f.poolB, "host-a", "move eligible pool"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := moveMember(f.poolA, "host-a", "restore eligible pool"); err != nil {
+		t.Fatal(err)
+	}
 	initial := read()
 	type result struct {
 		pool string
@@ -73,9 +105,13 @@ func TestActiveWriterConcurrentMixedSizeGroup(t *testing.T) {
 	// A policy reduction issued through the operator's writer envelope keeps
 	// the admitted obligations and refuses further growth on either side.
 	held := read()
-	activation, auth, err := server.Store().LookupTier1Activation(ctx)
-	if err != nil {
-		t.Fatal(err)
+	if charged, ok := held.State.Policy.GroupCharges(held.State.Allocated); !ok || charged[subID] != held.State.PoolProfiles[f.poolA].Resources || charged[draft.Groups[0].ID] != held.State.Allocated.Global {
+		t.Fatalf("mixed nested group charges: %+v", charged)
+	}
+	busy := held.State.Policy
+	busy.Groups = append([]admission.ServerGroup{}, busy.Groups[:1]...)
+	if _, _, err := server.Store().ReplaceActiveBrokerPolicy(ctx, subEnv("busy removal"), busy); !errors.Is(err, admission.ErrGroupMembership) {
+		t.Fatalf("moved a charged group: %v", err)
 	}
 	setDisk := func(limit int64, key string) {
 		draft := read().State.Policy
@@ -99,7 +135,15 @@ func TestActiveWriterConcurrentMixedSizeGroup(t *testing.T) {
 	if err := issue(before, f.poolB, "second-heavy"); !errors.Is(err, ErrDenied) {
 		t.Fatalf("expected size ceiling, got %v", err)
 	}
-	if err := issue(before, f.poolA, "second-small"); err != nil {
+	if err := issue(before, f.poolA, "subgroup-size-limit"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("subdivision limit: %v", err)
+	}
+	raised := read().State.Policy
+	raised.Groups[1].ProfileLimits = map[string]int64{"small": 2}
+	if _, _, err := server.Store().ReplaceActiveBrokerPolicy(ctx, subEnv("raise"), raised); err != nil {
+		t.Fatal(err)
+	}
+	if err := issue(read(), f.poolA, "second-small"); err != nil {
 		t.Fatal(err)
 	}
 	transport.Close()

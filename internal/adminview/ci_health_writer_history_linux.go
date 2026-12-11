@@ -34,6 +34,8 @@ type ciRecordedJob struct {
 	RunHandle       string                 `json:"run_link_handle,omitempty"`
 	JobHandle       string                 `json:"job_link_handle,omitempty"`
 	AllocationUsage *cihealth.MeasuredWire `json:"measured_runner_allocation,omitempty"`
+	FirstCounterAt  string                 `json:"first_sample_at,omitempty"`
+	LastCounterAt   string                 `json:"last_sample_at,omitempty"`
 }
 type ciRecordedHistory struct {
 	Expires time.Time       `json:"expires_at"`
@@ -97,6 +99,8 @@ func (s *CIHealthSnapshot) PublishDirFleetTiming(ctx context.Context, cycle cihe
 				Runner: ciInt(row.RunnerID), Server: row.Host, Profile: row.Profile, CPU: ciInt(row.Resources.CPU), RAM: ciInt(row.Resources.RAM), Disk: ciInt(row.Resources.Disk)}
 			if row.Usage != nil {
 				job.AllocationUsage = row.Usage.MeasuredAllocationWire()
+				job.FirstCounterAt = ciObservationTime(row.StartedAt.Add(row.Usage.Sampling.BeforeFirstSample))
+				job.LastCounterAt = ciObservationTime(row.CompletedAt.Add(-row.Usage.Sampling.AfterLastSample))
 			}
 			if row.Revision > 0 {
 				job.Revision = ciInt(row.Revision)

@@ -1247,6 +1247,7 @@ func (s *SQLiteStore) Snapshot(ctx context.Context) (SQLiteSnapshot, error) {
 		if err != nil {
 			return err
 		}
+		s.populateFleetSnapshot(tx, &result, released)
 		rows, err := tx.Query("SELECT sequence,kind,request_key,recorded_at FROM audit ORDER BY sequence DESC LIMIT 100")
 		if err != nil {
 			return err

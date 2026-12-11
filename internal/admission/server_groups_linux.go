@@ -8,10 +8,11 @@ import (
 	"time"
 )
 
-// IDs survive renames. Pools have a unique group. A host can serve several
-// groups under its single durable physical capacity budget.
+// IDs survive renames. A pool can have one outer group and one scaling
+// subdivision. A host can serve several groups under one physical budget.
 type ServerGroup struct {
 	ID            string           `json:"id"`
+	ParentID      string           `json:"parent_id,omitempty"`
 	Name          string           `json:"name"`
 	Hosts         []string         `json:"hosts"`
 	Repositories  []string         `json:"repositories"`
@@ -23,13 +24,15 @@ type ServerGroup struct {
 var ErrGroupMembership = errors.New("membership change needs fresh, uncharged members")
 
 type groupIndex struct {
-	byHost map[string][]string
-	byPool map[string]string
-	groups map[string]ServerGroup
+	byHost      map[string][]string
+	byPool      map[string]string
+	groups      map[string]ServerGroup
+	subdivision map[string]string
 }
 
 func indexGroups(p BrokerPolicy) (*groupIndex, error) {
-	x := &groupIndex{map[string][]string{}, map[string]string{}, map[string]ServerGroup{}}
+	x := &groupIndex{byHost: map[string][]string{}, byPool: map[string]string{}, groups: map[string]ServerGroup{}, subdivision: map[string]string{}}
+	subdivisionRepos := map[string]string{}
 	repos := map[string][]BrokerPoolPolicy{}
 	pools := map[string]bool{}
 	repoOwners := map[string]string{}
@@ -52,30 +55,62 @@ func indexGroups(p BrokerPolicy) (*groupIndex, error) {
 			}
 		}
 		x.groups[g.ID] = g
+		byPool, byRepo := x.byPool, repoOwners
+		if g.ParentID != "" {
+			byPool, byRepo = x.subdivision, subdivisionRepos
+		}
+		seenHosts := map[string]bool{}
 		for _, h := range g.Hosts {
-			if !validHostID(h) || slices.Contains(x.byHost[h], g.ID) {
+			if !validHostID(h) || seenHosts[h] {
 				return nil, ErrDenied
 			}
-			x.byHost[h] = append(x.byHost[h], g.ID)
+			seenHosts[h] = true
+			if g.ParentID == "" {
+				x.byHost[h] = append(x.byHost[h], g.ID)
+			}
 		}
 		for _, r := range g.Repositories {
 			members, ok := repos[r]
-			if !ok || repoOwners[r] != "" {
+			if !ok || byRepo[r] != "" {
 				return nil, ErrDenied
 			}
-			repoOwners[r] = g.ID
+			byRepo[r] = g.ID
 			for _, v := range members {
-				if x.byPool[v.ID] != "" {
+				if byPool[v.ID] != "" {
 					return nil, ErrDenied
 				}
-				x.byPool[v.ID] = g.ID
+				byPool[v.ID] = g.ID
 			}
 		}
 		for _, v := range g.Pools {
-			if !pools[v] || x.byPool[v] != "" {
+			if !pools[v] || byPool[v] != "" {
 				return nil, ErrDenied
 			}
-			x.byPool[v] = g.ID
+			byPool[v] = g.ID
+		}
+	}
+	for _, g := range p.Groups {
+		if g.ParentID == "" {
+			continue
+		}
+		parent, ok := x.groups[g.ParentID]
+		if !ok || parent.ParentID != "" {
+			return nil, ErrDenied
+		}
+		for _, h := range g.Hosts {
+			if !slices.Contains(parent.Hosts, h) {
+				return nil, ErrDenied
+			}
+		}
+		for _, repo := range g.Repositories {
+			if len(repos[repo]) == 0 && !slices.Contains(parent.Repositories, repo) {
+				return nil, ErrDenied
+			}
+		}
+	}
+	for pool, subgroup := range x.subdivision {
+		if x.groups[subgroup].ParentID != x.byPool[pool] {
+			return nil, ErrDenied
 		}
 	}
 	for _, ids := range x.byHost {
@@ -108,8 +143,8 @@ func (x *groupIndex) hasHost(group, host string) bool {
 }
 
 // GroupCharged returns attributable use for one named group. On a dedicated
-// server retain its whole-host subtotal. On a shared server, each pool belongs
-// to at most one group. Unattributed overhead remains in the physical budget.
+// server the outer group retains its physical subtotal. On a shared server
+// outer groups own disjoint pool charges. Subdivisions report member pool use.
 func (p BrokerPolicy) GroupCharged(group string, a Allocations) (Resources, bool) {
 	x, err := indexGroups(p)
 	if err != nil {
@@ -141,6 +176,19 @@ func (x *groupIndex) charged(group string, a Allocations) (Resources, bool) {
 		return Resources{}, false
 	}
 	var used Resources
+	if g.ParentID != "" {
+		// Host membership restricts new placements. A retained or orphaned
+		// member pool charge still counts even outside the current route.
+		if a.Pools == nil && a.Global != (Resources{}) {
+			return Resources{}, false
+		}
+		for pool, id := range x.subdivision {
+			if id == group && !accumulate(&used, a.Pools[pool]) {
+				return Resources{}, false
+			}
+		}
+		return used, true
+	}
 	for _, h := range g.Hosts {
 		if len(x.byHost[h]) > 1 {
 			if a.HostPools == nil && a.Hosts[h] != (Resources{}) {
@@ -170,9 +218,17 @@ func (x *groupIndex) allows(host, pool string, ad Allocations, delta Resources) 
 	if id == "" {
 		return true
 	}
-	g := x.groups[id]
-	used, ok := x.charged(id, ad)
-	return ok && fits(used, delta, g.Limit)
+	return x.fitsGroup(id, ad, delta) && x.allowsSubdivision(host, pool, ad, delta)
+}
+
+func (x *groupIndex) fitsGroup(id string, a Allocations, delta Resources) bool {
+	used, ok := x.charged(id, a)
+	return ok && fits(used, delta, x.groups[id].Limit)
+}
+
+func (x *groupIndex) allowsSubdivision(host, pool string, a Allocations, delta Resources) bool {
+	id := x.subdivision[pool]
+	return id == "" || slices.Contains(x.groups[id].Hosts, host) && x.fitsGroup(id, a, delta)
 }
 
 // checkGroupEdit is called under the same IMMEDIATE write lock as policy CAS
@@ -216,6 +272,18 @@ func checkGroupEdit(tx *sql.Tx, old, new BrokerPolicy, now time.Time) error {
 		return out
 	}
 	hosts, pools := map[string]bool{}, moved(a.byPool, b.byPool)
+	for pool := range moved(a.subdivision, b.subdivision) {
+		pools[pool] = true
+	}
+	for pool, id := range b.subdivision {
+		prev := a.groups[id]
+		next := b.groups[id]
+		for _, host := range prev.Hosts {
+			if !slices.Contains(next.Hosts, host) {
+				pools[pool] = true
+			}
+		}
+	}
 	for h, groups := range a.byHost {
 		if !slices.Equal(groups, b.byHost[h]) {
 			hosts[h] = true
@@ -244,9 +312,10 @@ func checkGroupEdit(tx *sql.Tx, old, new BrokerPolicy, now time.Time) error {
 	if len(addedLimits) != 0 {
 		previous := map[string]string{}
 		_, err := readBrokerPoolProfilesVisited(tx, nil, func(p BrokerPoolProfile) {
-			limits := addedLimits[b.byPool[p.Pool]]
+			outer := addedLimits[b.byPool[p.Pool]]
+			sub := addedLimits[b.subdivision[p.Pool]]
 			last := previous[p.Pool]
-			if last != "" && last != p.SizeProfile && (limits[last] || limits[p.SizeProfile]) {
+			if last != "" && last != p.SizeProfile && (outer[last] || outer[p.SizeProfile] || sub[last] || sub[p.SizeProfile]) {
 				pools[p.Pool] = true
 			}
 			previous[p.Pool] = p.SizeProfile
@@ -308,7 +377,10 @@ func checkProfileReassignment(tx *sql.Tx, config Config, old, next BrokerPoolPro
 	limits := groups.groups[groups.byPool[old.Pool]].ProfileLimits
 	_, fromLimited := limits[old.SizeProfile]
 	_, toLimited := limits[next.SizeProfile]
-	if !fromLimited && !toLimited {
+	subLimits := groups.groups[groups.subdivision[old.Pool]].ProfileLimits
+	_, fromSub := subLimits[old.SizeProfile]
+	_, toSub := subLimits[next.SizeProfile]
+	if !fromLimited && !toLimited && !fromSub && !toSub {
 		return nil
 	}
 	_, ready, _, _, err := sqliteMetadata(tx)

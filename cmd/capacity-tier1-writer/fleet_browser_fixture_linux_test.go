@@ -51,8 +51,13 @@ func TestServeFleetBrowserFixture(t *testing.T) {
 	if err := os.WriteFile(write, []byte(strings.Repeat("b", 64)), 0600); err != nil {
 		t.Fatal(err)
 	}
+	binding, err := srv.Store().LookupHostBinding(ctx, "host-a")
+	if err != nil {
+		t.Fatal(err)
+	}
 	cfg := writerServeConfig{FleetDashboard: &writerFleetDashboardConfig{
 		Listener: writerJobUsageDashboardConfig{Listen: address, Token: read, Assets: assets, TLS: cert}, WriteToken: write,
+		HostObservations: startBrowserMetricsFixture(t, binding.Sequence),
 	}}
 	stop, err := startWriterFleetDashboard(ctx, srv, cfg, nil)
 	if err != nil {

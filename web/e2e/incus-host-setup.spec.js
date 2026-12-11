@@ -1056,3 +1056,31 @@ test("Add Server shows only a complete logical ZFS reference from the matching p
     await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
   }
 });
+
+test("selecting a commissioned repository binds the handoff receipt to that registration",async({page})=>{
+  const ids=["11111111-1111-4111-8111-111111111111","22222222-2222-4222-8222-222222222222"];
+  await page.route("**/admin/api/v1/incus-setup",route=>route.fulfill({json:{targets:[{...target,repository_handoff_target:target.target_id,stock_stage_target:target.target_id,repository_handoff_ids:ids}]}}));
+  const seen=[];
+  await page.route("**/admin/api/v1/incus-setup/repository-handoff/status",route=>{
+    const req=route.request(),body=req.postDataJSON();
+    expect(req.headers().authorization).toBe("Bearer "+"c".repeat(64));
+    expect(body.target).toBe(target.target_id);
+    seen.push(body.repository_id);
+    const returned=seen.length===2?ids[0]:body.repository_id;
+    return route.fulfill({json:{target:target.target_id,repository_id:returned,owner:"team",name:returned===ids[0]?"alpha":"beta",
+      link_id:"33333333-3333-4333-8333-333333333333",github_id:"111",github_owner_id:"2",credential_name:"native-app",credential_id:27,
+      credential_updated_at:"2026-01-01T00:00:00Z",observed_at:new Date().toISOString(),forge_endpoint:"github",status:"linked_verified_native_registration"}});
+  });
+  const panel=await open(page),selector=panel.getByRole("combobox",{name:"Commissioned native repository"}),handoff=panel.getByRole("region",{name:"Stock GARM repository handoff"});
+  await expect(handoff).toHaveCount(0);
+  async function check(){
+    await handoff.getByLabel("Repository handoff management token").fill("c".repeat(64));
+    await handoff.getByRole("button",{name:"Check verified repository link"}).click();
+  }
+  await selector.selectOption(ids[0]);await check();
+  await expect(handoff.getByText("team/alpha")).toBeVisible();
+  await selector.selectOption(ids[1]);await expect(handoff.getByText("team/alpha")).toHaveCount(0);
+  await check();await expect(handoff.getByText(/No link was verified/)).toBeVisible();
+  await check();await expect(handoff.getByText("team/beta")).toBeVisible();
+  expect(seen).toEqual([ids[0],ids[1],ids[1]]);
+});

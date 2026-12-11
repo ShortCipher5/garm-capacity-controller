@@ -26,18 +26,26 @@ export function validateBrokerPolicy(p) {
   }
   if (p.groups !== undefined) {
     if (!Array.isArray(p.groups) || p.groups.length > 128) throw new Error('Invalid server group list.');
-    const groups=new Set(), repoSet=new Set(), poolSet=new Set();
+    const groups=new Set(), outerRepos=new Set(), outerPools=new Set(), subRepos=new Set(), subPools=new Set();
     const add=(s,id)=>{if(s.has(id)) throw new Error('Each repository or pool can belong to one group.'); s.add(id);};
     const byRepo=new Map(p.repositories.map(r=>[r.id,r.pools]));
     for(const g of p.groups){
       if(!g || !uuid(g.id) || groups.has(g.id) || typeof g.name!=='string' || !g.name.trim() || g.name.trim()!==g.name || new TextEncoder().encode(g.name).length>80 || /[\x00-\x1f\x7f]/.test(g.name)) throw new Error('Each group needs a valid unique ID and name.');
       groups.add(g.id);
+      const parent=g.parent_id ? p.groups.find(row=>row.id===g.parent_id) : null;
+      if (g.parent_id && (!parent || parent.parent_id)) throw new Error("Choose a commissioned parent group.");
+      if (parent && (!Array.isArray(g.hosts) || !g.hosts.every(host=>parent.hosts.includes(host)))) throw new Error("Select servers in the parent group.");
+      const repoSet=parent ? subRepos : outerRepos, poolSet=parent ? subPools : outerPools;
       if (g.profile_limits != null && (!g.profile_limits || typeof g.profile_limits !== "object" || Array.isArray(g.profile_limits) || Object.keys(g.profile_limits).length > 128 || Object.entries(g.profile_limits).some(([name, limit]) => !/^[a-z0-9-]{1,64}$/.test(name) || !count(limit)))) throw new Error('Profile caps must be whole runner counts from 0 to 1000000.');
       if(!g.limit || !['cpu_millis','ram_mib','runners'].every(k=>Number.isSafeInteger(g.limit[k]) && g.limit[k]>=0) || !count(g.limit.runners) || (!Number.isSafeInteger(g.limit.disk_mib??0) || (g.limit.disk_mib??0)<0)) throw new Error('Group ceilings must be whole, nonnegative values.');
       if(!Array.isArray(g.hosts)||!g.hosts.length||g.hosts.length>256||!Array.isArray(g.repositories)||!Array.isArray(g.pools)||g.repositories.length+g.pools.length>1000) throw new Error('Select at least one server and valid group membership.');
       const hostSet = new Set();
       for(const id of g.hosts){if(typeof id!=='string'||!id)throw new Error('Invalid group server.');if(hostSet.has(id))throw new Error("A server is listed twice in a group.");hostSet.add(id);}
       for(const id of g.repositories){if(!repos.has(id))throw new Error('Group references a repository absent from this draft.');add(repoSet,id);for(const pool of byRepo.get(id))add(poolSet,pool.id);}
+      if (parent) {
+        const allowed=new Set([...parent.pools,...parent.repositories.flatMap(id=>(byRepo.get(id)||[]).map(p=>p.id))]);
+        if (g.pools.some(id=>!allowed.has(id)) || g.repositories.some(id=>(byRepo.get(id)||[]).some(p=>!allowed.has(p.id)))) throw new Error('Select pools in the parent group.');
+      }
       for(const id of g.pools){if(!pools.has(id))throw new Error('Group references a pool absent from this draft.');add(poolSet,id);}
     }
   }

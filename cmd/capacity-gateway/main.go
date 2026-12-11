@@ -376,6 +376,11 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 		return err
 	}
 	defer closeStage()
+	scopeRuntimes, closeScopes, err := buildNativeRepositoryScopes(config, demandConfig, store, string(bytes.TrimSpace(token)))
+	if err != nil {
+		return err
+	}
+	defer closeScopes()
 	repoOriginRuntime, closeRepoOrigin, err := buildTier2RepoOriginRuntime(config.Admin, repositoryIdentity, string(bytes.TrimSpace(token)), config.Database)
 	if err != nil {
 		return err
@@ -383,6 +388,7 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 	defer closeRepoOrigin()
 	if config.Admin != nil {
 		config.Admin.garmRuntime = remoteManager
+		config.Admin.nativeScopeRuntimes = scopeRuntimes
 		config.Admin.tier2StockStageRuntime = stageRuntime
 		config.Admin.tier2RepoOriginRuntime = repoOriginRuntime
 	}
@@ -414,6 +420,17 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 		return err
 	}
 	defer closeAdmin()
+	if config.Admin != nil && (monitoring || config.Admin.HostObservations != nil) {
+		var fleet hostmetrics.FleetConfiguration
+		if config.Admin.HostObservations != nil {
+			fleet = *config.Admin.HostObservations
+		}
+		stopFleet, err := hostmetrics.StartFleetObservations(ctx, fleet, store, 0, func(event string) { log.Print(event) })
+		if err != nil {
+			return err
+		}
+		defer stopFleet()
+	}
 	if adminServer != nil {
 		if adminListener == nil {
 			adminListener, err = net.Listen("tcp", adminServer.Addr)

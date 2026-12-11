@@ -83,6 +83,10 @@ func NewReviewedTier2StockStager(reader, m *Manager, github *demandobserver.Repo
 	return &ReviewedTier2StockStager{reader: reader, manager: m, github: github, scope: scope, stageID: id}, nil
 }
 
+func (s *ReviewedTier2StockStager) BoundToHandoff(h *StockRepositoryHandoff) bool {
+	return h != nil && s.scope.ManualHandoff == h
+}
+
 func (s *ReviewedTier2StockStager) manualPlan() *manualRepositoryPlan {
 	if s.scope.ManualHandoff == nil {
 		return nil

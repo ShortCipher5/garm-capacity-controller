@@ -68,6 +68,12 @@ try {
   await expect(commissioned.getByLabel("Server host-a", { exact: true })).toBeDisabled();
   await commissioned.getByLabel("CPU ceiling (millicores)").fill("1500");
   await commissioned.getByLabel("Disk ceiling (MiB)").fill("8192");
+  await commissioned.getByRole("button", {name:"Add scaling group", exact:true}).click();
+  const nested = policy.getByRole("group", {name:"Group 2", exact:true});
+  await nested.getByLabel("Group name", {exact:true}).fill("Build queue");
+  await nested.getByLabel("Server host-a", {exact:true}).check();
+  await nested.getByLabel(/^Pool [0-9a-f]/).first().check();
+  await nested.getByLabel("Runner slot ceiling", {exact:true}).fill("1");
   await policy.getByLabel("Separate management token").fill(fixture.write);
   await submit(operator, policy.getByRole("button", { name: "Save capacity policy", exact: true }), 200);
   await expect(policy.getByLabel("Separate management token")).toHaveValue("");
@@ -75,6 +81,10 @@ try {
   await policy.getByRole("button", { name: "Reload policy (discard edits)", exact: true }).click();
   expect((await (await reload).json()).policy.groups[0].limit.disk_mib).toBe(8192);
   await expect(commissioned.getByLabel("Disk ceiling (MiB)")).toHaveValue("8192");
+
+  await expect(nested.getByLabel("Group name",{exact:true})).toHaveValue("Build queue");
+  await expect(nested.getByLabel(/^Pool [0-9a-f]/).first()).toBeChecked();
+  await expect(nested.getByLabel("Runner slot ceiling",{exact:true})).toHaveValue("1");
 
   // A browser with both credentials still cannot commission a new group by
   // submitting a draft to the policy endpoint.

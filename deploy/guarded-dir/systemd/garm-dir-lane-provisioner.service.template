@@ -1,13 +1,20 @@
 [Unit]
 Description=GARM capacity host-local lane provisioner
-After=local-fs.target network-online.target garm-dir-fence.service
+After=local-fs.target network-online.target garm-dir-lane-birth.socket
+Requires=garm-dir-lane-birth.socket
 Wants=network-online.target
 ConditionPathExists=/etc/garm-dir-lane/commissioned
 
 [Service]
 Type=exec
-User=root
-Group=root
+User=garm-dir-lane
+Group=garm-dir-lane
+StateDirectory=garm-dir-lane
+StateDirectoryMode=0700
+CapabilityBoundingSet=
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
 UMask=0077
 ExecStartPre=/usr/libexec/garm-capacity/capacity-dir-lane-provisioner check /etc/garm-dir-lane/config.json
 ExecStart=/usr/libexec/garm-capacity/capacity-dir-lane-provisioner run /etc/garm-dir-lane/config.json

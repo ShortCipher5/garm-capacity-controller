@@ -647,7 +647,7 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	if resp, err := remove(); err == nil || resp.BlockedReason != gateway.NativeStockBlockedDirIntake || owner.retireWrites.Load() != 0 {
 		t.Fatalf("unassigned original was allowed to drain: %+v %v", resp, err)
 	}
-	historyA := observeFixtureDirJob(t, store, pinA, defaultFixtureJob(f), 1, srv)
+	historyA := observeFixtureDirJob(t, store, pinA, defaultFixtureJob(f), 1)
 	var held *gatewayrpc.NativeStockDeleteHold
 	deleteRequest := gatewayrpc.NativeStockDeletionRequest{Controller: f.controllerID, PoolID: f.poolA, Handle: recovered.Handle}
 	if _, err := stockA.DeleteNativeStockProvider(ctx, deleteRequest); !errors.As(err, &held) || held.Reason != gateway.NativeStockBlockedDirIntake {
@@ -751,7 +751,7 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	// unattended shared lane.
 	bJob := fixtureJobParams{RepositoryGarmID: f.repoB, GitHubID: 31, WorkflowID: 41, RunID: 51, Attempt: 2, JobID: 61, RunnerID: 456, RunnerName: "runner-successor", Owner: "example", Name: "repo-b"}
 	ownerB.wantRunnerID, ownerB.wantJobID, ownerB.wantAttempt = 456, 61, 2
-	historyB := observeFixtureDirJob(t, store, pinB, bJob, 1, srv)
+	historyB := observeFixtureDirJob(t, store, pinB, bJob, 1)
 	bDeleteOp, err := gatewayDeleteOperationID(f.authB, bInstance.ProviderID)
 	if err != nil {
 		t.Fatal(err)
@@ -820,7 +820,7 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	}
 	cJob := fixtureJobParams{RepositoryGarmID: f.repoC, GitHubID: 33, WorkflowID: 43, RunID: 53, Attempt: 2, JobID: 63, RunnerID: 789, RunnerName: "runner-third", Owner: "example", Name: "repo-c"}
 	ownerC.wantRunnerID, ownerC.wantJobID, ownerC.wantAttempt = 789, 63, 2
-	historyC := observeFixtureDirJob(t, store, pinC, cJob, 1, srv)
+	historyC := observeFixtureDirJob(t, store, pinC, cJob, 1)
 	cDeleteOp, err := gatewayDeleteOperationID(f.authC, instC.ProviderID)
 	if err != nil {
 		t.Fatal(err)

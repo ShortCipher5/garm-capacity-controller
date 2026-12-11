@@ -421,3 +421,34 @@ test("filters retained exact attempts across two repositories through the real a
   await filters.getByRole("button", {name:"Clear filters"}).click();
   await expect(history.locator("details[data-ci-attempt]")).toHaveCount(2);
 });
+
+test("recorded original runner shows measured coverage and a sizing review for its own revision", async ({page}) => {
+  const now = Date.now();
+  const at = ms => new Date(now + ms).toISOString();
+  const payload = timing(at(0));
+  payload.coverage = "observed_subset";
+  const a = payload.timing.attempts[0];
+  payload.recorded_jobs = {expires_at:at(110000),jobs:[{
+    source:a.source, repository_id:a.repository_id, workflow_id:a.workflow_id, run_id:a.run_id,
+    attempt:a.attempt, job_id:a.jobs[1].id, runner_id:"9007199254741019", server:"east", profile:"build", revision:"17",
+    started_at:at(-202000), completed_at:at(-2000), observed_at:at(-1000),
+    execution:{basis:"observed_endpoints",nanoseconds:"200000000000"}, allocated_millicpu:"2000", allocated_ram_mib:"1024", allocated_disk_mib:"4096",
+    first_sample_at:at(-201000),last_sample_at:at(-11000),
+    measured_runner_allocation:{samples:8,window_ns:"200000000000",
+      cpu:{covered_ns:"190000000000",complete:false,average_millicpu:"1800",peak_interval_millicpu:"1980"},
+      ram:{covered_ns:"190000000000",complete:false,mean_bytes:"524288000",sample_peak_bytes:"536870912",gauge_samples:8},
+      disk:{state:"unavailable",reason:"disk_not_independently_measured"}}}]};
+  await page.route(overviewRoute,route=>route.fulfill({json:{...overview,ci_health_available:true}}));
+  await page.route(timingRoute,route=>route.fulfill({json:payload}));
+  await page.goto("/");
+  await login(page);
+  await page.getByRole("button",{name:"Load timing snapshot"}).click();
+  await page.getByRole("combobox",{name:"Execution server", exact:true}).selectOption("east");
+  const assignments=page.getByRole("region",{name:"Recorded runner assignments"});
+  await expect(assignments).toContainText("9007199254741019");
+  await assignments.getByText("CPU and memory",{exact:true}).click();
+  await expect(assignments).toContainText("average 1800 mCPU, interval peak 1980 mCPU over 95%");
+  await expect(assignments).toContainText("time-weighted mean 500 MiB over 95%");
+  await expect(assignments).toContainText("Review the CPU limit for build revision 17");
+  await expect(assignments).not.toContainText("Review the memory limit");
+});

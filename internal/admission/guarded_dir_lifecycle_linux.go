@@ -251,12 +251,9 @@ func (s *SQLiteStore) ActiveAdmitStagedDirStockCreate(ctx context.Context, env T
 	}
 	// Commit the stable exact registration identity for this operation.
 	// Observation times and renewable bootstrap credentials are never inputs.
-	var pendingIdentity string
-	if pin.Allocation.StorageLayout == nativeidentity.DirCapsuleLayout {
-		pendingIdentity, err = dirPendingCreateIdentity(env, pin, stock)
-		if err != nil {
-			return ExecutionPlan{}, false, 0, err
-		}
+	pendingIdentity, err := dirPendingCreateIdentity(env, pin, stock)
+	if err != nil {
+		return ExecutionPlan{}, false, 0, err
 	}
 	raw, err := json.Marshal([]any{env.RequestDigest, stock.registrationIdentity()})
 	if err != nil || !nonZeroDigest(env.RequestDigest) {
@@ -285,16 +282,9 @@ func (s *SQLiteStore) admitGuardedDirStockPlacement(ctx context.Context, env Tie
 		if err := guardedDirOwnerCurrent(tx, s.now(), act, pin, owner); err != nil {
 			return nil, err
 		}
-		var pendingDirGrantID string
-		if a.StorageLayout == nativeidentity.DirCapsuleLayout {
-			installed, err := dirPendingCreateSchema(tx, false)
-			if err != nil || !installed || stock == nil || pendingIdentity == "" {
-				return nil, ErrGuardedDirLifecycle
-			}
-			pendingDirGrantID, err = pendingDirGrant(tx, *stock, pendingIdentity)
-			if err != nil {
-				return nil, err
-			}
+		pendingDirGrantID, err := requiredPendingDirGrant(tx, pin, stock, pendingIdentity)
+		if err != nil {
+			return nil, err
 		}
 		if stock != nil {
 			if err := validateDirStockOriginTx(tx, *stock, pin, s.now()); err != nil {
@@ -307,21 +297,7 @@ func (s *SQLiteStore) admitGuardedDirStockPlacement(ctx context.Context, env Tie
 		if err := checkTier1PlacementPressureTx(tx, act, auth, authority, s.now, pressure); err != nil {
 			return nil, err
 		}
-		_, key := pin.keys()
-		guard := func(charges Allocations, b HostBinding, r Request, grant *BrokerGrant) error {
-			var linkage string
-			if grant == nil || tx.QueryRow("SELECT allocation_sha FROM guarded_dir_grant_links WHERE grant_id=? AND request_key=?", grant.ID, a.RequestKey).Scan(&linkage) != nil ||
-				linkage != a.Digest() {
-				return ErrGuardedDirLifecycle
-			}
-			now := s.now()
-			available, _, ok := sample.Current(a, now)
-			if r.Host != a.Host || !guardedDirHostMatches(pin, b) || !ok || !sample.SameCustodyChallenge(lease) || !lease.SignedBy(key) || !lease.PermitsCreate(a, now) ||
-				!meetsDirHeadroom(available, pin.FreeFloor, a.AllocatedBytes, charges.Hosts[r.Host].Disk) {
-				return ErrGuardedDirLifecycle
-			}
-			return nil
-		}
+		guard := s.guardedDirPlacementGuard(tx, pin, lease, sample)
 		plan, denied, err := s.admitPlacementTx(tx, request, &origin, placementGuard{dirAllocationKey: a.RequestKey, pendingDirGrantID: pendingDirGrantID, check: guard})
 		if err != nil {
 			return nil, err
@@ -548,4 +524,23 @@ func (s *SQLiteStore) ReadActiveGuardedDirDelete(ctx context.Context, pin Guarde
 		return DirRetainedDelete{}, err
 	}
 	return out, nil
+}
+
+func (s *SQLiteStore) guardedDirPlacementGuard(tx *sql.Tx, pin GuardedDirRoute, lease nativeidentity.DirCustodyLease, sample nativeidentity.DirHeadroomEvidence) func(Allocations, HostBinding, Request, *BrokerGrant) error {
+	a := pin.Allocation
+	_, key := pin.keys()
+	return func(charges Allocations, b HostBinding, r Request, grant *BrokerGrant) error {
+		var linkage string
+		if grant == nil || tx.QueryRow("SELECT allocation_sha FROM guarded_dir_grant_links WHERE grant_id=? AND request_key=?", grant.ID, a.RequestKey).Scan(&linkage) != nil ||
+			linkage != a.Digest() {
+			return ErrGuardedDirLifecycle
+		}
+		now := s.now()
+		available, _, ok := sample.Current(a, now)
+		if r.Host != a.Host || !guardedDirHostMatches(pin, b) || !ok || !sample.SameCustodyChallenge(lease) || !lease.SignedBy(key) || !lease.PermitsCreate(a, now) ||
+			!meetsDirHeadroom(available, pin.FreeFloor, a.AllocatedBytes, charges.Hosts[r.Host].Disk) {
+			return ErrGuardedDirLifecycle
+		}
+		return nil
+	}
 }

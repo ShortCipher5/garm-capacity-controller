@@ -132,7 +132,7 @@ func (s *SQLiteStore) LinkStockRepositoryPolicy(ctx context.Context, pin Tier2St
 	return revision + 1, nil
 }
 
-func checkStockRepositoryPolicyEdit(ctx context.Context, tx *sql.Tx, old, next BrokerPolicy, commissionedRepo string) error {
+func checkStockRepositoryPolicyEdit(ctx context.Context, tx *sql.Tx, old, next BrokerPolicy, commissionedRepos []string) error {
 	find := func(policy BrokerPolicy, id string) ([]BrokerPoolPolicy, bool) {
 		for _, repo := range policy.Repositories {
 			if repo.ID == id {
@@ -141,7 +141,7 @@ func checkStockRepositoryPolicyEdit(ctx context.Context, tx *sql.Tx, old, next B
 		}
 		return nil, false
 	}
-	if commissionedRepo != "" {
+	for _, commissionedRepo := range commissionedRepos {
 		before, wasLinked := find(old, commissionedRepo)
 		after, willLink := find(next, commissionedRepo)
 		if wasLinked != willLink || len(before) != len(after) {

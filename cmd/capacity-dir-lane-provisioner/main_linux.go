@@ -19,6 +19,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -27,6 +28,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/lanebirth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/laneprovision"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
@@ -44,6 +46,7 @@ type configuration struct {
 	// CommissionedMarker must exist before any lane is driven: installed
 	// qualification under #907 is an operator decision, not a CI result.
 	CommissionedMarker string `json:"commissioned_marker"`
+	HostBirthSocket    string `json:"host_birth_socket"`
 	LaneRoot           string `json:"lane_root"`
 	MaxAttempts        int    `json:"max_attempts"`
 	DemandFile         string `json:"demand_file"`
@@ -113,7 +116,7 @@ func load(path string, dst *configuration) error {
 }
 
 func (c configuration) validateWiring() error {
-	if c.PollInterval < 1 || c.PollInterval > 86400 || c.CommissionedMarker == "" || c.LaneRoot == "" || len(c.Lane.Hosts) != 1 ||
+	if !filepath.IsAbs(c.HostBirthSocket) || filepath.Clean(c.HostBirthSocket) != c.HostBirthSocket || c.PollInterval < 1 || c.PollInterval > 86400 || c.CommissionedMarker == "" || c.LaneRoot == "" || len(c.Lane.Hosts) != 1 ||
 		(c.DemandFile == "") == (c.DemandGarm == nil) ||
 		c.Writer.Endpoint == "" || len(c.Writer.ServerLeafFingerprint) != 64 || c.Lane.Validate() != nil {
 		return errConfig
@@ -163,6 +166,9 @@ func run(ctx context.Context, cfg configuration, checkOnly bool) error {
 		return err
 	}
 	if !checkOnly {
+		if os.Geteuid() == 0 {
+			return errors.New("lane provisioner requires its enrolled unprivileged service uid")
+		}
 		if err := cfg.validate(); err != nil {
 			return err
 		}
@@ -255,10 +261,13 @@ func run(ctx context.Context, cfg configuration, checkOnly bool) error {
 			},
 		}
 	}
-	effects, err := laneprovision.NewProductionEffects(cfg.Lane, writer, demand, dircustody.AllocateLaneStorage, prior)
+	effects, err := laneprovision.NewProductionEffects(cfg.Lane, writer, demand, func(ctx context.Context, spec dircustody.AllocateSpec) (dircustody.AllocationResult, error) {
+		return lanebirth.Allocate(ctx, cfg.HostBirthSocket, spec)
+	}, prior)
 	if err != nil {
 		return err
 	}
+	effects.HostReadiness = func(ctx context.Context) error { return lanebirth.Ready(ctx, cfg.HostBirthSocket) }
 	if checkOnly {
 		return nil
 	}

@@ -17,26 +17,49 @@ func (s *SQLiteStore) LookupNativeRetirementHistory(ctx context.Context, permit,
 	}
 	var deleted NativeRetirementReceipt
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		intent, _, err := nativeRetirementIntent(tx, permit)
+		intent, intentDigest, err := nativeRetirementIntent(tx, permit)
 		if err != nil || intent.RequestKey != requestKey {
 			return ErrRetirementAuthority
 		}
 		if _, err := nativeJobRecord(tx, permit, "completed"); err != nil {
 			return err
 		}
-		for _, name := range []string{NativeRetireStop, NativeRetireDelete} {
-			claim, err := nativeRetirementClaimByStep(tx, permit, name)
+		// The intent recursively verifies the original allocation and job. All
+		// four receipts share it and its domain within this read transaction.
+		// Validate each phase once in order, including the STOP predecessor
+		// of DELETE, so repeated provenance reads do not consume the live
+		// owner's evidence window.
+		env, _, err := nativeEnvelopeRecord(tx, permit)
+		if err != nil {
+			return err
+		}
+		binding, err := nativeDomainRecord(tx, env.DomainBindingSequence)
+		if err != nil {
+			return err
+		}
+		var prior NativeRetirementReceipt
+		for _, step := range []string{NativeRetireStop, NativeRetireDelete} {
+			var id string
+			if err := tx.QueryRowContext(ctx, "SELECT claim_id FROM native_retirement_claims WHERE permit_id=? AND step=?", permit, step).Scan(&id); err != nil {
+				return err
+			}
+			claim, err := nativeRetirementClaimRow(tx, id)
 			if err != nil {
 				return err
 			}
-			receipt, err := nativeRetirementReceipt(tx, claim.ID, "succeeded")
+			if claim.Step != step || validateRetirementClaimIntent(claim, intent, intentDigest) != nil || step == NativeRetireDelete && claim.ClaimedAt.Before(prior.ObservedAt) {
+				return ErrRetirementAuthority
+			}
+			row, err := nativeRetirementReceiptRow(tx, claim.ID, "succeeded")
 			if err != nil {
 				return err
 			}
-			if name == NativeRetireDelete {
-				deleted = receipt
+			prior, err = validateNativeRetirementReceipt(tx, row, claim, intent, binding, "succeeded")
+			if err != nil {
+				return err
 			}
 		}
+		deleted = prior
 		// Commit sequence establishes order even when observed timestamps tie.
 		var ordered int
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM native_job_observations j

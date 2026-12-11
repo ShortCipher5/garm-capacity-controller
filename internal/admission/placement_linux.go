@@ -123,6 +123,7 @@ func (s *SQLiteStore) admitPlacement(ctx context.Context, request PlacementReque
 }
 
 type placementGuard struct {
+	validationOnly    bool
 	dirAllocationKey  string
 	pendingDirGrantID string
 	check             func(Allocations, HostBinding, Request, *BrokerGrant) error
@@ -328,6 +329,9 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 	}
 	result = ExecutionPlan{Request: req, Execution: request.Execution, HostBindingSequence: bindings[selected].Sequence, CreatedAt: now.UTC()}
 	result.Execution.Profiles = append([]string(nil), request.Execution.Profiles...)
+	if len(guards) == 1 && guards[0].validationOnly {
+		return result, nil, nil
+	}
 	raw, err := json.Marshal(result)
 	if err != nil || len(raw) > 16384 {
 		return ExecutionPlan{}, nil, ErrExecutionPlan

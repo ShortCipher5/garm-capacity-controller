@@ -50,7 +50,7 @@ function SharedGroupCapacity({ group }) {
   const full = dimensions.filter(([, cap, used]) => cap > 0 && used >= cap).map(([name]) => name);
   return (
     <div className="shared-group-capacity">
-      <div>Shared group {group.name || group.id} · {charged.runners}/{limit.runners} slots charged</div>
+      <div>{group.parent_id ? "Scaling group" : "Shared group"} {group.name || group.id} · {charged.runners}/{limit.runners} slots charged</div>
       {details ? <div>{details.unknown_runners} unknown · {details.unused_grant_runners} unused grants (included in charges)</div>
         : <div>Shared charge breakdown unavailable</div>}
       {zero.length > 0 && <div className="drain-warning">Zero shared budget for {zero.join(", ")}. <a href="#broker-policy">Review shared group limits</a>.</div>}
@@ -100,7 +100,7 @@ export function ScalingLimitsSummary({ read, initialView = null, onObservation }
   const groupsByPool = new Map();
   for (const group of view?.groups || []) {
     for (const pool of group.pools || []) {
-      groupsByPool.set(pool, groupsByPool.has(pool) ? null : group);
+      groupsByPool.set(pool, [...(groupsByPool.get(pool)||[]),group]);
     }
   }
 
@@ -200,8 +200,13 @@ export function ScalingLimitsSummary({ read, initialView = null, onObservation }
                               upstreamVerified={pool.upstream_state === "observed" && Boolean(pool.upstream_garm)} />
                             <PoolHoldAction hold={pool.placement_hold}
                               settingsObserved={pool.upstream_state === "observed" && Boolean(pool.upstream_garm)} />
-                            {groupsByPool.get(pool.pool_id) && <SharedGroupCapacity group={groupsByPool.get(pool.pool_id)} />}
-                            {groupsByPool.has(pool.pool_id) && groupsByPool.get(pool.pool_id) === null && <div>Shared group membership unverified</div>}
+                            {(() => {
+                              const groups=groupsByPool.get(pool.pool_id)||[];
+                              if (groups.length>1 && !(groups.length===2 && groups.some(parent=>!parent.parent_id && groups.some(child=>child.parent_id===parent.id)))) {
+                                return <div>Shared group membership unverified</div>;
+                              }
+                              return groups.map(group=><SharedGroupCapacity key={group.id} group={group}/>);
+                            })()}
                           </td>
                         </tr>
                       ))}
@@ -220,7 +225,7 @@ export function ScalingLimitsSummary({ read, initialView = null, onObservation }
               <ul>
                 {view.groups.map((g) => (
                   <li key={g.id}>
-                    <strong>{g.name || g.id}</strong> · hosts <code>{g.hosts.join(", ")}</code>, pools <code>{g.pools.join(", ")}</code> · {g.live_allocated_runners}/{g.controller_max_runners} slots charged
+                    <strong>{g.name || g.id}</strong>{g.parent_id && <> · scaling group within {view.groups.find(parent=>parent.id===g.parent_id)?.name || g.parent_id}</>} · hosts <code>{g.hosts.join(", ")}</code>, pools <code>{g.pools.join(", ")}</code> · {g.live_allocated_runners}/{g.controller_max_runners} slots charged
                     {g.limit && g.charged && <div>Budget {resources(g.limit)} · Charged {resources(g.charged)}</div>}
                     {g.over_limit_new_placements_stopped ? <> · <strong>Over limit — new placements stopped</strong></> :
                       g.placement_hold && <div>{placementHoldLabel(g.placement_hold)}</div>}

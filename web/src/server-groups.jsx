@@ -9,18 +9,28 @@ export function ServerGroups({view,savedPolicy,stale,change,commissioned=false})
   const groups=view.policy.groups||[], repos=view.policy.repositories;
   const set=(i,patch)=>change(groups.map((g,n)=>n===i?{...g,...patch}:g));
   const toggle=(list,id)=>list.includes(id)?list.filter(v=>v!==id):[...list,id];
-  function pick(i,g,field,id,label){
-    return <label key={id}><input type="checkbox" disabled={commissioned} checked={g[field].includes(id)} onChange={()=>set(i,{[field]:toggle(g[field],id)})}/>{label}</label>;
+  function addGroup(parent){
+    change([...groups,{id:crypto.randomUUID(),...(parent ? {parent_id:parent.id} : {}),name:'',hosts:[],repositories:[],pools:[],limit:{cpu_millis:0,ram_mib:0,disk_mib:0,runners:0}}]);
+  }
+  function eligibleRows(g) {
+    if (!g.parent_id) return repos;
+    const parent = groups.find(row => row.id === g.parent_id);
+    return repos.map(r => ({...r, pools:r.pools.filter(p => parent.repositories.includes(r.id) || parent.pools.includes(p.id))}))
+      .filter(r => r.pools.length || parent.repositories.includes(r.id));
+  }
+  function pick(i,g,field,id,label,invalid=false){
+    return <label key={id}><input type="checkbox" disabled={invalid || (commissioned && !g.parent_id)} checked={g[field].includes(id)} onChange={()=>set(i,{[field]:toggle(g[field],id)})}/>{label}</label>;
   }
   return <section aria-label="Server groups"><h3>Shared server groups</h3>
-    <p>Groups can share a server. Each pool belongs to one group and every placement draws from the same physical server budget. {commissioned ? "The active writer uses the commissioned server and pool assignments shown below." : "Selecting a repository includes all its policy pools, including pools added later. Alternatively, select individual pools."} Zero CPU, RAM or runner slots pauses growth. A zero disk ceiling uses the existing server and pool disk budgets.</p>
+    <p>Groups can share a server. Each pool belongs to one group and every placement draws from the same physical server budget. {commissioned ? "An operator-managed scaling group can limit a subset of a commissioned group. Runners in a scaling group count toward both limits." : "Selecting a repository includes all its policy pools, including pools added later. Alternatively, select individual pools."} Zero CPU, RAM or runner slots pauses growth. A zero disk ceiling uses the existing server and pool disk budgets.</p>
     <p>These caps apply inside the SQLite admission ledger. They do not prove that a deployed GARM provider routes every creation through this controller.</p>
     <h4>Saved group limits and charges {stale?'(stale, reload required)':''}</h4>
     {!(savedPolicy.groups||[]).length && <p>No saved groups.</p>}
-    {(savedPolicy.groups||[]).map(g=>{const used=view.group_charges[g.id];return <p key={g.id}>{g.name}: {used ? `${used.cpu_millis}/${g.limit.cpu_millis} millicores, ${used.ram_mib}/${g.limit.ram_mib} MiB, ${used.disk_mib} MiB disk against ${g.limit.disk_mib || "no additional"} group ceiling, ${used.runners}/${g.limit.runners} slots charged/limit` : 'charge unavailable'}. Global, host and pool limits also apply.</p>;})}
+    {(savedPolicy.groups||[]).map(g=>{const used=view.group_charges[g.id];return <p key={g.id}>{g.name}: {used ? `${used.cpu_millis}/${g.limit.cpu_millis} millicores, ${used.ram_mib}/${g.limit.ram_mib} MiB, ${Number.isFinite(used.disk_mib) ? `${used.disk_mib} MiB disk against ${g.limit.disk_mib || "no additional"} group ceiling` : "disk charge unavailable"}, ${used.runners}/${g.limit.runners} slots charged/limit` : 'charge unavailable'}. Global, host and pool limits also apply.</p>;})}
     <h4>Draft groups</h4>
     {groups.map((g,i)=><fieldset key={g.id}><legend>Group {i+1}</legend>
-      {commissioned && <p>Commissioned group ID <code>{g.id}</code></p>}
+      {g.parent_id ? <p>Operator-managed scaling group within <strong>{groups.find(parent=>parent.id===g.parent_id)?.name}</strong>. Group ID <code>{g.id}</code>. Include the commissioned server for each selected pool. Membership can move once the affected pool’s charges clear.</p>
+        : commissioned && <p>Commissioned group ID <code>{g.id}</code></p>}
       <label>Group name<input required value={g.name} onChange={e=>set(i,{name:e.target.value})}/></label>
       {[['cpu_millis','CPU ceiling (millicores)'],['ram_mib','RAM ceiling (MiB)'],['disk_mib','Disk ceiling (MiB)'],['runners','Runner slot ceiling']].map(([k,label])=><label key={k}>{label}<input type="number" min="0" step="1" required value={g.limit[k]??0} onChange={e=>set(i,{limit:{...g.limit,[k]:e.target.value===''?'':Number(e.target.value)}})}/></label>)}
       {(view.eligible_profiles?.length || Object.keys(g.profile_limits||{}).length) > 0 && <fieldset><legend>Runner limits by size</legend>
@@ -31,10 +41,11 @@ export function ServerGroups({view,savedPolicy,stale,change,commissioned=false})
           set(i,{profile_limits:limits});
         }}/></label>)}
       </fieldset>}
-      <p>Eligible servers</p>{view.eligible_hosts.map(h=>pick(i,g,'hosts',h,'Server '+h))}
-      <p>Member repositories or pools</p>{repos.filter(r=>r.id).map(r=><div key={r.id}>{pick(i,g,'repositories',r.id,'All pools of '+r.id)}{r.pools.filter(p=>p.id).map(p=>pick(i,g,'pools',p.id,'Pool '+p.id))}</div>)}
-      <button type="button" disabled={commissioned} onClick={()=>change(groups.filter(x=>x.id!==g.id))}>Remove group from draft</button>
+      <p>Eligible servers</p>{(g.parent_id ? groups.find(row=>row.id===g.parent_id).hosts : view.eligible_hosts).map(h=>pick(i,g,'hosts',h,'Server '+h))}
+      <p>Member repositories or pools</p>{eligibleRows(g).filter(r=>r.id).map(r=><div key={r.id}>{pick(i,g,'repositories',r.id,'All pools of '+r.id,r.pools.length!==repos.find(row=>row.id===r.id).pools.length)}{r.pools.filter(p=>p.id).map(p=>pick(i,g,'pools',p.id,'Pool '+p.id))}</div>)}
+      <button type="button" disabled={(commissioned && !g.parent_id) || groups.some(row=>row.parent_id===g.id)} onClick={()=>change(groups.filter(x=>x.id!==g.id))}>Remove group from draft</button>
+      {commissioned && !g.parent_id && <button type="button" onClick={()=>addGroup(g)}>Add scaling group</button>}
     </fieldset>)}
-    <button type="button" disabled={commissioned} onClick={()=>change([...groups,{id:crypto.randomUUID(),name:'',hosts:[],repositories:[],pools:[],limit:{cpu_millis:0,ram_mib:0,disk_mib:0,runners:0}}])}>Add server group</button>
+    <button type="button" disabled={commissioned} onClick={()=>addGroup(null)}>Add server group</button>
   </section>;
 }

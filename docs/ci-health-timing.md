@@ -339,7 +339,15 @@ retained START, execution plan and exact GitHub job sighting. A recorded
 assignment can outlive the runner. It retains its last observed phase.
 The size name and revision appear only when the original consumed grant and
 immutable broker profile agree. CPU, RAM and disk reservations come from
-the executed plan. The fleet listener polls the authenticated original directory owner every
+the executed plan. The GitHub timing reader selects at most four enrolled repositories per
+pass. Larger configurations rotate through batches every four minutes after
+the prior pass completes. Each publication shows only that batch. Its live
+authorization and display lease last at most two minutes. At 100 repositories
+one rotation takes at least 100 minutes. Workflows without a positive observation
+in the current batch do not publish archived assignments. Capacity accounting
+and owner counter sampling operate independently of the GitHub batch.
+
+The fleet listener polls the authenticated original directory owner every
 30 seconds. The owner verifies the running instance around a read through
 the payload cgroup descriptor it retained at START. After an exact job
 completion, the writer reduces readings wholly inside that job's window.
@@ -349,6 +357,10 @@ At most 241 recent points per original are retained. Missing readings, windows
 with fewer than two interior readings, inconsistent counters, a gap over two
 minutes, or a conflicting assignment cannot produce measured usage. Directory
 disk usage remains unavailable. Stopping the fleet dashboard stops sampling.
+The job's sizing review flags CPU or memory with an average of at least 90%
+of the original reservation over at least 90% of a one-minute or longer job
+with four or more readings. The suggestion applies to the observed original
+profile revision. A numeric target requires independently comparable work.
 
 The qualified native counter path can separately display measured CPU and
 RAM, the enrolled server, numeric runner registration and immutable broker

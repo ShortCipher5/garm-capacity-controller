@@ -46,6 +46,7 @@ func (o *nativeBridgeOwner) serveRetirement(w http.ResponseWriter, r *http.Reque
 			return true
 		}
 		o.retirementClaims[step] = claim
+		o.retirementIntent = intent
 		if o.retirementCancel != nil {
 			cancel := o.retirementCancel
 			o.retirementCancel = nil
@@ -85,10 +86,12 @@ func (o *nativeBridgeOwner) serveRetirement(w http.ResponseWriter, r *http.Reque
 		w.WriteHeader(404)
 		return true
 	}
-	intent, _, e := o.store.LookupNativeRetirement(r.Context(), claim.PermitID)
-	if e != nil {
-		o.t.Error(e)
-		w.WriteHeader(500)
+	// The protocol owner reports its own retained original. The coordinator
+	// independently checks canonical writer history before accepting the
+	// response. Never rebuild an owner's diagnostic by rereading the writer.
+	intent := o.retirementIntent
+	if intent.PermitID != claim.PermitID {
+		w.WriteHeader(http.StatusConflict)
 		return true
 	}
 	outcome := "accepted"

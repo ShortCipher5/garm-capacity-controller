@@ -27,16 +27,17 @@ type BrokerGrantSpec struct {
 	ExpiresAt           time.Time              `json:"expires_at"`
 }
 type BrokerGrant struct {
-	ID               string          `json:"id"`
-	Spec             BrokerGrantSpec `json:"spec"`
-	State            string          `json:"state"`
-	RequestKey       string          `json:"request_key,omitempty"`
-	StagedDirStorage bool            `json:"staged_dir_storage,omitempty"`
-	PendingDirCreate bool            `json:"pending_dir_create,omitempty"`
-	issuedSequence   int64
-	IssuedAt         time.Time `json:"-"`
-	EvidenceBound    bool      `json:"-"`
-	superseded       bool
+	ID                   string          `json:"id"`
+	Spec                 BrokerGrantSpec `json:"spec"`
+	State                string          `json:"state"`
+	RequestKey           string          `json:"request_key,omitempty"`
+	StagedDirStorage     bool            `json:"staged_dir_storage,omitempty"`
+	PendingDirCreate     bool            `json:"pending_dir_create,omitempty"`
+	PendingDirRequestKey string          `json:"-"`
+	issuedSequence       int64
+	IssuedAt             time.Time `json:"-"`
+	EvidenceBound        bool      `json:"-"`
+	superseded           bool
 }
 
 // Superseded reports that a coherent ledger read found a newer reconciliation,
@@ -275,7 +276,17 @@ func sqliteAllocationsForPurpose(tx *sql.Tx, c Config, r map[string]Reservation,
 	if e = addArtifactOverheads(&out, c, artifacts); e != nil {
 		return Allocations{}, e
 	}
-	if !planning {
+	if planning {
+		exists, err := dirLaneTableExists(tx)
+		if err != nil {
+			return Allocations{}, err
+		}
+		if exists {
+			if err := verifyDirLaneUpgrade(tx); err != nil {
+				return Allocations{}, err
+			}
+		}
+	} else {
 		if err := addReservedDirLaneCharges(tx, &out); err != nil {
 			return Allocations{}, err
 		}
@@ -946,7 +957,7 @@ func namedGroupRunnerLimitOnly(shared *sharedAdmission, g BrokerGrantSpec, alloc
 	}
 	id := shared.groups.byPool[g.Authority.PoolID]
 	group, ok := shared.groups.groups[id]
-	if id == "" || !ok || !shared.groups.hasHost(id, g.Host) {
+	if id == "" || !ok || !shared.groups.hasHost(id, g.Host) || !shared.groups.allowsSubdivision(g.Host, g.Authority.PoolID, allocated, g.Resources) {
 		return "", 0, 0, false
 	}
 	used, ok := shared.groups.charged(id, allocated)
@@ -1139,9 +1150,29 @@ func markSupersededGrants(tx *sql.Tx, grants []BrokerGrant, profiles map[string]
 	if err := tx.QueryRow("SELECT COALESCE(max(sequence),0) FROM audit WHERE kind IN ('reconciliation_completed','advisory_broker_policy_replaced')").Scan(&barrier); err != nil {
 		return err
 	}
+	// An authenticated revalidation dedicates one staged grant to its exact
+	// pending stock CREATE. A later barrier invalidates that evidence again.
+	renewals := map[string]int64{}
+	rows, err := tx.Query(`SELECT request_key,MAX(sequence) FROM audit
+ WHERE kind='dir_staged_grant_revalidated' AND sequence>? GROUP BY request_key`, barrier)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var seq int64
+		if err := rows.Scan(&id, &seq); err != nil {
+			return err
+		}
+		renewals[id] = seq
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
 	for i, g := range grants {
 		if g.State == "unused" {
-			grants[i].superseded = g.issuedSequence <= max(barrier, profiles[g.Spec.Authority.PoolID].Sequence)
+			grants[i].superseded = max(g.issuedSequence, renewals[g.ID]) <= max(barrier, profiles[g.Spec.Authority.PoolID].Sequence)
 		}
 	}
 	return nil

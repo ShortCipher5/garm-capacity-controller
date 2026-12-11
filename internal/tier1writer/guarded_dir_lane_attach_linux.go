@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
@@ -78,7 +79,7 @@ func (s *Server) RegisterDirLaneTemplate(host string, tpl GuardedDirWriterEnroll
 		if !ok {
 			return ErrUnavailable
 		}
-		entry, err := s.enrollLane(ctx, act, tpl, route, laneEnrollmentAuthority{auth.Generation, owner.OwnerClientLeaf})
+		entry, err := s.enrollLane(ctx, act, tpl, route, laneEnrollmentAuthority{generation: auth.Generation, peer: owner.OwnerClientLeaf, restored: true})
 		if err != nil {
 			return err
 		}
@@ -105,16 +106,26 @@ func (s *Server) RegisterDirLaneTemplate(host string, tpl GuardedDirWriterEnroll
 type laneEnrollmentAuthority struct {
 	generation uint64
 	peer       string
+	restored   bool
 }
 
 func (s *Server) enrollLane(ctx context.Context, act admission.Tier1ActivationRecord, tpl GuardedDirWriterEnrollment, route admission.GuardedDirRoute, authority laneEnrollmentAuthority) (GuardedDirWriterEnrollment, error) {
 	if tpl.Route.OwnerKey != route.OwnerKey || tpl.Route.StorageKey != route.StorageKey || tpl.Route.FreeFloor != route.FreeFloor ||
-		tpl.Route.PolicyGeneration != route.PolicyGeneration || tpl.Route.ExclusionPolicySHA256 != route.ExclusionPolicySHA256 {
+		tpl.Route.PolicyGeneration != route.PolicyGeneration || !route.PolicyPinned() {
 		return tpl, ErrConflict
 	}
 	res, err := s.store.LookupDirLaneReservation(ctx, route.Allocation.RequestKey)
 	if err != nil || res.RepositoryNumericID != tpl.RepositoryNumericID || !slices.Contains(tpl.AllowedWorkflowIDs, res.WorkflowDefinitionID) {
 		return tpl, ErrConflict
+	}
+	tpl.attestLanePolicy = true
+	// Restored routes came from the immutable writer enrollment. Requiring
+	// a new CREATE lease during retirement would prevent recovery of that
+	// original. A newly proposed route must attest its measured policy.
+	if !authority.restored {
+		if err := verifyNewDirLanePolicy(ctx, tpl, route); err != nil {
+			return tpl, err
+		}
 	}
 	tpl.Route = route
 	provider := *tpl.Provider
@@ -126,6 +137,31 @@ func (s *Server) enrollLane(ctx context.Context, act admission.Tier1ActivationRe
 	tpl.Provider = &provider
 	entry, _, err := s.validateDirWriterEntry(ctx, act, tpl, authority)
 	return entry, err
+}
+
+func verifyNewDirLanePolicy(ctx context.Context, tpl GuardedDirWriterEnrollment, route admission.GuardedDirRoute) error {
+	a := route.Allocation
+	if tpl.Reader == nil || tpl.Lease == nil || tpl.Provider == nil || tpl.Provider.Owner == nil || tpl.Fence == nil || tpl.Fence.VerifyCurrent(ctx, a) != nil {
+		return ErrUnavailable
+	}
+	status, err := tpl.Reader.Status(ctx)
+	if err != nil || status.State != "active" || status.HoldReason != "" || status.Host != a.Host || status.BootID != a.BootID ||
+		status.OwnerIncarnation != a.OwnerIncarnation || status.AllocationSHA256 != a.Digest() || status.LoopIndex != a.LoopIndex ||
+		status.DiskSequence != a.DiskSequence || status.DMName != a.DeviceMapper.Name || status.DMUUID != a.DeviceMapper.UUID ||
+		status.DMDiskSequence != a.DeviceMapper.DiskSequence || status.PolicyGeneration != route.PolicyGeneration || status.PolicySHA256 != route.ExclusionPolicySHA256 {
+		return ErrConflict
+	}
+	request, err := tpl.Provider.Owner.Prepare(ctx, a)
+	if err != nil || request.PreStart != nil {
+		return ErrConflict
+	}
+	tpl.Route = route
+	lease, sample, err := dirPlacementWitness(ctx, tpl, request)
+	now := time.Now()
+	if _, _, current := sample.Current(a, now); err != nil || !current || !sample.SameCustodyChallenge(lease) || !lease.PermitsCreate(a, now) {
+		return ErrConflict
+	}
+	return nil
 }
 
 func (s *Server) GuardedDirRoutes() []admission.GuardedDirRoute {
@@ -173,7 +209,7 @@ func (s *Server) serveDirLaneAttach(w http.ResponseWriter, r *http.Request, peer
 		failed()
 		return
 	}
-	entry, err := s.enrollLane(r.Context(), act, tpl, in.Route, laneEnrollmentAuthority{in.Generation, peer})
+	entry, err := s.enrollLane(r.Context(), act, tpl, in.Route, laneEnrollmentAuthority{generation: in.Generation, peer: peer})
 	if err != nil {
 		failed()
 		return

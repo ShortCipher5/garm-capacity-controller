@@ -60,9 +60,10 @@ function Notice() {
   );
 }
 
-export function Dashboard({ data, busy, refresh, disconnect, readGarm, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle, readScalingSummary, readRepositoryCatalog, readOnboarding, readHostLifecycle, readEntityInventory, readProfiles, readMix, readUsage, readBrokerPolicy, readCapacityStates, readPoolMappings, readAllocatorStatus, readDemandObserverStatus, readAllocatorPlan, readOverheadRefresh, readNativeEnrollment, readRetirementStatus, ciHealthAvailable, readCIHealth, ciHealthSizingAvailable, readCISizing }) {
+export function Dashboard({ data, busy, refresh, disconnect, readGarm, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle, readScalingSummary, readRepositoryCatalog, readOnboarding, readHostLifecycle, readEntityInventory, readProfiles, readMix, readUsage, readFleetHistory, readBrokerPolicy, readCapacityStates, readPoolMappings, readAllocatorStatus, readDemandObserverStatus, readAllocatorPlan, readOverheadRefresh, readNativeEnrollment, readRetirementStatus, ciHealthAvailable, readCIHealth, ciHealthSizingAvailable, readCISizing }) {
   const entityReaders = useMemo(() => typeof readEntityInventory === "function" ? createEntityInventoryReader(readEntityInventory) : {}, [readEntityInventory]);
   const [settings, setSettings] = useWarningPreferences();
+  const [activity, setActivity] = useState(null);
   const [groupObservation, setGroupObservation] = useState(null);
   const [hostFilter, setHostFilter] = useState("all");
   const visibleHosts = filterHosts(data.hosts, hostFilter);
@@ -75,7 +76,7 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readRepos
     <MixPrefillProvider>
       <aside className="sidebar">
         <Brand />
-        <FleetNavigation catalog={showRepositoryCatalog} history={showCIHealth} sizing={showCISizing} managesRepos={data.garm_management_available || data.stock_repository_handoff_id || data.fleet_policy_generation} />
+        <FleetNavigation catalog={showRepositoryCatalog} history={showCIHealth} sizing={showCISizing} managesRepos={data.garm_management_available || data.stock_repository_handoff_id || data.stock_repository_handoff_ids?.length || data.fleet_policy_generation} />
         <div className="sidebar-bottom">
           <span className="pill amber">Experimental ledger</span>
           <p>
@@ -109,7 +110,7 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readRepos
         <div className="metrics">
           <Usage allocation={data.global} metric />
         </div>
-        <FleetSummary data={data} />
+        <FleetSummary data={data} historyAvailable={showCIHealth} activity={activity?.read === readCIHealth ? activity : null} />
         <SetupGuide data={data} />
         <FleetAttention groupReaderAvailable={typeof readScalingSummary === "function"} data={data} settings={settings} setSettings={setSettings} scaling={groupObservation?.overview === data ? groupObservation.summary : null} />
         {data.legacy_source_preparations > 0 && <div className="notice" role="status"><strong>Original source preparation history unavailable</strong><span>{data.legacy_source_preparations} historical reservations remain charged but cannot be retroactively qualified for creation. Reconciliation, current runner metadata and this console cannot reset or import their original JIT history.</span></div>}
@@ -128,10 +129,10 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readRepos
           </span>
         </div>
         <AllocatorStatus read={readAllocatorStatus} />
-        {showCIHealth && <CIHealthPanel enabled={ciHealthAvailable} read={readCIHealth} />}
+        {showCIHealth && <CIHealthPanel enabled={ciHealthAvailable} read={readCIHealth} onActivity={setActivity} />}
         {showCISizing && <CISizingPanel enabled={ciHealthSizingAvailable} read={readCISizing} />}
         <Lifecycle data={data} readRetirementStatus={readRetirementStatus} />
-        {(data.garm_management_available || data.stock_repository_handoff_id || data.fleet_policy_generation) && <GarmManagement fleetGeneration={data.fleet_policy_generation} readBrokerPolicy={readBrokerPolicy} read={readGarm} readRepositoryPreactivation={readRepositoryPreactivation} readDisabledPoolStage={readDisabledPoolStage} readRepositoryLifecycle={readRepositoryLifecycle} stockRepositoryID={data.stock_repository_handoff_id} {...entityReaders} />}
+        {(data.garm_management_available || data.stock_repository_handoff_id || data.stock_repository_handoff_ids?.length || data.fleet_policy_generation) && <GarmManagement fleetGeneration={data.fleet_policy_generation} readBrokerPolicy={readBrokerPolicy} read={readGarm} readRepositoryPreactivation={readRepositoryPreactivation} readDisabledPoolStage={readDisabledPoolStage} readRepositoryLifecycle={readRepositoryLifecycle} stockRepositoryID={data.stock_repository_handoff_id} stockRepositoryIDs={data.stock_repository_handoff_ids} {...entityReaders} />}
         {typeof readScalingSummary === "function" && <ScalingLimitsSummary read={readScalingSummary} onObservation={summary => setGroupObservation({ overview: data, summary })} />}
         {showRepositoryCatalog && <RepositoryCatalog read={readRepositoryCatalog} />}
         {data.onboarding_preflight_available && <OnboardingPreflight read={readOnboarding} />}
@@ -248,10 +249,10 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readRepos
           </div>
           <PoolMappings readMappings={readPoolMappings} readProfiles={readProfiles} />
         </section>
-        <Servers data={data} readOnboarding={readOnboarding} readUsage={readUsage} readHostLifecycle={readHostLifecycle} refresh={refresh} readOverheadRefresh={readOverheadRefresh} readNativeEnrollment={readNativeEnrollment} />
+        <Servers data={data} readOnboarding={readOnboarding} readUsage={readUsage} readFleetHistory={readFleetHistory} readHostLifecycle={readHostLifecycle} refresh={refresh} readOverheadRefresh={readOverheadRefresh} readNativeEnrollment={readNativeEnrollment} />
         <Profiles fleetGeneration={data.fleet_policy_generation} managementEnabled={data.management_enabled === true} readProfiles={readProfiles} readMix={readMix} hosts={data.hosts} />
         <DemandObserverStatus read={readDemandObserverStatus} />
-        <BrokerPolicy readGarm={data.garm_management_available ? readGarm : undefined} fleetGeneration={data.fleet_policy_generation} readPolicy={readBrokerPolicy} readPlan={readAllocatorPlan} />
+        <BrokerPolicy verifiedNativeLinks={Boolean(data.stock_repository_handoff_ids?.length)} readGarm={data.garm_management_available ? readGarm : undefined} fleetGeneration={data.fleet_policy_generation} readPolicy={readBrokerPolicy} readPlan={readAllocatorPlan} />
         <StockApplyControllerView />
         <div className="bottom-grid">
           <CapacityStates read={readCapacityStates} />
@@ -306,6 +307,10 @@ export function App() {
   // transitions. Stable identity also prevents unrelated renders aborting reads.
   const readUsage = useCallback(async (host, options) => {
     try { return await session.current.usageHistory(host, options); }
+    catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
+  }, [disconnect, data]);
+  const readFleetHistory = useCallback(async (host, options) => {
+    try { return await session.current.fleetHistory(host, options); }
     catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
   }, [disconnect, data]);
   useEffect(() => {
@@ -389,6 +394,7 @@ export function App() {
           catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
         }}
         readUsage={readUsage}
+        readFleetHistory={readFleetHistory}
         readRepositoryCatalog={async (options) => {
           try { return await session.current.repositoryCatalogSnapshot(options); }
           catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }

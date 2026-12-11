@@ -63,6 +63,9 @@ type UnattendedHost struct {
 	active            atomic.Pointer[nativeidentity.DirAllocation]
 	current           atomic.Pointer[turnoverDirOwner]
 	enableProof       atomic.Bool
+	holdCommission    atomic.Bool
+	reportedPolicy    atomic.Value
+	signedPolicy      atomic.Value
 	fence             atomic.Pointer[dirfence.Client]
 	promoter          *dirfence.Client
 	allocations       atomic.Int32
@@ -121,6 +124,7 @@ func NewUnattendedFixture(t *testing.T, size ...admission.Profile) *UnattendedFi
 		material := func(b byte) ed25519.PrivateKey { return ed25519.NewKeyFromSeed(bytes.Repeat([]byte{b}, 32)) }
 		ownerKey, storageKey := material(7), material(9)
 		pin := admission.GuardedDirRoute{OwnerKey: hex.EncodeToString(ownerKey.Public().(ed25519.PublicKey)), StorageKey: hex.EncodeToString(storageKey.Public().(ed25519.PublicKey)), FreeFloor: 1 << 20, PolicyGeneration: 3, ExclusionPolicySHA256: strings.Repeat("3", 64)}
+		h.SetCustodyPolicy(pin.ExclusionPolicySHA256, pin.ExclusionPolicySHA256)
 		cs, ct, _ := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			send := func(value any) {
 				raw, _ := json.Marshal(value)
@@ -132,6 +136,12 @@ func NewUnattendedFixture(t *testing.T, size ...admission.Profile) *UnattendedFi
 				w.WriteHeader(409)
 				return
 			}
+			if r.URL.Path == "/v1/status" {
+				send(dircustody.StatusReport{State: "active", Host: a.Host, BootID: a.BootID, OwnerIncarnation: a.OwnerIncarnation, AllocationSHA256: a.Digest(),
+					LoopIndex: a.LoopIndex, DiskSequence: a.DiskSequence, DMName: a.DeviceMapper.Name, DMUUID: a.DeviceMapper.UUID, DMDiskSequence: a.DeviceMapper.DiskSequence,
+					PolicyGeneration: pin.PolicyGeneration, PolicySHA256: h.reportedPolicy.Load().(string)})
+				return
+			}
 			now := time.Now().UTC()
 			if r.URL.Path == "/v1/lease" {
 				var req dircustody.LeaseRequest
@@ -140,6 +150,10 @@ func NewUnattendedFixture(t *testing.T, size ...admission.Profile) *UnattendedFi
 					return
 				}
 				l := nativeidentity.DirLeaseStatement{Version: nativeidentity.DirLeaseVersion, StorageBackend: a.StorageBackend, AllocationSHA256: a.Digest(), Challenge: req.Challenge, ObservedAt: now, ExpiresAt: now.Add(8 * time.Second)}
+				if req.AttestExclusionPolicy {
+					l.PolicyGeneration = pin.PolicyGeneration
+					l.PolicySHA256 = h.signedPolicy.Load().(string)
+				}
 				if req.PreStart != nil {
 					l.PreStartSHA256 = req.PreStart.Digest()
 				}
@@ -292,9 +306,17 @@ func (h *UnattendedHost) Allocate(ctx context.Context, spec dircustody.AllocateS
 	h.enableProof.Store(false)
 	return dircustody.AllocationResult{Allocation: a}, nil
 }
+func (h *UnattendedHost) SetCustodyPolicy(reported, signed string) {
+	h.reportedPolicy.Store(reported)
+	h.signedPolicy.Store(signed)
+}
+
+func (h *UnattendedHost) HoldCommission(held bool) {
+	h.holdCommission.Store(held)
+}
 func (h *UnattendedHost) Commission(ctx context.Context, req dirintake.CommissionRequest) (dirintake.CommissionReceipt, error) {
 	b := h.broker.Load()
-	if b == nil {
+	if b == nil || h.holdCommission.Load() {
 		return dirintake.CommissionReceipt{}, ErrUnavailable
 	}
 	return b.Commission(ctx, req)
@@ -366,10 +388,8 @@ func (x *UnattendedFixture) QueueBoth(jobA, jobB int64) {
 	}
 	x.f.laneJobs.Store(&items)
 }
-func (x *UnattendedFixture) StartJob(repo int, jobID int64, name string, runnerID int64) (string, func(bool) GatewayDeleteResponse) {
+func (x *UnattendedFixture) originalStockCommand(repo int, name string) (common.BootstrapInstance, admission.StockProviderAuthority, string) {
 	t, f, ctx := x.t, x.f, x.t.Context()
-	h := x.Hosts[repo]
-	a := *h.active.Load()
 	auth := f.authA
 	git := "repo"
 	if repo == 1 {
@@ -393,7 +413,25 @@ func (x *UnattendedFixture) StartJob(repo int, jobID int64, name string, runnerI
 	}
 	osName, arch, url := "linux", "amd64", "https://stock.invalid/runner-linux-x64.tar.gz"
 	boot := common.BootstrapInstance{Name: name, PoolID: auth.PoolID, RepoURL: "https://github.example/example/" + git, MetadataURL: "https://stock.invalid/api/v1/metadata", JitConfigEnabled: true, InstanceToken: "fixture-token", CallbackURL: "https://stock.invalid/api/callback", OSType: common.Linux, OSArch: common.Amd64, Flavor: p.Execution.Flavor, Image: p.Execution.Image, Tools: []common.RunnerApplicationDownload{{OS: &osName, Architecture: &arch, DownloadURL: &url}}}
-	_, err = x.Gateway.CreateStockProvider(ctx, admission.Tier1GatewayCreateOperationID(auth, name), 1, boot, auth)
+	return boot, auth, git
+}
+
+func (x *UnattendedFixture) TryStockCreate(repo int, name string) error {
+	boot, auth, _ := x.originalStockCommand(repo, name)
+	_, err := x.Gateway.CreateStockProvider(x.t.Context(), admission.Tier1GatewayCreateOperationID(auth, name), 1, boot, auth)
+	return err
+}
+
+func (x *UnattendedFixture) PhysicalStarts(repo int) int32 {
+	return x.Hosts[repo].current.Load().creates.Load()
+}
+
+func (x *UnattendedFixture) StartJob(repo int, jobID int64, name string, runnerID int64) (string, func(bool) GatewayDeleteResponse) {
+	t, f, ctx := x.t, x.f, x.t.Context()
+	h := x.Hosts[repo]
+	a := *h.active.Load()
+	boot, auth, git := x.originalStockCommand(repo, name)
+	_, err := x.Gateway.CreateStockProvider(ctx, admission.Tier1GatewayCreateOperationID(auth, name), 1, boot, auth)
 	if err == nil {
 		t.Fatal("lost physical CREATE acknowledgement reported success")
 	}
@@ -413,7 +451,7 @@ func (x *UnattendedFixture) StartJob(repo int, jobID int64, name string, runnerI
 	if err != nil || len(commission) == 0 {
 		t.Fatalf("missing durable protected broker receipt for %s: %v", name, err)
 	}
-	observeFixtureDirJob(t, x.Server.Store(), pin, params, 1)
+	readHistory := observeFixtureDirJob(t, x.Server.Store(), pin, params, 1, x.Server)
 	return result.Handle, func(proof bool) GatewayDeleteResponse {
 		o.closed.Store(true)
 		h.enableProof.Store(proof)
@@ -426,6 +464,9 @@ func (x *UnattendedFixture) StartJob(repo int, jobID int64, name string, runnerI
 		}
 		if o.retireWrites.Load() != 1 {
 			t.Fatalf("%s had %d physical retirement writes", name, o.retireWrites.Load())
+		}
+		if proof {
+			readHistory(x.Server.Store())
 		}
 		if proof && name == "runner-successor" {
 			f.dirStockNextCreateVisible.Store(false)

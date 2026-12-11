@@ -13,6 +13,7 @@ import { validateGarm, validateDisabledPoolStageReview, validateRepositoryPreact
 import { repositoryCatalogEndpoint, repositoryCatalogID, readRepositoryCatalogBody } from "./repository-catalog-client.js";
 import { validateProfilesList } from "./profiles-client.js";
 import { validateUsageHistory } from "./usage-client.js";
+import { validateFleetHistory } from "./fleet-observation-client.js";
 import { ciHealthEndpoint, ciHealthFresh, readCIHealthBody, ciJobHandleHeader, ciRunHandleHeader, readCIJobDestinationBody, readCIRunDestinationBody, validCIJobHandle, validCIRunHandle, readCIHealthJSON } from "./ci-health-client.js";
 import { ciSizingEndpoint, readCISizingBody, validateCISizingSnapshot } from "./ci-health-sizing-client.js";
 
@@ -813,7 +814,13 @@ export class ReadSession {
       throw new Error("Charged capacity could not be read. Refresh to retry.");
     } finally { clearTimeout(timeout); }
   }
-  async usageHistory(host, { since, until, limit, order, signal } = {}) {
+  usageHistory(host, options) {
+    return this.#hostHistory("usage", validateUsageHistory, host, options);
+  }
+  fleetHistory(host, options) {
+    return this.#hostHistory("server-observations", validateFleetHistory, host, options);
+  }
+  async #hostHistory(route, validate, host, { since, until, limit, order, signal } = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     // Concurrent calls are independent: every host card owns its request.
     // A shared single-flight abort here would strand every card but the last
@@ -835,13 +842,13 @@ export class ReadSession {
     if (order !== undefined) query.set("order", order);
     const suffix = query.size ? `?${query}` : "";
     try {
-      const response = await this.fetcher(`/admin/api/v1/usage/${encodeURIComponent(host)}${suffix}`, { method: "GET", headers: { Authorization: `Bearer ${this.#token}`, Accept: "application/json" }, credentials: "omit", cache: "no-store", redirect: "error", signal: controller.signal });
+      const response = await this.fetcher(`/admin/api/v1/${route}/${encodeURIComponent(host)}${suffix}`, { method: "GET", headers: { Authorization: `Bearer ${this.#token}`, Accept: "application/json" }, credentials: "omit", cache: "no-store", redirect: "error", signal: controller.signal });
       if (controller.signal.aborted) throw new SessionEnded();
       if (response.status === 401) { this.disconnect(); throw new SessionEnded("Read authorization ended. Reconnect to the admin service."); }
       if (!response.ok) throw new Error("Usage history is unavailable. No automatic retry was made.");
       const body = await response.json();
       if (controller.signal.aborted) throw new SessionEnded();
-      return validateUsageHistory(body, host);
+      return validate(body, host);
     } catch (error) {
       // A local deadline is visible to this card, not a lost session. An
       // intervening disconnect or caller cancellation still fences late work.

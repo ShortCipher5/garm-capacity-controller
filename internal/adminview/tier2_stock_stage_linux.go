@@ -46,11 +46,16 @@ type tier2StockStageControl struct {
 // disabled-pool staging role. No configured repo, provider, spec or operation
 // identity may come from the browser; broad GARM writes must stay off.
 func (h *Handler) ConfigureReviewedTier2StockStaging(target string, stager *garmmanagement.ReviewedTier2StockStager, checkEnrollment func(context.Context) (admission.Tier2LinkEnrollmentRef, error)) error {
-	if h == nil || !h.management || !h.guidedOnboarding || (h.garmWrites && h.stockRepositoryHandoff == nil) || h.tier2StockStage != nil ||
+	if h == nil || !h.management || !h.guidedOnboarding || (h.garmWrites && h.stockRepositoryHandoff == nil) || (h.tier2StockStage != nil || len(h.stockScopes) > 0) ||
 		!admission.ValidOnboardingProfileID(target) || stager == nil || checkEnrollment == nil {
 		return ErrConfiguration
 	}
-	h.tier2StockStage = &tier2StockStageControl{
+	h.tier2StockStage = newStockStageControl(target, stager, checkEnrollment)
+	return nil
+}
+
+func newStockStageControl(target string, stager *garmmanagement.ReviewedTier2StockStager, checkEnrollment func(context.Context) (admission.Tier2LinkEnrollmentRef, error)) *tier2StockStageControl {
+	return &tier2StockStageControl{
 		target: target, checkEnrollment: checkEnrollment, now: time.Now, receipt: stager.Receipt,
 		review: func(ctx context.Context) (tier2StockStageAttempt, error) {
 			review, err := stager.Review(ctx)
@@ -62,7 +67,6 @@ func (h *Handler) ConfigureReviewedTier2StockStaging(target string, stager *garm
 			}}, nil
 		},
 	}
-	return nil
 }
 
 func tier2StageReceiptValid(p garmmanagement.StagedPool) bool {
@@ -85,7 +89,7 @@ func (s *tier2StockStageControl) writeReceipt(w http.ResponseWriter, p garmmanag
 
 func (h *Handler) serveReviewedTier2StockStage(w http.ResponseWriter, r *http.Request) {
 	s := h.tier2StockStage
-	if s == nil || !h.management || !h.guidedOnboarding || (h.garmWrites && h.stockRepositoryHandoff == nil) {
+	if (s == nil && len(h.stockScopes) == 0) || !h.management || !h.guidedOnboarding || (h.garmWrites && h.stockRepositoryHandoff == nil) {
 		tier2LinkError(w, 404, "unavailable")
 		return
 	}
@@ -106,16 +110,19 @@ func (h *Handler) serveReviewedTier2StockStage(w http.ResponseWriter, r *http.Re
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024))
 	var exact map[string]json.RawMessage
-	var in tier2LinkInput
+	var in scopedStockInput
 	confirm := r.URL.Path == tier2StockStageConfirmPath
 	if err != nil || !uniqueJSON(body) || json.Unmarshal(body, &exact) != nil || json.Unmarshal(body, &in) != nil ||
 		exact["target"] == nil || !admission.ValidOnboardingProfileID(in.Target) ||
-		(!confirm && len(exact) != 1) ||
-		(confirm && (len(exact) != 3 || exact["review_token"] == nil || exact["confirm"] == nil || !in.Confirm || !tier2LinkDigest(in.Token))) {
+		!stockSelectionValid(exact, in.RepositoryID, len(h.stockScopes) > 0, confirm) ||
+		(confirm && (exact["review_token"] == nil || exact["confirm"] == nil || !in.Confirm || !tier2LinkDigest(in.Token))) {
 		tier2LinkError(w, 400, "invalid_request")
 		return
 	}
-	if in.Target != s.target {
+	if len(h.stockScopes) > 0 {
+		s = h.stockScopes[in.RepositoryID].stage
+	}
+	if s == nil || in.Target != s.target {
 		tier2LinkError(w, 404, "unavailable")
 		return
 	}
@@ -131,7 +138,7 @@ func (h *Handler) serveReviewedTier2StockStage(w http.ResponseWriter, r *http.Re
 		// Never repeat Stage to recover a response. No receipt is not proof
 		// that no remote side effect occurred, including after restart.
 		p, err := s.receipt(ctx)
-		if err != nil || ctx.Err() != nil || !tier2StageReceiptValid(p) {
+		if err != nil || ctx.Err() != nil || !tier2StageReceiptValid(p) || (in.RepositoryID != "" && p.RepositoryID != in.RepositoryID) {
 			tier2LinkError(w, 409, "no_verified_receipt_hold")
 			return
 		}
@@ -152,7 +159,7 @@ func (h *Handler) serveReviewedTier2StockStage(w http.ResponseWriter, r *http.Re
 		v := p.summary
 		now := s.now()
 		if err != nil || ctx.Err() != nil || p.stage == nil || !now.Before(v.ExpiresAt) ||
-			!tier2LinkLabel(v.ProviderName) || !tier2LinkLabel(v.ForgeEndpoint) || !admission.ValidOnboardingRequestID(v.RepositoryID) ||
+			(in.RepositoryID != "" && v.RepositoryID != in.RepositoryID) || !tier2LinkLabel(v.ProviderName) || !tier2LinkLabel(v.ForgeEndpoint) || !admission.ValidOnboardingRequestID(v.RepositoryID) ||
 			!admission.ValidOnboardingRequestID(v.StageID) || !tier2LinkDigest(v.RepositoryFingerprint) || !tier2LinkDigest(v.SpecFingerprint) {
 			tier2LinkError(w, 503, "exact_stage_review_unavailable")
 			return

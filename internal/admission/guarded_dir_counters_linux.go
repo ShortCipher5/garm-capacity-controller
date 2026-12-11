@@ -22,8 +22,9 @@ const dirCounterSchema = `CREATE TABLE IF NOT EXISTS guarded_dir_counter_points 
  UNIQUE(request_key,after_at)) STRICT`
 
 type DirCounterTarget struct {
-	Original nativeidentity.DirIncarnation
-	RunnerID int64
+	Original   nativeidentity.DirIncarnation
+	RunnerID   int64
+	RequestKey string
 }
 
 func (s *SQLiteStore) dirCounterTarget(tx *sql.Tx, route GuardedDirRoute, generation uint64) (DirCounterTarget, error) {
@@ -48,7 +49,7 @@ func (s *SQLiteStore) dirCounterTarget(tx *sql.Tx, route GuardedDirRoute, genera
 			return DirCounterTarget{}, ErrGuardedDirLifecycle
 		}
 	}
-	target.RunnerID = t.RunnerID
+	target.RunnerID, target.RequestKey = t.RunnerID, t.RequestKey
 	return target, nil
 }
 
@@ -77,14 +78,14 @@ func (s *SQLiteStore) RecordDirCounter(ctx context.Context, route GuardedDirRout
 			!p.CPUTimeNanos.Known && !p.MemoryBytes.Known || !p.CPUTimeNanos.Known && p.CPUTimeNanos.Value != 0 || !p.MemoryBytes.Known && p.MemoryBytes.Value != 0 {
 			return ErrGuardedDirLifecycle
 		}
-		startClaim, err := guardedDirJobStartClaimAt(tx, route.Allocation.RequestKey)
+		startClaim, err := guardedDirJobStartClaimAt(tx, target.RequestKey)
 		if err != nil || p.Before.Before(startClaim) {
 			return ErrGuardedDirLifecycle
 		}
 		if _, err := tx.ExecContext(ctx, dirCounterSchema); err != nil {
 			return err
 		}
-		key := route.Allocation.RequestKey
+		key := target.RequestKey
 		body, err := json.Marshal(p)
 		if err != nil {
 			return err

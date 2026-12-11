@@ -896,7 +896,7 @@ func ActivateTier1ActiveLedger(ctx context.Context, path, identityPath string, s
 				return ErrTier1NotActivated
 			}
 			grp, ok := groupsByID[sc.GroupID]
-			if !ok || !slices.Contains(grp.Hosts, sc.Host) || !grp.includesPool(sc.RepositoryID, sc.PoolID) {
+			if !ok || grp.ParentID != "" || !slices.Contains(grp.Hosts, sc.Host) || !grp.includesPool(sc.RepositoryID, sc.PoolID) {
 				return ErrTier1NotActivated
 			}
 		}

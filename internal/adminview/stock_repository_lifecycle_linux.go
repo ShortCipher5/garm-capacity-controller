@@ -28,7 +28,7 @@ func (h *Handler) matchStockRepository(repoID string) *stockRepositoryHandoffCon
 	if c := h.stockRepositoryHandoff; c != nil && c.handoff.RepositoryID() == repoID {
 		return c
 	}
-	return nil
+	return h.stockScopes[repoID].handoff
 }
 
 func (h *Handler) stockRepositoryLifecycle(ctx context.Context, summary admission.RepositoryLifecycleSummary) *stockRepositoryLifecycleView {
@@ -55,7 +55,7 @@ func (h *Handler) stockRepositoryLifecycle(ctx context.Context, summary admissio
 	view.Status, view.ObservedAt = status.Status, status.ObservedAt
 	if c.stager != nil && !summary.InBrokerPolicy {
 		proof, err := c.stager.ReviewVerifiedPolicyLink(ctx)
-		if err == nil {
+		if err == nil && proof.RepositoryID == summary.RepositoryID {
 			if dormant.Revision != 0 && (dormant.PoolID != proof.PoolID || dormant.Provider != proof.Provider || dormant.HostID != c.pin.HostID) {
 				return view
 			}

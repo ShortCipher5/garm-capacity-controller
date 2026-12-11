@@ -12,6 +12,7 @@ import { Usage } from "./usage-bars.jsx";
 import { Management } from "./management.jsx";
 import { drainView } from "./lifecycle.js";
 import { RunnerDiskHealth } from "./runner-disk-health.jsx";
+import { FleetObservationPanel } from "./fleet-observations.jsx";
 import { ServerRunnerStates } from "./server-runner-states.jsx";
 import { UsageChart, USAGE_DIMENSIONS, formatSampleAge } from "./usage-chart.jsx";
 
@@ -222,7 +223,7 @@ export function UsageHistoryDetail({ samples, dimension, source, onSourceChange,
     </>
   );
 }
-export function ServerCard({ host, readUsage, onManage, follow, onFollow, activeFollow }) {
+export function ServerCard({ host, readUsage, readFleetHistory, onManage, follow, onFollow, activeFollow }) {
   const drain = drainView(host.drain_assessment);
   const bound = host.backend_binding_status === "bound_observation";
   const observed = bound && host.observation_fresh;
@@ -272,8 +273,8 @@ export function ServerCard({ host, readUsage, onManage, follow, onFollow, active
       ) : null}
       {!host.observation_fresh && <p className="drain-warning">Stale or unavailable observation. Health here is the last recorded observation, not live state.</p>}
       <UsagePanel key={host.id} host={host.id} readUsage={readUsage} follow={follow} onFollow={onFollow} activeFollow={activeFollow} />
+      {readFleetHistory && <FleetObservationPanel host={host.id} readHistory={readFleetHistory} />}
       <RunnerDiskHealth readings={host.runner_disk_health} />
-      <p className="muted">Whole-server CPU, load, available memory, and disk I/O and pressure require host operating-system telemetry. This server view currently uses Incus project observations and any verified runner filesystem readings.</p>
     </article>
   );
 }
@@ -506,7 +507,7 @@ function EnrollmentAction({result,busy,managementEnabled,enrolling,existingHosts
     : <button className="quiet" type="button" disabled={busy || !managementEnabled} onClick={onOpen}>Enroll this host</button>;
 }
 
-export function Servers({ data, readOnboarding, readUsage, readHostLifecycle, refresh, readOverheadRefresh, readNativeEnrollment }) {
+export function Servers({ data, readOnboarding, readUsage, readFleetHistory, readHostLifecycle, refresh, readOverheadRefresh, readNativeEnrollment }) {
   const [followingHost, setFollowingHost] = useState("");
   const activeFollow = useRef(undefined);
   useEffect(() => {
@@ -688,7 +689,7 @@ export function Servers({ data, readOnboarding, readUsage, readHostLifecycle, re
         <p className="empty">No hosts configured in this ledger.</p>
       ) : (
         <div className="hosts">
-          {data.hosts.map((host) => <ServerCard key={host.id} host={host} readUsage={readUsage}
+          {data.hosts.map((host) => <ServerCard key={host.id} host={host} readUsage={readUsage} readFleetHistory={readFleetHistory}
             follow={followingHost === host.id} activeFollow={activeFollow}
             onFollow={event => setFollowingHost(event.target.checked ? host.id : "")} onManage={data.management_enabled || data.fleet_policy_generation
             ? id => setPolicyTarget({ host: id })

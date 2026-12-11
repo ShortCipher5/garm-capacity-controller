@@ -119,9 +119,13 @@ func (s *Server) createGuardedDirProvider(ctx context.Context, peer string, req 
 		profile.Execution.Image != b.Image || profile.Execution.Arch != string(b.OSArch) {
 		return none, 0, ErrUnavailable
 	}
+	requestKey := nativeidentity.Fingerprint([]byte(authority.Controller + "\x00" + authority.PoolID + "\x00" + b.Name))
+	original := slices.IndexFunc(state.Grants, func(g admission.BrokerGrant) bool { return g.PendingDirRequestKey == requestKey })
 	for _, grant := range state.Grants {
-		if grant.Spec.Authority != authority || !grant.EvidenceBound ||
-			(!grant.RedeemableAt(time.Now()) && (!grant.PendingDirCreate || grant.Superseded())) {
+		needsRevalidation := !grant.RedeemableAt(time.Now()) && (!grant.PendingDirCreate || grant.Superseded())
+		if (original >= 0 && state.Grants[original].ID != grant.ID) || (grant.PendingDirCreate && grant.PendingDirRequestKey != requestKey) ||
+			grant.Spec.Authority != authority || !grant.EvidenceBound || grant.State != "unused" ||
+			(needsRevalidation && (!grant.StagedDirStorage || grant.RequestKey != "")) {
 			continue
 		}
 		key, allocationSHA, err := s.store.ReadGuardedDirGrantLink(ctx, grant.ID)
@@ -154,7 +158,7 @@ func (s *Server) createGuardedDirProvider(ctx context.Context, peer string, req 
 
 		execution := profile.Execution
 		execution.Name = b.Name
-		placement := admission.PlacementRequest{Key: nativeidentity.Fingerprint([]byte(authority.Controller + "\x00" + authority.PoolID + "\x00" + b.Name)),
+		placement := admission.PlacementRequest{Key: requestKey,
 			Pool: authority.PoolID, Resources: profile.Resources, Execution: execution, Hosts: []string{a.Host}, Strategy: "first_fit"}
 		digest, err := CanonicalRequestDigest(RouteGatewayCreate, subject)
 		if err != nil {
@@ -170,6 +174,20 @@ func (s *Server) createGuardedDirProvider(ctx context.Context, peer string, req 
 		if a.StorageLayout == nativeidentity.DirCapsuleLayout && !lane.RequireContinuity {
 			return none, 0, ErrUnavailable
 		}
+		var revalidation []admission.GuardedDirGrantRevalidation
+		if needsRevalidation {
+			proof, err := s.stagedGrantRevalidation(ctx, lane, authority, req.OperationID)
+			if err != nil {
+				return none, 0, err
+			}
+			revalidation = append(revalidation, proof)
+		}
+		if needsRevalidation || grant.PendingDirCreate {
+			if err := s.store.BeginGuardedDirStockRegistration(ctx, env, placement, grant.ID, subject, lane.Route, source, owner, revalidation...); err != nil {
+				return none, 0, err
+			}
+			registrationPending = true
+		}
 		if lane.RequireContinuity || runtime.RequireBrokerCommission || runtime.BrokerCommission != nil || len(runtime.BrokerPublicKey) > 0 || len(runtime.AllowedWorkflowIDs) > 0 {
 			runnerArch := runnerArchForMediation(runtime.RunnerArch, profile.Execution.Arch)
 			if runtime.BrokerCommission == nil || len(runtime.BrokerPublicKey) != ed25519.PublicKeySize ||
@@ -183,10 +201,12 @@ func (s *Server) createGuardedDirProvider(ctx context.Context, peer string, req 
 				if !ok || !registration.Valid() {
 					return none, 0, ErrUnavailable
 				}
-				if err := s.store.BeginGuardedDirStockRegistration(ctx, env, placement, grant.ID, subject, lane.Route, source, owner); err != nil {
-					return none, 0, err
+				if !registrationPending {
+					if err := s.store.BeginGuardedDirStockRegistration(ctx, env, placement, grant.ID, subject, lane.Route, source, owner); err != nil {
+						return none, 0, err
+					}
+					registrationPending = true
 				}
-				registrationPending = true
 				if registrar.RegisterStock(ctx, registration) != nil {
 					return none, 0, ErrUnavailable
 				}

@@ -95,7 +95,7 @@ func ledgerSnapshot(state admission.BrokerGrantState, charges []admission.Broker
 	}
 	groupCanRedeem := map[string]bool{}
 	if len(state.Policy.Groups) > 0 {
-		s.Groups = &capacitybroker.GroupHeadroom{ByPool: map[string]string{}, ByHost: map[string]string{}, SharedHosts: map[string][]string{}, Remaining: map[string]capacitybroker.Resources{}, ProfileRemaining: map[string]map[string]int64{}}
+		s.Groups = &capacitybroker.GroupHeadroom{ByPool: map[string]string{}, ByHost: map[string]string{}, SharedHosts: map[string][]string{}, Remaining: map[string]capacitybroker.Resources{}, Subdivisions: map[string]string{}, SubdivisionHosts: map[string][]string{}, ProfileRemaining: map[string]map[string]int64{}}
 		used, ok := state.Policy.GroupCharges(state.Allocated)
 		if !ok {
 			return fail()
@@ -109,24 +109,30 @@ func ledgerSnapshot(state admission.BrokerGrantState, charges []admission.Broker
 			}
 			s.Groups.Remaining[g.ID] = capacitybroker.Resources{max(0, g.Limit.CPU-held.CPU), max(0, g.Limit.RAM-held.RAM), disk, max(0, g.Limit.Runners-held.Runners)}
 			groupCanRedeem[g.ID] = (g.Limit.Disk == 0 || held.Disk <= g.Limit.Disk) && held.CPU <= g.Limit.CPU && held.RAM <= g.Limit.RAM && held.Runners <= g.Limit.Runners
-			for _, h := range g.Hosts {
-				if ids, shared := s.Groups.SharedHosts[h]; shared {
-					s.Groups.SharedHosts[h] = append(ids, g.ID)
-				} else if previous := s.Groups.ByHost[h]; previous != "" {
-					delete(s.Groups.ByHost, h)
-					s.Groups.SharedHosts[h] = []string{previous, g.ID}
-				} else {
-					s.Groups.ByHost[h] = g.ID
+			byPool := s.Groups.ByPool
+			if g.ParentID != "" {
+				byPool = s.Groups.Subdivisions
+				s.Groups.SubdivisionHosts[g.ID] = g.Hosts
+			} else {
+				for _, h := range g.Hosts {
+					if ids, shared := s.Groups.SharedHosts[h]; shared {
+						s.Groups.SharedHosts[h] = append(ids, g.ID)
+					} else if previous := s.Groups.ByHost[h]; previous != "" {
+						delete(s.Groups.ByHost, h)
+						s.Groups.SharedHosts[h] = []string{previous, g.ID}
+					} else {
+						s.Groups.ByHost[h] = g.ID
+					}
 				}
 			}
 			for _, id := range g.Pools {
-				s.Groups.ByPool[id] = g.ID
+				byPool[id] = g.ID
 			}
 			for _, id := range g.Repositories {
 				for _, repo := range state.Policy.Repositories {
 					if id == repo.ID {
 						for _, p := range repo.Pools {
-							s.Groups.ByPool[p.ID] = g.ID
+							byPool[p.ID] = g.ID
 						}
 					}
 				}
@@ -144,7 +150,11 @@ func ledgerSnapshot(state admission.BrokerGrantState, charges []admission.Broker
 		for profile, limit := range g.ProfileLimits {
 			remaining[profile] = limit
 		}
-		for pool, group := range s.Groups.ByPool {
+		byPool := s.Groups.ByPool
+		if g.ParentID != "" {
+			byPool = s.Groups.Subdivisions
+		}
+		for pool, group := range byPool {
 			if group != g.ID {
 				continue
 			}
@@ -183,8 +193,14 @@ func ledgerSnapshot(state admission.BrokerGrantState, charges []admission.Broker
 				}
 			}
 			if groups := s.Groups; groups != nil {
-				group := groups.ByPool[g.Spec.Authority.PoolID]
-				if !groups.Allows(group, g.Spec.Host) || (group != "" && (!groupCanRedeem[group] || profileOverCap[group][s.Pools[g.Spec.Authority.PoolID].SizeProfile])) {
+				pool := g.Spec.Authority.PoolID
+				permitted := groups.AllowsPool(pool, g.Spec.Host)
+				for _, group := range groups.PoolGroups(pool) {
+					if group != "" && (!groupCanRedeem[group] || profileOverCap[group][s.Pools[pool].SizeProfile]) {
+						permitted = false
+					}
+				}
+				if !permitted {
 					continue
 				}
 			}

@@ -33,6 +33,19 @@ automatic registration uses its own original request acknowledgment.
    in the retained journal. It cannot write any other settings, create a
    repository/provider, or start a runner. The management UI requires a fresh
    exact review and explicit confirm.
+   To manage several native registrations on the same gateway, configure
+   `admin.native_repository_scopes` as an array of up to 32 entries. Each
+   entry contains its own `github_repository_review` and
+   `guided_stock_pool_stage` objects with the pins described above. Leave
+   the top-level `guided_stock_pool_stage` unset. Each GitHub numeric ID,
+   slug and GARM repository UUID must be unique. Include each repository
+   and provider in the existing authenticated reader allowlists. In Add
+   Server, select the commissioned repository before reviewing its handoff
+   or disabled pool. After a lost response select the same repository to
+   recover its original receipt. The collection uses the per-repository
+   lifecycle controls for inactive links and supports the dedicated disabled
+   pool writer. The legacy single-scope settings writer and dormant group
+   intent remain available through the top-level configuration.
 3. **Link only the returned original scope.** For a configured dormant group,
    use the original pool UUID retained by the stage journal, then get fresh
    verified repository and pool evidence. An administrator must separately

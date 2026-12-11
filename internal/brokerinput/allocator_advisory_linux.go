@@ -598,11 +598,13 @@ func allocatorPlanned(s capacitybroker.Snapshot, plan capacitybroker.JobPlan, he
 			return allocatorHeldView{}, capacitybroker.ErrSnapshot
 		}
 		if groups := s.Groups; groups != nil {
-			id := groups.ByPool[a.Pool]
-			if !groups.Allows(id, a.Host) || out.groupBlocker(s, a.Pool) != "" {
+			if !groups.AllowsPool(a.Pool, a.Host) || out.groupBlocker(s, a.Pool) != "" {
 				return allocatorHeldView{}, capacitybroker.ErrSnapshot
 			}
-			if id != "" {
+			for _, id := range groups.PoolGroups(a.Pool) {
+				if id == "" {
+					continue
+				}
 				out.groupAdditions[id], _ = allocatorAdd(out.groupAdditions[id], a.Resources)
 				if out.profileAdditions[id] == nil {
 					out.profileAdditions[id] = map[string]int64{}
@@ -631,16 +633,17 @@ func (v allocatorHeldView) groupBlocker(s capacitybroker.Snapshot, pool string) 
 	if s.Groups == nil {
 		return ""
 	}
-	g := s.Groups.ByPool[pool]
-	if g == "" {
-		return ""
-	}
 	p := s.Pools[pool]
-	if count, capped := s.Groups.ProfileRemaining[g][p.SizeProfile]; capped && v.profileAdditions[g][p.SizeProfile] >= count {
-		return SharedCapacityProfileCap
-	}
-	if !allocatorFits(v.groupAdditions[g], p.Size, s.Groups.Remaining[g]) {
-		return SharedCapacityGroupBudget
+	for _, g := range s.Groups.PoolGroups(pool) {
+		if g == "" {
+			continue
+		}
+		if count, capped := s.Groups.ProfileRemaining[g][p.SizeProfile]; capped && v.profileAdditions[g][p.SizeProfile] >= count {
+			return SharedCapacityProfileCap
+		}
+		if !allocatorFits(v.groupAdditions[g], p.Size, s.Groups.Remaining[g]) {
+			return SharedCapacityGroupBudget
+		}
 	}
 	return ""
 }
@@ -684,7 +687,7 @@ func allocatorDecisionReason(s capacitybroker.Snapshot, planned allocatorHeldVie
 	eligiblyFit, pressureFit := 0, 0
 	for _, host := range pool.Hosts {
 		h, ok := s.Hosts[host]
-		if s.Groups != nil && !s.Groups.Allows(s.Groups.ByPool[d.Pool], host) {
+		if s.Groups != nil && !s.Groups.AllowsPool(d.Pool, host) {
 			continue
 		}
 		if !ok || !h.AcceptNew {

@@ -1,0 +1,10 @@
+[Unit]
+Description=GARM local host generation socket
+ConditionPathExists=/etc/garm-dir-lane-birth/commissioned
+
+[Socket]
+ListenStream=/run/garm-dir-lane-birth.sock
+SocketUser=root
+SocketGroup=garm-dir-lane
+SocketMode=0660
+RemoveOnStop=yes

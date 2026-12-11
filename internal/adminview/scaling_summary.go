@@ -70,6 +70,7 @@ type ScalingRepositorySummary struct {
 }
 
 type ScalingGroupSummary struct {
+	ParentID                     string                        `json:"parent_id,omitempty"`
 	ID                           string                        `json:"id"`
 	Name                         string                        `json:"name"`
 	Hosts                        []string                      `json:"hosts"`
@@ -345,7 +346,7 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 		}
 		sort.Strings(pools)
 		summary := ScalingGroupSummary{
-			ID: g.ID, Name: g.Name, Hosts: append([]string{}, g.Hosts...), Pools: pools,
+			ID: g.ID, ParentID: g.ParentID, Name: g.Name, Hosts: append([]string{}, g.Hosts...), Pools: pools,
 			ControllerMaxRunners: g.Limit.Runners, LiveAllocatedRunners: charged.Runners,
 			OverLimitNewPlacementsPaused: budgetOverLimit(g.Limit, charged),
 			Limit:                        g.Limit, Charged: charged, PlacementHold: scalingBudgetHold(g.Limit, charged, false),

@@ -17,6 +17,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/brokerinput"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/firstboot"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hostbootstrap"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/hostmetrics"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/jobobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/onboarding"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/overheadrefresh"
@@ -24,6 +25,7 @@ import (
 )
 
 type adminConfiguration struct {
+	HostObservations            *hostmetrics.FleetConfiguration       `json:"host_observations,omitempty"`
 	IncusSetup                  *incusSetupConfiguration              `json:"incus_host_setup,omitempty"`
 	EnableIncusSetup            bool                                  `json:"-"`
 	NativeAssets                *nativeAssetsConfiguration            `json:"native_assets,omitempty"`
@@ -59,8 +61,10 @@ type adminConfiguration struct {
 	IncusOnboarding                    *onboardingConfiguration   `json:"incus_onboarding,omitempty"`
 	EnableExperimentalOnboardingProbes bool                       `json:"-"`
 	onboardingRuntime                  *onboarding.Manager
-	GarmManagement                     *garmManagementConfiguration  `json:"garm_management,omitempty"`
-	Tier2StockStage                    *tier2StockStageConfiguration `json:"guided_stock_pool_stage,omitempty"`
+	GarmManagement                     *garmManagementConfiguration         `json:"garm_management,omitempty"`
+	Tier2StockStage                    *tier2StockStageConfiguration        `json:"guided_stock_pool_stage,omitempty"`
+	NativeRepositoryScopes             []nativeRepositoryScopeConfiguration `json:"native_repository_scopes,omitempty"`
+	nativeScopeRuntimes                []*tier2StockStageRuntime
 	tier2StockStageRuntime             *tier2StockStageRuntime
 	Tier2RepoOrigin                    *tier2RepoOriginConfiguration `json:"guided_repository_origin,omitempty"`
 	tier2RepoOriginRuntime             *tier2RepoOriginRuntime
@@ -99,7 +103,7 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 		}
 		return nil, noop, nil
 	}
-	if _, ok := tier2StockStagePin(config); !ok || !validTier2RepoOriginConfig(config) || !nativeRegistrationModeAllowed(config) || !validGuidedDormantLinkage(config) {
+	if _, ok := tier2StockStagePin(config); !ok || !validNativeRepositoryScopes(config) || !validTier2RepoOriginConfig(config) || !nativeRegistrationModeAllowed(config) || !validGuidedDormantLinkage(config) {
 		return nil, noop, adminview.ErrConfiguration
 	}
 	host, _, err := net.SplitHostPort(config.Listen)
@@ -270,6 +274,18 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 			if config.Tier2RepoOrigin != nil {
 				runtime := config.tier2RepoOriginRuntime
 				if runtime == nil || handler.ConfigureReviewedTier2RepositoryOrigin(runtime.target, runtime.registrar) != nil {
+					cleanup()
+					return nil, noop, adminview.ErrConfiguration
+				}
+			}
+			if len(config.nativeScopeRuntimes) != len(config.NativeRepositoryScopes) {
+				cleanup()
+				return nil, noop, adminview.ErrConfiguration
+			}
+			for i, scope := range config.NativeRepositoryScopes {
+				pin, _ := tier2StockStagePin(scope.admin(config))
+				runtime := config.nativeScopeRuntimes[i]
+				if runtime == nil || handler.ConfigureCommissionedStockScope(runtime.target, pin, runtime.handoff, runtime.stager, runtime.checkEnrollment) != nil {
 					cleanup()
 					return nil, noop, adminview.ErrConfiguration
 				}

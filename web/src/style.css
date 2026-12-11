@@ -762,7 +762,9 @@ td {
 .host-filter { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; }
 .host-filter select { max-width: 100%; }
 
-.usage-panel, .runner-disk-health-panel, .server-runner-states { border-top: 1px solid #2a2f3d; margin-top: 13px; padding-top: 13px; }
+.usage-panel, .runner-disk-health-panel, .server-runner-states, .fleet-observation-panel { border-top: 1px solid #2a2f3d; margin-top: 13px; padding-top: 13px; }
+.fleet-observation-panel summary { cursor: pointer; font-weight: 600; }
+.fleet-observation-panel section { margin-top: 12px; }
 .usage-history-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
 .usage-history-controls input[type="date"] { padding: 5px 8px; max-width: 100%; }
 .server-runner-counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(90px, 1fr)); gap: 10px; margin: 8px 0; }

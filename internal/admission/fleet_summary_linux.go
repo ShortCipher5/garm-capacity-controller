@@ -3,6 +3,7 @@ package admission
 import (
 	"database/sql"
 	"strconv"
+	"time"
 )
 
 // The overview shares the transaction that totals charged capacity. Omitted
@@ -10,6 +11,7 @@ import (
 type FleetSummary struct {
 	Repositories int                     `json:"policy_repositories"`
 	Groups       int                     `json:"scaling_groups"`
+	Waits        *[]FleetLaneWait        `json:"recent_waits,omitempty"`
 	RecentLanes  *[]FleetLaneObservation `json:"recent_lanes,omitempty"`
 }
 
@@ -22,7 +24,7 @@ type FleetLaneObservation struct {
 	State      string `json:"state"`
 }
 
-func fleetSummary(tx *sql.Tx, active bool) *FleetSummary {
+func fleetSummary(tx *sql.Tx, active bool, now time.Time) *FleetSummary {
 	policy, err := sqliteBrokerPolicy(tx)
 	if err != nil {
 		return nil
@@ -56,6 +58,17 @@ func fleetSummary(tx *sql.Tx, active bool) *FleetSummary {
 			return view
 		}
 	}
+	view.Waits, _ = readFleetLaneWaits(tx, exists, now)
 	view.RecentLanes = &lanes
 	return view
+}
+
+func (s *SQLiteStore) populateFleetSnapshot(tx *sql.Tx, snapshot *SQLiteSnapshot, released map[string]bool) {
+	active := s.ActiveTier1WriterBound()
+	snapshot.FleetSummary = fleetSummary(tx, active, s.now())
+	if !active {
+		snapshot.HostRunnerStates = hostRunnerStates(*snapshot, released, nil)
+	} else if states, err := readGuardedDirRunnerStates(tx); err == nil {
+		snapshot.HostRunnerStates = hostRunnerStates(*snapshot, released, states)
+	}
 }

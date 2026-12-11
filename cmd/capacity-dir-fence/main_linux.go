@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirfence"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
@@ -28,6 +29,10 @@ import (
 const usage = "capacity-dir-fence provision|preflight|serve [--allow-experimental-dir-fence] PRIVATE_CONFIG"
 
 type configuration struct {
+	GenerationImport *struct {
+		HandoffDirectory string                   `json:"handoff_directory"`
+		Scope            dirfence.ScopeEnrollment `json:"scope"`
+	} `json:"generation_import,omitempty"`
 	EnableFence   bool                         `json:"enable_fence"`
 	Listen        string                       `json:"listen"`
 	JournalPath   string                       `json:"journal"`
@@ -188,6 +193,22 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	var cfg configuration
 	if err := load(cfgPath, &cfg); err != nil {
 		return err
+	}
+	if cfg.GenerationImport != nil {
+		if !cfg.EnableFence || cfg.Initial != (nativeidentity.DirAllocation{}) || cfg.PinnedHead != (writeranchor.Head{}) || cfg.HeadStorePath == "" || cfg.HeadBinding == cfg.Binding {
+			return dirfence.ErrConflict
+		}
+		evidence, err := dircustody.ReadHostGeneration(cfg.GenerationImport.HandoffDirectory, 1)
+		if err != nil || !cfg.GenerationImport.Scope.Matches(evidence.Result.Allocation) {
+			return dirfence.ErrConflict
+		}
+		cfg.Initial = evidence.Result.Allocation
+		if sub != "provision" {
+			cfg.PinnedHead, err = dirfence.ImportedHead(ctx, dirfence.OpenConfig{JournalPath: cfg.JournalPath, HeadStorePath: cfg.HeadStorePath, StateDir: cfg.StateDir, Binding: cfg.Binding, HeadBinding: cfg.HeadBinding}, cfg.Initial)
+			if err != nil {
+				return err
+			}
+		}
 	}
 	switch sub {
 	case "provision":

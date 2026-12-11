@@ -213,19 +213,28 @@ func (s BrokerGrantState) GroupChargeDetails() map[string]GroupChargeDetails {
 		m := &members{reservations: make(map[string]Reservation)}
 		byGroup[g.ID] = m
 	}
+	owners := func(host, pool string) [2]string {
+		return [2]string{index.chargeOwner(host, pool), index.subdivision[pool]}
+	}
 	for key, r := range s.Reservations {
-		if m := byGroup[index.chargeOwner(r.Request.Host, r.Request.Pool)]; m != nil {
-			m.reservations[key] = r
+		for _, id := range owners(r.Request.Host, r.Request.Pool) {
+			if m := byGroup[id]; m != nil {
+				m.reservations[key] = r
+			}
 		}
 	}
 	for _, r := range s.Inventory {
-		if m := byGroup[index.chargeOwner(r.Host, r.Pool)]; m != nil {
-			m.inventory = append(m.inventory, r)
+		for _, id := range owners(r.Host, r.Pool) {
+			if m := byGroup[id]; m != nil {
+				m.inventory = append(m.inventory, r)
+			}
 		}
 	}
 	for _, g := range s.Grants {
-		if m := byGroup[index.chargeOwner(g.Spec.Host, g.Spec.Authority.PoolID)]; m != nil && g.State == "unused" {
-			m.overflow = !accumulate(&m.unused, g.Spec.Resources) || m.overflow
+		for _, id := range owners(g.Spec.Host, g.Spec.Authority.PoolID) {
+			if m := byGroup[id]; m != nil && g.State == "unused" {
+				m.overflow = !accumulate(&m.unused, g.Spec.Resources) || m.overflow
+			}
 		}
 	}
 	out := make(map[string]GroupChargeDetails, len(byGroup))

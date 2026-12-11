@@ -75,6 +75,7 @@ type DemandSource interface {
 // HostConfig is the operator-rendered onboarding template for one enrolled
 // host. It carries no secrets: public pins and endpoints only.
 type HostConfig struct {
+	PoolScoped            bool    `json:"pool_scoped,omitempty"`
 	Host                  string  `json:"host"`
 	AllowedWorkflowIDs    []int64 `json:"allowed_workflow_ids,omitempty"`
 	LeaseEndpoint         string  `json:"lease_endpoint"`
@@ -157,17 +158,20 @@ func (c ProductionConfig) Validate() error {
 			}
 		}
 	}
-	hosts := map[string]struct{}{}
+	hosts := map[LaneKey]struct{}{}
+	pools := map[string]bool{}
 	for _, h := range c.Hosts {
 		if h.Host == "" || h.LeaseEndpoint == "" || h.OwnerEndpoint == "" ||
 			!validHex64(h.LeaseServerKeySHA256) || !validHex64(h.OwnerKey) || !validHex64(h.StorageKey) ||
 			h.PolicyGeneration == 0 || !validHex64(h.ExclusionPolicySHA256) || (h.OnboardedMarker == "" && h.OnboardingConfig == "" || (h.OnboardingConfig != "") != validHex64(h.OnboardingSHA256)) {
 			return ErrHeld
 		}
-		if _, dup := hosts[h.Host]; dup {
+		k := h.key(c.Controller, h.Allocation.GroupID)
+		if _, dup := hosts[k]; dup || pools[h.Host+"\x00"+h.Allocation.GARMPoolID] {
 			return ErrHeld
 		}
-		hosts[h.Host] = struct{}{}
+		hosts[k] = struct{}{}
+		pools[h.Host+"\x00"+h.Allocation.GARMPoolID] = true
 		seen := map[int64]bool{}
 		for _, wf := range h.AllowedWorkflowIDs {
 			if wf <= 0 || seen[wf] || !slices.Contains(c.AllowedWorkflows[h.Allocation.GroupID], wf) {
@@ -184,11 +188,13 @@ func (c ProductionConfig) Validate() error {
 
 // ProductionEffects implements Effects for the provisioner.
 type ProductionEffects struct {
-	cfg      ProductionConfig
-	writer   WriterLaneAPI
-	demand   DemandSource
-	allocate AllocateFunc
-	prior    PriorLookup
+	// HostReadiness verifies the commissioned host through the protected local platform.
+	HostReadiness func(context.Context) error
+	cfg           ProductionConfig
+	writer        WriterLaneAPI
+	demand        DemandSource
+	allocate      AllocateFunc
+	prior         PriorLookup
 }
 
 func NewProductionEffects(cfg ProductionConfig, writer WriterLaneAPI, demand DemandSource, allocate AllocateFunc, prior PriorLookup) (*ProductionEffects, error) {
@@ -198,9 +204,16 @@ func NewProductionEffects(cfg ProductionConfig, writer WriterLaneAPI, demand Dem
 	return &ProductionEffects{cfg: cfg, writer: writer, demand: demand, allocate: allocate, prior: prior}, nil
 }
 
-func (e *ProductionEffects) hostConfig(host string) (HostConfig, bool) {
+func (h HostConfig) key(controller, group string) LaneKey {
+	key := LaneKey{Host: h.Host, GroupID: group, Controller: controller}
+	if h.PoolScoped {
+		key.Pool = h.Allocation.GARMPoolID
+	}
+	return key
+}
+func (e *ProductionEffects) hostConfig(key LaneKey) (HostConfig, bool) {
 	for _, h := range e.cfg.Hosts {
-		if h.Host == host {
+		if h.Host == key.Host && h.key(key.Controller, key.GroupID).Pool == key.Pool {
 			return h, true
 		}
 	}
@@ -225,14 +238,18 @@ func (e *ProductionEffects) Paused(ctx context.Context) (bool, string, error) {
 // rollout-approved numeric repo/workflow allowlists and the one-time
 // onboarding marker. It never mutates anything.
 func (e *ProductionEffects) Eligible(ctx context.Context, key LaneKey) error {
-	host, ok := e.hostConfig(key.Host)
+	host, ok := e.hostConfig(key)
 	if !ok {
 		return ErrIneligible
 	}
 	if key.Controller != e.cfg.Controller || len(e.cfg.AllowedRepositories[key.GroupID]) == 0 || len(e.cfg.AllowedWorkflows[key.GroupID]) == 0 {
 		return ErrIneligible
 	}
-	if host.OnboardingConfig != "" {
+	if e.HostReadiness != nil {
+		if err := e.HostReadiness(ctx); err != nil {
+			return HoldError{Class: "host_unavailable", Err: err}
+		}
+	} else if host.OnboardingConfig != "" {
 		var config dircustody.OnboardingConfig
 		raw, err := securefiles.Read(host.OnboardingConfig, 1<<16)
 		if err != nil {
@@ -259,15 +276,15 @@ func (e *ProductionEffects) Eligible(ctx context.Context, key LaneKey) error {
 
 // Reserve claims the shared group slot in the writer's ledger BEFORE any
 // allocation, enrollment or attach runs. The claim is atomic and durable:
-// the writer's partial unique index admits exactly one active reservation
-// per group inside the same BEGIN IMMEDIATE transaction that records it,
+// the writer checks the shared limits and enforces host exclusivity
+// inside the same BEGIN IMMEDIATE transaction that records it,
 // bound to the exact lane, epoch and admitted work. Retries reuse the same
 // deterministic operation id, so a lost acknowledgement replays the original
 // reservation instead of claiming twice. The reservation transfers to the
 // placement charge in the grant transaction, so the slot is occupied exactly
 // once across reserve, transfer and release.
 func (e *ProductionEffects) Reserve(ctx context.Context, key LaneKey, laneID string, item DemandItem) (json.RawMessage, error) {
-	host, ok := e.hostConfig(key.Host)
+	host, ok := e.hostConfig(key)
 	if !ok || !e.admits(key, host, item) {
 		return nil, ErrIneligible
 	}
@@ -342,7 +359,7 @@ func (e *ProductionEffects) Release(ctx context.Context, key LaneKey, laneID str
 // observed job can only replenish a pool GARM selected for its repository
 // and labels. The writer rechecks its own authenticated bindings.
 func (e *ProductionEffects) SelectDemand(ctx context.Context, key LaneKey) (DemandItem, error) {
-	host, ok := e.hostConfig(key.Host)
+	host, ok := e.hostConfig(key)
 	if !ok {
 		return DemandItem{}, ErrIneligible
 	}
@@ -372,7 +389,7 @@ func (e *ProductionEffects) admits(key LaneKey, host HostConfig, item DemandItem
 // reorder or removal between phases and across restart cannot switch the
 // operation to different work.
 func (e *ProductionEffects) Allocate(ctx context.Context, key LaneKey, reservation json.RawMessage) (json.RawMessage, error) {
-	host, ok := e.hostConfig(key.Host)
+	host, ok := e.hostConfig(key)
 	if !ok {
 		return nil, HoldError{Class: "ineligible", Err: ErrIneligible}
 	}
@@ -454,7 +471,7 @@ func laneAllocationID(key LaneKey) string {
 // The writer's lane-attach handler performs the durable generation
 // enrollment during AttachRoute.
 func (e *ProductionEffects) EnrollGeneration(ctx context.Context, key LaneKey, allocation json.RawMessage) (json.RawMessage, error) {
-	host, ok := e.hostConfig(key.Host)
+	host, ok := e.hostConfig(key)
 	if !ok {
 		return nil, HoldError{Class: "ineligible", Err: ErrIneligible}
 	}
@@ -466,6 +483,13 @@ func (e *ProductionEffects) EnrollGeneration(ctx context.Context, key LaneKey, a
 	if !a.Valid() || !a.Staged() || a.RequestKey == "" {
 		return nil, HoldError{Class: "allocation_phase_hold", Err: errors.New("allocation identity incomplete")}
 	}
+	policySHA := host.ExclusionPolicySHA256
+	if res.ExclusionPolicySHA256 != "" {
+		if !validHex64(res.ExclusionPolicySHA256) {
+			return nil, HoldError{Class: "allocation_identity_conflict", Err: ErrHeld}
+		}
+		policySHA = res.ExclusionPolicySHA256
+	}
 	delta := tier1writer.GuardedDirLaneAttachRequest{
 		RequestKey: a.RequestKey,
 		Route: admission.GuardedDirRoute{
@@ -474,7 +498,7 @@ func (e *ProductionEffects) EnrollGeneration(ctx context.Context, key LaneKey, a
 			StorageKey:            host.StorageKey,
 			FreeFloor:             host.FreeFloorBytes,
 			PolicyGeneration:      host.PolicyGeneration,
-			ExclusionPolicySHA256: host.ExclusionPolicySHA256,
+			ExclusionPolicySHA256: policySHA,
 		},
 		LeaseEndpoint:              host.LeaseEndpoint,
 		LeaseServerKeySHA256:       host.LeaseServerKeySHA256,
@@ -593,7 +617,7 @@ func (p *Provisioner) DriveDemand(ctx context.Context, cfg ProductionConfig, dem
 			continue
 		}
 		for _, host := range cfg.Hosts {
-			st, err := p.LaneStatus(LaneKey{Controller: cfg.Controller, GroupID: group, Host: host.Host})
+			st, err := p.LaneStatus(host.key(cfg.Controller, group))
 			if err != nil {
 				return report, err
 			}
@@ -605,7 +629,7 @@ func (p *Provisioner) DriveDemand(ctx context.Context, cfg ProductionConfig, dem
 	}
 	for _, group := range groups {
 		for _, host := range cfg.Hosts {
-			key := LaneKey{Controller: cfg.Controller, GroupID: group, Host: host.Host}
+			key := host.key(cfg.Controller, group)
 			cur, err := p.LaneStatus(key)
 			if err != nil {
 				report.Holds[host.Host] = Classify(err)
@@ -715,3 +739,7 @@ func (s DemandFileSource) Released(ctx context.Context) ([]LaneKey, error) {
 	}
 	return f.Released, nil
 }
+
+// AllocationID is the stable public request key shared with the trusted
+// host generation producer. It is not evidence of an existing reservation.
+func (key LaneKey) AllocationID() string { return laneAllocationID(key) }

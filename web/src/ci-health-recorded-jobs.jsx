@@ -1,4 +1,5 @@
 import React from "react";
+import {reviewRecordedRunnerSizing} from "./ci-health-runner-sizing.js";
 import {ResourceUsage} from "./ci-health-resource-usage.jsx";
 import {ciJobKey} from "./ci-health-client.js";
 import {matchesWorkflow} from "./ci-health-filters.js";
@@ -21,6 +22,16 @@ export function recordedTiming(rows) {
   });
 }
 
+function RunnerSizingReview({job}) {
+  const review = reviewRecordedRunnerSizing(job);
+  return <section aria-label="Runner sizing review"><strong>Runner sizing review</strong>
+    {review.length ? <><ul>{review.map(item => <li key={item.dimension}>Review the {item.dimension} limit for {job.profile} revision {job.revision}.
+      This execution averaged {item.percent}% of its reservation across {item.coverage}% of the job window.</li>)}</ul>
+      <p>Check the workload and server headroom before increasing this profile. A target size requires comparable executions.</p></> :
+      <p>No sizing change advised from this execution. Review requires at least four samples across a minute-long job, with sustained use at or above 90% of its original reservation over at least 90% of the job window.</p>}
+  </section>;
+}
+
 export function RecordedJobs({view, filter, durationText, openJob, openRun}) {
   const rows = view.jobs.filter(j => {
     const day = j.observed_at.slice(0, 10);
@@ -41,9 +52,11 @@ export function RecordedJobs({view, filter, durationText, openJob, openRun}) {
           <td>{j.completed_at ? "Completed" : "Assigned when observed"}</td><td>{j.server} · runner {j.runner_id}</td>
           <td>{j.profile ? j.profile+" · revision "+j.revision : "Unavailable"}</td>
           <td>{j.allocated_millicpu} mCPU · {j.allocated_ram_mib} MiB RAM · {j.allocated_disk_mib} MiB disk</td>
-          <td>{j.measured_runner_allocation ? <details><summary>CPU and memory</summary><dl><ResourceUsage retained allocation usage={{
-            state: "partial", as_of:j.observed_at, measured:j.measured_runner_allocation
-          }}/></dl></details> : "Unavailable"}</td>
+          <td>{j.measured_runner_allocation ? <details><summary>CPU and memory</summary>
+            <p>Sampled between <time dateTime={j.first_sample_at}>{j.first_sample_at}</time> and <time dateTime={j.last_sample_at}>{j.last_sample_at}</time>.</p>
+            <dl><ResourceUsage retained allocation usage={{
+            state: "partial", as_of:j.last_sample_at, measured:j.measured_runner_allocation
+          }}/></dl><RunnerSizingReview job={j} /></details> : "Unavailable"}</td>
           <td>{j.execution ? durationText(j.execution.nanoseconds) : "Unavailable"}</td>
           <td>{j.job_link_handle && openJob ? <button type="button" onClick={() => openJob(j,{id:j.job_id,job_link_handle:j.job_link_handle})}>Open job</button> : "Unavailable"}
           {j.run_link_handle && openRun && <button type="button" onClick={() => openRun(j,true)}>Open attempt</button>}</td>

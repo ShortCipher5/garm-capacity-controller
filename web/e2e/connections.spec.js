@@ -35,8 +35,9 @@ test("connected discovery shows exact reviewed capability and only sends a disab
       blockers:["physical_capacity_scope_unqualified",...(capability?[]:["connected_enrollment_capability_unavailable"])]}});
   });
   await page.route("**/admin/api/v1/hosts",route=>{
-    requests.push(route.request().postDataJSON());
-    return route.fulfill({status:201,json:{}});
+    const request=route.request().postDataJSON();
+    requests.push(request);
+    return route.fulfill({status:201,json:{enrolled:true,name:request.name,review_recorded:true,review:request.review}});
   });
   await page.goto("/");
   const liveOverview = page.waitForResponse(response=>new URL(response.url()).pathname==="/admin/api/v1/overview");

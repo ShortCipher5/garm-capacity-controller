@@ -199,6 +199,10 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 			if h.stockRepositoryHandoff != nil && h.stockRepositoryHandoff.target == id {
 				view["repository_handoff_target"] = id
 			}
+			if ids := h.commissionedRepositoryIDs(id); len(ids) > 0 {
+				view["repository_handoff_ids"] = ids
+				view["repository_handoff_target"], view["stock_stage_target"] = id, id
+			}
 			if h.tier2StockStage != nil && h.tier2StockStage.target == id {
 				view["stock_stage_target"] = id
 			}

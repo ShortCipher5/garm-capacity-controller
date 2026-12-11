@@ -1,4 +1,4 @@
-"""Check all three default-off unattended daemons using one rendered fixture."""
+"""Check all default-off unattended daemons using one rendered fixture."""
 import json
 from pathlib import Path
 import subprocess
@@ -22,7 +22,7 @@ class UnattendedConfiguration(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
             invoke("go", "build", "-o", str(bins) + "/", "./cmd/capacity-dir-lane-provisioner",
-                   "./cmd/capacity-tier1-writer", "./cmd/capacity-gateway",
+                   "./cmd/capacity-dir-lane-birth", "./cmd/capacity-tier1-writer", "./cmd/capacity-gateway",
                    "./deploy/guarded-dir/renderdisposable")
             invoke(bins / "renderdisposable", "--out", rendered, "--templates",
                    REPO / "deploy" / "guarded-dir" / "config", "--expected-revision", "a" * 40)
@@ -58,6 +58,17 @@ class UnattendedConfiguration(unittest.TestCase):
                 self.assertEqual(c["demand_garm"]["proxy_server_key_pin"], g["garm"]["proxy_server_key_pin"])
                 self.assertEqual(c["demand_garm"]["providers"], [scopes[a["garm_pool_id"]]["provider_name"]])
                 host, = c["lane"]["hosts"]
+                birth = path.parent / "platform" / "birth.json"
+                invoke(bins / "capacity-dir-lane-birth", "check", birth)
+                b = json.loads(birth.read_text())
+                self.assertFalse(b["enable_host_generation"])
+                self.assertFalse(Path(b["state_directory"]).exists())
+                self.assertFalse(Path(c["host_birth_socket"]).exists())
+                self.assertEqual(b["storage"], host["allocation"])
+                self.assertEqual(b["writer"]["server_leaf_fingerprint"], c["writer"]["server_leaf_fingerprint"])
+                self.assertEqual(b["repository_numeric_id"], template["repository_numeric_id"])
+                self.assertEqual(b["onboarding_sha256"], host["onboarding_sha256"])
+                self.assertNotIn(b["fence"]["tls"]["key"], json.dumps(c))
                 self.assertEqual(a, {k: host["allocation"][k] for k in a})
                 self.assertEqual(host["owner_endpoint"], template["owner_endpoint"])
                 self.assertEqual(host["lease_endpoint"], template["custodian_endpoint"])

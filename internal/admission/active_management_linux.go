@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 )
 
@@ -45,10 +46,19 @@ func checkActivatedPolicy(tx *sql.Tx, policy BrokerPolicy, activation Tier1Activ
 		}
 	}
 	for _, g := range policy.Groups {
+		parent := g.ID
+		if g.ParentID != "" {
+			parent = g.ParentID
+		}
 		for _, h := range g.Hosts {
-			if !hosts[g.ID][h] {
+			if !hosts[parent][h] {
 				return ErrDenied
 			}
+		}
+	}
+	for _, scope := range activation.Scopes {
+		if id := groups.subdivision[scope.PoolID]; id != "" && !slices.Contains(groups.groups[id].Hosts, scope.Host) {
+			return ErrDenied
 		}
 	}
 	return nil
@@ -78,7 +88,7 @@ func (s *SQLiteStore) ReplaceActiveBrokerPolicy(ctx context.Context, env Tier1Wr
 	env.OpKind = "replace_broker_policy"
 	env.RequestDigest = evidenceDigest(payload)
 	_, replayed, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, _ Tier1WriterAuthorityState) ([]byte, error) {
-		return nil, s.replaceBrokerPolicyTx(ctx, tx, frozen, "", true, &act.Spec)
+		return nil, s.replaceBrokerPolicyTx(ctx, tx, frozen, nil, true, &act.Spec)
 	})
 	return seq, replayed, err
 }

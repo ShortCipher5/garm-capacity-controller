@@ -84,12 +84,13 @@ func readSharedAdmission(tx *sql.Tx, policy BrokerPolicy, allocated Allocations)
 func (s *sharedAdmission) recordRunners(pool string, runners int64) {
 	p := s.profiles[pool]
 	s.runners[p.Repository] += runners
-	group := s.groups.byPool[pool]
-	if _, limited := s.groups.groups[group].ProfileLimits[p.SizeProfile]; limited {
-		if s.profileRunners[group] == nil {
-			s.profileRunners[group] = map[string]int64{}
+	for _, group := range [2]string{s.groups.byPool[pool], s.groups.subdivision[pool]} {
+		if _, limited := s.groups.groups[group].ProfileLimits[p.SizeProfile]; limited {
+			if s.profileRunners[group] == nil {
+				s.profileRunners[group] = map[string]int64{}
+			}
+			s.profileRunners[group][p.SizeProfile] += runners
 		}
-		s.profileRunners[group][p.SizeProfile] += runners
 	}
 }
 
@@ -98,10 +99,11 @@ func (s *sharedAdmission) permitsCharge(pool string, size Resources, additional,
 		return true
 	}
 	p := s.profiles[pool]
-	group := s.groups.byPool[pool]
-	if limit, limited := s.groups.groups[group].ProfileLimits[p.SizeProfile]; limited &&
-		!fitsBounded(s.profileRunners[group][p.SizeProfile], additional, limit) {
-		return false
+	for _, group := range [2]string{s.groups.byPool[pool], s.groups.subdivision[pool]} {
+		if limit, limited := s.groups.groups[group].ProfileLimits[p.SizeProfile]; limited &&
+			!fitsBounded(s.profileRunners[group][p.SizeProfile], additional, limit) {
+			return false
+		}
 	}
 	limit, enrolled := s.poolLimits[pool]
 	return enrolled && p.Resources == size &&

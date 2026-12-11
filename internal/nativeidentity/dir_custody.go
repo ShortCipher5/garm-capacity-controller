@@ -22,6 +22,8 @@ type DirLeaseStatement struct {
 	StorageBackend   string    `json:"storage_backend"`
 	AllocationSHA256 string    `json:"allocation_sha256"`
 	PreStartSHA256   string    `json:"pre_start_sha256"`
+	PolicyGeneration uint64    `json:"policy_generation,omitempty"`
+	PolicySHA256     string    `json:"exclusion_policy_sha256,omitempty"`
 	Challenge        string    `json:"challenge"`
 	ObservedAt       time.Time `json:"observed_at"`
 	ExpiresAt        time.Time `json:"expires_at"`
@@ -64,6 +66,7 @@ func VerifyDirCustodyLease(data []byte, key ed25519.PublicKey, challenge string,
 	canonical, err := json.Marshal(env)
 	s := env.Statement
 	if err != nil || !bytes.Equal(canonical, data) || s.Version != DirLeaseVersion || s.StorageBackend != DirStorageBackend ||
+		((s.PolicyGeneration != 0 || s.PolicySHA256 != "") && (s.PolicyGeneration == 0 || !dirDigest(s.PolicySHA256))) ||
 		!dirDigest(s.AllocationSHA256) || (s.PreStartSHA256 != "" && !dirDigest(s.PreStartSHA256)) || s.Challenge != challenge ||
 		s.ObservedAt.IsZero() || s.ObservedAt.Location() != time.UTC || s.ExpiresAt.Location() != time.UTC ||
 		now.Before(s.ObservedAt) || !now.Before(s.ExpiresAt) || s.ExpiresAt.Sub(s.ObservedAt) > 30*time.Second {
@@ -93,4 +96,10 @@ func (l DirCustodyLease) SignedBy(key ed25519.PublicKey) bool {
 
 func (l DirCustodyLease) MatchesChallenge(challenge string) bool {
 	return dirDigest(challenge) && l.statement.Version == DirLeaseVersion && l.statement.Challenge == challenge
+}
+
+// AttestsExclusionPolicy verifies the independent custodian's signed enrollment
+// after it checked the live exclusion enforcer and allocation under this lease.
+func (l DirCustodyLease) AttestsExclusionPolicy(generation uint64, digest string) bool {
+	return generation > 0 && dirDigest(digest) && l.statement.PolicyGeneration == generation && l.statement.PolicySHA256 == digest
 }

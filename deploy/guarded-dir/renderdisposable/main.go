@@ -189,7 +189,9 @@ type hostFixture struct {
 	poolUUID        string
 	allocation      nativeidentity.DirAllocation
 	allocationJSON  string
+	policy          nativeapi.PolicySpec
 	policyPoolsJSON string
+	platform        dircustody.PlatformConfig
 	platformPolicy  string
 	values          map[string]string
 	files           map[string]string
@@ -409,6 +411,11 @@ func (r *renderer) buildHost(name, suffix string, index int) *hostFixture {
 		fatal(err)
 	}
 	policyDigest := pol.Digest()
+	h.policy = policySpec
+	native := issueLeaf(issueCA("disposable-native-"+name), name, true)
+	platformDir := filepath.Join(r.out, "hosts", name, "platform")
+	native.writeKey(filepath.Join(platformDir, "base-native.key"))
+	native.writeCert(filepath.Join(platformDir, "base-native.pem"))
 
 	loopIndex := uint32(9 + index*2)
 	dmMinor := uint32(9 + index*2)
@@ -430,9 +437,9 @@ func (r *renderer) buildHost(name, suffix string, index int) *hostFixture {
 		GARMPoolID:          h.poolUUID,
 		NativeProject:       "default",
 		NativePool:          "guarded-dir-pool",
-		NativeServerKey:     deterministicHex32(name, "native-server-key"),
-		NativeOrigin:        deterministicHex32(name, "native-origin"),
-		NativeScope:         deterministicHex32(name, "native-scope"),
+		NativeServerKey:     spkiPin(native),
+		NativeOrigin:        nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + policySpec.DomainID)),
+		NativeScope:         nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + policySpec.DomainID + "\x00default")),
 		DomainID:            policySpec.DomainID,
 		PolicyDigest:        policyDigest,
 		OwnerIncarnation:    deterministicHex32(name, "owner-incarnation"),
@@ -492,6 +499,7 @@ func (r *renderer) buildHost(name, suffix string, index int) *hostFixture {
 		fatal(err)
 	}
 	h.platformPolicy = policySHA
+	h.platform = platformCfg
 	writePrivateFile(r.mapPath(platformCfg.AppArmorProfilePath, "dir-owner"), []byte(profileText))
 
 	roles := []struct {
@@ -697,6 +705,13 @@ func (r *renderer) certTree(h *hostFixture) {
 	fenceCA := issueCA("garm-disposable-fence-ca-" + name)
 	fenceSrv := issueLeaf(fenceCA, "fence-"+name, true)
 	promoterClient := issueLeaf(fenceCA, "fence-promoter-"+name, false)
+	platformDir := filepath.Join(r.out, "hosts", name, "platform")
+	fenceCA.writeCA(filepath.Join(platformDir, "fence-ca.pem"))
+	promoterClient.writeCert(filepath.Join(platformDir, "promoter.pem"))
+	promoterClient.writeKey(filepath.Join(platformDir, "promoter.key"))
+	writerCA.writeCA(filepath.Join(platformDir, "writer-ca.pem"))
+	writerClient.writeCert(filepath.Join(platformDir, "writer.pem"))
+	writerClient.writeKey(filepath.Join(platformDir, "writer.key"))
 	fenceCA.writeCA(fix("/etc/garm-dir-fence/ca.pem"))
 	fenceSrv.writeCert(fix("/etc/garm-dir-fence/server.pem"))
 	fenceSrv.writeKey(fix("/etc/garm-dir-fence/server.key"))
@@ -961,7 +976,25 @@ func (r *renderer) renderLaneProvisioner() {
 		lane := map[string]any{"controller": r.controller, "allowed_repositories": map[string]any{r.groupUUID: repoNumerics(r)},
 			"allowed_workflows": map[string]any{r.groupUUID: flows}, "repository_ids": repoIDMap(r), "hosts": []laneprovision.HostConfig{host},
 			"pause_file": filepath.Join(dir, "pause"), "drain_file": filepath.Join(dir, "drain")}
-		doc := map[string]any{"enable_lane_provisioner": false, "commissioned_marker": filepath.Join(dir, "commissioned"),
+		socket := filepath.Join(dir, "birth.sock")
+		platformDir := filepath.Join(dir, "platform")
+		priv := func(file string) string { return filepath.Join(platformDir, file) }
+		endpoint := "https://127.0.0.1:9445"
+		if h.index == 1 {
+			endpoint = "https://127.0.0.2:9445"
+		}
+		birth := map[string]any{"enable_host_generation": false, "handoff_directory": filepath.Join(dir, "generation-handoff"), "storage_platform": h.platform, "device_registry": filepath.Join(dir, "device-registry"), "device_pin_root": "/sys/fs/bpf/garm-dir", "peer_uid": 65410 + h.index, "repository_numeric_id": h.repoNumericID,
+			"state_directory": filepath.Join(dir, "birth-state"), "storage": host.Allocation, "native_policy": h.policy,
+			"base_certificate_file": priv("base-native.pem"), "base_key_file": priv("base-native.key"), "onboarding_config": host.OnboardingConfig, "onboarding_sha256": host.OnboardingSHA256,
+			"writer": map[string]any{"endpoint": "https://127.0.0.1:9440", "server_leaf_fingerprint": h.values["<64-HEX-WRITER-SERVER-LEAF>"],
+				"tls": map[string]string{"ca": priv("writer-ca.pem"), "certificate": priv("writer.pem"), "key": priv("writer.key")}},
+			"fence": map[string]any{"endpoint": endpoint, "server_spki_sha256": h.values["<64-HEX-FENCE-A-SPKI>"], "tls": map[string]string{"ca": priv("fence-ca.pem"), "certificate": priv("promoter.pem"), "key": priv("promoter.key")}}}
+		braw, berr := json.MarshalIndent(birth, "", "  ")
+		if berr != nil {
+			fatal(berr)
+		}
+		writePrivateFile(priv("birth.json"), append(braw, '\n'))
+		doc := map[string]any{"host_birth_socket": socket, "enable_lane_provisioner": false, "commissioned_marker": filepath.Join(dir, "commissioned"),
 			"lane_root": filepath.Join(dir, "lane-journal"), "max_attempts": 3, "poll_interval_seconds": 30, "lane": lane,
 			"writer": map[string]any{"endpoint": "https://127.0.0.1:9440", "server_leaf_fingerprint": h.values["<64-HEX-WRITER-SERVER-LEAF>"],
 				"tls": tls("/etc/garm-tier1-writer/writer-ca.pem", "/etc/garm-dir-lane/"+name+"-owner.pem", "/etc/garm-dir-lane/"+name+"-owner.key")},
