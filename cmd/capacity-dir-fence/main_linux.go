@@ -211,7 +211,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		}
 		cfg.Initial = initial
 		if sub != "provision" {
-			cfg.PinnedHead, err = dirfence.ImportedHead(ctx, dirfence.OpenConfig{JournalPath: cfg.JournalPath, HeadStorePath: cfg.HeadStorePath, StateDir: cfg.StateDir, Binding: cfg.Binding, HeadBinding: cfg.HeadBinding}, cfg.Initial)
+			resolve := dirfence.ImportedHead
+			if sub == "serve" && allow {
+				resolve = dirfence.RecoverImportedHead
+			}
+			cfg.PinnedHead, err = resolve(ctx, dirfence.OpenConfig{JournalPath: cfg.JournalPath, HeadStorePath: cfg.HeadStorePath, StateDir: cfg.StateDir, Binding: cfg.Binding, HeadBinding: cfg.HeadBinding}, cfg.Initial)
 			if err != nil {
 				return err
 			}
@@ -219,7 +223,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	}
 	switch sub {
 	case "provision":
-		rec, err := dirfence.Provision(ctx, dirfence.ProvisionConfig{
+		init := dirfence.Provision
+		if cfg.GenerationImport != nil {
+			init = dirfence.ProvisionImported
+		}
+		rec, err := init(ctx, dirfence.ProvisionConfig{
 			JournalPath:   cfg.JournalPath,
 			HeadStorePath: cfg.HeadStorePath,
 			StateDir:      cfg.StateDir,

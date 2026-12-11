@@ -7,7 +7,7 @@ import { pauseRepositoryClaims, resumeRepositoryClaims, unlinkRepository, remove
 // 1. Pause/drain controller claims (sets repo & pool caps/warm-idle to 0).
 // 2. Unlink from controller policy only (preserves audit, leaves GARM & GitHub untouched).
 // 3. Remove upstream GARM registration (compatible backend only; fails closed 501 on stock GARM v0.2.2; never deletes GitHub repo).
-export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, initialView = null, fleetGeneration }) {
+export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, initialView = null, fleetGeneration, fleetMode = Boolean(fleetGeneration) }) {
   const [selectedID, setSelectedID] = useState(initialView?.repository_id || repositories[0]?.id || "");
   const [view, setView] = useState(initialView);
   const [busy, setBusy] = useState(false);
@@ -111,7 +111,7 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
 
   return (
     <section className="repository-lifecycle" aria-label="Repository lifecycle and safe removal">
-      <h3>{fleetGeneration ? "Repository placements" : "Repository lifecycle: pause, controller unlink, and GARM removal"}</h3>
+      <h3>{fleetMode ? "Repository placements" : "Repository lifecycle: pause, controller unlink, and GARM removal"}</h3>
       <p className="muted">
         Controller unlink and upstream GARM registration removal are separate explicit actions. The controller never deletes GitHub repositories.
       </p>
@@ -173,7 +173,7 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
               {canChangeClaims && view.claims_paused && view.resume_limits && <button type="button" className="quiet" disabled={busy} onClick={() => setConfirmAction("resume")}>Resume repository placements</button>}
               {canChangeClaims && view.claims_paused && !view.resume_limits && <p>To start placements, review the repository and pool limits in <a href="#broker-policy">scaling policy</a>.</p>}
               {view.claims_paused && <p>Drain existing runners through the authorized native GARM workflow. Watch active jobs and reconcile charged resources before unlinking.</p>}
-              {fleetGeneration ? <p>Retiring this commissioned scope requires a separately verified native handoff.</p> : <p>{view.unlink_notice}</p>}
+              {fleetMode ? <p>Retiring this commissioned scope requires a separately verified native handoff.</p> : <p>{view.unlink_notice}</p>}
               {view.unlink_blockers?.length > 0 ? (
                 <div>
                   <p>Controller unlink is blocked:</p>
@@ -187,7 +187,7 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
             </div>
           )}
 
-          {!fleetGeneration && <div aria-label="Upstream GARM registration removal">
+          {!fleetMode && <div aria-label="Upstream GARM registration removal">
             <h4>Upstream GARM registration removal (separate from controller unlink)</h4>
             <p>{view.garm_removal_guidance}</p>
             {view.garm_removal_supported ? (

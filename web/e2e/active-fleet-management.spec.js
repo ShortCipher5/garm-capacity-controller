@@ -40,6 +40,45 @@ test("active writer browser manages placements and recovers the original policy 
       await expect(page.getByRole("heading",{name:"Allocation overview"})).toBeVisible();
     }
     await connect();
+    await expect(page.locator("#ssh-target-registration")).toHaveCount(0);
+    await expect(page.getByRole("button",{name:"Load discovery profiles"})).toHaveCount(0);
+    for (const title of ["Prepare a server","Prepare a repository"]) {
+      const handoff=page.locator("details").filter({has:page.locator("summary",{hasText:title})});
+      await handoff.locator("summary").click();
+      const link=handoff.getByRole("link",{name:"Open commissioning console"});
+      await expect(link).toHaveAttribute("href",info.commissioning+"/#ssh-target-registration");
+      await expect(link).toHaveAttribute("rel","noopener noreferrer");
+      const opened=context.waitForEvent("page");
+      await link.click();
+      const other=await opened;
+      await expect(other.locator("body")).toHaveText("Commissioning sign-in fixture");
+      expect(await other.evaluate(()=>window.opener===null)).toBe(true);
+      await other.close();
+    }
+    const scopes=page.getByRole("region",{name:"Commissioned pools"});
+    const reviewResponse=page.waitForResponse(r=>new URL(r.url()).pathname==="/admin/api/v1/fleet-scopes");
+    await scopes.getByRole("button",{name:"Load commissioned pools"}).click();
+    const initial=await (await reviewResponse).json();
+    const selected=initial.scopes.find(s=>s.host==="host-a" && s.status==="ready_to_enable");
+    expect(selected?.pool_limit).toBe(0);
+    const row=scopes.getByRole("row").filter({hasText:selected.pool_id});
+    await row.getByRole("button",{name:"Review pool capacity"}).click();
+    const form=scopes.getByRole("form",{name:"Enable commissioned pool"});
+    await expect(form.getByText(selected.pool_id,{exact:true})).toBeVisible();
+    await form.getByRole("button",{name:"Cancel"}).click();
+    await expect(form).toHaveCount(0);
+    await row.getByRole("button",{name:"Review pool capacity"}).click();
+    await form.getByLabel("New pool runner limit").fill("1");
+    await form.getByLabel("Audit reason").fill("initial capacity for commissioned pool");
+    await form.getByLabel("Management write token").fill(write);
+    const saved=page.waitForResponse(r=>new URL(r.url()).pathname==="/admin/api/v1/fleet-policy" && r.request().method()==="POST");
+    await form.getByRole("button",{name:"Enable pool placements"}).click();
+    const response=await saved;
+    expect(response.status()).toBe(200);
+    expect(response.request().postDataJSON().scope_change).toEqual({host:selected.host,group_id:selected.group_id,repository_id:selected.repository_id,pool_id:selected.pool_id,revision:initial.revision,max_runners:1,review_sha256:selected.review_sha256,reason:"initial capacity for commissioned pool"});
+    await expect(scopes.getByRole("status")).toContainText("Pool capacity enabled");
+    await scopes.getByRole("button",{name:"Load commissioned pools"}).click();
+    await expect(row).toContainText("Placements enabled");
     const history=page.locator('#servers [data-host="host-a"] .fleet-observation-panel');
     await history.getByText("Whole-server and runner history",{exact:true}).click();
     const os=history.getByRole("region",{name:"Whole-server observation history"});
@@ -47,6 +86,8 @@ test("active writer browser manages placements and recovers the original policy 
     await expect(os.getByRole("group",{name:"CPU non-idle history chart"})).toBeVisible();
     await os.getByRole("combobox",{name:"Server metric"}).selectOption("read");
     await expect(os.getByText("2 MiB/s",{exact:true})).toBeVisible();
+    await os.getByRole("combobox",{name:"Server metric"}).selectOption("ioPressure");
+    await expect(os.getByText("4.25 %",{exact:true})).toBeVisible();
     await expect(history.getByRole("region",{name:"Recorded runner history"}).getByText("0 slots",{exact:true})).toBeVisible();
     const manager=page.locator("#management");
     await manager.getByLabel("Policy control").selectOption("host_metadata");

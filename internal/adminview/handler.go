@@ -78,6 +78,7 @@ type Event struct {
 }
 type Overview struct {
 	FleetSummary                 *admission.FleetSummary `json:"fleet_summary,omitempty"`
+	FleetConsole                 *FleetConsoleCapability `json:"fleet_console,omitempty"`
 	FleetPolicyGeneration        uint64                  `json:"fleet_policy_generation,omitempty"`
 	NonPoolOverhead              OverheadTotals          `json:"non_pool_overhead"`
 	OnboardingPreflightAvailable bool                    `json:"onboarding_preflight_available"`
@@ -105,6 +106,7 @@ type Overview struct {
 }
 type Handler struct {
 	fleetPolicyGeneration       uint64
+	fleetConsole                *FleetConsoleCapability
 	repositoryIdentityReader    repositoryIdentityReader
 	repositoryRemoval           RepositoryRemovalBackend
 	incusSetup                  *setupHandler
@@ -262,6 +264,28 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/admin/api/v1/allocator-status" {
 		h.serveAllocatorStatus(w, r)
+		return
+	}
+	if r.URL.Path == "/admin/api/v1/fleet-scopes" {
+		if r.Method != http.MethodGet {
+			fail(http.StatusMethodNotAllowed)
+			return
+		}
+		if !adminAuthenticated(r, h.tokenHash) {
+			fail(http.StatusUnauthorized)
+			return
+		}
+		if h.fleetConsole == nil && h.fleetPolicyGeneration == 0 {
+			fail(http.StatusNotFound)
+			return
+		}
+		view, err := h.store.ReadFleetScopes(r.Context())
+		if err != nil {
+			fail(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(view)
 		return
 	}
 	if r.URL.Path == "/admin/api/v1/capacity-states" {
@@ -437,6 +461,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		view.FleetSummary = snapshot.FleetSummary
 		view.FleetPolicyGeneration = h.fleetPolicyGeneration
+		view.FleetConsole = h.fleetConsole
 		view.ManagementEnabled = h.management
 		view.GarmManagementAvailable = h.garm != nil
 		view.StockRepositoryHandoffIDs = h.commissionedRepositoryIDs("")

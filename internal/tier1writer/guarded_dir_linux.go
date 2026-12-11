@@ -702,8 +702,9 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 	return true
 }
 
-// A terminal record can survive a failed publication acknowledgement.
-// Recovery can publish only that record and cannot dispatch physical teardown.
+// A terminal record or positive withdrawal marker can survive a failed
+// acknowledgement. Recovery publishes that retained result without physical
+// teardown.
 func guardedDirStorageCheckpoint(ctx context.Context, reader *dircustody.Client, original dircustody.RetainedReceiptRequest) (writeranchor.Head, error) {
 	head, err := reader.Checkpoint(ctx, original)
 	if err == nil {

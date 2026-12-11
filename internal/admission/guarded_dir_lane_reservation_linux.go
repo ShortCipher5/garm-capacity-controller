@@ -159,26 +159,51 @@ func scanDirLaneReservation(row interface{ Scan(...any) error }) (DirLaneReserva
 
 const dirLaneReservationCols = "lane_id, controller, group_id, host, epoch, repository_numeric_id, workflow_definition_id, workflow_job_id, pool, request_key, state, generation, recorded_seq"
 
+type DirLanePlanFence struct {
+	Until    time.Time
+	WaitOnly bool
+}
+
 // ReserveDirLane atomically claims the shared group slot for one lane. A
 // retry by the same lane with the same epoch and admitted work recovers the
 // original reservation (lost acknowledgement); the same lane id bound to
 // different work is a stale-ownership conflict. An independent host may stage
 // another eligible job only when its full profile fits all shared budgets.
-func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelope, in DirLaneReservation, planUntil ...time.Time) (DirLaneReservation, bool, int64, error) {
+func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelope, in DirLaneReservation, plans ...DirLanePlanFence) (DirLaneReservation, bool, int64, error) {
 	var out DirLaneReservation
 	if env.Role != Tier1RoleOwner || !in.Valid() {
 		return out, false, 0, fmt.Errorf("lane reserve invalid input (role=%s valid=%v): %w", env.Role, in.Valid(), ErrGuardedDirLifecycle)
 	}
 	env.OpKind = "reserve_guarded_dir_lane"
+	checkPlan := func() error {
+		if len(plans) > 0 && !plans[0].Until.IsZero() && !s.now().Before(plans[0].Until) {
+			return ErrBrokerConflict
+		}
+		return nil
+	}
 	raw, replay, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState) ([]byte, error) {
 		if !laneOwnerAuthorized(act, in.Host, env.CallerFingerprint) || in.Controller != act.Spec.ControllerID {
 			return nil, ErrGuardedDirLifecycle
 		}
-		if len(planUntil) > 0 && !planUntil[0].IsZero() && !s.now().Before(planUntil[0]) {
-			return nil, ErrBrokerConflict
+		if err := checkPlan(); err != nil {
+			return nil, err
 		}
 		if err := initDirLaneReservations(tx); err != nil {
 			return nil, fmt.Errorf("lane reserve init: %w", err)
+		}
+		if len(plans) > 0 && plans[0].WaitOnly {
+			var size Resources
+			if err := checkDirLaneCapacity(tx, act, auth, env.CallerFingerprint, in, s.now(), &size); err != nil {
+				return nil, err
+			}
+			var occupied bool
+			if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM guarded_dir_lane_reservations WHERE host=? AND pool=? AND state IN ('reserved','consumed'))", in.Host, in.Pool).Scan(&occupied); err != nil {
+				return nil, err
+			}
+			if occupied {
+				return nil, laneWaitReason("lane_occupied")
+			}
+			return nil, ErrDirLaneCapacityHeld
 		}
 		row, err := scanDirLaneReservation(tx.QueryRow("SELECT "+dirLaneReservationCols+" FROM guarded_dir_lane_reservations WHERE lane_id=?", in.LaneID))
 		switch {
@@ -211,7 +236,7 @@ func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelop
 		}
 		in.State, in.Generation, in.Sequence = "reserved", auth.Generation, seq
 		return json.Marshal(in)
-	})
+	}, checkPlan)
 	if err != nil {
 		s.observeDirLaneWait(ctx, env, in, err)
 		return DirLaneReservation{}, false, 0, err

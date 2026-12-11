@@ -140,13 +140,27 @@ func TestDirCustodianRetirementResumesAcrossPhaseBoundaries(t *testing.T) {
 			t.Fatal("destructive chain must not re-run when the withdrawn marker is present")
 			return nil
 		})
-		if err := c.retire(t.Context(), req); err != nil {
-			t.Fatalf("resume at terminal phase: %v", err)
+		read := RetainedReceiptRequest{original, strings.Repeat("9", 64), req.DeleteClaim, req.DeleteID}
+		inspect := RetirementStateRequest{RetainedReceiptRequest: read, ProcessRecord: processTerminalRecord(req)}
+		if status, err := c.retirementState(t.Context(), inspect); err != nil || status.State != RetirementPending {
+			t.Fatalf("withdrawn phase = %+v, %v", status, err)
+		}
+		changed := read
+		changed.DeleteID = "aaaaaaa7-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+		if err := c.recover(t.Context(), changed); !errors.Is(err, ErrHeld) || pins.calls != 0 {
+			t.Fatalf("unexpected recovery for a different delete: %v", err)
+		}
+		for range 2 {
+			if err := c.recover(t.Context(), read); err != nil {
+				t.Fatalf("resume at terminal phase: %v", err)
+			}
 		}
 		if pins.calls != 1 {
 			t.Fatalf("terminal publish spends = %d, want 1", pins.calls)
 		}
-		read := RetainedReceiptRequest{original, strings.Repeat("9", 64), req.DeleteClaim, req.DeleteID}
+		if status, err := c.retirementState(t.Context(), inspect); err != nil || status.State != RetirementDone {
+			t.Fatalf("published phase = %+v, %v", status, err)
+		}
 		reply, err := c.receipt(t.Context(), read)
 		if err != nil {
 			t.Fatalf("receipt after marker-resumed retirement: %v", err)
@@ -273,14 +287,30 @@ func TestDirCustodianWithdrawHoldDurability(t *testing.T) {
 			return remotedisktelemetry.ErrGuardedDirFenceLost
 		}
 		req := testRequest(e, original, owner, enforcer)
+		inspect := RetirementStateRequest{RetainedReceiptRequest: RetainedReceiptRequest{original, req.Challenge, req.DeleteClaim, req.DeleteID},
+			ProcessRecord: processTerminalRecord(req)}
+		if status, err := openWith(e, dir, pins, withdraw).retirementState(t.Context(), inspect); err != nil || status.State != RetirementReady {
+			t.Fatalf("initial phase = %+v, %v", status, err)
+		}
 		if err := openWith(e, dir, pins, withdraw).retire(t.Context(), req); !errors.Is(err, ErrHeld) {
 			t.Fatal(err)
+		}
+		if status, err := openWith(e, dir, pins, withdraw).retirementState(t.Context(), inspect); err != nil || status.State != RetirementBusy {
+			t.Fatalf("busy phase after restart = %+v, %v", status, err)
+		}
+		changed := inspect
+		changed.ProcessRecord = strings.Repeat("b", 64)
+		if _, err := openWith(e, dir, pins, withdraw).retirementState(t.Context(), changed); !errors.Is(err, ErrHeld) {
+			t.Fatalf("foreign process record inherited busy retry: %v", err)
 		}
 		if err := openWith(e, dir, pins, withdraw).retire(t.Context(), req); !errors.Is(err, ErrHeld) {
 			t.Fatal(err)
 		}
 		if withdrawCalls != 2 {
 			t.Fatalf("withdraw calls = %d, want 2 (busy resume ran once)", withdrawCalls)
+		}
+		if _, err := openWith(e, dir, pins, withdraw).retirementState(t.Context(), inspect); !errors.Is(err, ErrHeld) {
+			t.Fatalf("hard hold authorized retirement: %v", err)
 		}
 		// The later hard hold is durable: further attempts refuse without
 		// re-entering the destructive chain.

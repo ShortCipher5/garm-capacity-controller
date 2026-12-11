@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"golang.org/x/sys/unix"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -41,18 +42,51 @@ type retirementGenerationRecord struct {
 	PreviousHead Head               `json:"previous_head"`
 }
 
+// ForAllocation retains the provisioned authority, lineage and transport owner.
+// The native owner binds constructive dispatch to this generation's exact owner scope.
+func (c RetirementGenerationConfig) ForAllocation(a nativeidentity.DirAllocation) RetirementEnrollment {
+	e := c.Enrollment
+	e.OwnerGeneration = a.OwnerIncarnation
+	if c.Role == RetirementRoleNative {
+		e.Binding.Scope = a.OwnerScopeSHA256
+	}
+	return e
+}
 func generationFile(path string, epoch uint64) string {
 	if epoch == 1 {
 		return path
 	}
 	return fmt.Sprintf("%s.generation-%d", path, epoch)
 }
+
+// Build the SQLite file under a private temporary name so a crash during
+// schema creation cannot leave a partially initialized named segment.
+func initializeGenerationSegment(ctx context.Context, path string, binding Binding, genesis Head) error {
+	parent := filepath.Dir(path)
+	d, err := os.MkdirTemp(parent, ".segment-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(d)
+	tmp := filepath.Join(d, "segment.db")
+	if err := Initialize(ctx, tmp, binding, genesis); err != nil {
+		return err
+	}
+	if err := unix.Renameat2(unix.AT_FDCWD, tmp, unix.AT_FDCWD, path, unix.RENAME_NOREPLACE); err != nil && !errors.Is(err, unix.EEXIST) {
+		return err
+	}
+	f, err := os.Open(parent)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}
 func generationMarker(path string, epoch uint64) string {
 	return generationFile(path, epoch) + ".enrollment"
 }
 func (c retirementGeneration) open(ctx context.Context, epoch uint64, a nativeidentity.DirAllocation, genesis Head) (*Store, *ProvisionedRetirementHeads, error) {
-	e := c.Enrollment
-	e.OwnerGeneration = a.OwnerIncarnation
+	e := c.ForAllocation(a)
 	s, err := Open(ctx, generationFile(c.Journal, epoch), e.Binding, true)
 	if err != nil {
 		return nil, nil, err
@@ -128,7 +162,7 @@ func (c retirementGeneration) openGeneration(ctx context.Context, epoch uint64, 
 		return nil, nil, ErrConflict
 	}
 	if epoch == 1 {
-		if a.OwnerIncarnation != c.Enrollment.OwnerGeneration {
+		if c.ForAllocation(a) != c.Enrollment {
 			return nil, nil, ErrConflict
 		}
 		return c.open(ctx, 1, a, c.OriginalHead)
@@ -149,7 +183,7 @@ func (c retirementGeneration) openGeneration(ctx context.Context, epoch uint64, 
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
 	seed := c.OriginalHead
 	if epoch == 2 {
-		if prev.OwnerIncarnation != c.Enrollment.OwnerGeneration {
+		if c.ForAllocation(prev) != c.Enrollment {
 			return nil, nil, ErrConflict
 		}
 	} else {
@@ -180,8 +214,7 @@ func (c retirementGeneration) openGeneration(ctx context.Context, epoch uint64, 
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, nil, err
 	}
-	e := c.Enrollment
-	e.OwnerGeneration = a.OwnerIncarnation
+	e := c.ForAllocation(a)
 	headBinding, err := RetirementHeadBinding(e, c.HeadAuthority, c.HeadLineage)
 	if err != nil {
 		return nil, nil, err
@@ -193,7 +226,7 @@ func (c retirementGeneration) openGeneration(ctx context.Context, epoch uint64, 
 		path := generationFile(f.path, epoch)
 		_, err := os.Lstat(path)
 		if errors.Is(err, os.ErrNotExist) {
-			if err := Initialize(ctx, path, f.b, genesis); err != nil {
+			if err := initializeGenerationSegment(ctx, path, f.b, genesis); err != nil {
 				return nil, nil, err
 			}
 		} else if err != nil {
@@ -207,7 +240,7 @@ func (c retirementGeneration) openGeneration(ctx context.Context, epoch uint64, 
 	current, err := j.Published(ctx)
 	raw, _ := json.Marshal(rec)
 	oldHead, oldErr := old.Published(ctx)
-	recordedHead, headErr := oldHeads.CurrentRetirementHead(ctx, c.Enrollment.Binding, prev.OwnerIncarnation)
+	recordedHead, headErr := oldHeads.CurrentRetirementHead(ctx, old.binding, prev.OwnerIncarnation)
 	if oldErr != nil || headErr != nil || oldHead != originalHead || recordedHead != originalHead || err != nil || current != genesis || publishGenerationRecord(dir, filepath.Base(generationMarker(c.HeadStore, epoch)), raw) != nil {
 		j.Close()
 		h.Close()

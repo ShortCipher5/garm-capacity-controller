@@ -742,6 +742,8 @@ func (c *Custodian) Status(ctx context.Context) (StatusReport, error) {
 				switch {
 				case seq == 0:
 					out.State, out.HoldReason = "held", reason
+				case seq > 1 && out.State != "retiring_withdraw_pending":
+					out.State, out.HoldReason = "held", "anchor_checkpoint_continuity_lost"
 				case seq > 1:
 					out.HoldReason = "storage_busy"
 				default:

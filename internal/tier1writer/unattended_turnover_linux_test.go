@@ -44,7 +44,7 @@ func openUnattendedDaemon(t *testing.T, x *tier1writer.UnattendedFixture, h *tie
 	cfg.AllowedRepositories[x.Group] = []int64{x.Hosts[0].Numeric, x.Hosts[1].Numeric}
 	cfg.AllowedWorkflows[x.Group] = []int64{x.Hosts[0].Workflow, x.Hosts[1].Workflow}
 	cfg.RepositoryIDs = repos
-	source := &laneprovision.GarmDemandSource{Demand: x.Demand, Planning: h.Client, Status: h.Client, GroupID: x.Group, NumericByGarmRepo: numericByRepo,
+	source := &laneprovision.GarmDemandSource{Demand: x.Demand, Select: brokerinput.SelectStockLane, Planning: h.Client, Status: h.Client, GroupID: x.Group, NumericByGarmRepo: numericByRepo,
 		Definitions: func(_ context.Context, repo string, job int64) (int64, error) {
 			if flow := flows[repo]; flow > 0 && job > 0 {
 				return flow, nil
@@ -253,12 +253,34 @@ func TestUnattendedTwoHostThreeJobTurnover(t *testing.T) {
 // winner of the last slot.
 func TestConcurrentUnattendedHostsShareOneReservation(t *testing.T) {
 	x := tier1writer.NewUnattendedFixture(t)
+	// B is the newer queued job. Its saved priority must win through the
+	// same two independently polling daemons and enrolled writer as production.
+	store := x.Server.Store()
+	policy, err := store.BrokerPolicy(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range policy.Repositories {
+		if policy.Repositories[i].ID == x.Hosts[1].Spec.RepositoryID {
+			policy.Repositories[i].Priority = 100
+		}
+	}
+	act, auth, err := store.LookupTier1Activation(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := admission.Tier1WriterEnvelope{OperationID: tier1writer.DeterministicOperationID("test-priority", "repo-b"), Role: admission.Tier1RoleOperator, CallerFingerprint: act.Spec.OperatorClientLeaf, Generation: auth.Generation}
+	if _, _, err := store.ReplaceActiveBrokerPolicy(t.Context(), env, policy); err != nil {
+		t.Fatal(err)
+	}
 	x.QueueBoth(91, 92)
+	var daemons []unattendedDaemon
 	start := make(chan struct{})
 	results := make(chan laneprovision.DriveReport, 2)
 	errs := make(chan error, 2)
 	for _, h := range x.Hosts {
 		d := openUnattendedDaemon(t, x, h, t.TempDir())
+		daemons = append(daemons, d)
 		if err := os.WriteFile(d.cfg.Hosts[0].OnboardedMarker, []byte("commissioned"), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -279,9 +301,62 @@ func TestConcurrentUnattendedHostsShareOneReservation(t *testing.T) {
 	if err != nil || len(rows) != 1 || winners != 1 || x.Hosts[0].AllocationCount()+x.Hosts[1].AllocationCount() != 1 {
 		t.Fatalf("dual-host reservation winners=%d rows=%+v err=%v", winners, rows, err)
 	}
+	if rows[0].WorkflowJobID != 92 {
+		t.Fatalf("last slot went to job %d", rows[0].WorkflowJobID)
+	}
+	if report := daemons[0].drive(t); report.Ready != nil {
+		t.Fatalf("re-poll created while full: %+v", report)
+	}
+	snapshot, err := store.ReadSnapshot(t.Context())
+	if err != nil || snapshot.FleetSummary == nil || snapshot.FleetSummary.Waits == nil || len(*snapshot.FleetSummary.Waits) != 1 || (*snapshot.FleetSummary.Waits)[0].JobID != "91" {
+		t.Fatalf("canonical wait for A missing: %+v %v", snapshot.FleetSummary, err)
+	}
 	state, err := x.Server.Store().ReadBrokerGrantState(t.Context())
 	if err != nil || state.Allocated.Global.Runners != 1 || len(state.Grants) != 0 {
 		t.Fatalf("pre-grant accounting %+v %v", state.Allocated, err)
+	}
+}
+
+type loseCommittedReserve struct {
+	*tier1writer.Client
+	dropped bool
+}
+
+func (w *loseCommittedReserve) ReserveDirLane(ctx context.Context, req tier1writer.GuardedDirLaneReserveRequest) (tier1writer.GuardedDirLaneReserveResponse, error) {
+	result, err := w.Client.ReserveDirLane(ctx, req)
+	if err == nil && !w.dropped {
+		w.dropped = true
+		return tier1writer.GuardedDirLaneReserveResponse{}, fmt.Errorf("fixture lost committed reserve acknowledgement")
+	}
+	return result, err
+}
+
+func TestUnattendedLostRankedReservationReplaysAfterQueueChanges(t *testing.T) {
+	x := tier1writer.NewUnattendedFixture(t)
+	h := x.Hosts[0]
+	root := t.TempDir()
+	transport := &loseCommittedReserve{Client: h.Client}
+	d := openUnattendedDaemon(t, x, h, root, transport)
+	if err := os.WriteFile(d.cfg.Hosts[0].OnboardedMarker, []byte("commissioned"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	x.Queue(0, 91)
+	if r := d.drive(t); r.Ready != nil || !transport.dropped || h.AllocationCount() != 0 {
+		t.Fatalf("ambiguous claim advanced to allocation: %+v", r)
+	}
+	rows, err := x.Server.Store().ReadDirLaneReservations(t.Context(), x.Group)
+	if err != nil || len(rows) != 1 || rows[0].WorkflowJobID != 91 {
+		t.Fatalf("missing original charge %+v %v", rows, err)
+	}
+	x.Restart()
+	x.Queue(1, 92)
+	d = openUnattendedDaemon(t, x, h, root)
+	if r := d.drive(t); r.Ready == nil || h.AllocationCount() != 1 {
+		t.Fatalf("original selection did not recover %+v", r)
+	}
+	again, err := x.Server.Store().ReadDirLaneReservations(t.Context(), x.Group)
+	if err != nil || len(again) != 1 || again[0] != rows[0] {
+		t.Fatalf("replay changed charge or work %+v %v", again, err)
 	}
 }
 

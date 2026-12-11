@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedsource"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
@@ -149,7 +150,10 @@ func makeCLIProtectedPolicySpec(controllerID, host, domainID, poolA string) nati
 	}
 }
 
-func setupActivatedCLILedger(t *testing.T, pki *cliTestPKI) (dbPath, idPath, lineageID, writerFP, nextWriterFP string, writerTLS *tls.Config, opFiles securefiles.TLSFiles) {
+func setupActivatedCLILedger(t *testing.T, pki *cliTestPKI, recipes ...*adminview.BrokerProfileRecipe) (dbPath, idPath, lineageID, writerFP, nextWriterFP string, writerTLS *tls.Config, opFiles securefiles.TLSFiles) {
+	return setupActivatedCLIWithPoolLimit(t, pki, 1, recipes...)
+}
+func setupActivatedCLIWithPoolLimit(t *testing.T, pki *cliTestPKI, limit int64, recipes ...*adminview.BrokerProfileRecipe) (dbPath, idPath, lineageID, writerFP, nextWriterFP string, writerTLS *tls.Config, opFiles securefiles.TLSFiles) {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -267,10 +271,11 @@ func setupActivatedCLILedger(t *testing.T, pki *cliTestPKI) (dbPath, idPath, lin
 	}))
 	spki := sha256.Sum256(stockSrv.Certificate().RawSubjectPublicKeyInfo)
 	sourcePin := hex.EncodeToString(spki[:])
-	obsA, err := stockidentity.Observe(ctx, stockidentity.Configuration{
+	stockConfig := stockidentity.Configuration{
 		Endpoint: stockSrv.URL, Provider: "stock", Pool: poolA, TLS: stockTrust,
 		ManagedServerKeyPin: sourcePin, ManagedControllerID: controllerID,
-	})
+	}
+	obsA, err := stockidentity.Observe(ctx, stockConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,6 +289,18 @@ func setupActivatedCLILedger(t *testing.T, pki *cliTestPKI) (dbPath, idPath, lin
 		Controller: controllerID, Flavor: "small", Image: "prebuilt",
 		Fingerprint: strings.Repeat("f", 64), Profiles: []string{"runner"}, Type: "container", Arch: "amd64",
 	}
+	for _, recipe := range recipes {
+		*recipe = adminview.BrokerProfileRecipe{
+			ID: "existing-pool", TrustIdentity: sourcePin, Transport: stockConfig,
+			Request:  admission.BrokerPoolProfileRequest{SourceIdentity: obsA.SourceIdentity(), Authority: authA, Execution: execImg},
+			Policies: map[int64]nativeapi.Policy{domainBinding.Sequence: policy},
+			AllowedSizes: map[string]admission.Resources{
+				"small":          {CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1},
+				"medium":         {CPU: 2000, RAM: 4096, Disk: 2048, Runners: 1},
+				"browser-medium": {CPU: 2000, RAM: 3072, Disk: 8192, Runners: 1},
+			},
+		}
+	}
 	if _, err := store.RegisterBrokerPoolProfile(ctx, admission.BrokerPoolProfileRequest{
 		SourceIdentity: obsA.SourceIdentity(), SizeProfile: "small", Authority: authA, Execution: execImg,
 	}, obsA, map[int64]nativeapi.Policy{domainBinding.Sequence: policy}); err != nil {
@@ -291,7 +308,7 @@ func setupActivatedCLILedger(t *testing.T, pki *cliTestPKI) (dbPath, idPath, lin
 	}
 	if err := store.ReplaceBrokerPolicy(ctx, admission.BrokerPolicy{
 		Repositories: []admission.BrokerRepositoryPolicy{
-			{ID: repoA, Weight: 1, MaxRunners: 1, Pools: []admission.BrokerPoolPolicy{{ID: poolA, MaxRunners: 1}}},
+			{ID: repoA, Weight: 1, MaxRunners: limit, Pools: []admission.BrokerPoolPolicy{{ID: poolA, MaxRunners: limit}}},
 		},
 		Groups: []admission.ServerGroup{{
 			ID: groupID, Name: "cli-shared-cap-one", Hosts: []string{"host-a"}, Repositories: []string{repoA}, Pools: []string{},

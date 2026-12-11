@@ -37,7 +37,8 @@ func TestActiveFleetBrowser(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	pki := newCLITestPKI(t)
-	db, identity, _, _, _, writerTLS, operator := setupActivatedCLILedger(t, pki)
+	var recipe adminview.BrokerProfileRecipe
+	db, identity, _, _, _, writerTLS, operator := setupActivatedCLILedger(t, pki, &recipe)
 	srv, err := tier1writer.NewServer(ctx, tier1writer.ServerConfig{Database: db, IdentityFile: identity, ServerTLS: writerTLS})
 	if err != nil {
 		t.Fatal(err)
@@ -71,7 +72,10 @@ func TestActiveFleetBrowser(t *testing.T) {
 		t.Fatal(err)
 	}
 	admin.SetFleetPolicyGeneration(authority.Generation)
-	policy := &fleetPolicyHandler{store: store, generation: authority.Generation, operatorLeaf: activation.Spec.OperatorClientLeaf, tokenHash: sha256.Sum256([]byte("Bearer " + write))}
+	if err := admin.SetBrokerProfileRecipes([]adminview.BrokerProfileRecipe{recipe}); err != nil {
+		t.Fatal(err)
+	}
+	policy := &fleetPolicyHandler{remap: admin.RemapActivePoolProfile, store: store, generation: authority.Generation, operatorLeaf: activation.Spec.OperatorClientLeaf, tokenHash: sha256.Sum256([]byte("Bearer " + write))}
 	mux := http.NewServeMux()
 	mux.Handle("/admin/api/v1/fleet-policy", policy)
 	mux.Handle("/admin/api/v1/fleet-policy/receipts/", policy)
@@ -109,6 +113,11 @@ func TestActiveFleetBrowser(t *testing.T) {
 		return profile.Name == "browser-medium" && profile.CPUMillis == 2000 && profile.RAMMiB == 3072 && profile.DiskMiB == 8192
 	}) || slices.ContainsFunc(profiles, func(profile admission.Profile) bool { return profile.Name == "denied-size" }) {
 		t.Fatalf("unexpected persisted size catalog: %+v (%v)", profiles, err)
+	}
+	mapped, err := store.CurrentBrokerPoolProfiles(ctx)
+	p := mapped[recipe.Request.Authority.PoolID]
+	if err != nil || p.SizeProfile != "browser-medium" || p.Resources != recipe.AllowedSizes["browser-medium"] || p.Previous <= 0 {
+		t.Fatalf("effective browser mapping %+v, %v", p, err)
 	}
 	state, err := store.ReadBrokerGrantState(ctx)
 	if err != nil || len(state.Policy.Groups) != 2 || !slices.ContainsFunc(state.Policy.Groups, func(group admission.ServerGroup) bool {

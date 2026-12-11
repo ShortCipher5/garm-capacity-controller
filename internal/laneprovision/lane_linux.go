@@ -299,7 +299,7 @@ func (p *Provisioner) Drive(ctx context.Context, key LaneKey) (LaneState, error)
 		}
 		rec, err := phase.run()
 		if err != nil {
-			if phase.name == "reserving" && Classify(err) == "capacity_in_flight" {
+			if phase.name == "reserving" && (Classify(err) == "capacity_in_flight" || Classify(err) == "lane_plan_changed") {
 				// An authoritative refusal made no claim. Re-evaluate the queue
 				// when headroom returns, without exhausting the retry budget.
 				st.Demand = nil

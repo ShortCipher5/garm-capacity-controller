@@ -62,6 +62,38 @@ try {
   await submit(operator, profile.getByRole("button", { name: "Save profile", exact: true }), 200);
   await expect(row).toContainText("3,072 MiB");
 
+  const mapping = operator.locator(".card").filter({has:operator.getByRole("heading", {name:"Pool runner-size mappings"})});
+  await mapping.getByRole("button",{name:"Load mappings and saved sizes"}).click();
+  await mapping.getByLabel("Configured pool template").selectOption("existing-pool");
+  await mapping.getByLabel("Saved runner size").selectOption("browser-medium");
+  await mapping.getByRole("button",{name:"Review mapping"}).click();
+  await mapping.getByLabel("Separate management token").fill(fixture.write);
+  // The writer commits the request over real mTLS. Drop the response at the
+  // browser boundary and verify the original operation using a read-only lookup.
+  const attempts = [];
+  operator.on("request", req => {
+    if (new URL(req.url()).pathname === "/admin/api/v1/fleet-policy" && req.method() === "POST" && req.postDataJSON().pool_mapping) attempts.push(req.postDataJSON());
+  });
+  await operator.evaluate(() => {
+    const original = window.fetch.bind(window);
+    window.fetch = async (...args) => {
+      const response = await original(...args);
+      if (args[0] === "/admin/api/v1/fleet-policy" && response.ok) {
+        window.fetch = original;
+        throw new TypeError("Fixture lost committed writer response");
+      }
+      return response;
+    };
+  });
+  await submit(operator, mapping.getByRole("button",{name:"Record mapping"}),200);
+  await expect(mapping.getByRole("status")).toContainText("Outcome unknown");
+  await mapping.getByLabel("Receipt management token").fill(fixture.write);
+  await mapping.getByRole("button",{name:"Check original policy receipt"}).click();
+  await expect(mapping.getByText(/The active writer recorded request/)).toContainText(attempts[0].operation_id);
+  expect(attempts).toHaveLength(1);
+  await mapping.getByRole("button",{name:"Load mappings and saved sizes"}).click();
+  await expect(mapping.locator("li")).toContainText("browser-medium, 2 vCPU / 3072 MiB RAM / 8192 MiB disk");
+
   const policy = operator.locator("#broker-policy");
   const commissioned = policy.getByRole("group", { name: "Group 1", exact: true });
   await expect(policy.getByRole("button", { name: "Add server group", exact: true })).toBeDisabled();

@@ -133,6 +133,9 @@ func Provision(ctx context.Context, cfg ProvisionConfig) (GenerationRecord, erro
 	if !rec.Valid() {
 		return zero, ErrConflict
 	}
+	if cfg.HeadStorePath != "" && (cfg.HeadBinding == cfg.Binding || requireSeparateDevices(filepath.Dir(cfg.JournalPath), filepath.Dir(cfg.HeadStorePath)) != nil) {
+		return zero, ErrConflict
+	}
 	if err := writeranchor.Initialize(ctx, cfg.JournalPath, cfg.Binding, head); err != nil {
 		return zero, ErrConflict
 	}
@@ -187,6 +190,9 @@ func recordFileName(epoch uint64) string {
 }
 
 func writeGenerationRecord(dir *os.File, rec GenerationRecord) error {
+	return writeNamedRecord(dir, recordFileName(rec.Epoch), rec)
+}
+func writeNamedRecord(dir *os.File, name string, rec GenerationRecord) error {
 	raw, err := json.Marshal(rec)
 	if err != nil || len(raw) == 0 || len(raw) > maxRecordBytes {
 		return ErrConflict
@@ -204,15 +210,18 @@ func writeGenerationRecord(dir *os.File, rec GenerationRecord) error {
 		_ = f.Close()
 		return ErrConflict
 	}
-	if f.Close() != nil || unix.Renameat2(dfd, tmp, dfd, recordFileName(rec.Epoch), unix.RENAME_NOREPLACE) != nil || dir.Sync() != nil {
+	if f.Close() != nil || unix.Renameat2(dfd, tmp, dfd, name, unix.RENAME_NOREPLACE) != nil || dir.Sync() != nil {
 		return ErrConflict
 	}
 	return nil
 }
 
 func readGenerationRecord(dir *os.File, epoch uint64) (GenerationRecord, error) {
+	return readNamedRecord(dir, recordFileName(epoch), epoch)
+}
+func readNamedRecord(dir *os.File, name string, epoch uint64) (GenerationRecord, error) {
 	var zero GenerationRecord
-	fd, err := unix.Openat(int(dir.Fd()), recordFileName(epoch), unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return zero, ErrUnavailable
 	}
@@ -314,7 +323,7 @@ func Open(ctx context.Context, cfg OpenConfig) (*Service, error) {
 		return nil, err
 	}
 	rec, err := readGenerationRecord(dir, published.Epoch)
-	if err != nil || rec.Head != published {
+	if err != nil || rec.Head != published || unix.Flock(int(dir.Fd()), unix.LOCK_EX|unix.LOCK_NB) != nil {
 		_ = dir.Close()
 		if headStore != nil {
 			_ = headStore.Close()
@@ -368,7 +377,8 @@ func Preflight(ctx context.Context, cfg OpenConfig) (GenerationRecord, error) {
 	}
 	defer dir.Close()
 	rec, err := readGenerationRecord(dir, published.Epoch)
-	if err != nil || rec.Head != published {
+	proposed, statErr := recordExists(dir, recordFileName(published.Epoch+1))
+	if err != nil || rec.Head != published || statErr != nil || proposed {
 		return GenerationRecord{}, ErrConflict
 	}
 	return rec, nil
@@ -409,6 +419,15 @@ func (s *Service) pruneExpiredLocked(now time.Time) {
 }
 
 func (s *Service) verifyStoresCurrentLocked(ctx context.Context) error {
+	if exists, err := recordExists(s.stateDir, recordFileName(s.current.Epoch+1)); err != nil {
+		return err
+	} else if exists {
+		rec, err := readGenerationRecord(s.stateDir, s.current.Epoch+1)
+		if err != nil || finishPromotion(ctx, s.journal, s.headStore, s.current, rec) != nil {
+			return ErrConflict
+		}
+		s.current = rec
+	}
 	pub, err := s.journal.Published(ctx)
 	if err != nil || pub != s.current.Head {
 		return ErrConflict
@@ -547,6 +566,9 @@ func (s *Service) Promote(ctx context.Context, previousAllocationSHA string, nex
 		return zero, ErrDispatchActive
 	}
 	cur := s.current
+	if cur.Allocation == next && cur.PreviousAllocationSHA == previousAllocationSHA {
+		return cur, nil
+	}
 	if cur.AllocationSHA256 != previousAllocationSHA || cur.ScopeKey != ScopeKey(next) {
 		return zero, ErrConflict
 	}
@@ -564,26 +586,6 @@ func (s *Service) Promote(ctx context.Context, previousAllocationSHA string, nex
 	nextSHA := next.Digest()
 	nextCheckpoint := CheckpointDigest(cur.ScopeKey, nextEpoch, nextSHA, previousAllocationSHA)
 	nextHead := writeranchor.Head{Epoch: nextEpoch, CheckpointSHA256: nextCheckpoint}
-	reqID := CheckpointDigest("promote-request/"+cur.ScopeKey, nextEpoch, nextSHA, previousAllocationSHA)
-	adv := writeranchor.Advance{
-		RequestID: reqID,
-		Previous:  cur.Head,
-		Next:      nextHead,
-	}
-	if err := s.journal.Prepare(ctx, adv); err != nil {
-		return zero, ErrConflict
-	}
-	if err := s.journal.Commit(ctx, adv); err != nil {
-		return zero, ErrConflict
-	}
-	if s.headStore != nil {
-		if err := s.headStore.Prepare(ctx, adv); err != nil {
-			return zero, ErrConflict
-		}
-		if err := s.headStore.Commit(ctx, adv); err != nil {
-			return zero, ErrConflict
-		}
-	}
 	rec := GenerationRecord{
 		ScopeKey:              cur.ScopeKey,
 		Epoch:                 nextEpoch,
@@ -593,6 +595,9 @@ func (s *Service) Promote(ctx context.Context, previousAllocationSHA string, nex
 		Head:                  nextHead,
 	}
 	if err := writeGenerationRecord(s.stateDir, rec); err != nil {
+		return zero, err
+	}
+	if err := finishPromotion(ctx, s.journal, s.headStore, cur, rec); err != nil {
 		return zero, err
 	}
 	s.current = rec

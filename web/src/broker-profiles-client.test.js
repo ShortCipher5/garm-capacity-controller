@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {validatePoolMappings,registerPoolMapping} from './broker-profiles-client.js';
+import {validatePoolMappings,registerPoolMapping,eligibleMappingSizes} from './broker-profiles-client.js';
 const resources={cpu_millis:1000,ram_mib:1024,disk_mib:4096,runners:1};
 const input={recipe:'small',pool:'pool-a',recipe_revision:'f'.repeat(64),size_profile:'small',expected_sequence:3,resources};
 const token='a'.repeat(64);
@@ -25,4 +25,16 @@ test('mapping reader fences body resolving after disconnect',async()=>{
  let release,started;const body=new Promise(r=>release=r),reached=new Promise(r=>started=r);
  const session=new ReadSession(async url=>url.endsWith('/overview')?{ok:true,status:200,json:async()=>overview}:{ok:true,status:200,json:async()=>{started();return body;}});
  await session.connect(token);const pending=session.poolMappingsSnapshot();const rejected=assert.rejects(pending,SessionEnded);await reached;session.disconnect();release({configuration_only:true,writes_enabled:false,profiles:[],recipes:[]});await rejected;
+});
+
+test('active mapping offers only saved sizes matching the entire commissioned resource vector',()=>{
+ const recipe={id:"r",pool:"p",revision:"f".repeat(64),allowed_sizes:{small:resources}};
+ const saved=[{name:"small",...resources},{name:"other",...resources}];
+ const view={configuration_only:true,writes_enabled:true,profiles:[],recipes:[recipe]};
+ assert.deepEqual(validatePoolMappings(view),view);
+ assert.deepEqual(eligibleMappingSizes(saved,recipe,1),[saved[0]]);
+ assert.deepEqual(eligibleMappingSizes(saved,undefined,1),[]);
+ assert.deepEqual(eligibleMappingSizes([{...saved[0],ram_mib:1025}],recipe,1),[]);
+ assert.deepEqual(eligibleMappingSizes(saved,undefined,0),saved);
+ assert.throws(()=>validatePoolMappings({...view,recipes:[{...recipe,allowed_sizes:{small:{...resources,runners:2}}}]}));
 });

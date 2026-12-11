@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/ed25519key"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/hosthealth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"golang.org/x/sys/unix"
 )
@@ -39,9 +40,14 @@ type OSMetrics struct {
 	DiskWindowMillis   int64   `json:"disk_window_ms,omitempty"`
 	RootReadPerSecond  *uint64 `json:"root_read_bytes_per_second,omitempty"`
 	RootWritePerSecond *uint64 `json:"root_write_bytes_per_second,omitempty"`
+	IOStallBP          *uint16 `json:"io_some_avg10_bp,omitempty"`
+	MemoryStallBP      *uint16 `json:"memory_some_avg10_bp,omitempty"`
 }
 
 func (m OSMetrics) Valid() bool {
+	if m.IOStallBP != nil && *m.IOStallBP > 10000 || m.MemoryStallBP != nil && *m.MemoryStallBP > 10000 {
+		return false
+	}
 	if m.ObservedUnixMillis <= 0 || m.CPUNonIdleBP == nil && m.CPUWindowMillis != 0 ||
 		m.CPUNonIdleBP != nil && (*m.CPUNonIdleBP > 10000 || !validMetricsWindow(m.CPUWindowMillis)) ||
 		(m.RootReadPerSecond == nil) != (m.RootWritePerSecond == nil) ||
@@ -64,7 +70,7 @@ func (m OSMetrics) Valid() bool {
 		}
 	}
 	return m.CPUNonIdleBP != nil || m.Load1Milli != nil || m.Load5Milli != nil || m.Load15Milli != nil ||
-		m.RAMKiB != nil || m.AvailableRAMKiB != nil || m.RootKiB != nil || m.AvailableRootKiB != nil || m.RootReadPerSecond != nil
+		m.RAMKiB != nil || m.AvailableRAMKiB != nil || m.RootKiB != nil || m.AvailableRootKiB != nil || m.RootReadPerSecond != nil || m.IOStallBP != nil || m.MemoryStallBP != nil
 }
 
 func validMetricsWindow(ms int64) bool { return ms >= 1000 && ms <= 5000 }
@@ -183,6 +189,16 @@ func collectOSMetrics() OSMetrics {
 	}
 	if load, err := readBounded("/proc/loadavg"); err == nil {
 		out.Load1Milli, out.Load5Milli, out.Load15Milli = parseLoadAverages(load)
+	}
+	if raw, err := readBounded("/proc/pressure/io"); err == nil {
+		if psi, err := hosthealth.ParseIOPressure(raw); err == nil {
+			out.IOStallBP = &psi.Some.Avg10Hundredths
+		}
+	}
+	if raw, err := readBounded("/proc/pressure/memory"); err == nil {
+		if psi, err := hosthealth.ParseMemoryPressure(raw); err == nil {
+			out.MemoryStallBP = &psi.Some.Avg10Hundredths
+		}
 	}
 	values := Collect()
 	out.RAMKiB, out.AvailableRAMKiB = values.RAM, values.AvailableRAM

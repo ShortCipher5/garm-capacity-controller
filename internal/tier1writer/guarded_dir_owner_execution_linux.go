@@ -63,9 +63,7 @@ func NewGuardedDirNativeOwner(config GuardedDirNativeOwnerConfig) (*GuardedDirNa
 	if !config.Allocation.Staged() || !config.Native.MatchesAllocation(config.Allocation) ||
 		config.Writer == nil || config.Keeper == nil || config.Head.Epoch == 0 || !isHexLen(config.Head.CheckpointSHA256, 32) ||
 		!config.Keeper.MatchesOwnerEnrollment(config.Allocation.OwnerIncarnation, config.Allocation.OwnerScopeSHA256) ||
-		config.Lease == nil || config.CurrentGeneration == nil || len(config.OwnerKey) != ed25519.PrivateKeySize || len(config.WriterKey) != ed25519.PublicKeySize ||
-		len(config.StorageKey) != ed25519.PublicKeySize || config.WriterKey.Equal(config.StorageKey) ||
-		config.OwnerKey.Public().(ed25519.PublicKey).Equal(config.WriterKey) || config.OwnerKey.Public().(ed25519.PublicKey).Equal(config.StorageKey) {
+		config.Lease == nil || config.CurrentGeneration == nil || !config.separateReceiptKeys() {
 		return nil, ErrUnavailable
 	}
 	if config.Allocation.StorageLayout == nativeidentity.DirCapsuleLayout &&
@@ -73,6 +71,12 @@ func NewGuardedDirNativeOwner(config GuardedDirNativeOwnerConfig) (*GuardedDirNa
 		return nil, ErrUnavailable
 	}
 	return &GuardedDirNativeOwner{config: config}, nil
+}
+
+func (c GuardedDirNativeOwnerConfig) separateReceiptKeys() bool {
+	return len(c.OwnerKey) == ed25519.PrivateKeySize && len(c.WriterKey) == ed25519.PublicKeySize &&
+		len(c.StorageKey) == ed25519.PublicKeySize && !c.WriterKey.Equal(c.StorageKey) &&
+		!c.OwnerKey.Public().(ed25519.PublicKey).Equal(c.WriterKey) && !c.OwnerKey.Public().(ed25519.PublicKey).Equal(c.StorageKey)
 }
 
 func (o *GuardedDirNativeOwner) RegisterStock(ctx context.Context, request nativeidentity.DirStockRegistration) error {

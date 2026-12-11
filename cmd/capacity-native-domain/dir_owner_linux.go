@@ -121,7 +121,7 @@ func loadDirOwnerConfig(path string) (dirOwnerConfiguration, error) {
 		return c, errDirOwnerConfig
 	}
 	if c.GenerationSource != nil {
-		if !c.EnableDirOwner || c.GenerationContinuity == nil || c.CapsuleAttachment == nil || c.IntakeAuthority == nil {
+		if c.GenerationContinuity == nil || c.CapsuleAttachment == nil || c.IntakeAuthority == nil {
 			return c, errDirOwnerConfig
 		}
 		return c, nil
@@ -346,6 +346,9 @@ func serveConfiguredDirOwner(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
+	if !c.EnableDirOwner {
+		return errDirOwnerConfig
+	}
 	if c.GenerationSource == nil {
 		return startConfiguredDirOwner(ctx, c)
 	}
@@ -368,16 +371,24 @@ func serveConfiguredDirOwner(ctx context.Context, path string) error {
 		if err != nil {
 			return err
 		}
+		next.Keeper.Binding.Scope = a.OwnerScopeSHA256
 		next.Keeper.ExpectedEpoch = next.InitialKeeperHead.Epoch
-		next.DomainDir, err = dircustody.GenerationDirectory(c.DomainDir, a.ID)
+		generationDir, err := dircustody.GenerationDirectory(c.DomainDir, a.ID)
 		if err != nil {
 			return err
 		}
+		next.DomainDir = nativeCapsuleJournal(generationDir)
 		if err := validateDirOwnerConfig(next); err != nil {
 			return err
 		}
 		return startConfiguredDirOwner(ctx, next)
 	})
+}
+
+// The protected generation directory exists before the original native
+// journal. Only BirthGuardedDirCapsulePool may create the journal.
+func nativeCapsuleJournal(generationDir string) string {
+	return filepath.Join(generationDir, "native")
 }
 
 func openDirOwnerAttachment(c dirOwnerConfiguration) (*dircapsule.AttachmentClient, error) {

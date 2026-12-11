@@ -9,12 +9,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"slices"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/capacitybroker"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
@@ -58,6 +60,7 @@ type PriorLookup func(key LaneKey) (string, error)
 // The exact repository, workflow definition and queued job are bound
 // together: a job id is not a workflow definition id.
 type DemandItem struct {
+	WaitOnly             bool      `json:"wait_only,omitempty"`
 	PlannedHost          string    `json:"planned_host,omitempty"`
 	PlanningSequence     int64     `json:"planning_sequence,omitempty"`
 	PlanUntil            time.Time `json:"plan_until,omitzero"`
@@ -295,22 +298,37 @@ func (e *ProductionEffects) Reserve(ctx context.Context, key LaneKey, laneID str
 	if err != nil {
 		return nil, HoldError{Class: "authority_unavailable", Err: err}
 	}
+	operation := laneReserveOperationID(laneID)
+	requestKey := laneAllocationID(key)
+	if item.WaitOnly {
+		// Distinguish waiting jobs on the same lane epoch in the bounded
+		// observation history. This key can never authorize an allocation.
+		requestKey = tier1writer.DeterministicOperationID("lane-capacity-observation", fmt.Sprintf("%s/%d/%d", requestKey, item.RepositoryNumericID, item.WorkflowJobID))
+		operation = requestKey
+	}
 	res, err := e.writer.ReserveDirLane(ctx, tier1writer.GuardedDirLaneReserveRequest{
+		WaitOnly:         item.WaitOnly,
 		PlanningSequence: item.PlanningSequence, PlanUntil: item.PlanUntil,
 		MutationHeader: tier1writer.MutationHeader{
-			OperationID: laneReserveOperationID(laneID), Generation: planning.Generation,
+			OperationID: operation, Generation: planning.Generation,
 		},
 		Reservation: admission.DirLaneReservation{
 			LaneID: laneID, Controller: key.Controller, GroupID: key.GroupID, Host: key.Host, Epoch: key.Epoch,
 			RepositoryNumericID: item.RepositoryNumericID, WorkflowDefinitionID: item.WorkflowDefinitionID,
-			WorkflowJobID: item.WorkflowJobID, Pool: host.Allocation.GARMPoolID, RequestKey: laneAllocationID(key),
+			WorkflowJobID: item.WorkflowJobID, Pool: host.Allocation.GARMPoolID, RequestKey: requestKey,
 		},
 	})
 	if err != nil {
+		if errors.Is(err, admission.ErrBrokerConflict) {
+			return nil, HoldError{Class: "lane_plan_changed", Err: err}
+		}
 		if errors.Is(err, admission.ErrDirLaneCapacityHeld) {
 			return nil, HoldError{Class: "capacity_in_flight", Err: err}
 		}
 		return nil, HoldError{Class: "lane_reserve_refused", Err: err}
+	}
+	if item.WaitOnly {
+		return nil, HoldError{Class: "capacity_in_flight", Err: ErrHeld}
 	}
 	row := res.Reservation
 	if row.LaneID != laneID || row.Host != key.Host || row.Epoch != key.Epoch || row.Controller != key.Controller || row.GroupID != key.GroupID ||
@@ -603,7 +621,14 @@ func (p *Provisioner) DriveDemand(ctx context.Context, cfg ProductionConfig, dem
 		delete(report.Holds, key.Host)
 	}
 	queued, err := demand.Queued(ctx)
-	if err != nil {
+	if errors.Is(err, capacitybroker.ErrSnapshot) {
+		// Inventory and the writer can temporarily disagree during
+		// reconciliation. Hold new work and recover any journalled operation.
+		queued = nil
+		for _, host := range cfg.Hosts {
+			report.Holds[host.Host] = "planning_snapshot_unavailable"
+		}
+	} else if err != nil {
 		return report, HoldError{Class: "authority_unavailable", Err: err}
 	}
 	groups := []string{}
@@ -659,9 +684,26 @@ func (p *Provisioner) DriveDemand(ctx context.Context, cfg ProductionConfig, dem
 				key.Epoch = cur.Key.Epoch
 			}
 			if occupied {
+				// A ready lane has no new allocation phase. Still deliver one
+				// eligible waiting job to the writer's observation-only check.
+				if effects, ok := p.fx.(*ProductionEffects); ok {
+					for _, item := range queued {
+						if item.WaitOnly && effects.admits(cur.Key, host, item) {
+							if _, err := effects.Reserve(ctx, cur.Key, cur.Key.id(), item); err != nil {
+								report.Holds[host.Host] = Classify(err)
+							}
+							break
+						}
+					}
+				}
 				continue
 			}
 			st, err := p.Drive(ctx, key)
+			// Other hosts may have committed a different, equally eligible
+			// award from the same plan. A definite CAS miss is safe to replan.
+			for retries := 0; err != nil && st.HoldReason == "lane_plan_changed" && retries < 2; retries++ {
+				st, err = p.Drive(ctx, key)
+			}
 			if err != nil {
 				reason := st.HoldReason
 				if reason == "" {

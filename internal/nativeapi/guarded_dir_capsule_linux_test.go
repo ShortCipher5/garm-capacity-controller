@@ -36,6 +36,9 @@ func TestCapsuleShutdownLostAckKeepsTheOriginalPidfd(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := t.TempDir()
+	if err := os.Chmod(path, 0700); err != nil {
+		t.Fatal(err)
+	}
 	journal, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -101,6 +104,9 @@ func TestCapsuleShutdownLostAckKeepsTheOriginalPidfd(t *testing.T) {
 			dispatches++
 			if intent != 1 || dispatches != 1 {
 				t.Fatal("shutdown did not use exactly one prior intent")
+			}
+			if _, err := readCapsuleExit(journal, allocation, key, uint32(os.Geteuid())); err == nil {
+				t.Fatal("shutdown intent was accepted before positive pidfd readback")
 			}
 			if err := daemon.Process.Kill(); err != nil {
 				t.Fatal(err)
@@ -172,5 +178,10 @@ func TestCapsuleShutdownLostAckKeepsTheOriginalPidfd(t *testing.T) {
 	}
 	if _, err := exit.ReconnectRetainedCapsuleTerminal(ctx, original, terminal.claim, terminal.operation, h("7"), raw, key); err == nil {
 		t.Fatal("mismatched writer-retained terminal reconnected")
+	}
+	replacement := allocation
+	replacement.DiskSequence++
+	if _, err := readCapsuleExit(journal, replacement, key, uint32(os.Geteuid())); err == nil {
+		t.Fatal("same journal accepted with a different storage generation")
 	}
 }

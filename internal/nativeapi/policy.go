@@ -139,6 +139,15 @@ func (p Policy) ProtectedImage(pool string) (protectedboot.ImageDescriptor, bool
 	}
 	return protectedboot.CloneDescriptor(*v.ProtectedImage), true
 }
+
+// EnrollmentPolicy selects only the explicitly named backend for a reviewed native enrollment.
+func EnrollmentPolicy(spec PolicySpec) (Policy, error) {
+	if spec.Version == GuardedDirPolicyVersion {
+		return NewGuardedDirPolicy(spec)
+	}
+	return NewPolicy(spec)
+}
+func (p Policy) GuardedDir() bool { return p.spec.Version == GuardedDirPolicyVersion && hash(p.digest) }
 func (p Policy) Protected() bool {
 	return (p.spec.Version == ProtectedPolicyVersion || p.spec.Version == EgressPolicyVersion || p.spec.Version == PartitionPolicyVersion) && hash(p.digest)
 }

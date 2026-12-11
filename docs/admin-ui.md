@@ -36,7 +36,7 @@ Budgets and allocations describe policy and ledger charges. Unknown and failed r
 
 ### Signed server history
 
-An activated writer with its fleet dashboard enabled retains runner-state observations every minute. The ordinary gateway retains these observations when monitoring is enabled or `admin.host_observations` is set. History keeps up to one sample per server per minute. Set `host_observations.retention_days` to a value from 1 to 7 on the collector. The default is seven days. Each sweep prunes expired observations in batches of up to 5,000. Open **Whole-server and runner history** on a server card to choose a metric, a UTC day and hour, or the latest observations. Each point carries its source timestamp. Failed or unsupported measurements leave gaps and previously recorded readings stay historical.
+An activated writer with its fleet dashboard enabled retains runner-state observations every minute. The ordinary gateway retains these observations when monitoring is enabled or `admin.host_observations` is set. History keeps up to one sample per server per minute. Set `host_observations.retention_days` to a value from 1 to 7 on the collector. The default is seven days. Each sweep prunes expired observations in batches of up to 5,000. Open **Whole-server and runner history** on a server card to choose a metric, a UTC day and hour, or the latest observations. Each point carries its source timestamp. On hosts with Linux PSI, the signed OS history shows memory and I/O stall percentages from the kernel’s ten-second average. I/O stall time covers the host, while throughput covers the identified root block device. Failed or unsupported measurements leave gaps and previously recorded readings stay historical.
 
 For Linux OS readings, use the reviewed `garm-inventory` SSH account and install the updated restricted inventory helper that implements `garm-host-metrics-v2`. The helper uses a dedicated lowercase hex Ed25519 seed in an owner-only file at `/etc/garm-capacity/host-metrics.seed`. An approved wrapper may select a different protected path through `GARM_HOST_METRICS_SIGNING_SEED_FILE`. The collector authenticates the existing SSH host key and verifies the signed challenge response with the independently enrolled observation public key.
 
@@ -54,11 +54,34 @@ npm run test:ui
 
 The browser suite builds the production assets and launches a disposable loopback TLS server using the **actual Go admin handler and SQLite store**, with explicitly test-only inventory. It never contacts Garm, Incus, runner infrastructure or any external API. Go 1.25+, CGO and a C compiler are required. Set `GO_BINARY` if `go` is not on PATH. Install Playwright's Chromium using its official installer, or set `CHROMIUM_PATH` to an existing Chromium executable. The fixture generates a fresh in-memory TLS key on every run. Its SHA256 public-key (SPKI) fingerprint is written to an ignored, temporary `.admin-test-spki` file before the server becomes ready and removed at shutdown. The browser trusts only that exact test key using a worker-scoped Chromium SPKI allowlist, including for credentialless fetches. Browser-wide certificate bypass is not enabled, and production application TLS and `credentials: "omit"` remain unchanged. Playwright’s server-readiness probe alone ignores the disposable self-signed certificate.
 
-The active writer smoke uses the same production assets with a disposable activated ledger. It verifies that a browser must present the enrolled operator TLS certificate and the separate write token to save a profile or change commissioned group limits. To run it from the repository root after building the web assets and installing Chromium, use `GARM_ACTIVE_FLEET_BROWSER_ASSETS="$PWD/web/dist" go test ./cmd/capacity-tier1-writer -run '^TestActiveFleetBrowser$' -count=1`.
+The fleet listener shows servers and repositories already commissioned on its
+writer. To offer the operator a direct route into the site's existing private
+setup gateway, set `fleet_dashboard.commissioning_console_origin` to its HTTPS
+origin (scheme, host and optional port). **Prepare a server** and **Prepare a
+repository** open that gateway's Add Server workflow in a separate browser
+session/tab requiring its own credentials. When the address is omitted, the
+fleet view identifies the required gateway workflow. The stateless active
+gateway has no admin listener. Host/pool commissioning precedes the initial
+writer activation. Handover changes the writer authority and generation while
+retaining the enrolled scopes. The ledger has no in-place scope expansion
+command. On the fleet listener, open **Repositories → Commissioned pools**,
+load the writer's current view and select **Review pool capacity** on an
+enrolled zero-limit pool. Review the original host, group, pool, size, receipt
+sequences and resulting repository limit, then authorize the change with the
+enrolled operator certificate and separate token. Reload to verify the saved
+limit. A paused repository uses its saved-limit resume workflow. [Prepared stock onboarding](production-handoff/tier2-prepared-stock-onboarding.md)
+
+The active writer smoke uses the same production assets with a disposable activated ledger. It verifies that a browser must present the enrolled operator TLS certificate and the separate write token to save a profile, remap an existing pool to a commissioned size, or change commissioned group limits. To run it from the repository root after building the web assets and installing Chromium, use `GARM_ACTIVE_FLEET_BROWSER_ASSETS="$PWD/web/dist" go test ./cmd/capacity-tier1-writer -run '^TestActiveFleetBrowser$' -count=1`.
 
 Browser checks cover real authentication and ledger values, repeated refresh, failed authentication and reconnect, interrupted login cancellation, logout and late-response fencing, failed refresh, page exit, reload and back/forward behavior, empty browser storage, mobile overflow, and desktop/mobile screenshots. The client unit suite separately verifies exact read-only fetch options, malformed payload rejection, disconnect fencing and stale-failure isolation.
 
 These tests are local evidence, not live deployment or infrastructure qualification.
+
+## Changing an active pool's runner size
+
+Set `fleet_dashboard.broker_profile_recipes_file` to an absolute path to a private recipe file and configure `fleet_dashboard.write_token_file`. The writer loads the file at startup. Each recipe contains the existing pool authority, its managed stock endpoint and TLS identity, the enrolled native policies, and an `allowed_sizes` object keyed by saved profile name. For example, `"allowed_sizes":{"medium":{"cpu_millis":2000,"ram_mib":4096,"disk_mib":8192,"runners":1}}` commissions that exact size for the recipe. Updating a saved profile requires the deployment recipe to cover its new dimensions before it can be mapped.
+
+In **Pools → Pool runner-size mappings**, load the current mappings, select the template and saved size, review the previous revision, then submit with the enrolled operator certificate and separate management token. The writer checks the original stock repository, provider, pool, image and native domains, requires a fresh reconciliation and refuses the change while any pool allocation is retained. A successful receipt identifies the audit event and future grants use the new mapping. Previous mapping revisions remain available to job history. If the response is lost, use **Recover a reviewed policy change** in the same panel to look up the original operation ID.
 
 ## Experimental ledger policy editor
 

@@ -88,6 +88,9 @@ func readPublicRecordAtLimit(root int, parts []string, owner uint32, maximum int
 		dir = next
 	}
 	fd, err := syscall.Openat(dir, parts[len(parts)-1], syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
+	if errors.Is(err, syscall.ENOENT) {
+		return nil, errors.Join(ErrFile, os.ErrNotExist)
+	}
 	if err != nil {
 		return nil, ErrFile
 	}

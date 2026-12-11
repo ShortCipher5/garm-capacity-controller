@@ -23,6 +23,7 @@ const (
 )
 
 type GuardedDirLaneReserveRequest struct {
+	WaitOnly         bool      `json:"wait_only,omitempty"`
 	PlanningSequence int64     `json:"planning_sequence,omitempty"`
 	PlanUntil        time.Time `json:"plan_until,omitzero"`
 	MutationHeader
@@ -52,7 +53,7 @@ func (s *Server) serveDirLaneReserve(w http.ResponseWriter, r *http.Request, pee
 	}
 	var in GuardedDirLaneReserveRequest
 	_, err := decodeStrictJSON(w, r, &in)
-	if err != nil || in.PlanningSequence < 0 || ((in.PlanningSequence == 0) != in.PlanUntil.IsZero()) || !in.Reservation.Valid() || in.Reservation.State != "" || in.Reservation.Generation != 0 || in.Reservation.Sequence != 0 {
+	if err != nil || (in.WaitOnly && in.PlanningSequence == 0) || in.PlanningSequence < 0 || ((in.PlanningSequence == 0) != in.PlanUntil.IsZero()) || !in.Reservation.Valid() || in.Reservation.State != "" || in.Reservation.Generation != 0 || in.Reservation.Sequence != 0 {
 		failed("dir_held")
 		return
 	}
@@ -70,13 +71,17 @@ func (s *Server) serveDirLaneReserve(w http.ResponseWriter, r *http.Request, pee
 		Role: admission.Tier1RoleOwner, CallerFingerprint: peer, RequestDigest: digest}
 	env.RequireSequence = in.PlanningSequence > 0
 	env.ExpectedSequence = in.PlanningSequence
-	res, replay, seq, err := s.store.ReserveDirLane(r.Context(), env, in.Reservation, in.PlanUntil)
+	res, replay, seq, err := s.store.ReserveDirLane(r.Context(), env, in.Reservation, admission.DirLanePlanFence{Until: in.PlanUntil, WaitOnly: in.WaitOnly})
 	if err != nil {
 		if errors.Is(err, admission.ErrDirLaneUpgradeRequired) {
 			failed("legacy_lane_reconciliation_required")
 			return
 		}
-		if errors.Is(err, admission.ErrBrokerConflict) || errors.Is(err, admission.ErrDirLaneCapacityHeld) {
+		if errors.Is(err, admission.ErrBrokerConflict) {
+			failed("lane_plan_changed")
+			return
+		}
+		if errors.Is(err, admission.ErrDirLaneCapacityHeld) {
 			failed("capacity_held")
 			return
 		}

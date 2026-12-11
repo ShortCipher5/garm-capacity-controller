@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -46,6 +47,25 @@ func TestLoadManagedBrokerProfileRecipe(t *testing.T) {
 	}
 	if recipes[0].Transport.Token != "" || len(recipes[0].Transport.TLS.Certificates) != 1 {
 		t.Fatal("wrong transport")
+	}
+	files := map[string]string{"bin/Runner.Listener": strings.Repeat("1", 64), "bin/Runner.Listener.dll": strings.Repeat("2", 64)}
+	rawFiles, _ := json.Marshal(files)
+	img := protectedboot.ImageDescriptor{InitSHA256: strings.Repeat("3", 64), LauncherSHA256: strings.Repeat("4", 64), BundleDigest: protectedboot.Hash(rawFiles), RunnerRelease: "2.321.0", UID: 1001, GID: 1001, Files: files}
+	guarded := policy
+	guarded.Version, guarded.ServerVersion, guarded.EgressDigest = nativeapi.GuardedDirPolicyVersion, nativeapi.GuardedDirNativeVersion, strings.Repeat("5", 64)
+	guardedPool := policy.Pools[pool]
+	guardedPool.ProtectedImage = &img
+	guarded.Pools = map[string]nativeapi.Pool{pool: guardedPool}
+	want, err := nativeapi.NewGuardedDirPolicy(guarded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c["domains"] = []any{map[string]any{"sequence": 1, "policy": guarded}}
+	size := admission.Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1}
+	c["allowed_sizes"] = map[string]admission.Resources{"small": size}
+	recipes, e = loadBrokerProfileRecipes(save())
+	if e != nil || len(recipes) != 1 || recipes[0].Policies[1].Digest() != want.Digest() || recipes[0].AllowedSizes["small"] != size {
+		t.Fatalf("guarded active recipe: %v", e)
 	}
 	c["token_file"] = write("token", []byte("secret"))
 	if _, e := loadBrokerProfileRecipes(save()); e == nil {

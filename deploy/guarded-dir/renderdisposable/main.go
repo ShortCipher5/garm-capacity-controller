@@ -201,17 +201,18 @@ type hostFixture struct {
 func (h *hostFixture) allocationShort() string { return h.allocation.ID[:12] }
 
 type renderer struct {
-	writerCA, writerServer *certMaterial
-	out                    string
-	templates              string
-	hostA                  string
-	hostB                  string
-	controller             string
-	groupUUID              string
-	expectedRevision       string
-	binDir                 string
-	hosts                  map[string]*hostFixture
-	order                  []string
+	writerCA, writerServer              *certMaterial
+	stockCA, stockServer, stockObserver *certMaterial
+	out                                 string
+	templates                           string
+	hostA                               string
+	hostB                               string
+	controller                          string
+	groupUUID                           string
+	expectedRevision                    string
+	binDir                              string
+	hosts                               map[string]*hostFixture
+	order                               []string
 }
 
 // requiredInstalledBinaries mirrors qualification/guardeddir REQUIRED_BINARIES.
@@ -771,11 +772,15 @@ func (r *renderer) certTree(h *hostFixture) {
 	exclusionSrv.writeKey(fix("/etc/garm-dir-exclusion-authority/server.key"))
 	v["<64-HEX-EXCLUSION-SERVER-SPKI>"] = spkiPin(exclusionSrv)
 
-	garmCA := issueCA("garm-disposable-garm-ca-" + name)
-	garmSrv := issueLeaf(garmCA, "garm-proxy-"+name, true)
+	if r.stockCA == nil {
+		r.stockCA = issueCA("disposable-managed-stock")
+		r.stockServer = issueLeaf(r.stockCA, "stock-proxy", true)
+		r.stockObserver = issueLeaf(r.stockCA, "read-only-stock-observer", false)
+	}
+	garmCA, garmSrv := r.stockCA, r.stockServer
 	garmCA.writeCA(fix("/etc/garm-tier1-writer/garm-ca.pem"))
-	writerClient.writeCert(fix("/etc/garm-tier1-writer/garm-client.pem"))
-	writerClient.writeKey(fix("/etc/garm-tier1-writer/garm-client.key"))
+	r.stockObserver.writeCert(fix("/etc/garm-tier1-writer/garm-client.pem"))
+	r.stockObserver.writeKey(fix("/etc/garm-tier1-writer/garm-client.key"))
 	v["<64-HEX-GARM-PROXY-SPKI>"] = spkiPin(garmSrv)
 
 	mediationCA := issueCA("garm-disposable-mediation-ca-" + name)
@@ -971,7 +976,7 @@ func (r *renderer) renderLaneProvisioner() {
 				NativeServerKey: a.NativeServerKey, NativeScope: a.NativeScope, NativeOrigin: a.NativeOrigin, DomainID: a.DomainID,
 				PolicyDigest: a.PolicyDigest, OwnerIncarnation: a.OwnerIncarnation, OwnerScopeSHA256: a.OwnerScopeSHA256,
 				AllocatedBytes: a.AllocatedBytes, StorageLayout: a.StorageLayout,
-				BackingDirectory: filepath.Join(dir, "backing"), BackingFileName: "allocation.img", SourceDirectory: filepath.Join(dir, "mount"),
+				BackingDirectory: "/var/lib/garm-dir-custody/backing", BackingFileName: "allocation.img", SourceDirectory: filepath.Join(dir, "mount"),
 				ReservationDir: filepath.Join(dir, "reservations"), LoopReservationDir: filepath.Join(dir, "loop-locks"),
 				MKFSPath: "/usr/sbin/mkfs.ext4", MKFSSHA256: deterministicHex32("installed-binary", "mkfs.ext4")},
 		}
@@ -1273,6 +1278,7 @@ func (r *renderer) renderEgressManifestDigests() {
 		// Stage the manifest beside the other egress fixture material; CI
 		// copies the tree onto the disposable host's real /etc path.
 		writePrivateFile(r.mapPath(manifestPath, "certs"), manifestRaw)
+		writePrivateFile(filepath.Join(r.out, "hosts", name, "roles", "egress", "rootfs", manifestPath), manifestRaw)
 		enrollment["runtime_manifest_sha256"] = sha256Hex(manifestRaw)
 		raw, err := json.MarshalIndent(cfg, "", "  ")
 		if err != nil {

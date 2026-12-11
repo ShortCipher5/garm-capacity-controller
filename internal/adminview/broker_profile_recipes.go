@@ -33,6 +33,7 @@ func LoadBrokerProfileRecipes(path string) ([]BrokerProfileRecipe, error) {
 		CAFile                string                             `json:"ca_file"`
 		TokenFile             string                             `json:"token_file"`
 		Request               admission.BrokerPoolProfileRequest `json:"request"`
+		AllowedSizes          map[string]admission.Resources     `json:"allowed_sizes,omitempty"`
 		Domains               []struct {
 			Sequence int64                `json:"sequence"`
 			Policy   nativeapi.PolicySpec `json:"policy"`
@@ -106,7 +107,7 @@ func LoadBrokerProfileRecipes(path string) ([]BrokerProfileRecipe, error) {
 			policies[domain.Sequence] = p
 		}
 		trustHash := sha256.Sum256(trustMaterial)
-		out = append(out, BrokerProfileRecipe{ID: c.ID, TrustIdentity: hex.EncodeToString(trustHash[:]), Request: c.Request, Policies: policies, Transport: stockidentity.Configuration{Endpoint: c.Endpoint, Token: token, Provider: c.Request.Authority.ProviderName, Pool: c.Request.Authority.PoolID, TLS: trust, ManagedServerKeyPin: c.ManagedServerKeyPin, ManagedControllerID: c.ManagedControllerID}})
+		out = append(out, BrokerProfileRecipe{ID: c.ID, TrustIdentity: hex.EncodeToString(trustHash[:]), Request: c.Request, Policies: policies, AllowedSizes: c.AllowedSizes, Transport: stockidentity.Configuration{Endpoint: c.Endpoint, Token: token, Provider: c.Request.Authority.ProviderName, Pool: c.Request.Authority.PoolID, TLS: trust, ManagedServerKeyPin: c.ManagedServerKeyPin, ManagedControllerID: c.ManagedControllerID}})
 	}
 	if err := ValidateBrokerProfileRecipes(out); err != nil {
 		return nil, err

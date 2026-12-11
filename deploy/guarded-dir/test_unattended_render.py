@@ -1,4 +1,5 @@
 """Check all default-off unattended daemons using one rendered fixture."""
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -22,7 +23,7 @@ class UnattendedConfiguration(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
             invoke("go", "build", "-o", str(bins) + "/", "./cmd/capacity-dir-lane-provisioner",
-                   "./cmd/capacity-dir-lane-birth", "./cmd/capacity-tier1-writer", "./cmd/capacity-gateway",
+                   "./cmd/capacity-dir-lane-birth", "./cmd/capacity-retirement-custodian", "./cmd/capacity-tier1-writer", "./cmd/capacity-gateway",
                    "./deploy/guarded-dir/renderdisposable")
             invoke(bins / "renderdisposable", "--out", rendered, "--templates",
                    REPO / "deploy" / "guarded-dir" / "config", "--expected-revision", "a" * 40)
@@ -67,7 +68,87 @@ class UnattendedConfiguration(unittest.TestCase):
                 self.assertEqual(b["storage"], host["allocation"])
                 self.assertEqual(b["writer"]["server_leaf_fingerprint"], c["writer"]["server_leaf_fingerprint"])
                 self.assertEqual(b["repository_numeric_id"], template["repository_numeric_id"])
+                for role, actor, cfg_name, field in (
+                    ("native", "owner", "owner-lanes.json", "keeper"),
+                    ("storage", "storage", "custody-lanes.json", "anchor"),
+                ):
+                    keeper_file = path.parent / "roles" / (role + "-keeper") / "keeper-lanes.json"
+                    invoke(bins / "capacity-retirement-custodian", "check", keeper_file)
+                    keeper = json.loads(keeper_file.read_text())
+                    caller = json.loads((path.parent / "roles" / actor / cfg_name).read_text())
+                    self.assertEqual(keeper["binding"], caller[field]["binding"])
+                    self.assertEqual(keeper["generations"]["source"]["writer_public_key"], b["writer"]["public_key"])
+                    self.assertEqual(keeper["generations"]["role"], role)
+                    self.assertEqual("https://" + keeper["listen"], caller[field]["endpoint"])
+                    self.assertNotEqual(keeper["owner_spki_sha256"], keeper["reader_spki_sha256"])
+                    self.assertEqual(keeper["owner_generation"], host["allocation"]["owner_incarnation"])
+                    if role == "native":
+                        self.assertEqual(keeper["binding"]["scope"], host["allocation"]["owner_scope_sha256"])
                 self.assertEqual(b["onboarding_sha256"], host["onboarding_sha256"])
+                roles = path.parent / "roles"
+
+                def role(name, filename):
+                    return json.loads((roles / name / filename).read_text())
+
+                def spki(credentials, root=None):
+                    def installed(name):
+                        p = Path(credentials[name])
+                        if root is not None:
+                            return root / p.relative_to("/")
+                        return p
+                    cert = installed("certificate")
+                    invoke("openssl", "verify", "-CAfile", installed("ca"), cert)
+                    pub = subprocess.check_output(["openssl", "x509", "-in", cert, "-pubkey", "-noout"])
+                    cert_key = subprocess.check_output(["openssl", "pkey", "-pubin", "-outform", "DER"], input=pub)
+                    private_key = subprocess.check_output(["openssl", "pkey", "-in", installed("key"),
+                                                           "-pubout", "-outform", "DER"])
+                    self.assertEqual(cert_key, private_key)
+                    return hashlib.sha256(cert_key).hexdigest()
+
+                fence = role("fence", "fence-lanes.json")
+                owner = role("owner", "owner-lanes.json")
+                storage = role("storage", "custody-lanes.json")
+                intake = role("intake", "intake-lanes.json")
+                exclusion = role("exclusion", "exclusion-lanes.json")
+                egress = role("egress", "egress-lanes.json")
+                egress_root = roles / "egress" / "rootfs"
+                self.assertEqual(b["fence"]["server_spki_sha256"], spki(fence["server_tls"]))
+                self.assertEqual(spki(b["fence"]["tls"]), fence["promoter_spki_sha256"])
+                for role_doc, role_root in [(owner, None), (storage, None), (intake, None),
+                                             (exclusion, None), (egress, egress_root)]:
+                    source = role_doc["generation_source"]
+                    self.assertEqual(source["handoff_directory"], b["handoff_directory"])
+                    self.assertEqual(source["host"], a["host"])
+                    self.assertEqual(source["pool"], a["garm_pool_id"])
+                    self.assertEqual(source["repository_id"], a["repository_id"])
+                    self.assertEqual(source["group_id"], a["group_id"])
+                    self.assertEqual(source["writer_public_key"], b["writer"]["public_key"])
+                    self.assertEqual(source["fence_endpoint"], "https://" + fence["listen"])
+                    self.assertEqual(source["fence_server_spki_sha256"], b["fence"]["server_spki_sha256"])
+                    pin = spki(source["fence_tls"], role_root)
+                    permitted = [fence["owner_spki_sha256"]] if role_doc is owner else fence["additional_reader_spki_sha256"]
+                    self.assertIn(pin, permitted)
+                    self.assertNotEqual(pin, fence["promoter_spki_sha256"])
+                shared = template["generation_continuity"]
+                self.assertEqual(shared, owner["generation_continuity"])
+                self.assertEqual(shared, intake["generation_continuity"])
+                self.assertEqual(shared["capsule_enrollment"], egress["enrollment"])
+                self.assertNotIn("allocation", egress["enrollment"])
+                self.assertNotIn("allocation", owner)
+                self.assertNotIn("allocation", storage["enrollment"])
+                self.assertEqual(spki(owner["capsule_attachment"]["tls"]), egress["native_owner"]["owner_spki_sha256"])
+                self.assertEqual(spki(owner["custodian_tls"]), storage["owner_client_spki_sha256"])
+                self.assertEqual(spki(owner["exclusion_tls"]), exclusion["owner_client_spki_sha256"])
+                self.assertEqual(spki(intake["capsule_relay"]["settlement"]["tls"]),
+                                 egress["native_owner"]["settlement_reader_spki_sha256"])
+                self.assertEqual(spki(egress["relay_client_tls"], egress_root), intake["capsule_relay"]["guardian_spki_sha256"])
+                self.assertEqual(spki(egress["proof_tls"], egress_root), intake["continuity_authority"]["server_spki_sha256"])
+                self.assertEqual(egress["stock_spki_sha256"], c["demand_garm"]["proxy_server_key_pin"])
+                spki(egress["stock_tls"], egress_root)
+                spki(c["demand_garm"]["tls"])
+                manifest = egress_root / Path(egress["enrollment"]["runtime_manifest"]).relative_to("/")
+                self.assertEqual(hashlib.sha256(manifest.read_bytes()).hexdigest(),
+                                 egress["enrollment"]["runtime_manifest_sha256"])
                 self.assertNotIn(b["fence"]["tls"]["key"], json.dumps(c))
                 self.assertEqual(a, {k: host["allocation"][k] for k in a})
                 self.assertEqual(host["owner_endpoint"], template["owner_endpoint"])

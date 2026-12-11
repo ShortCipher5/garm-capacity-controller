@@ -350,3 +350,49 @@ func TestActiveLegacyLanePreservesFenceAndRequiresReconciliation(t *testing.T) {
 		})
 	}
 }
+
+func TestPlannedLaneWaitDoesNotReserveAndOriginalAwardReplays(t *testing.T) {
+	ctx := t.Context()
+	s, env := openDirLaneReservationStore(t)
+	until := time.Now().Add(time.Minute)
+	current := func(id string) Tier1WriterEnvelope {
+		x := env
+		state, err := s.ReadBrokerGrantState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		x.OperationID = evidenceDigest([]byte(id))
+		x.RequestDigest = evidenceDigest([]byte(id + "-body"))
+		x.ExpectedSequence, x.RequireSequence = state.Sequence, true
+		return x
+	}
+	a := laneReservationFixture(strings.Repeat("a", 64), 1, 101, 9001)
+	b := laneReservationFixture(strings.Repeat("b", 64), 2, 101, 9001)
+	if _, _, _, err := s.ReserveDirLane(ctx, current("observe-free"), a, DirLanePlanFence{Until: until, WaitOnly: true}); !errors.Is(err, ErrDirLaneCapacityHeld) {
+		t.Fatalf("observation cannot reserve a free slot: %v", err)
+	}
+	stale := current("stale")
+	stale.ExpectedSequence--
+	if _, _, _, err := s.ReserveDirLane(ctx, stale, a, DirLanePlanFence{Until: until}); !errors.Is(err, ErrBrokerConflict) {
+		t.Fatalf("stale snapshot: %v", err)
+	}
+	if _, _, _, err := s.ReserveDirLane(ctx, current("expired"), a, DirLanePlanFence{Until: time.Now().Add(-time.Minute)}); !errors.Is(err, ErrBrokerConflict) {
+		t.Fatalf("expired observation: %v", err)
+	}
+	award := current("award")
+	row, _, _, err := s.ReserveDirLane(ctx, award, a, DirLanePlanFence{Until: until})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err = s.ReserveDirLane(ctx, current("wait"), b, DirLanePlanFence{Until: until, WaitOnly: true}); !errors.Is(err, ErrDirLaneCapacityHeld) {
+		t.Fatalf("expected recorded capacity refusal: %v", err)
+	}
+	snapshot, err := s.ReadSnapshot(ctx)
+	if err != nil || snapshot.FleetSummary == nil || snapshot.FleetSummary.Waits == nil || len(*snapshot.FleetSummary.Waits) != 1 {
+		t.Fatalf("wait missing: %+v %v", snapshot.FleetSummary, err)
+	}
+	again, replay, _, err := s.ReserveDirLane(ctx, award, a, DirLanePlanFence{Until: until})
+	if err != nil || !replay || row != again {
+		t.Fatalf("original award lost: %+v %t %v", again, replay, err)
+	}
+}

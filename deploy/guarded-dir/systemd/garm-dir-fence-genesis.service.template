@@ -1,8 +1,6 @@
 [Unit]
 Description=Initialize the original guarded generation fence once
 ConditionPathExists=/etc/garm-dir-fence/commissioned
-ConditionPathExists=!/var/lib/garm-dir-fence/journal/fence.db
-ConditionPathExists=!/var/lib/garm-dir-fence-head/head.db
 Before=garm-dir-fence.service
 Wants=garm-dir-fence.service
 

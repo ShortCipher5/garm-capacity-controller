@@ -6,6 +6,7 @@ import (
 	"context"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
+	"os"
 )
 
 // ScopeEnrollment pins every authorized first-generation identity known
@@ -51,19 +52,26 @@ func ImportedHead(ctx context.Context, cfg OpenConfig, initial nativeidentity.Di
 		return zero, err
 	}
 	defer dir.Close()
+	if err := verifyGenesis(ctx, dir, latest, initial); err != nil {
+		return zero, err
+	}
+	return latest.Head, nil
+}
+
+func verifyGenesis(ctx context.Context, dir *os.File, latest GenerationRecord, initial nativeidentity.DirAllocation) error {
 	current := latest
 	for current.Epoch > 1 {
 		if err := ctx.Err(); err != nil {
-			return zero, err
+			return err
 		}
 		previous, err := readGenerationRecord(dir, current.Epoch-1)
 		if err != nil || !previous.Valid() || previous.ScopeKey != latest.ScopeKey || previous.Epoch != current.Epoch-1 || previous.AllocationSHA256 != current.PreviousAllocationSHA {
-			return zero, ErrConflict
+			return ErrConflict
 		}
 		current = previous
 	}
 	if current.Allocation != initial {
-		return zero, ErrConflict
+		return ErrConflict
 	}
-	return latest.Head, nil
+	return nil
 }

@@ -14,12 +14,12 @@ import (
 // view. The allocator remains advisory until the owning writer accepts the
 // same revision, charge, and commissioned route. Only real queued work may
 // request guarded storage; an idle-target proposal has no workflow identity.
-func SelectStockLane(view tier1writer.PlanningStateResponse, obs garmapi.DemandObservation, group string, definitions map[string]int64, now time.Time) (capacitybroker.Assignment, time.Time, error) {
+func SelectStockLane(view tier1writer.PlanningStateResponse, obs garmapi.DemandObservation, definitions map[string]int64, now time.Time) (capacitybroker.JobPlan, time.Time, error) {
 	state := view.State
-	opt := capacitybroker.Options{Now: now, MaxAge: min(time.Minute, state.Config.MaxObservationAge), MaxAssignments: 1}
+	opt := capacitybroker.Options{Now: now, MaxAge: min(time.Minute, state.Config.MaxObservationAge), MaxAssignments: max(1, len(view.LaneRoutes))}
 	snap, _, err := enrolledPlanningSnapshot(state, view.Charges, obs, obs.SourceIdentity(), opt)
 	if err != nil {
-		return capacitybroker.Assignment{}, time.Time{}, err
+		return capacitybroker.JobPlan{}, time.Time{}, err
 	}
 	occupied := map[string]bool{}
 	claimed := map[string]bool{}
@@ -29,7 +29,7 @@ func SelectStockLane(view tier1writer.PlanningStateResponse, obs garmapi.DemandO
 	}
 	for pool, p := range snap.Pools {
 		route, ok := view.LaneRoutes[pool]
-		if ok && route.Group == group && !occupied[pool] && slices.Contains(p.Hosts, route.Host) {
+		if ok && !occupied[pool] && slices.Contains(p.Hosts, route.Host) {
 			p.Hosts = []string{route.Host}
 		} else {
 			p.Hosts = nil
@@ -45,7 +45,7 @@ func SelectStockLane(view tier1writer.PlanningStateResponse, obs garmapi.DemandO
 		}
 		job.CandidatePoolIDs = slices.DeleteFunc(slices.Clone(job.CandidatePoolIDs), func(pool string) bool {
 			r := view.LaneRoutes[pool]
-			return r.Group != group || !slices.Contains(r.Workflows, def)
+			return r.Group == "" || !slices.Contains(r.Workflows, def)
 		})
 		if len(job.CandidatePoolIDs) > 0 {
 			jobs = append(jobs, job)
@@ -55,17 +55,20 @@ func SelectStockLane(view tier1writer.PlanningStateResponse, obs garmapi.DemandO
 	policy := fixedStockGrantPolicy(state.Policy, obs)
 	for _, repo := range policy.Repositories {
 		for i := range repo.Pools {
-			repo.Pools[i].WarmIdle = 0
+			pool := &repo.Pools[i]
+			pool.WarmIdle = 0
+			// Each commissioned pool+host template can start one physical
+			// lane at a time, even if the stock pool has a higher cap.
+			pool.MaxRunners = min(pool.MaxRunners, state.Allocated.Pools[pool.ID].Runners+1)
 		}
 	}
 	plan, err := Stock(snap, policy, obs, opt)
-	if err != nil || len(plan.Assignments) == 0 {
-		return capacitybroker.Assignment{}, time.Time{}, err
+	if err != nil {
+		return capacitybroker.JobPlan{}, time.Time{}, err
 	}
-	best := plan.Assignments[0]
 	expires := plan.ObservedAt.Add(opt.MaxAge)
-	if best.Warm || best.JobID == "" || !now.Before(expires) {
-		return capacitybroker.Assignment{}, time.Time{}, capacitybroker.ErrSnapshot
+	if !now.Before(expires) {
+		return capacitybroker.JobPlan{}, time.Time{}, capacitybroker.ErrSnapshot
 	}
-	return best, expires, nil
+	return plan, expires, nil
 }

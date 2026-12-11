@@ -1,3 +1,4 @@
+import {validateFleetScopes} from "./fleet-scopes.js";
 import {validateOverhead} from "./overhead.js";
 import {validateDemandObserverStatus} from "./demand-observer-status.js";
 import { mixHost, validateMixView } from "./runner-mix-client.js";
@@ -51,6 +52,8 @@ export function validateOverview(value) {
     !object(value) ||
     value.mode !== "experimental-ledger" ||
     !bool(value.management_enabled) ||
+    (Object.hasOwn(value, "fleet_console") && (!object(value.fleet_console) ||
+      (Object.hasOwn(value.fleet_console, "commissioning_origin") && !string(value.fleet_console.commissioning_origin)))) ||
     (Object.hasOwn(value, "fleet_policy_generation") && (!integer(value.fleet_policy_generation) || value.fleet_policy_generation < 1)) ||
     (Object.hasOwn(value, "ci_health_available") && !bool(value.ci_health_available)) ||
     (Object.hasOwn(value, "repository_catalog_available") && !bool(value.repository_catalog_available)) ||
@@ -542,6 +545,18 @@ export class ReadSession {
       signal?.removeEventListener("abort", abort);
       if (this.#repositoryPreactivationRequest === controller) this.#repositoryPreactivationRequest = undefined;
     }
+  }
+  async fleetScopes({signal}={}) {
+    if (!this.#token || signal?.aborted) throw new SessionEnded();
+    const generation=this.#generation;
+    const response=await this.fetcher("/admin/api/v1/fleet-scopes", {method:"GET",mode:"same-origin",credentials:"omit",
+      headers:{Authorization:`Bearer ${this.#token}`,Accept:"application/json"},cache:"no-store",redirect:"error",signal});
+    if (generation!==this.#generation || signal?.aborted) throw new SessionEnded();
+    if (response.status===401) {this.disconnect();throw new SessionEnded("Read authorization ended. Reconnect to the admin service.");}
+    if (!response.ok) throw new Error("Commissioned pools unavailable. Refresh the writer scope review.");
+    const result=validateFleetScopes(await response.json());
+    if (generation!==this.#generation || signal?.aborted) throw new SessionEnded();
+    return result;
   }
   async hostLifecycle(hostID, { signal } = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();

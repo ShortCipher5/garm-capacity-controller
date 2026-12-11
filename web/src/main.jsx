@@ -60,7 +60,7 @@ function Notice() {
   );
 }
 
-export function Dashboard({ data, busy, refresh, disconnect, readGarm, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle, readScalingSummary, readRepositoryCatalog, readOnboarding, readHostLifecycle, readEntityInventory, readProfiles, readMix, readUsage, readFleetHistory, readBrokerPolicy, readCapacityStates, readPoolMappings, readAllocatorStatus, readDemandObserverStatus, readAllocatorPlan, readOverheadRefresh, readNativeEnrollment, readRetirementStatus, ciHealthAvailable, readCIHealth, ciHealthSizingAvailable, readCISizing }) {
+export function Dashboard({ data, busy, refresh, disconnect, readGarm, readFleetScopes, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle, readScalingSummary, readRepositoryCatalog, readOnboarding, readHostLifecycle, readEntityInventory, readProfiles, readMix, readUsage, readFleetHistory, readBrokerPolicy, readCapacityStates, readPoolMappings, readAllocatorStatus, readDemandObserverStatus, readAllocatorPlan, readOverheadRefresh, readNativeEnrollment, readRetirementStatus, ciHealthAvailable, readCIHealth, ciHealthSizingAvailable, readCISizing }) {
   const entityReaders = useMemo(() => typeof readEntityInventory === "function" ? createEntityInventoryReader(readEntityInventory) : {}, [readEntityInventory]);
   const [settings, setSettings] = useWarningPreferences();
   const [activity, setActivity] = useState(null);
@@ -76,7 +76,7 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readRepos
     <MixPrefillProvider>
       <aside className="sidebar">
         <Brand />
-        <FleetNavigation catalog={showRepositoryCatalog} history={showCIHealth} sizing={showCISizing} managesRepos={data.garm_management_available || data.stock_repository_handoff_id || data.stock_repository_handoff_ids?.length || data.fleet_policy_generation} />
+        <FleetNavigation catalog={showRepositoryCatalog} history={showCIHealth} sizing={showCISizing} managesRepos={data.garm_management_available || data.stock_repository_handoff_id || data.stock_repository_handoff_ids?.length || data.fleet_console || data.fleet_policy_generation} />
         <div className="sidebar-bottom">
           <span className="pill amber">Experimental ledger</span>
           <p>
@@ -128,11 +128,11 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readRepos
             · Admission barrier {data.admission_ready ? "ready" : "not ready"}
           </span>
         </div>
-        <AllocatorStatus read={readAllocatorStatus} />
+        {!data.fleet_console && <AllocatorStatus read={readAllocatorStatus} />}
         {showCIHealth && <CIHealthPanel enabled={ciHealthAvailable} read={readCIHealth} onActivity={setActivity} />}
         {showCISizing && <CISizingPanel enabled={ciHealthSizingAvailable} read={readCISizing} />}
-        <Lifecycle data={data} readRetirementStatus={readRetirementStatus} />
-        {(data.garm_management_available || data.stock_repository_handoff_id || data.stock_repository_handoff_ids?.length || data.fleet_policy_generation) && <GarmManagement fleetGeneration={data.fleet_policy_generation} readBrokerPolicy={readBrokerPolicy} read={readGarm} readRepositoryPreactivation={readRepositoryPreactivation} readDisabledPoolStage={readDisabledPoolStage} readRepositoryLifecycle={readRepositoryLifecycle} stockRepositoryID={data.stock_repository_handoff_id} stockRepositoryIDs={data.stock_repository_handoff_ids} {...entityReaders} />}
+        <Lifecycle data={data} readRetirementStatus={data.fleet_console ? undefined : readRetirementStatus} />
+        {(data.garm_management_available || data.stock_repository_handoff_id || data.stock_repository_handoff_ids?.length || data.fleet_console || data.fleet_policy_generation) && <GarmManagement readFleetScopes={readFleetScopes} fleetConsole={data.fleet_console} fleetGeneration={data.fleet_policy_generation} readBrokerPolicy={readBrokerPolicy} read={readGarm} readRepositoryPreactivation={readRepositoryPreactivation} readDisabledPoolStage={readDisabledPoolStage} readRepositoryLifecycle={readRepositoryLifecycle} stockRepositoryID={data.stock_repository_handoff_id} stockRepositoryIDs={data.stock_repository_handoff_ids} {...entityReaders} />}
         {typeof readScalingSummary === "function" && <ScalingLimitsSummary read={readScalingSummary} onObservation={summary => setGroupObservation({ overview: data, summary })} />}
         {showRepositoryCatalog && <RepositoryCatalog read={readRepositoryCatalog} />}
         {data.onboarding_preflight_available && <OnboardingPreflight read={readOnboarding} />}
@@ -247,12 +247,12 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readRepos
               read-only API.
             </p>
           </div>
-          <PoolMappings readMappings={readPoolMappings} readProfiles={readProfiles} />
+          <PoolMappings fleetGeneration={data.fleet_policy_generation} readMappings={readPoolMappings} readProfiles={readProfiles} />
         </section>
         <Servers data={data} readOnboarding={readOnboarding} readUsage={readUsage} readFleetHistory={readFleetHistory} readHostLifecycle={readHostLifecycle} refresh={refresh} readOverheadRefresh={readOverheadRefresh} readNativeEnrollment={readNativeEnrollment} />
         <Profiles fleetGeneration={data.fleet_policy_generation} managementEnabled={data.management_enabled === true} readProfiles={readProfiles} readMix={readMix} hosts={data.hosts} />
-        <DemandObserverStatus read={readDemandObserverStatus} />
-        <BrokerPolicy verifiedNativeLinks={Boolean(data.stock_repository_handoff_ids?.length)} readGarm={data.garm_management_available ? readGarm : undefined} fleetGeneration={data.fleet_policy_generation} readPolicy={readBrokerPolicy} readPlan={readAllocatorPlan} />
+        {!data.fleet_console && <DemandObserverStatus read={readDemandObserverStatus} />}
+        <BrokerPolicy fleetConsole={data.fleet_console} verifiedNativeLinks={Boolean(data.stock_repository_handoff_ids?.length)} readGarm={data.garm_management_available ? readGarm : undefined} fleetGeneration={data.fleet_policy_generation} readPolicy={readBrokerPolicy} readPlan={data.fleet_console ? undefined : readAllocatorPlan} />
         <StockApplyControllerView />
         <div className="bottom-grid">
           <CapacityStates read={readCapacityStates} />
@@ -381,6 +381,10 @@ export function App() {
         readAllocatorPlan={async (options) => {
  try{return await session.current.allocatorPlanSnapshot(options);}catch(error){if(error instanceof SessionEnded&&error.message){disconnect();setError(error.message);}throw error;}
  }}
+        readFleetScopes={async options => {
+          try { return await session.current.fleetScopes(options); }
+          catch(error) { if(error instanceof SessionEnded && error.message){ disconnect(); setError(error.message); } throw error; }
+        }}
         readBrokerPolicy={async () => {
           try { return await session.current.brokerPolicySnapshot(); }
           catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }

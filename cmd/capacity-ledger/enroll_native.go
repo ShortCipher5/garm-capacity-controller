@@ -35,10 +35,7 @@ type nativeEnrollmentConfig struct {
 }
 
 func enrollmentPolicy(spec nativeapi.PolicySpec) (nativeapi.Policy, error) {
-	if spec.Version == nativeapi.GuardedDirPolicyVersion {
-		return nativeapi.NewGuardedDirPolicy(spec)
-	}
-	return nativeapi.NewPolicy(spec)
+	return nativeapi.EnrollmentPolicy(spec)
 }
 
 func (owner nativeEnrollmentOwner) observe(ctx context.Context, trust *tls.Config, p nativeapi.Policy) (nativeidentity.Observation, error) {
@@ -47,19 +44,7 @@ func (owner nativeEnrollmentOwner) observe(ctx context.Context, trust *tls.Confi
 	if owner.Policy.Version == nativeapi.GuardedDirPolicyVersion {
 		cfg.StorageBackend, cfg.ExpectedOwnerEpoch, cfg.ExpectedOwnerScope = nativeidentity.DirStorageBackend, owner.ExpectedOwnerEpoch, owner.ExpectedOwnerScope
 	}
-	observation, err := nativeidentity.Observe(ctx, cfg)
-	if err != nil || cfg.StorageBackend == "" {
-		return observation, err
-	}
-	d := observation.Record()
-	epoch, err := nativeidentity.ObserveOwnerEpoch(ctx, cfg)
-	e := epoch.Record()
-	if err != nil || d.NativeServerKey != owner.ExpectedNativeKey || e.NativeServerKey != d.NativeServerKey ||
-		e.NativeOrigin != d.NativeOrigin || e.NativeScope != d.NativeScope || e.NativeServerName != d.NativeServerName ||
-		e.NativeServerVersion != d.NativeServerVersion {
-		return nativeidentity.Observation{}, nativeidentity.ErrObservation
-	}
-	return observation, nil
+	return nativeidentity.ObserveEnrollment(ctx, cfg, owner.ExpectedNativeKey)
 }
 
 // enrollNative is an explicit local operator workflow. It never promotes

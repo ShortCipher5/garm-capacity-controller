@@ -5,12 +5,15 @@ package main
 import (
 	"bufio"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,12 +31,13 @@ func TestServeFleetBrowserFixture(t *testing.T) {
 	}
 	ctx := t.Context()
 	pki := newCLITestPKI(t)
-	db, id, _, _, _, tlsConfig, operator := setupActivatedCLILedger(t, pki)
+	db, id, _, _, _, tlsConfig, operator := setupActivatedCLIWithPoolLimit(t, pki, 0)
 	srv, err := tier1writer.NewServer(ctx, tier1writer.ServerConfig{Database: db, IdentityFile: id, ServerTLS: tlsConfig})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer srv.Close()
+	reconcileFleetScopeFixture(t, srv.Store())
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -55,9 +59,26 @@ func TestServeFleetBrowserFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The second origin records only whether the browser reached a separate
+	// sign-in page without forwarding the fleet role or original page address.
+	commissioning := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" || r.Header.Get("Authorization") != "" || r.Referer() != "" {
+			http.Error(w, "unexpected handoff", http.StatusBadRequest)
+			return
+		}
+		_, _ = fmt.Fprint(w, "Commissioning sign-in fixture")
+	}))
+	pair, err := tls.LoadX509KeyPair(cert.Certificate, cert.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commissioning.TLS = &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS13}
+	commissioning.StartTLS()
+	defer commissioning.Close()
 	cfg := writerServeConfig{FleetDashboard: &writerFleetDashboardConfig{
 		Listener: writerJobUsageDashboardConfig{Listen: address, Token: read, Assets: assets, TLS: cert}, WriteToken: write,
-		HostObservations: startBrowserMetricsFixture(t, binding.Sequence),
+		CommissioningConsoleOrigin: commissioning.URL,
+		HostObservations:           startBrowserMetricsFixture(t, binding.Sequence),
 	}}
 	stop, err := startWriterFleetDashboard(ctx, srv, cfg, nil)
 	if err != nil {
@@ -74,7 +95,7 @@ func TestServeFleetBrowserFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	spki := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
-	info, err := json.Marshal(map[string]string{"url": "https://" + address, "ca": operator.CA, "cert": operator.Certificate, "key": operator.Key, "spki": base64.StdEncoding.EncodeToString(spki[:])})
+	info, err := json.Marshal(map[string]string{"commissioning": commissioning.URL, "url": "https://" + address, "ca": operator.CA, "cert": operator.Certificate, "key": operator.Key, "spki": base64.StdEncoding.EncodeToString(spki[:])})
 	if err != nil {
 		t.Fatal(err)
 	}

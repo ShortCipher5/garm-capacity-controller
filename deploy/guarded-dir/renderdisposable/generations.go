@@ -7,6 +7,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirfence"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/laneprovision"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
+	"os"
 	"path/filepath"
 )
 
@@ -42,6 +43,16 @@ func (r *renderer) renderLaneGenerationServices() {
 			ca.writeCA(out.CA)
 			leaf.writeCert(out.Certificate)
 			leaf.writeKey(out.Key)
+			if role == "egress" {
+				root := "/etc/garm-dir-egress-authority/"
+				installed := securefiles.TLSFiles{CA: root + id + "-ca.pem", Certificate: root + id + ".pem", Key: root + id + ".key"}
+				// The egress binary permits only this installed prefix.
+				base := filepath.Join(roleDir(role), "rootfs")
+				ca.writeCA(filepath.Join(base, installed.CA))
+				leaf.writeCert(filepath.Join(base, installed.Certificate))
+				leaf.writeKey(filepath.Join(base, installed.Key))
+				return installed
+			}
 			return out
 		}
 		ip := fmt.Sprintf("127.0.0.%d", i+1)
@@ -117,7 +128,13 @@ func (r *renderer) renderLaneGenerationServices() {
 		guardian["stock_endpoint"] = "https://127.0.0.1:9430"
 		guardian["stock_spki_sha256"] = spkiPin(peers["stock-server"])
 		guardian["stock_provider"] = "disposable-guarded-dir"
-		guardian["signer_seed_file"] = filepath.Join(roleDir("continuity"), "signer.seed")
+		egressSeed := "/etc/garm-dir-egress-authority/continuity.seed"
+		seed, err := os.ReadFile(filepath.Join(roleDir("continuity"), "signer.seed"))
+		if err != nil {
+			fatal(err)
+		}
+		writePrivateFile(filepath.Join(roleDir("egress"), "rootfs", egressSeed), seed)
+		guardian["signer_seed_file"] = egressSeed
 		continuity := map[string]any{"capsule_enrollment": capsule, "guardian_public_key_hex": h.values["<64-HEX-EGRESS-AUTHORITY-ED25519-PUB>"]}
 		writerEntry["generation_continuity"] = continuity
 		writeGenerationDoc(filepath.Join(roleDir("egress"), "egress-lanes.json"), guardian)
@@ -136,6 +153,9 @@ func (r *renderer) renderLaneGenerationServices() {
 		enroll := intake["enrollment"].(map[string]any)
 		delete(enroll, "allocation")
 		delete(enroll, "paths")
+		delete(enroll, "mediation_ca_sha256")
+		delete(intake, "mediation_ca_cert_file")
+		delete(intake, "mediation_ca_key_file")
 		writeGenerationDoc(filepath.Join(roleDir("intake"), "intake-lanes.json"), intake)
 		owner := readGenerationDoc(h.files["owner"])
 		owner["generation_source"] = sources["owner"]
@@ -157,7 +177,6 @@ func (r *renderer) renderLaneGenerationServices() {
 		delete(owner, "allocation")
 		delete(owner, "paths")
 		delete(owner, "platform_enforcement")
-		writeGenerationDoc(filepath.Join(roleDir("owner"), "owner-lanes.json"), owner)
 		custody := readGenerationDoc(h.files["custodian"])
 		custody["generation_source"] = sources["storage"]
 		custody["listen"] = addr(9444)
@@ -170,7 +189,6 @@ func (r *renderer) renderLaneGenerationServices() {
 		delete(ce, "allocation")
 		delete(ce, "paths")
 		delete(custody, "platform_enforcement")
-		writeGenerationDoc(filepath.Join(roleDir("storage"), "custody-lanes.json"), custody)
 		ex := readGenerationDoc(h.files["exclusion"])
 		ex["generation_source"] = sources["exclusion"]
 		ex["listen"] = addr(9446)
@@ -191,9 +209,42 @@ func (r *renderer) renderLaneGenerationServices() {
 		platform := birth["storage_platform"].(map[string]any)
 		platform["daemon_device_pin"] = map[string]any{"cgroup_path": "/sys/fs/cgroup/" + slice}
 		writeGenerationDoc(birthPath, birth)
-		for _, k := range []string{"native-keeper", "storage-keeper"} {
-			writeGenerationDoc(filepath.Join(roleDir(k), "generation-source.json"), sources[k])
+		// The native owner and physical storage custodian each retain a separate
+		// keeper authority, with a distinct TLS CA, mutation client and reader.
+		for _, k := range []struct {
+			role, actor, clientConfig, clientTLS, clientPin string
+			port                                            int
+			doc                                             map[string]any
+			initial                                         any
+		}{
+			{"native", "owner", "keeper", "keeper_tls", "keeper_owner_spki_sha256", 9453, owner, owner["initial_keeper_head"]},
+			{"storage", "storage", "anchor", "anchor_tls", "anchor_client_spki_sha256", 9454, custody, ce["initial_head"]},
+		} {
+			name := k.role + "-keeper"
+			ca := issueCA(name + "-" + a.Host)
+			server := issueLeaf(ca, "server-"+name, true)
+			client := issueLeaf(ca, k.actor+"-"+name, false)
+			reader := issueLeaf(ca, "reader-"+name, false)
+			endpoint := k.doc[k.clientConfig].(map[string]any)
+			if k.role == "native" {
+				endpoint["binding"].(map[string]any)["scope"] = a.OwnerScopeSHA256
+			}
+			endpoint["endpoint"] = url(k.port)
+			endpoint["custodian_spki_sha256"] = spkiPin(server)
+			k.doc[k.clientTLS] = files(k.actor, "keeper-client", ca, client)
+			k.doc[k.clientPin] = spkiPin(client)
+			files(name+"-reader", "receipts", ca, reader)
+			keeper := map[string]any{"generations": map[string]any{"source": sources[name], "role": k.role}, "listen": addr(k.port),
+				"journal":           filepath.Join("/var/lib/garm-"+name, "journal", "retirement.db"),
+				"head_store":        filepath.Join("/var/lib/garm-"+name+"-head", "retirement-head.db"),
+				"receipt_directory": filepath.Join("/var/lib/garm-"+name, "receipts"),
+				"binding":           endpoint["binding"], "pinned_head": k.initial, "owner_generation": a.OwnerIncarnation,
+				"owner_spki_sha256": spkiPin(client), "reader_spki_sha256": spkiPin(reader),
+				"head_authority": deterministicHex32(a.Host, name, "head-authority"), "head_lineage": deterministicHex32(a.Host, name, "head-lineage"), "tls": files(name, "server", ca, server)}
+			writeGenerationDoc(filepath.Join(roleDir(name), "keeper-lanes.json"), keeper)
 		}
+		writeGenerationDoc(filepath.Join(roleDir("owner"), "owner-lanes.json"), owner)
+		writeGenerationDoc(filepath.Join(roleDir("storage"), "custody-lanes.json"), custody)
 	}
 	writeGenerationDoc(writerPath, writer)
 }

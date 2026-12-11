@@ -5,13 +5,13 @@ package laneprovision
 import (
 	"context"
 	"encoding/json"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/capacitybroker"
 	"os"
 	"path/filepath"
 	"strconv"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/capacitybroker"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
@@ -29,7 +29,7 @@ type DemandObserver interface {
 }
 
 type GarmDemandSource struct {
-	Select func(tier1writer.PlanningStateResponse, garmapi.DemandObservation, string, map[string]int64, time.Time) (capacitybroker.Assignment, time.Time, error)
+	Select func(tier1writer.PlanningStateResponse, garmapi.DemandObservation, map[string]int64, time.Time) (capacitybroker.JobPlan, time.Time, error)
 	// Demand observes queued workflow jobs from GARM. Locked jobs are
 	// already being placed and are not new demand.
 	Demand DemandObserver
@@ -117,21 +117,47 @@ func (s GarmDemandSource) Queued(ctx context.Context) ([]DemandItem, error) {
 			indices[id] = i
 			definitions[id] = item.WorkflowDefinitionID
 		}
-		best, until, err := s.Select(view, obs, s.GroupID, definitions, time.Now().UTC())
+		plan, until, err := s.Select(view, obs, definitions, time.Now().UTC())
 		if err != nil {
 			return nil, HoldError{Class: "authority_unavailable", Err: err}
 		}
-		if best.JobID == "" {
-			return nil, nil
-		}
-		i, ok := indices[best.JobID]
-		if !ok || view.State.Sequence <= 0 {
+		if view.State.Sequence <= 0 {
 			return nil, ErrHeld
 		}
-		item := out[i]
-		item.CandidatePoolIDs = []string{best.Pool}
-		item.PlannedHost, item.PlanningSequence, item.PlanUntil = best.Host, view.State.Sequence, until
-		return []DemandItem{item}, nil
+		var selected []DemandItem
+		for _, best := range plan.Assignments {
+			i, ok := indices[best.JobID]
+			if !ok || best.Warm {
+				return nil, ErrHeld
+			}
+			if view.LaneRoutes[best.Pool].Group != s.GroupID {
+				continue
+			}
+			item := out[i]
+			item.CandidatePoolIDs = []string{best.Pool}
+			item.PlannedHost, item.PlanningSequence, item.PlanUntil = best.Host, view.State.Sequence, until
+			selected = append(selected, item)
+		}
+		// An unserved job may request an observation-only check even while
+		// another route is making progress. Awards always precede waits.
+		for _, job := range plan.RemainingJobs {
+			i, ok := indices[job.ID]
+			if !ok {
+				return nil, ErrHeld
+			}
+			for _, pool := range job.Candidates {
+				route := view.LaneRoutes[pool]
+				if route.Group != s.GroupID {
+					continue
+				}
+				item := out[i]
+				item.CandidatePoolIDs = []string{pool}
+				item.PlannedHost, item.PlanningSequence, item.PlanUntil = route.Host, view.State.Sequence, until
+				item.WaitOnly = true
+				selected = append(selected, item)
+			}
+		}
+		return selected, nil
 	}
 	return out, nil
 }

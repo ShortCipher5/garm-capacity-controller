@@ -155,6 +155,19 @@ func (s *SQLiteStore) replaceBrokerPolicyTx(ctx context.Context, tx *sql.Tx, p B
 		return err
 	}
 	if activation != nil {
+		previousWarm := map[string]int64{}
+		for _, r := range old.Repositories {
+			for _, pool := range r.Pools {
+				previousWarm[pool.ID] = pool.WarmIdle
+			}
+		}
+		for _, r := range p.Repositories {
+			for _, pool := range r.Pools {
+				if pool.WarmIdle > 0 && pool.WarmIdle != previousWarm[pool.ID] && activation.GuardsDirPool(pool.ID) {
+					return ErrDenied
+				}
+			}
+		}
 		if err := checkActivatedPolicy(tx, p, *activation); err != nil {
 			return err
 		}

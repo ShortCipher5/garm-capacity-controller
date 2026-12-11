@@ -1,3 +1,5 @@
+import {FleetScopes} from "./fleet-scopes.jsx";
+import {CommissioningHandoff} from "./commissioning-handoff.jsx";
 import { DisabledPoolStagePanel } from "./disabled-pool-stage.jsx";
 import { RepositoryLifecyclePanel } from "./repository-lifecycle.jsx";
 import { RepositoryPreactivationPanel } from "./repository-preactivation.jsx";
@@ -24,7 +26,7 @@ function PoolDisableChoice({ enabled }) {
     <p>Leave unchecked to keep the pool enabled.</p></>;
 }
 
-export function GarmManagement({ read, readEntities, readEntityPools, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle, readBrokerPolicy, stockRepositoryID, stockRepositoryIDs, fleetGeneration }) {
+export function GarmManagement({ read, readEntities, readEntityPools, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle, readBrokerPolicy, readFleetScopes, stockRepositoryID, stockRepositoryIDs, fleetGeneration, fleetConsole }) {
   const [snapshot,setSnapshot] = useState(null), [message,setMessage] = useState(""), [busy,setBusy] = useState(false), [review,setReview] = useState(null), [kind,setKind] = useState("pool"), [target,setTarget] = useState("");
   const [formEpoch,setFormEpoch] = useState(0), [draftDirty,setDraftDirty] = useState(false);
   const [conflictLatest,setConflictLatest] = useState(null);
@@ -188,13 +190,14 @@ export function GarmManagement({ read, readEntities, readEntityPools, readReposi
   const stale=review && (review.kind==="pool"?snapshot?.settings.pools:snapshot?.settings.repositories)?.find((v)=>v.id===review.change.target)?.fingerprint!==review.change.fingerprint;
   const reductionOnly=maximumReductionOnly(snapshot);
   const blocked=(review&&!reviewedReductionAllowed(snapshot,review))||needsRefresh||syncError||busy||!canEditGarm(snapshot)||snapshot?.write_blocked||uncertain.current||stale;
+  const fleetMode = Boolean(fleetConsole || fleetGeneration);
   const linkedRepositories = typeof readRepositoryLifecycle === "function" && <section aria-label="Manage repositories">
       <h3>Linked repositories</h3>
       <p>Inspect runner limits, pause or resume placements, and review the charges that must settle before unlinking.</p>
       {readBrokerPolicy && <button type="button" className="quiet" disabled={!!policyLoad.current} onClick={inspectLinks}>Load linked repositories</button>}
       {policyStatus && <p role="status">{policyStatus}</p>}
-      {allRepositories.length > 0 && <RepositoryLifecyclePanel fleetGeneration={fleetGeneration} repositories={allRepositories} readLifecycle={readRepositoryLifecycle} />}
-      {!fleetGeneration && <details><summary>Add a stock GARM repository</summary>
+      {allRepositories.length > 0 && <RepositoryLifecyclePanel fleetMode={fleetMode} fleetGeneration={fleetGeneration} repositories={allRepositories} readLifecycle={readRepositoryLifecycle} />}
+      {!fleetMode && <details><summary>Add a stock GARM repository</summary>
         <ol>
           <li>Register the repository in stock GARM with the approved GitHub App credential. Keep the exact registration ID returned by GARM.</li>
           <li>In <a href="#ssh-target-registration">Add Server</a>, inspect the commissioned target and open Stock GARM repository handoff. Review the authenticated GitHub identity, native registration and credential scope. Confirm the matching registration.</li>
@@ -204,10 +207,12 @@ export function GarmManagement({ read, readEntities, readEntityPools, readReposi
       </details>}
       <a href="#broker-policy">Edit runner limits and group assignments</a>
     </section>;
-  if (fleetGeneration) return <section className="card management" id="garm-management">
+  if (fleetMode) return <section className="card management" id="garm-management">
     <h2>Repositories</h2>
     <p>Manage placements for the repository registrations commissioned on this writer. Native registration and removal use the verified GARM handoff.</p>
     {linkedRepositories}
+    {fleetConsole && readFleetScopes && <FleetScopes read={readFleetScopes} generation={fleetGeneration}/>}
+    <CommissioningHandoff fleet={fleetConsole} repository/>
   </section>;
   return <section className="card management" id="garm-management">
     <h2>Garm settings</h2>

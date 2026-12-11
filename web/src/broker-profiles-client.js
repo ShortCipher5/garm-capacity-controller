@@ -1,8 +1,24 @@
 const id = v => typeof v === 'string' && v.length > 0 && v.length <= 128;
 const integer = v => Number.isSafeInteger(v) && v >= 0;
 export const validMappingSize = r => r && ['cpu_millis','ram_mib','disk_mib'].every(k=>integer(r[k])&&r[k]>0) && r.cpu_millis%1000===0 && r.runners===1;
+function validAllowedSizes(sizes) {
+ if (sizes === undefined) return true;
+ if (!sizes || typeof sizes !== "object" || Array.isArray(sizes)) return false;
+ const entries = Object.entries(sizes);
+ return entries.length > 0 && entries.length <= 1000 && entries.every(([name, resources]) => id(name) && validMappingSize(resources));
+}
+
+export function eligibleMappingSizes(profiles, recipe, fleetGeneration) {
+ return profiles.filter(profile => {
+  if (profile.disk_mib <= 0) return false;
+  if (!fleetGeneration) return true;
+  const allowed = recipe?.allowed_sizes?.[profile.name];
+  return allowed?.runners === 1 && ["cpu_millis","ram_mib","disk_mib"].every(key => allowed[key] === profile[key]);
+ });
+}
+
 export function validatePoolMappings(v) {
- if (!v || v.configuration_only!==true || typeof v.writes_enabled!=='boolean' || !Array.isArray(v.recipes) || v.recipes.length>1000 || !Array.isArray(v.profiles) || v.profiles.length>1000 || !v.recipes.every(r=>id(r.id)&&id(r.pool)&&/^[a-f0-9]{64}$/.test(r.revision)) || new Set(v.recipes.map(r=>r.id)).size!==v.recipes.length || !v.profiles.every(p=>id(p.pool)&&id(p.repository)&&id(p.size_profile)&&integer(p.sequence)&&p.sequence>0&&validMappingSize(p.resources)&&Array.isArray(p.hosts)&&p.hosts.every(id)) || new Set(v.profiles.map(p=>p.pool)).size!==v.profiles.length) throw new Error('Unsupported pool mapping response.');
+ if (!v || v.configuration_only!==true || typeof v.writes_enabled!=='boolean' || !Array.isArray(v.recipes) || v.recipes.length>1000 || !Array.isArray(v.profiles) || v.profiles.length>1000 || !v.recipes.every(r=>id(r.id)&&id(r.pool)&&validAllowedSizes(r.allowed_sizes)&&/^[a-f0-9]{64}$/.test(r.revision)) || new Set(v.recipes.map(r=>r.id)).size!==v.recipes.length || !v.profiles.every(p=>id(p.pool)&&id(p.repository)&&id(p.size_profile)&&integer(p.sequence)&&p.sequence>0&&validMappingSize(p.resources)&&Array.isArray(p.hosts)&&p.hosts.every(id)) || new Set(v.profiles.map(p=>p.pool)).size!==v.profiles.length) throw new Error('Unsupported pool mapping response.');
  return v;
 }
 export async function registerPoolMapping(token, input, {signal,fetcher=globalThis.fetch}={}) {

@@ -14,6 +14,8 @@ const osMetrics = [
   ["memoryAvailable", "Available memory", "GiB", m => divided(m.available_ram_kib, 1024 ** 2)],
   ["storage", "Root space in use or reserved", "%", m => inversePercent(m.available_root_kib, m.root_kib)],
   ["storageAvailable", "Available root space", "GiB", m => divided(m.available_root_kib, 1024 ** 2)],
+  ["ioPressure", "I/O stall time (10-second average)", "%", m => divided(m.io_some_avg10_bp, 100)],
+  ["memoryPressure", "Memory stall time (10-second average)", "%", m => divided(m.memory_some_avg10_bp, 100)],
   ["read", "Root block reads", "MiB/s", m => divided(m.root_read_bytes_per_second, 1024 ** 2)],
   ["write", "Root block writes", "MiB/s", m => divided(m.root_write_bytes_per_second, 1024 ** 2)],
 ];
@@ -74,7 +76,7 @@ export function FleetObservationPanel({ host, readHistory }) {
   const now = new Date();
   return <details className="fleet-observation-panel" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>Whole-server and runner history</summary>
-    <p className="muted">Whole-server readings use the signed Linux observation. CPU non-idle includes I/O wait and steal. Throughput covers the matched root block device. Runner states come from recorded controller activity.</p>
+    <p className="muted">Whole-server readings use the signed Linux observation. CPU non-idle includes I/O wait and steal. Throughput covers the matched root block device. Linux pressure reports the percentage of time at least one task stalled on the selected resource. Runner states come from recorded controller activity.</p>
     <div className="usage-history-controls">
       <label>Observation date (UTC) <input type="date" value={day} min={new Date(now.getTime() - 7 * 86_400_000).toISOString().slice(0, 10)} max={now.toISOString().slice(0, 10)}
         onChange={event => { setDay(event.target.value); setHour(""); }} /></label>

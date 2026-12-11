@@ -419,6 +419,9 @@ func isolatedCapsuleRelayProcess() bool {
 }
 
 func serve(ctx context.Context, cfg configuration) error {
+	return serveWithCA(ctx, cfg, loadMediationCAFromConfig)
+}
+func serveWithCA(ctx context.Context, cfg configuration, loadCA func(configuration) (*dirintake.MediationCA, error)) error {
 	if !cfg.EnableIntakeBroker || !cfg.MediatedEgressEnforced ||
 		!validPrivateListen(cfg.AuthorityListen) || !validPrivateListen(cfg.ProxyListen) ||
 		cfg.AuthorityListen == cfg.ProxyListen {
@@ -427,7 +430,7 @@ func serve(ctx context.Context, cfg configuration) error {
 	if err := cfg.Enrollment.Validate(); err != nil {
 		return err
 	}
-	mediationCA, err := loadMediationCAFromConfig(cfg)
+	mediationCA, err := loadCA(cfg)
 	if err != nil {
 		return err
 	}
@@ -644,7 +647,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		if cfg.GenerationSource == nil {
 			return serve(ctx, cfg)
 		}
-		if !cfg.EnableIntakeBroker || cfg.GenerationContinuity == nil || cfg.ContinuityAuthority == nil || !cfg.Enrollment.AllowDynamicCommission || !cfg.Enrollment.RequireContinuity || cfg.Enrollment.RunnerID != 0 || cfg.Enrollment.RunnerName != "" {
+		if !cfg.EnableIntakeBroker || !cfg.MediatedEgressEnforced || cfg.CapsuleRelay == nil || !isolatedCapsuleRelayProcess() || cfg.GenerationContinuity == nil || cfg.ContinuityAuthority == nil || !cfg.Enrollment.AllowDynamicCommission || !cfg.Enrollment.RequireContinuity || cfg.Enrollment.RunnerID != 0 || cfg.Enrollment.RunnerName != "" {
 			return dirintake.ErrIntakeConflict
 		}
 		return cfg.GenerationSource.Run(ctx, func(ctx context.Context, e dircustody.HostGenerationEvidence) error {
@@ -669,7 +672,17 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 				return err
 			}
 			next.AnchorPath = filepath.Join(anchor, filepath.Base(cfg.AnchorPath))
-			if _, err := os.Lstat(next.AnchorPath); errors.Is(err, os.ErrNotExist) {
+			_, anchorErr := os.Lstat(next.AnchorPath)
+			fresh := errors.Is(anchorErr, os.ErrNotExist)
+			if anchorErr != nil && !fresh {
+				return anchorErr
+			}
+			ca, err := dirintake.GenerationMediationCA(anchor, a.Digest(), fresh)
+			if err != nil {
+				return err
+			}
+			next.Enrollment.MediationCASHA256 = ca.SHA256()
+			if fresh {
 				if _, err = dirintake.ProvisionBroker(ctx, next.StateDir, next.AnchorPath, next.AnchorBinding, next.Enrollment); err != nil {
 					return err
 				}
@@ -681,7 +694,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 				return err
 			}
 			next.PinnedHead = head
-			return serve(ctx, next)
+			return serveWithCA(ctx, next, func(configuration) (*dirintake.MediationCA, error) { return ca, nil })
 		})
 	}
 }

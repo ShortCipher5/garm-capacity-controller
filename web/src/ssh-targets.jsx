@@ -10,6 +10,13 @@ import {PreparedBootstrap} from './bootstrap.jsx';
 import {sshTargetsRequest} from './ssh-targets-client.js';
 const empty={id:'',address:'',port:22,user:'',host_key:'',credential_ref:''};
 export function SSHTargetRegistration({onDiscoveryHint}){
+ const panel=useRef(null);
+ useEffect(()=>{
+   if(window.location.hash==="#ssh-target-registration" && panel.current) {
+     panel.current.open=true;
+     panel.current.scrollIntoView({block:"start"});
+   }
+ },[]);
  const [bootstrapEpoch,setBootstrapEpoch]=useState(0);
  const [replaceID,setReplaceID]=useState('');
  const [targets,setTargets]=useState([]),[revokeID,setRevokeID]=useState(''),[confirmRevoke,setConfirmRevoke]=useState(false);
@@ -34,7 +41,7 @@ export function SSHTargetRegistration({onDiscoveryHint}){
   finally{clearTimeout(timeout);if(mounted.current&&version===generation.current){active.current=null;pending.current=null;setBusy(false)}}
  }
  const scope=scopes?.[form.credential_ref];
- return <details className="card management" id="ssh-target-registration" onToggle={e=>{if(!e.currentTarget.open)reset()}}><summary>Add an SSH server configuration</summary>
+ return <details ref={panel} className="card management" id="ssh-target-registration" onToggle={e=>{if(!e.currentTarget.open)reset()}}><summary>Add an SSH server configuration</summary>
  <IncusHostSetup key={"incus-setup-"+bootstrapEpoch} onDiscoveryHint={onDiscoveryHint}/><PreparedBootstrap key={bootstrapEpoch}/><Firstboot key={"firstboot-"+bootstrapEpoch}/><InventoryRotation key={"rotation-"+bootstrapEpoch}/><NativeAssets key={"native-assets-"+bootstrapEpoch}/><NativePreparation key={"native-preparation-"+bootstrapEpoch}/><NativeRegistration key={"native-registration-"+bootstrapEpoch}/><NativePlanning key={"native-planning-"+bootstrapEpoch}/>
  <p>Save a new server within administrator-approved credential and network scopes. This does not install software, contact the server, enroll capacity or upload private keys. Existing target IDs cannot be overwritten.</p>
  <label>SSH target-management token<input aria-label="SSH target-management token" type="password" autoComplete="off" ref={token} disabled={busy}/></label>

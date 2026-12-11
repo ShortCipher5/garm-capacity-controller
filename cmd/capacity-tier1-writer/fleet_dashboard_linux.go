@@ -19,10 +19,11 @@ import (
 )
 
 type writerFleetDashboardConfig struct {
-	BrokerProfileRecipesFile string                         `json:"broker_profile_recipes_file,omitempty"`
-	Listener                 writerJobUsageDashboardConfig  `json:"listener"`
-	WriteToken               string                         `json:"write_token_file,omitempty"`
-	HostObservations         hostmetrics.FleetConfiguration `json:"host_observations,omitempty"`
+	CommissioningConsoleOrigin string                         `json:"commissioning_console_origin,omitempty"`
+	BrokerProfileRecipesFile   string                         `json:"broker_profile_recipes_file,omitempty"`
+	Listener                   writerJobUsageDashboardConfig  `json:"listener"`
+	WriteToken                 string                         `json:"write_token_file,omitempty"`
+	HostObservations           hostmetrics.FleetConfiguration `json:"host_observations,omitempty"`
 }
 
 // The fleet credential is separately commissioned. A narrowly scoped job-usage
@@ -83,6 +84,9 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 	wrap := func(handler *adminview.Handler, token string) (http.Handler, error) {
 		if len(jobToken) > 0 && subtle.ConstantTimeCompare([]byte(strings.TrimSpace(string(jobToken))), []byte(token)) == 1 {
 			return nil, errConfig
+		}
+		if err := handler.SetFleetConsole(cfg.FleetDashboard.CommissioningConsoleOrigin); err != nil {
+			return nil, err
 		}
 		read := readOnlyFleetDashboard(handler, token, current)
 		if writeSecret == "" {

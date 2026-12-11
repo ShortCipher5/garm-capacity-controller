@@ -111,9 +111,10 @@ func serveBrowserMetrics(raw net.Conn, config *ssh.ServerConfig, key ed25519.Pri
 				return
 			}
 			busy, load, read, write := uint64(3750), uint64(1250), uint64(2<<20), uint64(1<<20)
+			ioStall := uint16(425)
 			measurement, err := hostinventory.EncodeSignedMetrics(string(nonce[:64]), hostinventory.OSMetrics{
 				ObservedUnixMillis: time.Now().UnixMilli(), CPUNonIdleBP: &busy, CPUWindowMillis: 1000, Load1Milli: &load,
-				RootReadPerSecond: &read, RootWritePerSecond: &write, DiskWindowMillis: 1000,
+				RootReadPerSecond: &read, RootWritePerSecond: &write, DiskWindowMillis: 1000, IOStallBP: &ioStall,
 			}, key)
 			if err != nil {
 				return

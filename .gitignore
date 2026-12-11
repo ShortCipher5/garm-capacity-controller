@@ -25,4 +25,5 @@ __pycache__/
 # Temporary private state created by local browser and guarded turnover tests.
 .vite/
 /internal/tier1writer/.dir-accept-fence-*/
+/internal/tier1writer/.dir-inst-broker-*/
 /internal/tier1writer/.lane-broker-*/

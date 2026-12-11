@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"mime"
 	"net/http"
 	"regexp"
@@ -27,6 +28,7 @@ type BrokerProfileRecipe struct {
 	Transport     stockidentity.Configuration
 	Request       admission.BrokerPoolProfileRequest
 	Policies      map[int64]nativeapi.Policy
+	AllowedSizes  map[string]admission.Resources
 }
 
 var recipeID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
@@ -43,9 +45,18 @@ func (h *Handler) SetBrokerProfileRecipes(recipes []BrokerProfileRecipe) error {
 		if !recipeID.MatchString(r.ID) || len(r.TrustIdentity) != 64 || next[r.ID].ID != "" || pools[r.Request.Authority.PoolID] || r.Transport.Pool != r.Request.Authority.PoolID || r.Transport.Provider != r.Request.Authority.ProviderName || r.Request.Execution.Name != "" || len(r.Policies) == 0 || len(r.Policies) > 1000 || stockidentity.ValidateConfiguration(r.Transport) != nil {
 			return ErrConfiguration
 		}
-		if h.fleetPolicyGeneration > 0 && (r.Transport.ManagedServerKeyPin == "" || r.Transport.ManagedControllerID != r.Request.Authority.Controller) {
+		if h.fleetPolicyGeneration > 0 && (r.Transport.ManagedServerKeyPin == "" || r.Transport.ManagedControllerID != r.Request.Authority.Controller || len(r.AllowedSizes) == 0) {
 			return ErrConfiguration
 		}
+		if len(r.AllowedSizes) > 1000 {
+			return ErrConfiguration
+		}
+		for name, resources := range r.AllowedSizes {
+			if !(BrokerProfileSelection{Size: name, Resources: resources}).valid() {
+				return ErrConfiguration
+			}
+		}
+		r.AllowedSizes = maps.Clone(r.AllowedSizes)
 		r.Transport.TLS = r.Transport.TLS.Clone()
 		if r.Transport.TLS.RootCAs != nil {
 			r.Transport.TLS.RootCAs = r.Transport.TLS.RootCAs.Clone()
@@ -78,7 +89,8 @@ func brokerRecipeRevision(r BrokerProfileRecipe) string {
 		ManagedServerKeyPin, ManagedControllerID string
 		Request                                  admission.BrokerPoolProfileRequest
 		Policies                                 map[int64]string
-	}{r.ID, r.Transport.Endpoint, r.TrustIdentity, r.Transport.ManagedServerKeyPin, r.Transport.ManagedControllerID, r.Request, digests})
+		AllowedSizes                             map[string]admission.Resources `json:"allowed_sizes,omitempty"`
+	}{r.ID, r.Transport.Endpoint, r.TrustIdentity, r.Transport.ManagedServerKeyPin, r.Transport.ManagedControllerID, r.Request, digests, r.AllowedSizes})
 	hash := sha256.Sum256(raw)
 	return hex.EncodeToString(hash[:])
 }
@@ -122,13 +134,18 @@ func (h *Handler) serveBrokerProfiles(w http.ResponseWriter, r *http.Request) {
 		}
 		sort.Slice(current, func(i, j int) bool { return current[i].Pool < current[j].Pool })
 		type choice struct {
-			Revision string `json:"revision"`
-			ID       string `json:"id"`
-			Pool     string `json:"pool"`
+			Revision     string                         `json:"revision"`
+			ID           string                         `json:"id"`
+			Pool         string                         `json:"pool"`
+			AllowedSizes map[string]admission.Resources `json:"allowed_sizes,omitempty"`
 		}
 		choices := []choice{}
 		for id, p := range h.brokerProfiles {
-			choices = append(choices, choice{brokerRecipeRevision(p), id, p.Request.Authority.PoolID})
+			c := choice{Revision: brokerRecipeRevision(p), ID: id, Pool: p.Request.Authority.PoolID}
+			if h.fleetPolicyGeneration > 0 {
+				c.AllowedSizes = p.AllowedSizes
+			}
+			choices = append(choices, c)
 		}
 		sort.Slice(choices, func(i, j int) bool { return choices[i].ID < choices[j].ID })
 		_ = json.NewEncoder(w).Encode(map[string]any{"profiles": current, "recipes": choices, "writes_enabled": (h.management || h.fleetPolicyGeneration > 0) && len(choices) > 0, "configuration_only": true})
@@ -230,6 +247,9 @@ func (h *Handler) RemapActivePoolProfile(ctx context.Context, env admission.Tier
 	recipe, ok := h.brokerProfiles[input.Recipe]
 	if !ok || brokerRecipeRevision(recipe) != input.RecipeRevision {
 		return 0, false, admission.ErrBrokerConflict
+	}
+	if recipe.AllowedSizes[input.Size] != input.Resources {
+		return 0, false, admission.ErrBrokerProfile
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()

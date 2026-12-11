@@ -70,9 +70,6 @@ func terminalName(epoch uint64) string { return fmt.Sprintf("terminal-%d.json", 
 func ReadGenerationTerminal(dir string, epoch uint64, a nativeidentity.DirAllocation, key ed25519.PublicKey) (GenerationTerminal, error) {
 	var out GenerationTerminal
 	path := filepath.Join(dir, terminalName(epoch))
-	if _, err := os.Lstat(path); os.IsNotExist(err) {
-		return out, err
-	}
 	b, err := securefiles.ReadRootPublicRecord(path)
 	if err != nil {
 		return out, err
@@ -91,7 +88,7 @@ func readGenerationFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 8192 {
+	if _, ok := private(path, false); !ok || info.Size() <= 0 || info.Size() > 8192 {
 		return nil, ErrConflict
 	}
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
@@ -119,7 +116,7 @@ func PublishGenerationTerminal(dir string, t GenerationTerminal) error {
 	return securefiles.PublishRootPublicGeneration(filepath.Join(dir, terminalName(t.Release.Epoch)), raw)
 }
 
-// Link is the commit point. A partial temporary file cannot replace a previously published receipt.
+// The no-replace rename publishes a fully synced file and preserves the original on retry.
 func publishGenerationRecord(dir, name string, raw []byte) error {
 	if _, ok := private(dir, true); !ok || !localFS(dir) || filepath.Base(name) != name {
 		return ErrUnavailable
@@ -137,7 +134,7 @@ func publishGenerationRecord(dir, name string, raw []byte) error {
 		return ErrUncertain
 	}
 	path := filepath.Join(dir, name)
-	if err = os.Link(f.Name(), path); err != nil {
+	if err = unix.Renameat2(unix.AT_FDCWD, f.Name(), unix.AT_FDCWD, path, unix.RENAME_NOREPLACE); err != nil {
 		b, readErr := readGenerationFile(path)
 		if !os.IsExist(err) || readErr != nil || !bytes.Equal(raw, b) {
 			return ErrConflict

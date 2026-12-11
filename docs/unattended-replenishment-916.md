@@ -1,9 +1,11 @@
 # Unattended replenishment: allocation-lane state machine and failure/recovery contract (#916)
 
-The #917 controller path supports one shared slot, one independently journaled
-provisioner per enrolled host and demand from approved stock repository pools.
-Installed automatic generation birth is incomplete. The #915 pilot prepares
-allocations in advance and has a separate disposable acceptance procedure.
+The controller replenishes approved stock GARM pools from queued repository jobs.
+The writer charges each reservation against the configured group, repository,
+pool and host limits. A separately commissioned host service can create the
+first physical generation from an empty host and prepare a successor after
+verified release. The services are default-off. The installed two-host
+qualification is a separate deployment gate.
 
 ## Running the repository candidate
 
@@ -26,13 +28,23 @@ Use the following files from its output for the unattended configuration.
   its gateway scopes. Each issuer call obtains the exact reserved request
   and constructive custody permit through the writer. A pool cannot also
   have a static `guarded_dir_intents` entry.
-- The static unit `systemd/garm-dir-lane-provisioner.service.template`
-  runs `check` before `run`. Install it only on the local storage host under
-  the reviewed platform boundary. It needs the backing and mount directories,
-  loop reservation root and a private ext4 reservation root. Leave the service
-  stopped until separate installed approval. Process restart resumes the
-  durable journal. Stop it before restoring the writer or its external
-  authorities.
+- `hosts/<host>/platform/birth.json` configures the protected local host
+  producer. Validate it with `capacity-dir-lane-birth check CONFIG`.
+  The provisioner runs as its own unprivileged account. Its Unix socket
+  checks the caller's kernel-reported UID and the client checks the root
+  server UID. Only the host service receives physical storage access and
+  the separately enrolled fence promoter credential.
+- `hosts/<host>/roles/` contains the host-specific enrollment material for
+  the generation fence, retirement keepers, storage custodian, exclusion
+  authority, native owner, intake broker and egress guardian. Install each
+  private credential under the account and protected path required by that
+  service. Commission the fence and keeper stores on independent devices.
+- The provisioner systemd template runs `check` before `run`. Install the
+  birth socket and service, genesis path unit, fence and role services under
+  the reviewed host boundary. A qualified site supplies its current kernel
+  measurements, storage paths, cgroups, trusted runtime binaries, AppArmor
+  profile, authenticated GARM and GitHub access and operator-approved
+  enablement. Disposable keys and addresses are for fixture validation.
 
 The daemon reads stock candidate pools, resolves workflow definitions through
 GitHub and checks both numeric allowlists. It checks the enrolled host's
@@ -44,43 +56,52 @@ after the writer's exact reservation row reports verified release.
 
 ## Physical successor boundary
 
-The installed allocation path currently stops at missing independent
-generation preparation. `dircustody.AllocateLaneStorage` retains one durable
-storage intent per owner incarnation. Offering a retired incarnation for a
-new operation produces `successor_owner_unavailable` and preserves both
-journals and any capacity charge. New allocation-specific identities cannot
-be derived from a lane ID.
+1. The host birth service reads the exact reservation from the writer. It
+   checks the numeric job, commissioned scope, current boot and activation.
+   For a successor it verifies the immediately preceding released original
+   and its signed terminal evidence before staging. The service persists
+   generation-specific Incus key material, native domain and owner incarnation
+   under the original reservation key. A retry uses the same material.
+2. The #915 storage stage allocates the backing file, loop device, ext4
+   filesystem and mount. The host checks the actual device identity and
+   mounted filesystem before installing the enrolled Incus certificate and
+   private key. It verifies the device filter and AppArmor measurements and
+   publishes the allocation and enforcement evidence in immutable handoff
+   records. The provisioner receives only public allocation evidence.
+3. The fence validates a separately commissioned first generation against
+   its configured host identity. A successor must extend the exact current
+   generation, introducing new owner, daemon and storage identities. The fence
+   serializes promotion against constructive dispatch and retains checkpoints
+   independently of a writer database restore.
+4. Each protected role reads the independently authenticated current fence
+   and exact root-owned handoff. The guardian creates the measured capsule
+   and signs its continuity evidence. The native owner verifies the exact
+   attachment and performs protected pool/image birth. The custody and
+   exclusion services independently verify the original loop, cgroup and
+   exposure policy. Under the required isolated process boundary, intake
+   generates a Name-Constrained mediation CA for that original allocation
+   and persists its private key and exact certificate digest locally. It
+   presents the public CA through the protected boot path. Intake, native
+   retirement and storage retirement retain their own journals and signing roles. A signed release permits retirement
+   keepers to rotate to the next exact original on their independent media.
 
-A physical generation must satisfy all of the following existing contracts.
-
-1. `internal/dircustody/allocate_linux.go` consumes the exact native server
-   key, owner epoch/scope, domain and policy digest **before** allocating storage.
-2. `internal/dirfence/fence_linux.go` accepts promotion from its independent
-   promoter only after the complete staged allocation exists. It requires the
-   exact prior allocation and fresh owner, domain and storage identities.
-3. `internal/dircustody/platform_linux.go` binds the exclusion digest to the
-   allocation digest, paths, actual loop disk sequence and device-filter
-   cgroup. Intake and egress continuity are also allocation-specific. These
-   proofs require the respective protected services and signing identities.
-4. `cmd/capacity-native-domain/dir_owner_linux.go` checks the original staged
-   allocation and reads an independently issued capsule attachment before
-   invoking `BirthGuardedDirCapsulePool` inside the fence. This entry point
-   cannot prepare the input identities, exclusion pin or attachment on
-   demand. The ext4 stage accepts an already provisioned native server
-   certificate/key and an otherwise pristine daemon state.
-
-The existing RPCs provide independent verification of an enrolled allocation.
-There is no implemented host workflow that prepares those inputs together,
-advances the independent authorities and starts a fresh protected owner after
-the preceding verified release. The repository-side writer test substitutes
-those authorized physical effects. Installed unattended turnover requires
-that producer and separate disposable qualification.
+The fixture checks source behavior, including recovery of an already promoted
+generation after a lost acknowledgement. Installed acceptance requires actual
+loop/ext4 and device-filter enforcement, the measured AppArmor and capsule
+boundary, separate-device checkpoint retention, authenticated stock runners
+and three genuine GitHub job completions across the two commissioned hosts.
+Preserve occupied capacity whenever a required authority or measurement is
+unavailable.
 
 ## Recovery
 
 Read the classified host hold in `journalctl -u garm-dir-lane-provisioner`,
-the current epoch in `lane.json` and the writer's reservation state. Normal
-capacity contention is retried without consuming the failure budget. Lost
+the current epoch in `lane.json` and the writer's reservation state. A fence
+restart finishes only a previously recorded exact generation proposal.
+Both independent stores must prepare the same predecessor and successor
+before either publishes its new checkpoint. A restored store that lost
+its original hold after the other store advanced requires reconciliation.
+Normal capacity contention is retried without consuming the failure budget. Lost
 acknowledgements replay the same operation and work identity after restart.
 For an unavailable host or pause, restore eligibility and let the next poll
 resume. For an exhausted phase or a missing successor owner, retain all
@@ -122,6 +143,7 @@ start. Restart restores the previously enrolled route from the ledger.
 |---|---|---|
 | Writer (existing) | capacity ledger, grants, placement, generation enrollment, release | writer authority (existing) |
 | Lane provisioner (NEW, default-off) | watches admitted demand + headroom, stages allocation, enrolls generation, commissions authorities, hands the lane to the writer | NO signing keys; holds only operator-granted enrollment credentials it cannot mint |
+| Protected host birth service | stages original-only identities and storage, publishes public evidence, requests fence promotion | host-private native generation material and promoter mTLS credential |
 | Custodian / fence / intake / exclusion (existing) | independent authorities | their own seeds (existing) |
 | Operator | one-time host + repo/pool onboarding; commissioning policy | unchanged |
 
@@ -135,7 +157,7 @@ involvement.
 ## Lane state machine
 
 The provisioner uses a per-host directory lock, synced phase intent and atomic
-rename. The writer uses BEGIN IMMEDIATE for authoritative accounting. A lane is keyed by `{controller, group, host-candidate}`.
+rename. The writer uses BEGIN IMMEDIATE for authoritative accounting. The primary lane retains the original controller, group and host operation IDs. Additional commissioned pools on that host use pool-scoped IDs and separate journals.
 
 ```
                  demand admitted, host eligible, headroom proven

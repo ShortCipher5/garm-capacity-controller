@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirfence"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"io"
 	"net/http"
@@ -29,9 +30,8 @@ import (
 )
 
 type generationConfiguration struct {
-	Source          dircustody.GenerationSource `json:"source"`
-	Role            string                      `json:"role"`
-	WriterPublicKey string                      `json:"writer_public_key"`
+	Source dircustody.GenerationSource `json:"source"`
+	Role   string                      `json:"role"`
 }
 type configuration struct {
 	Generations      *generationConfiguration `json:"generations,omitempty"`
@@ -80,8 +80,8 @@ func serve(ctx context.Context, c configuration) error {
 	}
 	enrolled := writeranchor.RetirementEnrollment{Binding: c.Binding, OwnerSPKISHA256: c.OwnerSPKI, OwnerGeneration: c.OwnerGeneration}
 	if g := c.Generations; g != nil {
-		key, err := hex.DecodeString(g.WriterPublicKey)
-		if err != nil || len(key) != ed25519.PublicKeySize || hex.EncodeToString(key) != g.WriterPublicKey || (g.Role != writeranchor.RetirementRoleNative && g.Role != writeranchor.RetirementRoleStorage) {
+		key, err := hex.DecodeString(g.Source.WriterPublicKey)
+		if err != nil || len(key) != ed25519.PublicKeySize || hex.EncodeToString(key) != g.Source.WriterPublicKey || (g.Role != writeranchor.RetirementRoleNative && g.Role != writeranchor.RetirementRoleStorage) {
 			return writeranchor.ErrConflict
 		}
 		rotation := writeranchor.RetirementGenerationConfig{Journal: c.Journal, HeadStore: c.HeadStore, Receipts: c.ReceiptDirectory, Enrollment: enrolled,
@@ -110,8 +110,7 @@ func serve(ctx context.Context, c configuration) error {
 			if err != nil || current.Result.Allocation != e.Result.Allocation {
 				return writeranchor.ErrConflict
 			}
-			owner := enrolled
-			owner.OwnerGeneration = e.Result.Allocation.OwnerIncarnation
+			owner := rotation.ForAllocation(e.Result.Allocation)
 			return serveSegment(call, c, journal, heads, trust, owner)
 		})
 	}
@@ -152,8 +151,33 @@ func serveSegment(ctx context.Context, c configuration, journal *writeranchor.St
 	}
 }
 
+func validateSettings(c configuration) error {
+	e := writeranchor.RetirementEnrollment{Binding: c.Binding, OwnerSPKISHA256: c.OwnerSPKI, OwnerGeneration: c.OwnerGeneration}
+	if _, err := writeranchor.RetirementHeadBinding(e, c.HeadAuthority, c.HeadLineage); err != nil {
+		return err
+	}
+	if _, err := securefiles.LoadTLS(c.TLS); err != nil {
+		return err
+	}
+	if g := c.Generations; g != nil {
+		key, err := hex.DecodeString(g.Source.WriterPublicKey)
+		if err != nil || len(key) != ed25519.PublicKeySize || hex.EncodeToString(key) != g.Source.WriterPublicKey || g.Role != writeranchor.RetirementRoleNative && g.Role != writeranchor.RetirementRoleStorage || c.Pinned.Epoch != 1 {
+			return writeranchor.ErrConflict
+		}
+		ft, err := securefiles.LoadTLS(g.Source.FenceTLS)
+		if err != nil {
+			return err
+		}
+		fence, err := dirfence.NewClient(g.Source.FenceEndpoint, g.Source.FenceServerSPKI, ft)
+		if err != nil {
+			return err
+		}
+		fence.Close()
+	}
+	return nil
+}
 func run(ctx context.Context, args []string) error {
-	if len(args) != 2 || args[0] != "serve" || os.Geteuid() != 0 || managedgarm.ValidateSupervisorFilePath(args[1]) != nil {
+	if len(args) != 2 || (args[0] != "serve" && args[0] != "check") || (args[0] == "serve" && (os.Geteuid() != 0 || managedgarm.ValidateSupervisorFilePath(args[1]) != nil)) {
 		return writeranchor.ErrUnavailable
 	}
 	raw, err := securefiles.Read(args[1], 32<<10)
@@ -164,12 +188,18 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := validateSettings(cfg); err != nil {
+		return err
+	}
+	if args[0] == "check" {
+		return nil
+	}
 	return serve(ctx, cfg)
 }
 
 func main() {
 	if len(os.Args) == 2 && (os.Args[1] == "--help" || os.Args[1] == "-h") {
-		fmt.Println("capacity-retirement-custodian serve PRIVATE_CONFIG")
+		fmt.Println("capacity-retirement-custodian check|serve PRIVATE_CONFIG")
 		return
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

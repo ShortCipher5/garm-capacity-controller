@@ -69,7 +69,7 @@ func ServeRetiredCapsuleOwner(ctx context.Context, exit nativeapi.RetainedCapsul
 	fingerprint, err := dirOwnerServerIdentity(ctx, owner, server)
 	if err != nil || !owner.Allocation.Staged() || owner.Allocation.StorageLayout != nativeidentity.DirCapsuleLayout ||
 		owner.Native != nil || owner.Custody == nil || owner.CurrentGeneration == nil || owner.RetirementExclusion == nil || owner.Keeper == nil ||
-		len(owner.OwnerKey) != ed25519.PrivateKeySize || !owner.Keeper.MatchesOwnerEnrollment(owner.Allocation.OwnerIncarnation, owner.Allocation.OwnerScopeSHA256) {
+		!owner.separateReceiptKeys() || !owner.Keeper.MatchesOwnerEnrollment(owner.Allocation.OwnerIncarnation, owner.Allocation.OwnerScopeSHA256) {
 		return ErrUnavailable
 	}
 	owner.Head = exit.KeeperHead()

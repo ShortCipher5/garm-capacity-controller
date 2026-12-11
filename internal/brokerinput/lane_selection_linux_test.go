@@ -19,7 +19,6 @@ import (
 type laneSelectionWriter struct {
 	laneprovision.WriterLaneAPI
 	store  *admission.SQLiteStore
-	t      *testing.T
 	routes map[string]tier1writer.LanePlanningRoute
 }
 
@@ -29,6 +28,9 @@ func (w laneSelectionWriter) ReadPlanningState(ctx context.Context) (tier1writer
 }
 func (w laneSelectionWriter) ReserveDirLane(ctx context.Context, req tier1writer.GuardedDirLaneReserveRequest) (tier1writer.GuardedDirLaneReserveResponse, error) {
 	r := req.Reservation
+	if req.WaitOnly {
+		return tier1writer.GuardedDirLaneReserveResponse{}, admission.ErrDirLaneCapacityHeld
+	}
 	state, err := w.store.ReadBrokerGrantState(ctx)
 	if err != nil {
 		return tier1writer.GuardedDirLaneReserveResponse{}, err
@@ -36,7 +38,7 @@ func (w laneSelectionWriter) ReserveDirLane(ctx context.Context, req tier1writer
 	p := state.PoolProfiles[r.Pool]
 	at := time.Now().UTC()
 	if req.PlanningSequence <= 0 || !at.Before(req.PlanUntil) {
-		w.t.Fatal("missing production planner fence")
+		return tier1writer.GuardedDirLaneReserveResponse{}, admission.ErrBrokerConflict
 	}
 	_, err = w.store.IssueBrokerGrants(ctx, admission.BrokerGrantBatch{ID: req.OperationID, ExpectedSequence: req.PlanningSequence, PolicyRevision: state.Policy.Revision, EvidenceNotBefore: &at,
 		Grants: []admission.BrokerGrantSpec{{Authority: p.Authority, Host: r.Host, HostBindingSequence: state.HostBindings[r.Host].Sequence, Resources: p.Resources, Execution: p.Execution, ExpiresAt: at.Add(time.Minute)}}})
@@ -79,7 +81,7 @@ func TestProductionLaneCandidatesReserveAccordingToPriorityAndWeight(t *testing.
 					t.Fatal(err)
 				}
 			}
-			writer := laneSelectionWriter{t: t, store: store, routes: map[string]tier1writer.LanePlanningRoute{scPoolA: {Group: group, Host: "host", Workflows: []int64{21}}, scPoolB: {Group: group, Host: "host", Workflows: []int64{21}}}}
+			writer := laneSelectionWriter{store: store, routes: map[string]tier1writer.LanePlanningRoute{scPoolA: {Group: group, Host: "host", Workflows: []int64{21}}, scPoolB: {Group: group, Host: "host", Workflows: []int64{21}}}}
 			sourceFor := func() laneprovision.GarmDemandSource {
 				return laneprovision.GarmDemandSource{GroupID: group, Demand: source, Planning: writer, Select: SelectStockLane, NumericByGarmRepo: map[string]int64{scRepoA: 11, scRepoB: 12}, Definitions: func(context.Context, string, int64) (int64, error) { return 21, nil }}
 			}
@@ -110,13 +112,13 @@ func TestProductionLaneCandidatesReserveAccordingToPriorityAndWeight(t *testing.
 						return
 					}
 					_, err = effects.Reserve(t.Context(), key, tier1writer.DeterministicOperationID("lane", pool.id), item)
-					out <- outcome{pool: pool.id, selected: true, err: err}
+					out <- outcome{pool: pool.id, selected: !item.WaitOnly, err: err}
 				}()
 			}
 			close(gate)
 			for range 2 {
 				r := <-out
-				if r.pool == scPoolB && (!r.selected || r.err != nil) || r.pool == scPoolA && (r.selected || laneprovision.Classify(r.err) != "no_admitted_demand") {
+				if r.pool == scPoolB && (!r.selected || r.err != nil) || r.pool == scPoolA && (r.selected || (laneprovision.Classify(r.err) != "no_admitted_demand" && laneprovision.Classify(r.err) != "capacity_in_flight")) {
 					t.Fatalf("pool=%s selected=%t error=%v", r.pool, r.selected, r.err)
 				}
 			}

@@ -4,6 +4,7 @@ package writeranchor
 
 import (
 	"crypto/ed25519"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -17,15 +18,27 @@ func keeperGenerationAllocation() nativeidentity.DirAllocation {
 }
 
 func TestRetirementGenerationReceiptReplayAndIsolation(t *testing.T) {
+	// Load the SQLite engine before testing the production transaction deadline
+	// on slower standalone kernel fixtures.
+	warm, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := warm.ExecContext(t.Context(), schema); err != nil {
+		t.Fatal(err)
+	}
+	warm.Close()
 	for _, role := range []string{RetirementRoleNative, RetirementRoleStorage} {
 		t.Run(role, func(t *testing.T) {
 			ctx := t.Context()
 			original := keeperGenerationAllocation()
+			original.OwnerScopeSHA256 = repeated("b")
 			next := original
 			next.ID = repeated("c")
 			next.RequestKey = next.ID
 			next.DomainID = repeated("8")
 			next.OwnerIncarnation = repeated("9")
+			next.OwnerScopeSHA256 = repeated("e")
 			next.NativeServerKey = repeated("7")
 			next.BackingFile.Inode++
 			next.SourceDirectory.MountID++
@@ -139,7 +152,11 @@ func TestRetirementGenerationReceiptReplayAndIsolation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := Initialize(ctx, generationFile(g.Journal, 2), binding, genesis); err != nil {
+			nextBinding := g.ForAllocation(next).Binding
+			if role == RetirementRoleNative && nextBinding.Scope != next.OwnerScopeSHA256 {
+				t.Fatal("native successor not bound to its current owner scope")
+			}
+			if err := Initialize(ctx, generationFile(g.Journal, 2), nextBinding, genesis); err != nil {
 				t.Fatal(err)
 			}
 			j, h, err := g.openGeneration(ctx, 2, original, next, proof)
@@ -150,11 +167,11 @@ func TestRetirementGenerationReceiptReplayAndIsolation(t *testing.T) {
 			successor.ExpectedHead = genesis
 			successor.Generation = next.OwnerIncarnation
 			successor.Allocation = repeated("8")
-			advanced, err := j.SpendRetirement(ctx, binding, successor)
+			advanced, err := j.SpendRetirement(ctx, nextBinding, successor)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := h.AdvanceRetirementHead(ctx, binding, successor.Generation, genesis, advanced); err != nil {
+			if err := h.AdvanceRetirementHead(ctx, nextBinding, successor.Generation, genesis, advanced); err != nil {
 				t.Fatal(err)
 			}
 			j.Close()
@@ -163,10 +180,10 @@ func TestRetirementGenerationReceiptReplayAndIsolation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got, err := h.CurrentRetirementHead(ctx, binding, next.OwnerIncarnation); err != nil || got != advanced {
+			if got, err := h.CurrentRetirementHead(ctx, nextBinding, next.OwnerIncarnation); err != nil || got != advanced {
 				t.Fatal("replay discarded successor checkpoint", got, err)
 			}
-			if _, err := j.SpendRetirement(ctx, binding, successor); err == nil {
+			if _, err := j.SpendRetirement(ctx, nextBinding, successor); err == nil {
 				t.Fatal("replay granted duplicate spend")
 			}
 			j.Close()

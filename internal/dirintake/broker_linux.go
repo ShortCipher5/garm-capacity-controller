@@ -2432,7 +2432,11 @@ func loadBrokerState(dir *os.File) (brokerJournalState, error) {
 }
 
 func writeBrokerState(dir *os.File, st brokerJournalState) error {
-	raw, err := json.Marshal(st)
+	return writeBrokerRecord(dir, "state.json", st, 0)
+}
+
+func writeBrokerRecord(dir *os.File, name string, record any, flags uint) error {
+	raw, err := json.Marshal(record)
 	if err != nil || len(raw) == 0 || len(raw) > maxBrokerStateBytes {
 		return ErrIntakeConflict
 	}
@@ -2449,7 +2453,7 @@ func writeBrokerState(dir *os.File, st brokerJournalState) error {
 		_ = f.Close()
 		return ErrIntakeAuthorityUnavailable
 	}
-	if f.Close() != nil || unix.Renameat(dfd, tmp, dfd, "state.json") != nil || dir.Sync() != nil {
+	if f.Close() != nil || unix.Renameat2(dfd, tmp, dfd, name, flags) != nil || dir.Sync() != nil {
 		return ErrIntakeAuthorityUnavailable
 	}
 	return nil

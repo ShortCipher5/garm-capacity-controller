@@ -6,8 +6,8 @@ import {BrokerPolicyReview} from './broker-policy-review.jsx';
 import {BrokerStatus} from "./broker-status.jsx";
 import React, { useEffect, useRef, useState } from 'react';
 import { saveBrokerPolicy, validateBrokerSaveInput } from './broker-policy-client.js';
-export function BrokerPolicy({ fleetGeneration, verifiedNativeLinks, readPolicy, readPlan, readGarm }) {
-  const commissioned = Boolean(fleetGeneration);
+export function BrokerPolicy({ fleetGeneration, fleetConsole, verifiedNativeLinks, readPolicy, readPlan, readGarm }) {
+  const commissioned = Boolean(fleetConsole || fleetGeneration);
   const fixedAssignments=commissioned || verifiedNativeLinks;
   const [comparisonStale,setComparisonStale]=useState(false), [savedPolicy,setSavedPolicy]=useState(null);
   const [view,setView]=useState(null), [message,setMessage]=useState(''), [busy,setBusy]=useState(false), [blocked,setBlocked]=useState(true);
@@ -43,10 +43,10 @@ export function BrokerPolicy({ fleetGeneration, verifiedNativeLinks, readPolicy,
     <button type="button" disabled={busy||!readPolicy} onClick={load}>Reload policy (discard edits)</button>
     {message&&<p role="status">{message}</p>}
     {view&&<BrokerStatus status={view.status} stale={comparisonStale} />}
-    <AllocatorPlan readPlan={readPlan} policyRevision={savedPolicy?.revision} ledgerSequence={view?.status?.sequence} policyStale={comparisonStale} />
+    {readPlan && <AllocatorPlan readPlan={readPlan} policyRevision={savedPolicy?.revision} ledgerSequence={view?.status?.sequence} policyStale={comparisonStale} />}
     {view&&<form onSubmit={save}>{!view.writes_enabled&&<p>Read-only mode: explore unsaved changes locally. No save is available. Allocation previews still use saved policy, not this draft.</p>}<p>Last loaded revision {savedPolicy?.revision}{comparisonStale ? ' (not verified as current; reload required)' : ''}</p><fieldset disabled={busy||blocked}>
       {commissioned
-        ? <p>The active writer uses commissioned repository, pool and server assignments. You can add scaling groups within those assignments and edit their membership, names and limits. Changing the commissioned routes requires a new writer activation.</p>
+        ? <p>The active writer uses commissioned repository, pool and server assignments. You can add scaling groups within those assignments and edit their membership, names and limits. Additional hosts and pools must be prepared before writer activation. This writer’s commissioned routes are fixed.</p>
         : verifiedNativeLinks ? <p>Review the native registration in Add Server, then open <a href="#garm-management">Repository lifecycle</a> to link its verified pool.</p> : <RegisteredPools read={readGarm} policy={view.policy} disabled={busy||blocked} onAdd={repositories=>edit(()=>repositories)}/>}
       {view.policy.repositories.map((r,i)=>{const idleTotal=warmIdleDraftTotal(r.pools);const persisted=savedPolicy?.repositories.some(repo=>repo.id===r.id) && view.policy.repositories.findIndex(repo=>repo.id===r.id)===i;return <div className="card" key={i}>
         <h3>Repository row {i + 1}</h3>
@@ -58,7 +58,7 @@ export function BrokerPolicy({ fleetGeneration, verifiedNativeLinks, readPolicy,
           <h4>Pool row {j + 1}</h4>
           <label>GARM pool UUID<input required readOnly={fixedAssignments} value={p.id} onChange={e=>pool(i,j,'id',e.target.value)}/></label>
           <label>Pool runner cap<input type="number" min="0" max={r.max_runners===''?undefined:r.max_runners} required value={p.max_runners} onChange={e=>pool(i,j,'max_runners',e.target.value===''?'':Number(e.target.value))}/></label>
-          {view.workflow_bound_pools?.includes(p.id) && <p>Workflow-bound pool. New runners need an approved queued job. A job-free warm idle target cannot be fulfilled.</p>}
+          {view.workflow_bound_pools?.includes(p.id) && <p>Workflow-bound pool. New runners need an approved queued job. A job-free warm idle target cannot be fulfilled. {p.warm_idle>0 && <button type="button" onClick={()=>pool(i,j,"warm_idle",0)}>Clear saved warm target</button>}</p>}
           <label>Warm idle target<input disabled={view.workflow_bound_pools?.includes(p.id)} type="number" min="0" max={p.max_runners===''?undefined:p.max_runners} required value={p.warm_idle} onChange={e=>pool(i,j,'warm_idle',e.target.value===''?'':Number(e.target.value))}/></label>
           <button type="button" disabled={fixedAssignments} onClick={()=>repo(i,'pools',r.pools.filter((_,x)=>x!==j))}>Remove pool from draft policy</button>
         </div>)}

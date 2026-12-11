@@ -1,3 +1,4 @@
+import {CommissioningHandoff} from "./commissioning-handoff.jsx";
 import { usageScope } from "./usage-client.js";
 import { followHistory, watchUsage } from "./usage-follow.js";
 import {NativeEnrollment} from "./native-enrollment.jsx";
@@ -631,6 +632,7 @@ export function Servers({ data, readOnboarding, readUsage, readFleetHistory, rea
         <h2>Servers <small>{data.hosts.length}</small></h2>
         <span className="muted">Backend-reported totals, resource observations and explicit enrollment</span>
       </div>
+      {data.fleet_console ? <CommissioningHandoff fleet={data.fleet_console}/> : <>
       <SSHTargetRegistration onDiscoveryHint={acceptDiscoveryHint} />
       <SSHInventory />
       <NativeEnrollment read={readNativeEnrollment} onRecorded={refresh}/>
@@ -684,6 +686,7 @@ export function Servers({ data, readOnboarding, readUsage, readFleetHistory, rea
           <button className="quiet" type="button" onClick={checkEnrollment}>Check original enrollment receipt</button>
         </div>}
       </div>
+      </>}
       <Management data={data} refresh={refresh} hostRequest={policyTarget} readHostLifecycle={readHostLifecycle} />
       {data.hosts.length === 0 ? (
         <p className="empty">No hosts configured in this ledger.</p>

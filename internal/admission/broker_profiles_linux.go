@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"sort"
 	"time"
 
@@ -181,7 +182,7 @@ func (s *SQLiteStore) RegisterBrokerPoolProfile(ctx context.Context, r BrokerPoo
 // RemapActivePoolProfile changes a previously enrolled pool's mapping only
 // within its original authority and independently validated native domains.
 func (s *SQLiteStore) RemapActivePoolProfile(ctx context.Context, env Tier1WriterEnvelope, r BrokerPoolProfileRequest, observed stockidentity.Observation, policies map[int64]nativeapi.Policy) (int64, bool, error) {
-	if env.Role != Tier1RoleOperator || !nonZeroDigest(env.RequestDigest) || observed.ControllerID() != r.Authority.Controller || r.ExpectedProfileSequence <= 0 {
+	if env.Role != Tier1RoleOperator || !nonZeroDigest(env.RequestDigest) || observed.ControllerID() != r.Authority.Controller || r.ExpectedProfileSequence <= 0 || r.ExpectedResources.Runners != 1 {
 		return 0, false, ErrTier1WriterAuthority
 	}
 	// Bind the reviewed recipe revision to its resolved immutable request and every
@@ -217,7 +218,7 @@ func (s *SQLiteStore) registerBrokerPoolProfile(ctx context.Context, env *Tier1W
 	}
 	// Snapshot caller slices before entering the transaction.
 	r.Execution.Profiles = append([]string(nil), r.Execution.Profiles...)
-	save := func(tx *sql.Tx) error {
+	save := func(tx *sql.Tx, active *Tier1ActivationSpec) error {
 		now := s.now()
 		if observed.ObservedAt().After(now) || now.Sub(observed.ObservedAt()) > 30*time.Second {
 			return ErrBrokerProfile
@@ -226,7 +227,7 @@ func (s *SQLiteStore) registerBrokerPoolProfile(ctx context.Context, env *Tier1W
 		if err != nil {
 			return err
 		}
-		config, _, _, _, err := sqliteMetadata(tx)
+		config, ready, _, _, err := sqliteMetadata(tx)
 		if err != nil {
 			return err
 		}
@@ -278,6 +279,24 @@ func (s *SQLiteStore) registerBrokerPoolProfile(ctx context.Context, env *Tier1W
 		}
 		sort.Slice(v.Domains, func(i, j int) bool { return v.Domains[i].Host < v.Domains[j].Host })
 		old := current[pool.Pool]
+		if active != nil {
+			if old.Sequence != r.ExpectedProfileSequence {
+				return ErrBrokerConflict
+			}
+			if !commissionedRemap(*active, old, v) {
+				return ErrBrokerProfile
+			}
+			if !ready || !sqliteObservationsFresh(config, now) {
+				return ErrReconciliation
+			}
+			charges, err := groupEditAllocations(tx, config)
+			if err != nil {
+				return err
+			}
+			if charges.Pools[old.Pool] != (Resources{}) {
+				return ErrGroupMembership
+			}
+		}
 		// Exact retry of the same captured facts is read-only. It does not rebind
 		// a profile, create a grant or renew any owner's authority.
 		if old.Previous == r.ExpectedProfileSequence && old.Sequence != 0 {
@@ -290,7 +309,7 @@ func (s *SQLiteStore) registerBrokerPoolProfile(ctx context.Context, env *Tier1W
 		if old.Sequence != r.ExpectedProfileSequence {
 			return ErrBrokerProfile
 		}
-		if old.Sequence != 0 && old.SizeProfile != v.SizeProfile {
+		if active == nil && old.Sequence != 0 && old.SizeProfile != v.SizeProfile {
 			if err := checkProfileReassignment(tx, config, old, v, now); err != nil {
 				return err
 			}
@@ -318,52 +337,33 @@ func (s *SQLiteStore) registerBrokerPoolProfile(ctx context.Context, env *Tier1W
 		if s.ActiveTier1WriterBound() {
 			return out, false, 0, ErrTier1WriterAuthority
 		}
-		err := s.transaction(ctx, save)
+		err := s.transaction(ctx, func(tx *sql.Tx) error { return save(tx, nil) })
 		return out, false, 0, err
 	}
 	_, replay, seq, err := s.ExecuteActiveTier1Mutation(ctx, *env, false, func(tx *sql.Tx, act Tier1ActivationRecord, _ Tier1WriterAuthorityState) ([]byte, error) {
-		current, err := sqliteBrokerPoolProfiles(tx)
-		if err != nil {
-			return nil, err
-		}
-		old, ok := current[pool.Pool]
-		if !ok || old.Authority != r.Authority || old.Repository != pool.Repository || old.SourceIdentity != r.SourceIdentity || len(old.Domains) != len(policies) || old.PoolFingerprint != pool.Fingerprint() {
-			return nil, ErrBrokerProfile
-		}
-		if old.Sequence != r.ExpectedProfileSequence {
-			return nil, ErrBrokerConflict
-		}
-		for _, d := range old.Domains {
-			ownerPinned := false
-			for _, owner := range act.Spec.Owners {
-				if owner.Host == d.Host && owner.DomainBindingSequence == d.Sequence && owner.DomainID == d.DomainID && owner.PolicyDigest == d.PolicyDigest {
-					ownerPinned = true
-					break
-				}
-			}
-			allowed := false
-			for _, scope := range act.Spec.Scopes {
-				if scope.Host == d.Host && scope.PoolID == old.Pool && scope.RepositoryID == old.Repository && scope.Authority == old.Authority {
-					allowed = true
-					break
-				}
-			}
-			if !ownerPinned || !allowed || policies[d.Sequence].Digest() != d.PolicyDigest {
-				return nil, ErrBrokerProfile
-			}
-		}
-		config, ready, _, _, err := sqliteMetadata(tx)
-		if err != nil || !ready || !sqliteObservationsFresh(config, s.now()) {
-			return nil, ErrReconciliation
-		}
-		charges, err := groupEditAllocations(tx, config)
-		if err != nil {
-			return nil, err
-		}
-		if charges.Pools[old.Pool] != (Resources{}) {
-			return nil, ErrGroupMembership
-		}
-		return nil, save(tx)
+		return nil, save(tx, &act.Spec)
 	})
 	return out, replay, seq, err
+}
+
+// An active operator can replace only the resource assignment on the original
+// stock pool. Every domain must still be an enrolled owner for that exact scope.
+func commissionedRemap(act Tier1ActivationSpec, old, next BrokerPoolProfile) bool {
+	if old.Sequence <= 0 || old.Authority != next.Authority || old.Pool != next.Pool || old.Repository != next.Repository ||
+		old.SourceIdentity != next.SourceIdentity || old.PoolFingerprint != next.PoolFingerprint ||
+		!reflect.DeepEqual(old.Execution, next.Execution) || !slices.Equal(old.Domains, next.Domains) {
+		return false
+	}
+	for _, domain := range old.Domains {
+		owner := slices.ContainsFunc(act.Owners, func(o Tier1OwnerIdentityPin) bool {
+			return o.Host == domain.Host && o.DomainBindingSequence == domain.Sequence && o.DomainID == domain.DomainID && o.PolicyDigest == domain.PolicyDigest
+		})
+		scope := slices.ContainsFunc(act.Scopes, func(sc Tier1ScopePin) bool {
+			return sc.Host == domain.Host && sc.PoolID == old.Pool && sc.RepositoryID == old.Repository && sc.Authority == old.Authority
+		})
+		if !owner || !scope {
+			return false
+		}
+	}
+	return true
 }

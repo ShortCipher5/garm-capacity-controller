@@ -41,13 +41,13 @@ The assessment reads the configured repo, pool, host and group and their charges
 
 ## Runtime source and activation boundary
 
-The independent storage service is `capacity-dir-custodian`. Use its explicit provisioning command to initialize the new journal only. The service records the exact original, spends one physical retirement opportunity against its separated anchor, and publishes terminal evidence only after positive kernel withdrawal and durable local receipt publication. Its receipt and checkpoint reads use a separate reader role. A restart can replay an anchored receipt or publish a known durable terminal record. An intent without a terminal record stays held. [Custodian configuration](../cmd/capacity-dir-custodian/README.md)
+The independent storage service is `capacity-dir-custodian`. Use its explicit provisioning command to initialize the new journal only. The service records the exact original, spends one physical retirement opportunity against its separated anchor, and publishes terminal evidence after positive kernel withdrawal and durable local receipt publication. Its receipt and checkpoint reads use a separate reader role. A restart can replay an anchored receipt or publish from the exact durable withdrawal marker. An ambiguous physical attempt stays held. [Custodian configuration](../cmd/capacity-dir-custodian/README.md)
 
 The installed custodian currently serves retained evidence only. Source fixtures exercise the physical operation and receipt protocol with a simulated withdrawal. The command holds new leases and retirement calls until an installed exclusion mechanism enforces the host boundary throughout the physical syscall.
 
 The experimental writer exposes role-separated dir grant, placement, original lifecycle and release operations. The grant uses the existing demand and cap accounting, then pins one grant to its exact enrolled allocation. Placement consumes that grant and persists the allocation under the same durable reservation. The pinned route supplies independent receipt keys. Release requires both fresh original receipts and a separate current storage checkpoint read. It writes the dir proof, canonical release tombstone and audit in the same writer transaction. Existing stock and ZFS placement cannot consume a dir grant even if the writer restarts without its dir configuration. The active gateway's optional `guarded_dir_intents` receives a protected, short-lived, signed enforcer handoff and dispatches the shared allocator plan to the dir grant RPC.
 
-The owner can retain a signed immutable positive process terminal record in the canonical lifecycle journal and re-attest it under the same live scope after reconnect. Lost handles without a retained positive terminal record remain held.
+The owner retains the signed original DELETE and guest termination in the writer's lifecycle journal. After the original capsule PID1 exits, the owner records its positive pidfd result in the host journal, bound to that original terminal record and the owner's exact keeper checkpoint. After restart, this proof permits serving only original retirement under the same current generation. The resumed owner must match the writer's retained DELETE and independently read custody's exact phase. Custody can retry a confirmed busy withdrawal and can finish publishing a recorded successful withdrawal. Missing pidfd proof or an ambiguous physical withdrawal outcome keeps the original charge held.
 
 The stock Incus adapter compiles a separate 7.0.2 container-only policy and authenticates a pinned private Unix socket and daemon process. Startup hashes the running executable against the reviewed policy, holds the original executable file, and requires the default project's storage collection to show the exact configured pool as its sole visible entry. This read corroborates the separately enforced owner boundary. The mutation path spends the existing original request/phase guard. It reads back the first CREATE and START, holds the real PID namespace and cgroup identities and generates process retirement proof only after the same DELETE operation succeeded and those held objects are terminal. Ordinary project quota settings do not supply the disk-size boundary in the dir compiler.
 
@@ -94,7 +94,7 @@ The installed binary also provides `capacity-native-domain --check-dir-acceptanc
 | --- | --- |
 | Drop a custody spend acknowledgement | The charged phase remains unresolved. The owner delivers zero writes after the missing spend acknowledgement. |
 | Drop the native response for each of CREATE, START, STOP and DELETE | Reconcile the exact original only through retained read-back. No second call and no adoption by name. |
-| Terminate the custodian after the kernel operation and before publishing its terminal record | The original stays charged. Device or pathname absence cannot repair the missing terminal record. |
+| Terminate the custodian after the kernel operation and before retaining a positive withdrawal marker | The original stays charged. Device or pathname absence cannot repair the missing proof. |
 | Restart the controller and restore an older writer artifact in the test environment | The independent retained checkpoint rejects rollback and prevents a new attempt. A retained terminal receipt can be observed again without a second release. |
 | Revoke current authority or interrupt the witness connection | Placement holds and unresolved charges persist. Reconnection must prove the current authority and exact retained original. |
 | Replace a native resource using the same name or bind a replacement loop generation | The original claim and charge remain held. The replacement earns no release under the old identity. |
@@ -150,5 +150,26 @@ Each pool-scoped lane instance uses its own journal, birth service, storage
 allocation and custody endpoints. The writer matches the selected host, pool,
 repository, group and allowed workflow to the corresponding template and
 restores that same template after restart. The owner opens only the image for
-its exact allocation. The host's available slots and the configured group and
-profile limits govern when the next queued job can start.
+its exact allocation. The guarded storage authority permits one unreleased allocation per physical host across all its pools. A multi-slot group can run jobs concurrently on distinct eligible hosts. Free CPU or RAM on an occupied host remains visible, and the next allocation on that host waits for the original release.
+
+
+### Queued work, idle supply and scaling limits
+
+The stock unattended provisioner chooses a real queued workflow using the
+shared allocator before it reserves storage. It observes GARM pool eligibility,
+idle runners, pending work and the already retained lane charges. Priority,
+weighted sharing, the age of fitting work, and each pool's commissioned
+workflow and server restrictions determine the next reservation. The writer
+checks the selected revision and expiry, charges repository and pool limits in
+the same SQLite transaction, and retains the original operation on replay.
+When a qualified job has no fitting slot, a capacity observation can record
+the writer's actual hold reason without reserving the slot.
+
+A guarded-dir lane requires an approved queued workflow identity. Its pool
+cannot maintain a job-free runner floor. Existing idle stock runners may cover
+eligible work. Changing a target cannot interrupt an active job or release
+its charge. The active policy editor identifies these pools and can clear an
+older saved target. For independently commissioned routes that accept ordinary
+spare runners, the active grant cycle accounts for the observed stock minimum
+and saved warm target, subject to the stock maximum and all ledger ceilings.
+Stock GARM still owns creation and retirement of those runners.

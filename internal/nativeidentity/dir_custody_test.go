@@ -24,6 +24,18 @@ func fixtureDirAllocation() DirAllocation {
 	}
 }
 
+func TestDirAllocationAcceptsDebianKernelRelease(t *testing.T) {
+	a := fixtureDirAllocation()
+	a.KernelRelease = "6.12.117+deb13-cloud-amd64"
+	if !a.Valid() {
+		t.Fatal("rejected the Debian 13 Linux 6.12 kernel release")
+	}
+	a.KernelRelease = "6.12.117/other"
+	if a.Valid() {
+		t.Fatal("accepted a kernel release with a path separator")
+	}
+}
+
 func TestDirCustodyLeaseMatchesOnlyNewAllocationAndOriginalPreStart(t *testing.T) {
 	key := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
 	public := key.Public().(ed25519.PublicKey)

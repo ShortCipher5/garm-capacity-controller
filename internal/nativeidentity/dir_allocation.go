@@ -20,6 +20,7 @@ const DirCapsulePoolSource = "/var/lib/garm-dir-capsule/pool"
 const DirCapsuleBridge = "garmintake0"
 
 var dirLabel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
+var dirKernelRelease = regexp.MustCompile(`^6\.12\.[A-Za-z0-9][A-Za-z0-9._+\-]{0,57}$`)
 var dirDMUUID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{15,127}$`)
 var dirRunnerName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$`)
 
@@ -109,7 +110,7 @@ func (a DirAllocation) Valid() bool {
 		dirLabel.MatchString(a.NativeProject) && dirLabel.MatchString(a.NativePool) &&
 		dirDigest(a.NativeServerKey) && dirDigest(a.NativeOrigin) && dirDigest(a.NativeScope) &&
 		dirDigest(a.DomainID) && dirDigest(a.PolicyDigest) && dirDigest(a.OwnerIncarnation) && dirDigest(a.OwnerScopeSHA256) &&
-		dirUUID(a.BootID) && len(a.KernelRelease) <= 64 && strings.HasPrefix(a.KernelRelease, "6.12.") && dirLabel.MatchString(a.KernelRelease) &&
+		dirUUID(a.BootID) && dirKernelRelease.MatchString(a.KernelRelease) &&
 		a.MountNamespaceInode != 0 && a.BackingDirectory.Valid() && a.BackingFile.Valid() && a.SourceDirectory.Valid() &&
 		a.BackingDirectory.MountID == a.BackingFile.MountID && a.BackingDirectory.DeviceMajor == a.BackingFile.DeviceMajor &&
 		a.BackingDirectory.DeviceMinor == a.BackingFile.DeviceMinor && a.BackingDirectory.Inode != a.BackingFile.Inode &&

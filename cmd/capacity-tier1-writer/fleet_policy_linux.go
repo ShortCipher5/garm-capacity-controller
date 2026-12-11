@@ -21,6 +21,7 @@ import (
 )
 
 type fleetPolicyStore interface {
+	EnableCommissionedPool(context.Context, admission.Tier1WriterEnvelope, admission.FleetScopeChange) (int64, bool, error)
 	ReadFleetPolicyReceipt(context.Context, uint64, string, string) (admission.FleetPolicyReceipt, error)
 	MutateActiveHost(context.Context, admission.Tier1WriterEnvelope, admission.PolicyChange) (int64, bool, error)
 	MutateActiveRepository(context.Context, admission.Tier1WriterEnvelope, admission.ActiveRepositoryChange) (int64, bool, error)
@@ -94,6 +95,7 @@ func (h *fleetPolicyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
+		Scope       *admission.FleetScopeChange        `json:"scope_change,omitempty"`
 		OperationID string                             `json:"operation_id"`
 		Generation  uint64                             `json:"generation"`
 		Policy      *admission.BrokerPolicy            `json:"policy,omitempty"`
@@ -107,7 +109,7 @@ func (h *fleetPolicyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var count int
-	for _, present := range []bool{req.Profile != nil, req.Policy != nil, req.Host != nil, req.Repository != nil, req.Mapping != nil} {
+	for _, present := range []bool{req.Scope != nil, req.Profile != nil, req.Policy != nil, req.Host != nil, req.Repository != nil, req.Mapping != nil} {
 		if present {
 			count++
 		}
@@ -125,6 +127,8 @@ func (h *fleetPolicyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var replay bool
 	var err error
 	switch {
+	case req.Scope != nil:
+		seq, replay, err = h.store.EnableCommissionedPool(r.Context(), env, *req.Scope)
 	case req.Mapping != nil:
 		if h.remap == nil {
 			w.WriteHeader(http.StatusUnprocessableEntity)

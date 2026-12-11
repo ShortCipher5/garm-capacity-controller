@@ -218,6 +218,12 @@ test window, job URLs and approvals for these disposable resources.
    }
    ```
 
+   Set optional `fleet_dashboard.commissioning_console_origin` to the HTTPS
+   origin of your protected setup gateway. The fleet console links to its
+   Add Server workflow. Authenticate afresh on that gateway. Complete original
+   host/pool commissioning before initial writer activation. An existing
+   active writer can edit policy within its fixed scopes.
+
    Use secure owner-only credential files. Each bearer token contains 32 random
    bytes encoded as 64 lowercase hexadecimal characters. Use distinct fleet
    read, fleet write and job-dashboard tokens. Omit `write_token_file` for a
