@@ -129,3 +129,112 @@ func TestReviewJobSizingAdvisoryWithCatalogConfidenceTiersAndRightSizing(t *test
 		}
 	})
 }
+
+func TestCatalogSizingRequiresObservedHistoryAndDiskEvidence(t *testing.T) {
+	catalog := JobSizingCatalog{CurrentTier: "medium", Tiers: []JobSizingTier{
+		{Name: "medium", CPUMilli: 2000, RAMBytes: 4 << 30, DiskBytes: 1 << 30},
+		{Name: "large", CPUMilli: 4000, RAMBytes: 8 << 30, DiskBytes: 4 << 30},
+	}}
+	review := func(proj SizingCohortProjection, w JobSizingReviewWindow) JobSizingAdvisory {
+		t.Helper()
+		a, err := ReviewJobSizingAdvisoryWithCatalog(proj, w, JobSizingHostContext{}, catalog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	t.Run("short observed span inside long selected window", func(t *testing.T) {
+		proj, w := recommendationFixture(t, 40, 7*24*time.Hour, 500, 1<<30)
+		got := review(proj, w)
+		if got.Confidence != JobSizingConfidenceLow || got.RightSizingReview.State != JobSizingRightSizingNotCandidate {
+			t.Fatalf("inflated confidence: %+v", got)
+		}
+	})
+	t.Run("sparse observed peaks without disk or runner target", func(t *testing.T) {
+		proj, w := recommendationFixture(t, 3, 7*24*time.Hour, 500, 1<<30)
+		got := review(proj, w)
+		if got.Observed.CPUPeakMilli != 500 || got.Observed.RAMPeakBytes != 1<<30 || got.Disk.Suggested != nil || got.RunnerSize.State != JobSizingTierUnavailable {
+			t.Fatalf("unexpected sparse advice: %+v", got)
+		}
+	})
+	t.Run("disk growth vetoes smaller size review", func(t *testing.T) {
+		proj, w := recommendationFixture(t, 40, 15*24*time.Hour, 500, 1<<30)
+		got := review(proj, w)
+		if got.RunnerSize.Recommended != "large" || got.Disk.Suggested == nil || got.RightSizingReview.State != JobSizingRightSizingNotCandidate {
+			t.Fatalf("conflicting advice: %+v", got)
+		}
+		proj.Cohort.Samples[0].Resources.DiskUsed = nil
+		got = review(proj, w)
+		if got.Disk.Suggested != nil || got.Disk.Samples != 39 || got.RightSizingReview.State != JobSizingRightSizingNotCandidate {
+			t.Fatalf("incomplete disk evidence: %+v", got)
+		}
+	})
+}
+
+func TestSizingSeparatesDistinctJobsWithinAnAttempt(t *testing.T) {
+	base, w := recommendationFixture(t, 22, 8*24*time.Hour, 1800, 3<<30)
+	input := sizingCandidatesFor(base.Identity, base.Cohort)
+	second := input[0]
+	second.Sample.Resources.Scope.Job.JobID = 123456
+	second.Sample.Completion.Job = second.Sample.Resources.Scope.Job
+	second.Sample.Resources.Scope.RunnerIncarnation = fmt.Sprintf("%064x", 123456)
+	second.Sample.Resources.CPU = nil
+	project := func(extra SizingCandidate) SizingCohortProjection {
+		t.Helper()
+		got, err := ProjectJobSizingCohort(base.Scope, base.Identity, base.Cohort.Shape, TrendCoverageComplete, true, w, append(input, extra))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	ambiguous := project(second)
+	if ambiguous.Coverage != TrendCoveragePartial || len(ambiguous.Cohort.Samples) != 21 || len(ambiguous.Rejected) != 2 ||
+		ambiguous.Rejected[0].Reason != SizingRejectionAmbiguousWorkload || ambiguous.Rejected[1].Reason != SizingRejectionAmbiguousWorkload {
+		t.Fatalf("distinct jobs collapsed: %+v", ambiguous.Rejected)
+	}
+	got, err := ReviewJobSizingAdvisoryWithCatalog(ambiguous, w, JobSizingHostContext{}, JobSizingCatalog{})
+	if err != nil || got.Outcome != JobSizingAdvisoryCohortIncomplete || got.CPU.Suggested != nil || got.Disk.Suggested != nil || got.RunnerSize.State != JobSizingTierUnavailable {
+		t.Fatalf("ambiguous evidence produced a recommendation: %+v %v", got, err)
+	}
+	second.Identity.Matrix = "separate-job"
+	separate := project(second)
+	if separate.Coverage != TrendCoverageComplete || len(separate.Cohort.Samples) != 22 || separate.Incomparable != 1 {
+		t.Fatalf("verified matrix changed the original group: %+v", separate.Rejected)
+	}
+}
+
+func TestSizingConfidenceUsesMeasuredCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		missing    int
+		confidence string
+	}{{1, JobSizingConfidenceModerate}, {6, JobSizingConfidenceLow}} {
+		proj, w := recommendationFixture(t, 40, 15*24*time.Hour, 500, 1<<30)
+		r := &proj.Cohort.Samples[0].Resources
+		remaining := r.Samples - 1 - tc.missing
+		r.CPU.Coverage = ResourceCoverage{Intervals: remaining, Duration: time.Duration(remaining) * 10 * time.Second}
+		a, err := ReviewJobSizingAdvisoryWithCatalog(proj, w, JobSizingHostContext{}, JobSizingCatalog{})
+		if err != nil || a.Confidence != tc.confidence || a.RightSizingReview.State != JobSizingRightSizingNotCandidate {
+			t.Fatalf("%d missing intervals: %+v %v", tc.missing, a, err)
+		}
+	}
+}
+
+func TestSizingHeadroomUsesFullFittingTier(t *testing.T) {
+	proj, w := recommendationFixture(t, 20, 7*24*time.Hour, 1800, 3<<30)
+	catalog := JobSizingCatalog{CurrentTier: "medium", Tiers: []JobSizingTier{
+		{Name: "medium", CPUMilli: 2000, RAMBytes: 4 << 30, DiskBytes: 8 << 30},
+		{Name: "no-disk-reservation", CPUMilli: 3000, RAMBytes: 4 << 30},
+		{Name: "large", CPUMilli: 4000, RAMBytes: 8 << 30, DiskBytes: 16 << 30},
+	}}
+	host := JobSizingHostContext{Known: true, Host: "test", CPUBudgetMilli: 3000, RAMBudgetBytes: 6 << 30}
+	a, err := ReviewJobSizingAdvisoryWithCatalog(proj, w, host, catalog)
+	if err != nil || a.RunnerSize.Recommended != "large" || a.Host.Fit != JobSizingHostFitDoesNotFit {
+		t.Fatalf("rounded tier fit: %+v %v", a, err)
+	}
+	proj.Cohort.Samples[0].Resources.RAM = nil
+	proj.Cohort.Samples[0].Resources.RAMMean = nil
+	a, err = ReviewJobSizingAdvisoryWithCatalog(proj, w, host, catalog)
+	if err != nil || a.RunnerSize.State != JobSizingTierUnavailable || a.CPU.Suggested == nil {
+		t.Fatalf("missing memory measurement must withhold tier, preserve CPU: %+v %v", a, err)
+	}
+}

@@ -79,6 +79,11 @@ func TestActiveFleetExpansionBrowser(t *testing.T) {
 	if assetPath == "" {
 		t.Skip("set GARM_EXPANSION_BROWSER_ASSETS to the built console assets")
 	}
+	t.Run("existing-group", func(t *testing.T) { runActiveFleetExpansionBrowser(t, assetPath, false) })
+	t.Run("new-group", func(t *testing.T) { runActiveFleetExpansionBrowser(t, assetPath, true) })
+}
+
+func runActiveFleetExpansionBrowser(t *testing.T, assetPath string, createGroup bool) {
 	assets, err := os.OpenRoot(assetPath)
 	if err != nil {
 		t.Fatal(err)
@@ -199,6 +204,9 @@ func TestActiveFleetExpansionBrowser(t *testing.T) {
 			OwnerIncarnation: tier1writer.DeterministicOperationID("epoch", item.host), OwnerScopeSHA256: tier1writer.DeterministicOperationID("owner-scope", item.host),
 			NativeServerKey: nativeKey, OwnerClientLeaf: ownerFP, OwnerServerLeaf: ownerSrvFP,
 			RequestKey: tier1writer.DeterministicOperationID("first-birth", item.host), HostIdentitySHA256: h.identity, OnboardingSHA256: strings.Repeat("1", 64),
+		}
+		if createGroup && item.pool == poolC {
+			h.scope.GroupID = "99999999-9999-4999-8999-999999999999"
 		}
 		h.commissionURL, h.commissionSPKI = startExpansionCommissionServer(t, pki, "commission-"+item.host, h.scope, observerFP, pair, h.boot)
 		invHandler, err := dirinventory.Handler(readerFP, func(context.Context) (dirinventory.Observation, error) {
@@ -373,7 +381,7 @@ func TestActiveFleetExpansionBrowser(t *testing.T) {
 			Route: admission.GuardedDirRoute{
 				OwnerKey: strings.Repeat("a", 64), StorageKey: strings.Repeat("b", 64), FreeFloor: 1 << 20,
 				PolicyGeneration: 3, ExclusionPolicySHA256: strings.Repeat("3", 64),
-				Allocation: nativeidentity.DirAllocation{Controller: controllerID, GroupID: groupID, Host: "host-c", GARMPoolID: poolC, RepositoryID: repoC},
+				Allocation: nativeidentity.DirAllocation{Controller: controllerID, GroupID: hC.scope.GroupID, Host: "host-c", GARMPoolID: poolC, RepositoryID: repoC},
 			},
 			Endpoint: "https://127.0.0.1:9449", ServerSPKI: strings.Repeat("4", 64),
 			LeaseTLS: hC.leaseFiles, ReaderTLS: hC.laneReaderFiles, OwnerEndpoint: "https://127.0.0.1:9450", OwnerTLS: hC.ownerFiles,
@@ -474,7 +482,7 @@ func TestActiveFleetExpansionBrowser(t *testing.T) {
 	manifest, err := json.Marshal(map[string]string{
 		"origin": "https://" + address, "spki": base64.StdEncoding.EncodeToString(spki[:]), "ca": pki.caPath,
 		"cert": operatorFiles.Certificate, "key": operatorFiles.Key, "read": read, "write": write,
-		"pool_c": poolC, "repo_c": repoC, "group_id": groupID,
+		"bundle": filepath.Join(enrollDir, "host-c.json"), "pool_c": poolC, "repo_c": repoC, "group_id": hC.scope.GroupID, "original_group": groupID,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -490,6 +498,10 @@ func TestActiveFleetExpansionBrowser(t *testing.T) {
 	act, _, err := srv.Store().LookupTier1Activation(ctx)
 	if err != nil || !act.Spec.IsPoolDetached(poolC) {
 		t.Fatalf("browser did not detach third pool: %+v %v", act.Spec.Detached, err)
+	}
+	remaining, err := srv.Store().BrokerPolicy(ctx)
+	if err != nil || len(remaining.Groups) != 1 || remaining.Groups[0].ID != groupID || len(remaining.Groups[0].Hosts) != 2 {
+		t.Fatalf("unexpected groups after browser detach: %+v %v", remaining.Groups, err)
 	}
 	snap, err := srv.Store().ReadSnapshot(ctx)
 	if err != nil || len(snap.Config.Hosts) != 2 || len(snap.Config.Pools) != 2 {

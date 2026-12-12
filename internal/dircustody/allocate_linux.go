@@ -354,7 +354,7 @@ func createBackingFile(ctx context.Context, outerFD int, name string, bytes uint
 		}
 		return -1, nativeidentity.DirMount{}, ErrHeld
 	}
-	if formatBackingFile(ctx, fd, outerFD, name, bytes, fsUUID, spec) != nil {
+	if formatBackingFile(ctx, fd, bytes, fsUUID, spec) != nil {
 		_ = unix.Close(fd)
 		return -1, nativeidentity.DirMount{}, ErrHeld
 	}
@@ -383,7 +383,7 @@ func adoptBackingFile(ctx context.Context, outerFD int, name string, bytes uint6
 		_ = unix.Close(fd)
 		return -1, nativeidentity.DirMount{}, errExists
 	}
-	if state == backingBlank && formatBackingFile(ctx, fd, outerFD, name, bytes, fsUUID, spec) != nil {
+	if state == backingBlank && formatBackingFile(ctx, fd, bytes, fsUUID, spec) != nil {
 		_ = unix.Close(fd)
 		return -1, nativeidentity.DirMount{}, ErrHeld
 	}
@@ -439,18 +439,24 @@ func backingFileState(fd int, bytes uint64, fsUUID string) (backingState, error)
 	return backingFormatted, nil
 }
 
-func formatBackingFile(ctx context.Context, fd, outerFD int, name string, bytes uint64, fsUUID string, spec AllocateSpec) error {
+func formatBackingFile(ctx context.Context, fd int, bytes uint64, fsUUID string, spec AllocateSpec) error {
 	if err := unix.Fallocate(fd, 0, 0, int64(bytes)); err != nil {
 		return ErrHeld
 	}
-	f := os.NewFile(uintptr(fd), "guarded-backing")
+	// The allocator owns fd and opened it CLOEXEC. Give the formatter a
+	// duplicate of the exact inode, never a second lookup by filename.
+	// Discard would punch holes in the space reserved by fallocate.
+	childFD, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 3)
+	if err != nil {
+		return ErrHeld
+	}
+	f := os.NewFile(uintptr(childFD), "guarded-backing")
+	defer f.Close()
 	if f.Sync() != nil {
 		return ErrHeld
 	}
-	// The outer directory was opened without O_PATH, so the kernel resolves
-	// the exclusively-created name through the verified descriptor.
-	backingPath := fmt.Sprintf("/proc/self/fd/%d/%s", outerFD, name)
-	mkfsCmd := exec.CommandContext(ctx, spec.MKFSPath, "-t", "ext4", "-F", "-q", "-U", fsUUID, backingPath)
+	mkfsCmd := exec.CommandContext(ctx, spec.MKFSPath, "-t", "ext4", "-F", "-q", "-E", "nodiscard", "-U", fsUUID, "/proc/self/fd/3")
+	mkfsCmd.ExtraFiles = []*os.File{f}
 	mkfsCmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
 	if err := mkfsCmd.Run(); err != nil {
 		return ErrHeld
@@ -685,11 +691,11 @@ func AllocateStorage(ctx context.Context, spec AllocateSpec) (AllocationResult, 
 // protected owner identity was offered for different work.
 var ErrSuccessorOwnerUnavailable = errors.New("fresh guarded-dir owner generation required")
 
-// AllocateLaneStorage isolates the phase intent of each demand-driven
+// allocateLaneStorage isolates the phase intent of each demand-driven
 // allocation beneath the host's protected reservation root. A partial
 // earlier allocation is never renamed, erased or adopted by a new epoch.
-func AllocateLaneStorage(ctx context.Context, spec AllocateSpec) (AllocationResult, error) {
-	if ctx == nil || ctx.Err() != nil || ValidateAllocateSpec(spec) != nil || os.Geteuid() != 0 {
+func allocateLaneStorage(ctx context.Context, spec AllocateSpec, minFreeBytes uint64) (AllocationResult, error) {
+	if ctx == nil || ctx.Err() != nil || minFreeBytes == 0 || ValidateAllocateSpec(spec) != nil || os.Geteuid() != 0 {
 		return AllocationResult{}, ErrHeld
 	}
 	parent, err := lockDirectory(spec.ReservationDir)
@@ -710,7 +716,7 @@ func AllocateLaneStorage(ctx context.Context, spec AllocateSpec) (AllocationResu
 			if err := unix.Flock(int(parent.Fd()), unix.LOCK_UN); err != nil {
 				return AllocationResult{}, ErrHeld
 			}
-			return AllocateStorage(ctx, spec)
+			return allocateStorageWithFloor(ctx, spec, productionAllocEffects(), minFreeBytes)
 		}
 		if old.Spec.OwnerIncarnation == spec.OwnerIncarnation {
 			return AllocationResult{}, ErrSuccessorOwnerUnavailable
@@ -749,10 +755,14 @@ func AllocateLaneStorage(ctx context.Context, spec AllocateSpec) (AllocationResu
 	} else if !errors.Is(readErr, errRecordAbsent) {
 		return AllocationResult{}, readErr
 	}
-	return AllocateStorage(ctx, spec)
+	return allocateStorageWithFloor(ctx, spec, productionAllocEffects(), minFreeBytes)
 }
 
 func allocateStorage(ctx context.Context, spec AllocateSpec, fx allocEffects) (AllocationResult, error) {
+	return allocateStorageWithFloor(ctx, spec, fx, 0)
+}
+
+func allocateStorageWithFloor(ctx context.Context, spec AllocateSpec, fx allocEffects, minFreeBytes uint64) (AllocationResult, error) {
 	var zero AllocationResult
 	if ctx == nil || ctx.Err() != nil || os.Geteuid() != 0 || ValidateAllocateSpec(spec) != nil {
 		return zero, ErrHeld
@@ -888,10 +898,7 @@ func allocateStorage(ctx context.Context, spec AllocateSpec, fx allocEffects) (A
 		}
 		backingRec, backingFD, backingRecorded = rec, fd, true
 	case errors.Is(err, errRecordAbsent):
-		fd, mount, createErr := fx.createFile(ctx, outerFD, spec.BackingFileName, spec.AllocatedBytes, fsUUID, spec)
-		if createErr != nil && errors.Is(createErr, errExists) {
-			fd, mount, createErr = fx.adoptFile(ctx, outerFD, spec.BackingFileName, spec.AllocatedBytes, fsUUID, spec)
-		}
+		fd, mount, createErr := prepareBacking(ctx, outerFD, spec, fsUUID, fx, minFreeBytes)
 		if createErr != nil {
 			recordAllocHold(resDir, spec, classifyAllocError(createErr))
 			return zero, ErrHeld
@@ -1122,6 +1129,8 @@ func classifyAllocError(err error) string {
 	switch {
 	case err == nil:
 		return "allocate_failed"
+	case errors.Is(err, errBackingHeadroom):
+		return "backing_headroom_unavailable"
 	case errors.Is(err, errExists):
 		return "backing_exists_requires_reconciliation"
 	case remotedisktelemetry.IsBusyError(err):

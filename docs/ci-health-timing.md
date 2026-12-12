@@ -365,12 +365,22 @@ fleet dashboard stops sampling.
 The job's sizing review flags CPU or memory with an average of at least 90%
 of the original reservation over at least 90% of a one-minute or longer job
 with four or more readings. The suggestion applies to the observed original
-profile revision. Cross-run advisory sizing aggregates comparable completed
-primary attempts by exact workflow, runner-size profile and profile revision
-(at least 20 clean primary attempts over 7+ days with 90%+ coverage), reporting
-p50/p95, confidence, an upward-only runner-size tier target, and a manual
-right-sizing review signal for high-confidence sustained low usage. It never
-resizes runners or writes pool settings.
+profile revision. The fleet view labels cross-run summaries as workflow-wide
+aggregates for one runner profile and immutable revision. The signed intake
+identifies the workflow but cannot distinguish every job definition, matrix
+leg or external build. Check those differences before acting on a local
+runner estimate. When the same attempt contains distinct jobs under the same
+identity, policy v2 excludes both and withholds targets for the whole group.
+The individual jobs remain in recorded assignments. A separately verified
+matrix identity keeps its own group.
+
+The minimum gate requires 20 clean primary attempts spanning seven days with
+at least 90% measured coverage. Moderate confidence requires 30 across ten
+days at 95% coverage. High confidence requires 40 across fourteen days with
+full CPU and memory coverage. The span runs from first to last qualifying
+completion. Retries cannot extend it. The last primary completion must be
+within seven days. Missing disk gauges or a recommended disk increase block
+the smaller-size review signal. The view never changes pool settings.
 
 The qualified native counter path can separately display measured CPU and
 RAM, the enrolled server, numeric runner registration and immutable broker
@@ -379,6 +389,6 @@ quiesced history and sidecar before upgrading. A binary that predates the
 placement field can refuse newly written sidecar records. Roll back with
 matching reviewed data or disable optional usage collection.
 
-Sizing requires an independently reviewed comparable cohort, including
-outcome, resource coverage and risk evidence. The guarded-directory job
-records and basic timing history alone cannot supply one.
+Workload-specific sizing requires an independently reviewed comparable
+cohort, including outcome, resource coverage and risk evidence. A
+workflow-wide estimate alone cannot establish that match.

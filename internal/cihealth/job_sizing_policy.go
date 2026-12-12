@@ -10,7 +10,7 @@ import (
 // JobSizingCohortPolicyVersion identifies the explicit comparability policy
 // applied before the sizing reducer runs. A recommendation is only
 // reproducible under the policy version that produced it.
-const JobSizingCohortPolicyVersion = "job-sizing-cohort-policy/v1"
+const JobSizingCohortPolicyVersion = "job-sizing-cohort-policy/v2"
 
 // SizingRejectionReason names why one offered candidate is not eligible for
 // the reviewed cohort. Rejection records stay inside the authorized scope:
@@ -24,6 +24,7 @@ const (
 	SizingRejectionProfileChanged       SizingRejectionReason = "profile_changed"
 	SizingRejectionStale                SizingRejectionReason = "stale"
 	SizingRejectionDuplicate            SizingRejectionReason = "duplicate"
+	SizingRejectionAmbiguousWorkload    SizingRejectionReason = "ambiguous_workload"
 )
 
 // SizingCohortIdentity is the trusted comparability identity a verified
@@ -146,15 +147,35 @@ func ProjectJobSizingCohort(scope TrendScope, identity SizingCohortIdentity, ins
 	slices.SortStableFunc(survivors, func(a, b SizingCandidate) int {
 		return sizingCandidateConflictRank(a, b)
 	})
-	seenKey, seenJob := make(map[AttemptKey]bool, len(survivors)), make(map[int64]bool, len(survivors))
+	// Two distinct jobs from a single attempt can be different steps in a
+	// workflow or parallel matrix legs. Neither observation supersedes the
+	// other. Do not pick a winner by timestamp or let the remaining attempts
+	// produce a recommendation for this ambiguous cohort.
+	jobs := make(map[AttemptKey]int64)
+	for _, candidate := range survivors {
+		job := candidate.Sample.Resources.Scope.Job
+		if prior, found := jobs[job.Attempt]; found && prior != job.JobID {
+			jobs[job.Attempt] = 0
+		} else {
+			jobs[job.Attempt] = job.JobID
+		}
+	}
+	seenJob := make(map[int64]bool, len(survivors))
 	samples := make([]JobSizingSample, 0, len(survivors))
 	for _, candidate := range survivors {
 		job := candidate.Sample.Resources.Scope.Job
-		if seenKey[job.Attempt] || seenJob[job.JobID] {
+		if jobs[job.Attempt] == 0 {
+			out.Rejected = append(out.Rejected, SizingRejection{Job: job, Reason: SizingRejectionAmbiguousWorkload})
+			if out.Coverage == TrendCoverageComplete {
+				out.Cohort.Coverage, out.Coverage = TrendCoveragePartial, TrendCoveragePartial
+			}
+			continue
+		}
+		if seenJob[job.JobID] {
 			out.Rejected = append(out.Rejected, SizingRejection{Job: job, Reason: SizingRejectionDuplicate})
 			continue
 		}
-		seenKey[job.Attempt], seenJob[job.JobID] = true, true
+		seenJob[job.JobID] = true
 		samples = append(samples, candidate.Sample)
 	}
 	slices.SortFunc(samples, func(a, b JobSizingSample) int { return compareJobKey(a.Resources.Scope.Job, b.Resources.Scope.Job) })

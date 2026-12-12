@@ -34,6 +34,7 @@ import (
 // HostGenerationSpec is protected platform configuration plus the exact
 // writer-authorized request. Key material remains on the local platform.
 type HostGenerationSpec struct {
+	Onboarding               OnboardingConfig
 	HandoffDirectory         string
 	Platform                 PlatformConfig
 	DeviceRegistry           string
@@ -258,7 +259,7 @@ func ReadHostGeneration(path string, epoch uint64) (HostGenerationEvidence, erro
 // native state or exposes the native private key in its public result.
 func PrepareHostGeneration(ctx context.Context, in HostGenerationSpec) (AllocationResult, error) {
 	var zero AllocationResult
-	if ctx == nil || ctx.Err() != nil || os.Geteuid() != 0 || ValidateAllocateSpec(in.Storage) != nil ||
+	if ctx == nil || ctx.Err() != nil || os.Geteuid() != 0 || ValidateAllocateSpec(in.Storage) != nil || !in.Onboarding.CoversBacking(in.Storage) ||
 		in.Storage.StorageLayout != nativeidentity.DirCapsuleLayout || filepath.Clean(in.StateDirectory) != in.StateDirectory ||
 		in.StateDirectory == in.Storage.ReservationDir || in.StateDirectory == in.HandoffDirectory || in.HandoffDirectory == in.Storage.ReservationDir {
 		return zero, ErrHeld
@@ -283,7 +284,7 @@ func PrepareHostGeneration(ctx context.Context, in HostGenerationSpec) (Allocati
 		return zero, err
 	}
 	defer clear(material.Key)
-	result, err := AllocateLaneStorage(ctx, spec)
+	result, err := allocateLaneStorage(ctx, spec, in.Onboarding.MinFreeBytes)
 	if err != nil {
 		return zero, err
 	}

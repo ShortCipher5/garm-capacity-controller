@@ -194,7 +194,7 @@ func TestDirLaneReservationAtomicClaimAndRecovery(t *testing.T) {
 	// the slot until its verified release, so the consumed row can never be
 	// released through the reservation path.
 	if err := s.transaction(ctx, func(tx *sql.Tx) error {
-		return consumeDirLaneReservation(tx, nativeidentity.DirAllocation{GroupID: a.GroupID, Host: a.Host, Controller: a.Controller, GARMPoolID: a.Pool, RequestKey: a.RequestKey}, Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1})
+		return consumeDirLaneReservation(tx, nativeidentity.DirAllocation{GroupID: a.GroupID, Host: a.Host, Controller: a.Controller, GARMPoolID: a.Pool, RequestKey: a.RequestKey}, Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1}, 0)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -407,7 +407,7 @@ func TestPendingBirthCapacityIncludesCompetingPoolAndSizeClass(t *testing.T) {
 	)
 	size := Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1}
 	budget := Resources{CPU: 4000, RAM: 4096, Disk: 16384, Runners: 4}
-	for _, test := range []struct{ key, want string }{{"available", ""}, {"global", "placement_budget"}, {"physical host", "placement_budget"}, {"group", "group_budget"}, {"repository", "repository_or_pool_limit"}, {"size", "repository_or_pool_limit"}} {
+	for _, test := range []struct{ key, want string }{{"available", ""}, {"global", "global_cpu"}, {"physical host", "host_disk"}, {"group", "group_ram"}, {"repository", "repository_runners"}, {"size", "profile_runners"}} {
 		t.Run(test.key, func(t *testing.T) {
 			policy := BrokerPolicy{Repositories: []BrokerRepositoryPolicy{{ID: repo, Weight: 1, MaxRunners: 4, Pools: []BrokerPoolPolicy{{ID: profilePool, MaxRunners: 4}, {ID: other, MaxRunners: 4}}}},
 				Groups: []ServerGroup{{ID: group, Name: "First runners", Hosts: []string{"a"}, Repositories: []string{repo}, Pools: []string{}, Limit: budget, ProfileLimits: map[string]int64{"small": 4}}}}

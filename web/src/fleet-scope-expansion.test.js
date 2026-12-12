@@ -33,6 +33,7 @@ const enrollPreview = {
   review_sha256: "c".repeat(64),
   impact: {
     new_host: true, new_repository: true, new_group: false,
+    host_budget: draft.host_budget, repository_weight: 1, repository_priority: 0,
     group_limits: { cpu_millis: 4000, ram_mib: 8192, disk_mib: 16384, runners: 2 },
     charged_runners: 0, policy_revision: 7, generation: 1, readiness_reset: true,
   },
@@ -73,7 +74,7 @@ test("scope enrollment preview and commit send exact reviewed payloads without a
 
 test("scope detachment preview and commit validate digests and surface blockers", async () => {
   const change = { host: "host-c", group_id: draft.group_id, repository_id: "repo-c", pool_id: "pool-c", revision: 9 };
-  const blocked = { ...enrollPreview, action: "detach", blockers: ["1 active or unknown reservation(s) remain charged on this pool."] };
+  const blocked = { ...enrollPreview, action: "detach", impact: { ...enrollPreview.impact, policy_revision: change.revision, charged_runners: 1 }, blockers: ["1 active or unknown reservation(s) remain charged on this pool."] };
   const bodies = [];
   const fetcher = async (_url, options) => {
     const body = JSON.parse(options.body);
@@ -122,5 +123,30 @@ test("scope expansion components render only on an active writer generation", as
     assert.match(detach, /Review drain &amp; detach/);
   } finally {
     await server.close();
+  }
+});
+
+test("scope reviews reject changed identity, stale policy and incomplete drain evidence", async () => {
+  const change = { host: "host-c", group_id: draft.group_id, repository_id: "repo-c", pool_id: "pool-c", revision: 7 };
+  const respond = preview => ({ fetcher: async () => jsonResponse(200, { preview }) });
+  await assert.rejects(previewFleetScopeEnrollment(token, generation, draft, respond({ ...enrollPreview, group_id: "other" })), /invalid enrollment preview/);
+  const drained = { ...enrollPreview, action: "detach", blockers: [] };
+  for (const changed of [
+    { pool_id: "other" }, { host: "other" }, { repository_id: "other" }, { group_id: "other" },
+    { blockers: undefined }, { blockers: null }, { blockers: [null] },
+    { impact: { ...drained.impact, policy_revision: 8 } },
+    { impact: { ...drained.impact, generation: 2 } },
+    { impact: { ...drained.impact, charged_runners: 1 } },
+  ]) {
+    await assert.rejects(previewFleetScopeDetachment(token, generation, change, respond({ ...drained, ...changed })), /invalid detachment preview/);
+  }
+  assert.deepEqual(await previewFleetScopeDetachment(token, generation, change, respond(drained)), drained);
+});
+
+test("an ambiguous scope receipt preserves the operation for recovery", async () => {
+  const operationId = "e".repeat(64);
+  for (const response of [jsonResponse(200, null), jsonResponse(200, {}), jsonResponse(503, {})]) {
+    await assert.rejects(enrollFleetScope(token, generation, draft, enrollPreview.review_sha256,
+      { operationId, fetcher: async () => response }), err => err.operationId === operationId);
   }
 });

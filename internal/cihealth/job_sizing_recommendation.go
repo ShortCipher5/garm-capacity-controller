@@ -55,8 +55,8 @@ type JobSizingPercentiles struct {
 	DiskP95Bytes *uint64
 }
 
-// JobSizingTier is one configured runner-size catalog entry. DiskBytes == 0
-// means the tier does not constrain disk.
+// JobSizingTier is one configured runner-size catalog entry. A zero disk
+// reservation does not prove capacity for a positive volume target.
 type JobSizingTier struct {
 	Name      string
 	CPUMilli  uint64
@@ -114,14 +114,15 @@ func ReviewJobSizingAdvisoryWithCatalog(proj SizingCohortProjection, window JobS
 		RAMP95Bytes:  nearestRankPercentile(ramPeaks, 95),
 		DiskP95Bytes: nearestRankPercentile(diskPeaks, 95),
 	}
-	out.Confidence, out.ConfidenceReason = jobSizingConfidence(out)
+	out.Confidence, out.ConfidenceReason = jobSizingConfidence(out, proj.Cohort)
 
 	installedDisk := uint64(0)
 	current, hasCurrent := findSizingTier(catalog.Tiers, catalog.CurrentTier)
 	if hasCurrent {
 		installedDisk = current.DiskBytes
 	}
-	if out.Disk.State == JobSizingDiskObserved && out.Disk.Qualified > 0 && out.Disk.Samples == out.Disk.Qualified {
+	if out.Confidence != JobSizingConfidenceInsufficient && out.Disk.State == JobSizingDiskObserved &&
+		out.Disk.Qualified >= MinJobSizingPrimaryAttempts && out.Disk.Samples == out.Disk.Qualified {
 		if margin := quarterCeil(out.Disk.Peak); margin <= math.MaxUint64-out.Disk.Peak {
 			target := out.Disk.Peak + margin
 			if target > installedDisk {
@@ -130,11 +131,23 @@ func ReviewJobSizingAdvisoryWithCatalog(proj SizingCohortProjection, window JobS
 		}
 	}
 	out.RunnerSize = jobSizingRunnerSizeAdvice(out, catalog, current, hasCurrent)
+	if tier := out.RunnerSize; host.Known && tier.State == JobSizingTierAdvised {
+		// The selected tier may round either dimension above the measured
+		// floor. Report headroom for one whole additional runner at that tier.
+		out.Host = jobSizingHostView(host, out.Installed, tier.CPUMilli, tier.RAMBytes)
+		if (*tier.CPUMilli > out.Host.CPUHeadroomMilli/2 || *tier.RAMBytes > out.Host.RAMHeadroomBytes/2) &&
+			!slices.Contains(out.Warnings, JobSizingWarningInsufficientSpareCapacity) {
+			out.Warnings = append(out.Warnings, JobSizingWarningInsufficientSpareCapacity)
+		}
+	}
 	out.RightSizingReview = jobSizingRightSizingReview(out)
 	return out, nil
 }
 
 func qualifyingSizingPeaks(c JobSizingCohort) (cpu, ram, disk []uint64) {
+	if c.Comparability != JobSizingReviewedComparable {
+		return
+	}
 	for _, sample := range c.Samples {
 		r := sample.Resources
 		completion, ok := sizingCompletionEnd(r.Scope, sample.Completion)
@@ -167,20 +180,40 @@ func nearestRankPercentile(values []uint64, percentile int) *uint64 {
 	return &v
 }
 
-func jobSizingConfidence(a JobSizingAdvisory) (string, string) {
+func jobSizingConfidence(a JobSizingAdvisory, cohort JobSizingCohort) (string, string) {
 	switch a.Outcome {
 	case JobSizingAdvisoryIncreaseAdvised, JobSizingAdvisoryUnchanged:
 	default:
 		return JobSizingConfidenceInsufficient, JobSizingConfidenceReasonBlocked
 	}
-	if a.Samples.Successful >= 40 && a.Samples.QualifyingCPU == a.Samples.Successful &&
-		a.Samples.QualifyingRAM == a.Samples.Successful &&
-		a.Window.AsOf.Sub(a.Window.From) >= 14*24*time.Hour {
+	// Count elapsed coverage, not just the number of samples clearing
+	// the minimum 90% gate. A 30-day search window proves no history span.
+	var first, last time.Time
+	full, moderate := true, true
+	for _, sample := range cohort.Samples {
+		r := sample.Resources
+		completion := sample.Completion.EndedAt
+		if !sizingCleanSample(sample, completion) {
+			continue
+		}
+		if first.IsZero() || completion.Before(first) {
+			first = completion
+		}
+		if completion.After(last) {
+			last = completion
+		}
+		if r.CPU == nil || r.RAMMean == nil {
+			full, moderate = false, false
+			continue
+		}
+		covered := min(r.CPU.Coverage.Duration, r.RAMMean.Coverage.Duration)
+		full = full && covered == r.Window
+		moderate = moderate && covered*20 >= r.Window*19
+	}
+	if a.Samples.Successful >= 40 && full && last.Sub(first) >= 14*24*time.Hour {
 		return JobSizingConfidenceHigh, JobSizingConfidenceReasonHighGate
 	}
-	if a.Samples.Successful >= 30 && a.Samples.QualifyingCPU*20 >= a.Samples.Successful*19 &&
-		a.Samples.QualifyingRAM*20 >= a.Samples.Successful*19 &&
-		a.Window.AsOf.Sub(a.Window.From) >= 10*24*time.Hour {
+	if a.Samples.Successful >= 30 && moderate && last.Sub(first) >= 10*24*time.Hour {
 		return JobSizingConfidenceModerate, JobSizingConfidenceReasonModerateGate
 	}
 	return JobSizingConfidenceLow, JobSizingConfidenceReasonMinimumGate
@@ -197,7 +230,10 @@ func findSizingTier(tiers []JobSizingTier, name string) (JobSizingTier, bool) {
 
 func jobSizingRunnerSizeAdvice(a JobSizingAdvisory, catalog JobSizingCatalog, current JobSizingTier, hasCurrent bool) JobSizingRunnerSizeAdvice {
 	out := JobSizingRunnerSizeAdvice{State: JobSizingTierUnavailable, Current: catalog.CurrentTier, Reason: JobSizingTierReasonBlocked}
-	if a.Outcome != JobSizingAdvisoryIncreaseAdvised && a.Outcome != JobSizingAdvisoryUnchanged {
+	qualified := func(state string) bool {
+		return state == JobSizingAdvisoryIncreaseAdvised || state == JobSizingAdvisoryUnchanged
+	}
+	if !qualified(a.CPU.State) || !qualified(a.RAM.State) {
 		return out
 	}
 	targetCPU, targetRAM := a.Installed.CPUMilli, a.Installed.RAMBytes
@@ -215,7 +251,7 @@ func jobSizingRunnerSizeAdvice(a JobSizingAdvisory, catalog JobSizingCatalog, cu
 		targetDisk = *a.Disk.Suggested
 	}
 	fits := func(t JobSizingTier) bool {
-		return t.CPUMilli >= targetCPU && t.RAMBytes >= targetRAM && (t.DiskBytes == 0 || t.DiskBytes >= targetDisk)
+		return t.CPUMilli >= targetCPU && t.RAMBytes >= targetRAM && t.DiskBytes >= targetDisk
 	}
 	if hasCurrent && fits(current) {
 		out.State, out.Reason = JobSizingTierCurrentSufficient, JobSizingTierReasonCurrentMatches
@@ -261,7 +297,8 @@ func jobSizingRightSizingReview(a JobSizingAdvisory) JobSizingRightSizingReview 
 	if a.Samples.AtRisk != 0 || a.Samples.Unsuccessful != 0 || a.Samples.Unknown != 0 {
 		return JobSizingRightSizingReview{State: JobSizingRightSizingNotCandidate, Reason: JobSizingRightSizingReasonRisk}
 	}
-	if a.Outcome != JobSizingAdvisoryUnchanged || a.CPU.Suggested != nil || a.RAM.Suggested != nil {
+	if a.Outcome != JobSizingAdvisoryUnchanged || a.CPU.Suggested != nil || a.RAM.Suggested != nil ||
+		a.Disk.Suggested != nil || a.Disk.Samples != a.Samples.Successful || a.RunnerSize.State != JobSizingTierCurrentSufficient {
 		return JobSizingRightSizingReview{State: JobSizingRightSizingNotCandidate, Reason: JobSizingRightSizingReasonIncrease}
 	}
 	if a.Percentiles.CPUP95Milli == nil || a.Percentiles.RAMP95Bytes == nil ||

@@ -25,7 +25,7 @@ type dirSizingCohortKey struct {
 	revision int64
 }
 
-// BuildDirFleetSizingAdvisories aggregates comparable completed guarded-dir
+// BuildDirFleetSizingAdvisories aggregates completed guarded-dir allocations
 // executions per exact workflow, runner-size profile and immutable profile
 // revision. Retries never inflate the primary sample count, changed profiles
 // are never blended, and missing usage or risk evidence stays explicit.
@@ -91,7 +91,7 @@ func BuildDirFleetSizingAdvisories(ctx context.Context, ledger *admission.SQLite
 				profile: row.Profile, revision: row.Revision,
 			}
 			groups[key] = append(groups[key], row)
-			if row.Job.Attempt.Attempt == 1 && (!row.CompletedAt.IsZero() && row.Usage == nil || limited) {
+			if limited || row.Job.Attempt.Attempt == 1 && !row.CompletedAt.IsZero() && row.Usage == nil {
 				coverage[key] = cihealth.TrendCoveragePartial
 			}
 			if row.ObservedAt.After(latestSeen[key]) {
@@ -131,8 +131,27 @@ func BuildDirFleetSizingAdvisories(ctx context.Context, ledger *admission.SQLite
 		if cov == 0 {
 			cov = cihealth.TrendCoverageComplete
 		}
+		// A retained execution can outlive its mapping. A new revision with
+		// the same name must never inherit the old revision's suggestions.
+		current := false
+		for _, mapping := range accounting.PoolProfiles {
+			if mapping.Sequence == key.revision && mapping.SizeProfile == key.profile &&
+				mapping.Resources == rows[0].Resources && mapping.Repository == repos[key.scope.RepositoryID].GarmID {
+				current = true
+				break
+			}
+		}
+		if !current || !slices.ContainsFunc(catalog.Tiers, func(t cihealth.JobSizingTier) bool {
+			return t.Name == key.profile && t.CPUMilli == shape.CPUMilli && t.RAMBytes == shape.RAMBytes &&
+				t.DiskBytes == uint64(rows[0].Resources.Disk)*1048576
+		}) {
+			cov = cihealth.TrendCoveragePartial
+		}
 		candidates := make([]cihealth.SizingCandidate, 0, len(rows))
 		for _, row := range rows {
+			if row.Resources != rows[0].Resources {
+				return nil, cihealth.ErrJobSizingFacts
+			}
 			if row.Usage == nil {
 				continue
 			}
@@ -158,10 +177,9 @@ func BuildDirFleetSizingAdvisories(ctx context.Context, ledger *admission.SQLite
 					Completion: completion,
 					Shape:      shape,
 					Outcome:    outcome,
-					// Guarded-dir routes execute inside the local single-use capsule,
-					// so external-builder work is positively excluded. CPU/RAM/disk
-					// risk flags come only from bound cgroup and volume counters.
-					RiskKnown: row.Usage.RiskKnown,
+					// Only the local runner is measured. A positive risk
+					// excludes a sample even if other readings are missing.
+					RiskKnown: row.Usage.RiskKnown || row.Usage.Risks != 0,
 					Risks:     row.Usage.Risks,
 				},
 			})

@@ -25,45 +25,8 @@ func TestActiveFleetExpansionAddsThirdHostAndRepoAndDetachesDrainedScope(t *test
 		return (laneprovision.LaneKey{Controller: c, GroupID: g, Host: h, Epoch: 1}).AllocationID()
 	})
 	store := x.Server.Store()
-	stockCfg := x.StockConfiguration()
 	operatorLeaf := x.OperatorLeaf()
-	source, err := garmapi.NewManagedControllerInventory(stockCfg.Endpoint, stockCfg.ManagedServerKeyPin, x.Controller, stockCfg.TLS, []string{"stock"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer source.Close()
-
-	hostReader := func(h *tier1writer.UnattendedHost) tier1writer.GuardedDirHostInventory {
-		return func(ctx context.Context) (admission.GuardedDirInventoryHost, error) {
-			act, _, err := store.LookupTier1Activation(ctx)
-			if err != nil {
-				return admission.GuardedDirInventoryHost{}, err
-			}
-			boot := ""
-			identity := nativeidentity.Fingerprint([]byte(h.Spec.Host))
-			for _, b := range act.Spec.BirthScopes {
-				if b.Scope.Host == h.Spec.Host && !act.Spec.IsPoolDetached(b.Scope.PoolID) {
-					boot = b.BootID
-					identity = b.Scope.HostIdentitySHA256
-					break
-				}
-			}
-			generations := []dirinventory.Generation{}
-			if a := h.ActiveAllocation(); a != nil && !h.Retired() {
-				generations = append(generations, dirinventory.Generation{Allocation: *a, State: "allocated", Instances: []dirinventory.Instance{}, Operations: []dirinventory.Operation{}})
-			}
-			return admission.GuardedDirInventoryHost{Host: h.Spec.Host, HostIdentitySHA256: identity, BootID: boot, Generations: generations, ObservedAt: time.Now().UTC()}, nil
-		}
-	}
-	reconciler := &tier1writer.GuardedDirInventoryReconciler{Store: store, Stock: source, Hosts: map[string]tier1writer.GuardedDirHostInventory{
-		"host-a": hostReader(x.Hosts[0]),
-		"host-b": hostReader(x.Hosts[1]),
-	}}
-	// A pre-staged reader for a not-yet-enrolled host must not break the
-	// two-host controller's reconciliation.
-	if err := reconciler.RegisterHost("host-c", hostReader(x.Hosts[2])); err != nil {
-		t.Fatal(err)
-	}
+	reconciler := expansionReconciler(t, x)
 	if err := reconciler.Refresh(ctx); err != nil {
 		t.Fatalf("initial two-host inventory: %v", err)
 	}
@@ -123,6 +86,15 @@ func TestActiveFleetExpansionAddsThirdHostAndRepoAndDetachesDrainedScope(t *test
 	afterEnroll, err := store.ReadSnapshot(ctx)
 	if err != nil || afterEnroll.Ready || len(afterEnroll.Config.Hosts) != 3 {
 		t.Fatalf("scope enrollment must close readiness until fresh inventory: ready=%t hosts=%d err=%v", afterEnroll.Ready, len(afterEnroll.Config.Hosts), err)
+	}
+
+	// Recover the original acknowledgement after a restart, without an enrollment replay.
+	x.Restart()
+	store = x.Server.Store()
+	reconciler.Store = store
+	recovered, err := store.ReadFleetPolicyReceipt(ctx, 1, operatorLeaf, env.OperationID)
+	if err != nil || recovered.Kind != "enroll_active_scope" || recovered.AuditSequence != seq || recovered.OperationID != env.OperationID {
+		t.Fatalf("lost enrollment receipt across restart: %+v %v", recovered, err)
 	}
 
 	// Reconcile all three hosts, enable the new host and pool, and expand scaling groups.
@@ -191,7 +163,7 @@ func TestActiveFleetExpansionAddsThirdHostAndRepoAndDetachesDrainedScope(t *test
 	}
 	detach := admission.ActiveScopeDetachment{Host: "host-c", GroupID: x.Group, RepositoryID: enrollment.RepositoryID, PoolID: enrollment.PoolID, Revision: busyPolicy.Revision}
 	busyReview, err := store.ReviewActiveScopeDetachment(ctx, detach)
-	if err != nil || len(busyReview.Blockers) == 0 {
+	if err != nil || len(busyReview.Blockers) == 0 || busyReview.Impact.ChargedRunners != 1 {
 		t.Fatalf("busy detachment preview must report blockers: %+v %v", busyReview, err)
 	}
 	detach.Review = busyReview.Review
@@ -224,6 +196,22 @@ func TestActiveFleetExpansionAddsThirdHostAndRepoAndDetachesDrainedScope(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
+	paused, err := store.BrokerPolicy(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detach.Revision = paused.Revision
+	if err := reconciler.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	enabledReview, err := store.ReviewActiveScopeDetachment(ctx, detach)
+	if err != nil || !slices.ContainsFunc(enabledReview.Blockers, func(reason string) bool { return strings.Contains(reason, "Pause or drain the server") }) {
+		t.Fatalf("enabled last host must block detachment: %+v %v", enabledReview, err)
+	}
+	detach.Review = enabledReview.Review
+	if _, _, _, err := store.DetachActiveScope(ctx, admission.Tier1WriterEnvelope{Generation: 1, OperationID: tier1writer.DeterministicOperationID("detach-enabled", "c"), Role: admission.Tier1RoleOperator, CallerFingerprint: operatorLeaf}, detach); !errors.Is(err, admission.ErrActiveScopeBlocked) {
+		t.Fatalf("enabled last host detached: %v", err)
+	}
 	if _, _, err := store.MutateActiveHost(ctx, admission.Tier1WriterEnvelope{Generation: 1, OperationID: tier1writer.DeterministicOperationID("disable-c", "host-c"), Role: admission.Tier1RoleOperator, CallerFingerprint: operatorLeaf}, admission.PolicyChange{
 		Revision: admission.PolicyRevision(snapBeforeDisable.Config), Action: "host_mode", Target: "host-c", Mode: "disabled", Reason: "drain third host",
 	}); err != nil {
@@ -244,6 +232,11 @@ func TestActiveFleetExpansionAddsThirdHostAndRepoAndDetachesDrainedScope(t *test
 	}
 	detach.Review = detachReview.Review
 	detachEnv := admission.Tier1WriterEnvelope{Generation: 1, OperationID: tier1writer.DeterministicOperationID("detach-c", "host-c"), Role: admission.Tier1RoleOperator, CallerFingerprint: operatorLeaf}
+	stale := detach
+	stale.Review = enabledReview.Review
+	if _, _, _, err := store.DetachActiveScope(ctx, detachEnv, stale); !errors.Is(err, admission.ErrActiveScopeConflict) {
+		t.Fatalf("stale host-mode review committed: %v", err)
+	}
 	detachReceipt, replay, _, err := store.DetachActiveScope(ctx, detachEnv, detach)
 	if err != nil || replay || detachReceipt.Action != "detach" {
 		t.Fatalf("detach drained scope: %+v replay=%t err=%v", detachReceipt, replay, err)
@@ -287,7 +280,152 @@ func TestActiveFleetExpansionAddsThirdHostAndRepoAndDetachesDrainedScope(t *test
 	issueQueuedLaneGrant(t, x)
 	_, retireB := x.StartJob(1, 97, "runner-b-after", 793)
 	retireB(true)
-	if snap, err := store.ReadSnapshot(ctx); err != nil || snap.Allocated.Global != (admission.Resources{}) || !strings.Contains(snap.GuardedInventoryHold, "") {
+	if snap, err := store.ReadSnapshot(ctx); err != nil || snap.Allocated.Global != (admission.Resources{}) || snap.GuardedInventoryHold != "" {
 		t.Fatalf("final turnover did not settle cleanly: %+v %v", snap, err)
 	}
+}
+
+func TestActiveFleetExpansionEnrollsSibling(t *testing.T) {
+	t.Run("busy", func(t *testing.T) { testSiblingExpansion(t, true) })
+	t.Run("released", func(t *testing.T) { testSiblingExpansion(t, false) })
+}
+
+func testSiblingExpansion(t *testing.T, busy bool) {
+	ctx := t.Context()
+	x := tier1writer.NewExpandableSiblingFixture(t, func(c, g, h string) string {
+		return (laneprovision.LaneKey{Controller: c, GroupID: g, Host: h, Epoch: 1}).AllocationID()
+	}, func(c, g, h, p string) string {
+		return (laneprovision.LaneKey{Controller: c, GroupID: g, Host: h, Pool: p, Epoch: 1}).AllocationID()
+	})
+	store := x.Server.Store()
+	d := openUnattendedDaemon(t, x, x.Hosts[0], t.TempDir())
+	if err := os.WriteFile(d.cfg.Hosts[0].OnboardedMarker, []byte("commissioned"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	x.Queue(0, 91)
+	if report := d.drive(t); report.Ready == nil {
+		t.Fatalf("initial allocation: %+v", report)
+	}
+	issueQueuedLaneGrant(t, x)
+	_, finish := x.StartJob(0, 91, "runner-original", 123)
+	before, err := store.ReadSnapshot(ctx)
+	if err != nil || before.Allocated.Global.Runners != 1 {
+		t.Fatalf("original runner missing: %+v %v", before.Allocated, err)
+	}
+	if !busy {
+		finish(true)
+		before, err = store.ReadSnapshot(ctx)
+		if err != nil || before.Allocated.Global != (admission.Resources{}) {
+			t.Fatalf("original did not retire: %+v %v", before.Allocated, err)
+		}
+	}
+	in, host, stock, policy := x.ThirdHostEnrollment(t)
+	preview, err := store.ReviewActiveScopeEnrollment(ctx, in)
+	if err != nil || preview.Impact.NewHost || !preview.Impact.NewRepository {
+		t.Fatalf("unexpected review: %+v %v", preview, err)
+	}
+	in.Review = preview.Review
+	env := admission.Tier1WriterEnvelope{Generation: 1, OperationID: tier1writer.DeterministicOperationID("enroll-sibling", in.PoolID), Role: admission.Tier1RoleOperator, CallerFingerprint: x.OperatorLeaf()}
+	if _, _, _, err := store.EnrollActiveScope(ctx, env, in, host, stock, policy); err != nil {
+		t.Fatal(err)
+	}
+	after, err := store.ReadSnapshot(ctx)
+	if err != nil || after.Ready || len(after.Config.Hosts) != 2 || len(after.Config.Pools) != 3 || after.Allocated.Global != before.Allocated.Global || after.Allocated.Pools[in.PoolID].Runners != 0 {
+		t.Fatalf("sibling stole or duplicated a charge: %+v %v", after.Allocated, err)
+	}
+	if busy {
+		// This unattended fixture uses the non-capsule storage layout. A
+		// production inventory cannot attest it. The original must keep its
+		// exact identity and charge through both the hold and a restart.
+		if err := expansionReconciler(t, x).Refresh(ctx); !errors.Is(err, admission.ErrReconciliation) {
+			t.Fatalf("unsupported physical layout accepted: %v", err)
+		}
+		x.Restart()
+		held, err := x.Server.Store().ReadSnapshot(ctx)
+		if err != nil || held.Ready || held.Allocated.Global != before.Allocated.Global || x.PhysicalStarts(0) != 1 {
+			t.Fatalf("uncertain original changed on restart: %+v %v", held.Allocated, err)
+		}
+		for key, original := range before.Reservations {
+			if held.Reservations[key].Request != original.Request {
+				t.Fatal("lost original reservation")
+			}
+		}
+		return
+	}
+	reconciler := expansionReconciler(t, x)
+	if err := reconciler.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	policyAfter, err := store.BrokerPolicy(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detach := admission.ActiveScopeDetachment{GroupID: in.GroupID, Host: in.Host, RepositoryID: in.RepositoryID, PoolID: in.PoolID, Revision: policyAfter.Revision, Reason: "remove only the unused sibling route"}
+	reviewed, err := store.ReviewActiveScopeDetachment(ctx, detach)
+	if err != nil || reviewed.Impact.HostRemoved || len(reviewed.Blockers) != 0 {
+		t.Fatalf("unexpected sibling removal impact: %+v %v", reviewed, err)
+	}
+	detach.Review = reviewed.Review
+	env.OperationID = tier1writer.DeterministicOperationID("detach-sibling", in.PoolID)
+	if _, _, _, err := store.DetachActiveScope(ctx, env, detach); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconciler.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	scopes, err := store.ReadFleetScopes(ctx)
+	if err != nil || len(scopes.Scopes) != 2 {
+		t.Fatalf("surviving routes orphaned: %+v %v", scopes, err)
+	}
+}
+
+func expansionReconciler(t *testing.T, x *tier1writer.UnattendedFixture) *tier1writer.GuardedDirInventoryReconciler {
+	t.Helper()
+	stockCfg := x.StockConfiguration()
+
+	source, err := garmapi.NewManagedControllerInventory(stockCfg.Endpoint, stockCfg.ManagedServerKeyPin, x.Controller, stockCfg.TLS, []string{"stock"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(source.Close)
+
+	hostReader := func(h *tier1writer.UnattendedHost) tier1writer.GuardedDirHostInventory {
+		return func(ctx context.Context) (admission.GuardedDirInventoryHost, error) {
+			act, _, err := x.Server.Store().LookupTier1Activation(ctx)
+			if err != nil {
+				return admission.GuardedDirInventoryHost{}, err
+			}
+			boot := ""
+			identity := nativeidentity.Fingerprint([]byte(h.Spec.Host))
+			for _, b := range act.Spec.BirthScopes {
+				if b.Scope.Host == h.Spec.Host && !act.Spec.IsPoolDetached(b.Scope.PoolID) {
+					boot = b.BootID
+					identity = b.Scope.HostIdentitySHA256
+					break
+				}
+			}
+			generations := []dirinventory.Generation{}
+			if a := h.ActiveAllocation(); a != nil && !h.Retired() {
+				generation := dirinventory.Generation{Allocation: *a, State: "allocated", Instances: []dirinventory.Instance{}, Operations: []dirinventory.Operation{}}
+				if running := h.RunningOriginal(); running != nil {
+					generation.Instances = []dirinventory.Instance{{Name: running.PreStart.NativeName, ResourceID: running.PreStart.ResourceID, Running: true}}
+					generation.Operations = []dirinventory.Operation{{ID: running.StartOperation, Status: 200, Instances: []string{running.PreStart.NativeName}}}
+				}
+				generations = append(generations, generation)
+			}
+			return admission.GuardedDirInventoryHost{Host: h.Spec.Host, HostIdentitySHA256: identity, BootID: boot, Generations: generations, ObservedAt: time.Now().UTC()}, nil
+		}
+	}
+	reconciler := &tier1writer.GuardedDirInventoryReconciler{Store: x.Server.Store(), Stock: source, Hosts: map[string]tier1writer.GuardedDirHostInventory{
+		"host-a": hostReader(x.Hosts[0]),
+		"host-b": hostReader(x.Hosts[1]),
+	}}
+	// A pre-staged reader for a not-yet-enrolled host must not break the
+	// two-host controller's reconciliation.
+	if x.Hosts[2].Spec.Host == "host-c" {
+		if err := reconciler.RegisterHost("host-c", hostReader(x.Hosts[2])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return reconciler
 }

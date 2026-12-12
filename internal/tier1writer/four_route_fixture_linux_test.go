@@ -93,3 +93,8 @@ func (f *activeWriterFixture) addFixtureRoute(t *testing.T, base nativeapi.Polic
 	route.stockTLS, route.stock.ClientFingerprint = f.pki.mintTLS(t, "stock-"+route.pool, true)
 	f.extraRoutes = append(f.extraRoutes, route)
 }
+
+func NewConcurrentBirthFixture(t *testing.T, firstKey func(controller, group, host, pool string) string) *UnattendedFixture {
+	t.Helper()
+	return newUnattendedFixture(t, fixtureLayout{poolKey: firstKey, concurrent: true}, admission.Profile{Name: "heavy", CPUMillis: 3000, RAMMiB: 4096, DiskMiB: 8192})
+}

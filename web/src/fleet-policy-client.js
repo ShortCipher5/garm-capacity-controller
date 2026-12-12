@@ -20,7 +20,7 @@ export async function saveFleetChange(token, generation, change, { signal, opera
   if (response.status === 422) throw new Error("Change refused. Check commissioned membership, size limits and retained charges.");
   if (!response.ok) throw uncertain("Save outcome unavailable. Refresh settings and audit history.");
   const receipt = await response.json().catch(() => { throw uncertain("Unreadable writer receipt. Inspect the original operation."); });
-  if (receipt.operation_id !== operation || receipt.generation !== generation ||
+  if (receipt?.operation_id !== operation || receipt.generation !== generation ||
       !Number.isSafeInteger(receipt.audit_sequence) || receipt.audit_sequence <= 0 || typeof receipt.replayed !== "boolean")
     throw uncertain("The writer receipt did not match this edit. Refresh the policy and audit history.");
   return receipt;
@@ -69,7 +69,7 @@ async function postFleetPolicy(token, generation, body, { signal, operationId, f
     error.operationId = operationId;
     throw error;
   });
-  if (receipt.operation_id !== operationId || receipt.generation !== generation ||
+  if (receipt?.operation_id !== operationId || receipt.generation !== generation ||
       !Number.isSafeInteger(receipt.audit_sequence) || receipt.audit_sequence <= 0 || typeof receipt.replayed !== "boolean") {
     const error = new Error("The writer receipt did not match this edit. Check the original policy receipt.");
     error.operationId = operationId;
@@ -84,7 +84,10 @@ export async function reloadFleetEnrollments(token, generation, options = {}) {
 
 export async function previewFleetScopeEnrollment(token, generation, draft, options = {}) {
   const preview = await postFleetPolicy(token, generation, { scope_enrollment: { draft, confirm: false } }, { ...options, preview: true });
-  if (preview.action !== "enroll" || !/^[a-f0-9]{64}$/.test(preview.review_sha256 || "") || !preview.impact)
+  if (preview.action !== "enroll" || preview.group_id !== draft.group_id ||
+      preview.impact?.generation !== generation || !preview.impact.group_limits || !preview.impact.host_budget ||
+      !Number.isSafeInteger(preview.impact.repository_weight) || !Number.isSafeInteger(preview.impact.repository_priority) ||
+      preview.impact.new_group !== !!draft.new_group || !preview.impact.readiness_reset)
     throw new Error("The writer returned an invalid enrollment preview.");
   return preview;
 }
@@ -96,8 +99,11 @@ export function enrollFleetScope(token, generation, draft, reviewSha256, { signa
 
 export async function previewFleetScopeDetachment(token, generation, change, options = {}) {
   const preview = await postFleetPolicy(token, generation, { scope_detachment: { change, confirm: false } }, { ...options, preview: true });
-  if (preview.blockers === undefined) preview.blockers = [];
-  if (preview.action !== "detach" || !/^[a-f0-9]{64}$/.test(preview.review_sha256 || "") || !Array.isArray(preview.blockers))
+  if (preview.action !== "detach" || !Array.isArray(preview.blockers) || preview.blockers.some(b => typeof b !== "string" || !b) ||
+      ["pool_id", "repository_id", "group_id", "host"].some(k => preview[k] !== change[k]) ||
+      preview.impact?.generation !== generation || preview.impact.policy_revision !== change.revision ||
+      !Number.isSafeInteger(preview.impact.charged_runners) || preview.impact.charged_runners < 0 ||
+      (preview.impact.charged_runners > 0 && preview.blockers.length === 0) || !preview.impact.readiness_reset)
     throw new Error("The writer returned an invalid detachment preview.");
   return preview;
 }

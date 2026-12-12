@@ -449,6 +449,8 @@ test("recorded original runner shows measured coverage and a sizing review for i
   await assignments.getByText("CPU, memory and disk",{exact:true}).click();
   await expect(assignments).toContainText("average 1800 mCPU, interval peak 1980 mCPU over 95%");
   await expect(assignments).toContainText("time-weighted mean 500 MiB over 95%");
+  await expect(assignments).toContainText("Disk usage is not independently measured for this job");
+  await expect(assignments.getByText(/^Disk (read|written|used)$/)).toHaveCount(0);
   await expect(assignments).toContainText("Review the CPU limit for build revision 17");
   await expect(assignments).not.toContainText("Review the memory limit");
 });
@@ -481,6 +483,8 @@ test("recorded original runner renders independently measured disk I/O and occup
   await assignments.getByText("CPU, memory and disk",{exact:true}).click();
   await expect(assignments).toContainText("Disk read0 B over 90% of the job window (partial coverage)");
   await expect(assignments).toContainText("Disk written7 MiB over 95% of the job window (partial coverage)");
+  await expect(assignments).toContainText("Average read rate0 B/s over measured intervals");
+  await expect(assignments).toContainText("Average write rate37 KiB/s over measured intervals");
   await expect(assignments).toContainText("Disk usedsampled peak 2 MiB across 8 gauge samples");
   await expect(assignments).toContainText("(point-in-time gauge, not interval coverage)");
 });
@@ -489,7 +493,7 @@ test("advisory runner sizing loads comparable cohorts and handles unavailable an
   const now = Date.now();
   const at = new Date(now).toISOString();
   const baseCohort = {
-    policy_version: "job-sizing-cohort-policy/v1", advisory_version: "job-sizing-advisory/v2",
+    policy_version: "job-sizing-cohort-policy/v2", advisory_version: "job-sizing-advisory/v2",
     outcome: "increase_advised",
     scope: {source: "fixture", repository_id: "9007199254740993", workflow_id: "7"},
     identity: {matrix: "", profile: "small", revision: "3"},

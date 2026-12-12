@@ -113,7 +113,7 @@ func run(ctx context.Context, mode, path string) error {
 	if err := load(c.OnboardingFile, &onboard); err != nil {
 		return err
 	}
-	if c.OnboardingDigest != onboard.Digest() || onboard.Host != c.Storage.Host {
+	if c.OnboardingDigest != onboard.Digest() || !onboard.CoversBacking(c.Storage) {
 		return errors.New("host onboarding digest or scope unavailable")
 	}
 	pol, err := nativeapi.NewGuardedDirPolicy(c.Policy)
@@ -216,7 +216,7 @@ func run(ctx context.Context, mode, path string) error {
 		}
 		return nil
 	}
-	platform := lanebirth.Platform{WriterPublicKey: terminalKey, PoolScoped: c.PoolScoped, Writer: w, Fence: f, RepositoryNumericID: c.RepositoryNumericID, Spec: dircustody.HostGenerationSpec{HandoffDirectory: c.HandoffDirectory, Platform: c.Platform, DeviceRegistry: c.DeviceRegistry, DevicePinRoot: c.DevicePinRoot, StateDirectory: c.StateDirectory, Storage: c.Storage, Policy: c.Policy, BaseCertificate: cert, BaseKey: key}, Prepare: dircustody.PrepareHostGeneration}
+	platform := lanebirth.Platform{WriterPublicKey: terminalKey, PoolScoped: c.PoolScoped, Writer: w, Fence: f, RepositoryNumericID: c.RepositoryNumericID, Spec: dircustody.HostGenerationSpec{Onboarding: onboard, HandoffDirectory: c.HandoffDirectory, Platform: c.Platform, DeviceRegistry: c.DeviceRegistry, DevicePinRoot: c.DevicePinRoot, StateDirectory: c.StateDirectory, Storage: c.Storage, Policy: c.Policy, BaseCertificate: cert, BaseKey: key}, Prepare: dircustody.PrepareHostGeneration}
 	observe, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() { defer close(done); platform.ObserveReleases(observe) }()

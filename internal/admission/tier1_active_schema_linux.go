@@ -240,6 +240,9 @@ func (a Tier1ActivationSpec) GuardsDirPool(pool string) bool {
 // identities, native owners, ledger lineage, host/pool/repo scopes, and
 // installed qualification ID. Missing or mismatched inputs remain blocked.
 type Tier1ActivationSpec struct {
+	// ConcurrentDirPools opts a new, independently commissioned fleet into
+	// one live allocation per pool. Legacy owner domains are host-wide.
+	ConcurrentDirPools  bool                      `json:"concurrent_dir_pools,omitempty"`
 	PreparedStockRoutes []StockRouteActivationPin `json:"prepared_stock_routes,omitempty"`
 	Version             string                    `json:"version"`
 	LineageID           string                    `json:"lineage_id"`
@@ -357,6 +360,9 @@ func ValidateTier1ActivationSpec(spec Tier1ActivationSpec) error {
 		}
 		seenPools[sc.PoolID] = true
 		seenStockClients[sc.Authority.ClientFingerprint] = true
+	}
+	if spec.ConcurrentDirPools && (len(spec.BirthScopes) == 0 || len(spec.Owners) != 0 || len(spec.Scopes) != 0) {
+		return ErrTier1NotActivated
 	}
 	return validateBirthRoles(spec, roleKeys, seenPools, seenStockClients)
 }

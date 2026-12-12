@@ -28,13 +28,19 @@ type ActiveScopeEnrollmentDraft struct {
 	Reason             string                 `json:"reason,omitempty"`
 }
 
-func (h *Handler) resolveActiveBirthCandidate(ctx context.Context, draft ActiveScopeEnrollmentDraft) (admission.ActiveScopeEnrollment, dircommission.Observation, stockidentity.Observation, BrokerProfileRecipe, error) {
+// ActiveRecipeLookup rereads the deployment-owned recipe and trust material.
+// A cached catalog is suitable for display only.
+type ActiveRecipeLookup func(string) (BrokerProfileRecipe, bool)
+
+func (h *Handler) resolveActiveBirthCandidate(ctx context.Context, draft ActiveScopeEnrollmentDraft, lookup ActiveRecipeLookup) (admission.ActiveScopeEnrollment, dircommission.Observation, stockidentity.Observation, BrokerProfileRecipe, error) {
 	var enrollment admission.ActiveScopeEnrollment
-	if h == nil || h.store == nil || h.fleetPolicyGeneration == 0 {
+	if h == nil || h.store == nil || h.fleetPolicyGeneration == 0 || lookup == nil {
 		return enrollment, dircommission.Observation{}, stockidentity.Observation{}, BrokerProfileRecipe{}, ErrConfiguration
 	}
-	recipe, ok := h.lookupRecipe(draft.Recipe)
-	if !ok || recipe.FirstBirth == nil || brokerRecipeRevision(recipe) != draft.RecipeRevision {
+	cached, listed := h.lookupRecipe(draft.Recipe)
+	recipe, ok := lookup(draft.Recipe)
+	if !listed || !ok || recipe.FirstBirth == nil || recipe.FirstBirth.Host.Scope.GroupID != draft.GroupID || brokerRecipeRevision(cached) != draft.RecipeRevision ||
+		brokerRecipeRevision(recipe) != draft.RecipeRevision {
 		return enrollment, dircommission.Observation{}, stockidentity.Observation{}, BrokerProfileRecipe{}, admission.ErrBrokerConflict
 	}
 	if !(BrokerProfileSelection{Size: draft.SizeProfile, Resources: draft.Resources}).valid() || recipe.AllowedSizes[draft.SizeProfile] != draft.Resources {
@@ -67,6 +73,10 @@ func (h *Handler) resolveActiveBirthCandidate(ctx context.Context, draft ActiveS
 	if err != nil {
 		return enrollment, dircommission.Observation{}, stockidentity.Observation{}, BrokerProfileRecipe{}, err
 	}
+	// A trust change during either authenticated read invalidates the operation.
+	if current, ok := lookup(draft.Recipe); !ok || brokerRecipeRevision(current) != draft.RecipeRevision {
+		return enrollment, dircommission.Observation{}, stockidentity.Observation{}, BrokerProfileRecipe{}, admission.ErrBrokerConflict
+	}
 	act, auth, err := h.store.LookupTier1Activation(ctx)
 	if err != nil || auth.Generation != h.fleetPolicyGeneration {
 		return enrollment, dircommission.Observation{}, stockidentity.Observation{}, BrokerProfileRecipe{}, admission.ErrTier1WriterAuthority
@@ -81,7 +91,7 @@ func (h *Handler) resolveActiveBirthCandidate(ctx context.Context, draft ActiveS
 	birth := admission.NewProspectiveBirthScope(act.Spec.LineageID, hostObs, stockObs, req, saved)
 	sc := birth.Scope
 	enrollment = admission.ActiveScopeEnrollment{
-		Host: sc.Host, GroupID: sc.GroupID, RepositoryID: sc.RepositoryID, PoolID: sc.PoolID,
+		RecipeRevision: draft.RecipeRevision, Host: sc.Host, GroupID: sc.GroupID, RepositoryID: sc.RepositoryID, PoolID: sc.PoolID,
 		RepositoryWeight: draft.RepositoryWeight, RepositoryPriority: draft.RepositoryPriority,
 		HostBudget: draft.HostBudget, PoolBudget: draft.PoolBudget, NewGroup: draft.NewGroup, Birth: &birth,
 		Reason: draft.Reason,
@@ -89,19 +99,19 @@ func (h *Handler) resolveActiveBirthCandidate(ctx context.Context, draft ActiveS
 	return enrollment, hostObs, stockObs, recipe, nil
 }
 
-func (h *Handler) ReviewActiveScopeEnrollment(ctx context.Context, draft ActiveScopeEnrollmentDraft) (admission.ActiveScopeReview, error) {
-	enrollment, _, _, _, err := h.resolveActiveBirthCandidate(ctx, draft)
+func (h *Handler) ReviewActiveScopeEnrollment(ctx context.Context, draft ActiveScopeEnrollmentDraft, lookup ActiveRecipeLookup) (admission.ActiveScopeReview, error) {
+	enrollment, _, _, _, err := h.resolveActiveBirthCandidate(ctx, draft, lookup)
 	if err != nil {
 		return admission.ActiveScopeReview{}, err
 	}
 	return h.store.ReviewActiveScopeEnrollment(ctx, enrollment)
 }
 
-func (h *Handler) EnrollActiveScope(ctx context.Context, env admission.Tier1WriterEnvelope, draft ActiveScopeEnrollmentDraft, review string) (admission.ActiveScopeReceipt, bool, int64, error) {
+func (h *Handler) EnrollActiveScope(ctx context.Context, env admission.Tier1WriterEnvelope, draft ActiveScopeEnrollmentDraft, review string, lookup ActiveRecipeLookup) (admission.ActiveScopeReceipt, bool, int64, error) {
 	if env.Generation != h.fleetPolicyGeneration {
 		return admission.ActiveScopeReceipt{}, false, 0, admission.ErrTier1WriterAuthority
 	}
-	enrollment, hostObs, stockObs, recipe, err := h.resolveActiveBirthCandidate(ctx, draft)
+	enrollment, hostObs, stockObs, recipe, err := h.resolveActiveBirthCandidate(ctx, draft, lookup)
 	if err != nil {
 		return admission.ActiveScopeReceipt{}, false, 0, err
 	}

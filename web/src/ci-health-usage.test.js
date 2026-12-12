@@ -304,6 +304,8 @@ test("ci-health timing renders per-job usage states without inventing zeros", as
         used: {sample_peak_bytes: "1048576", gauge_samples: 3, peak_at: "2026-01-02T03:04:30Z", latest_sample_at: "2026-01-02T03:04:35Z"}}}}));
     assert.match(splitDisk, /<dt>Disk read<\/dt><dd>5 GiB over 100% of the job window<\/dd>/);
     assert.match(splitDisk, /<dt>Disk written<\/dt><dd>2 KiB over 66% of the job window \(partial coverage\)<\/dd>/);
+    assert.match(splitDisk, /Average read rate<\/dt><dd>853 MiB\/s over measured intervals/);
+    assert.match(splitDisk, /Average write rate<\/dt><dd>512 B\/s over measured intervals/);
     assert.match(splitDisk, /<dt>Disk used<\/dt><dd>sampled peak 1 MiB across 3 gauge samples, peak reached 2026-01-02T03:04:30Z, last gauge sample 2026-01-02T03:04:35Z \(point-in-time gauge, not interval coverage\)<\/dd>/);
 
     const legacyDisk = render(usageSnapshot({state: "partial", as_of: "2026-01-02T03:04:35Z", measured: {...measured,
@@ -311,6 +313,7 @@ test("ci-health timing renders per-job usage states without inventing zeros", as
     assert.match(legacyDisk, /<dt>Disk read<\/dt><dd>50 B over 100% of the job window<\/dd>/);
     assert.match(legacyDisk, /<dt>Disk written<\/dt><dd>3 B \(coverage not recorded for this counter\)<\/dd>/);
     assert.doesNotMatch(legacyDisk, /Disk written<\/dt><dd>3 B over/);
+    assert.doesNotMatch(legacyDisk, /Average write rate/);
 
     const unavailable = render(usageSnapshot({state: "unavailable", as_of: "2026-01-02T03:04:35Z", reason: "provider_origin_join_unsupported"}));
     assert.match(unavailable, /<span class="pill">Unavailable<\/span>/);

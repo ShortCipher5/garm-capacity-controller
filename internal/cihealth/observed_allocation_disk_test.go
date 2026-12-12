@@ -104,3 +104,31 @@ func TestAllocationObservationDiskResetAndUnknown(t *testing.T) {
 		t.Fatalf("legacy row invented disk measurements: %+v", legacy)
 	}
 }
+
+func TestObservedRiskOnlyUsesFullyBracketedJobReadings(t *testing.T) {
+	start, scope := allocationTestScope()
+	point := func(offset time.Duration, risk uint64) AllocationCounterPoint {
+		p := allocationCounterPoint(start, offset, offset+time.Second, uint64(offset+time.Second), 256)
+		p.ThrottledNanos = ResourceValue{Known: true, Value: risk}
+		p.OOMKills = ResourceValue{Known: true, Value: risk}
+		p.DiskAvailableBytes = ResourceValue{Known: true, Value: 1024}
+		return p
+	}
+	points := []AllocationCounterPoint{point(-time.Second, 0), point(2*time.Second, 1), point(5*time.Second, 1), point(8*time.Second, 1), point(10*time.Second, 2)}
+	points[0].DiskReadBytes = ResourceValue{Known: true, Value: 1}
+	check := func(known bool, risks JobSizingRisk) {
+		t.Helper()
+		u, err := SummarizeObservedAllocationWindow(scope, AllocationCounterSeries{RunnerIncarnation: scope.RunnerIncarnation, Points: points})
+		if err != nil || u.Risks != risks || u.RiskKnown != known || u.DiskSupported {
+			t.Fatalf("unexpected risk or disk attribution: %+v %v", u, err)
+		}
+	}
+	check(true, 0)
+	points[2].DiskAvailableBytes = ResourceValue{}
+	check(false, 0)
+	points[3].OOMKills.Value = 2
+	check(false, JobSizingOOM)
+	points[2].DiskAvailableBytes = ResourceValue{Known: true}
+	points[3].ThrottledNanos.Value = 2
+	check(true, JobSizingOOM|JobSizingThrottled|JobSizingDiskFull)
+}

@@ -95,3 +95,72 @@ func readFleetLaneWaits(tx *sql.Tx, hasReservations bool, now time.Time) (*[]Fle
 	}
 	return &out, rows.Err()
 }
+
+// Explain only a refusal already made by the authoritative predicates, using
+// their transaction snapshot. Never infer a budget failure from missing data.
+func explainLaneRefusal(r DirLaneReservation, size Resources, cfg Config, a Allocations, shared *sharedAdmission, refusal laneWaitReason) laneWaitReason {
+	switch refusal {
+	case "placement_budget":
+		h, hostOK := cfg.Hosts[r.Host]
+		p, poolOK := cfg.Pools[r.Pool]
+		if !hostOK || !poolOK || !h.Healthy || h.Mode != "enabled" || !contains(p.Hosts, r.Host) {
+			return "host_eligibility"
+		}
+		for _, b := range []struct {
+			scope       string
+			used, limit Resources
+		}{{"global", a.Global, cfg.Global}, {"host", a.Hosts[r.Host], h.Budget}, {"pool", a.Pools[r.Pool], p.Budget}} {
+			if reason := laneBudgetReason(b.scope, b.used, size, b.limit); reason != "" {
+				return reason
+			}
+		}
+	case "group_budget":
+		for _, id := range []string{shared.groups.byPool[r.Pool], shared.groups.subdivision[r.Pool]} {
+			if id == "" {
+				continue
+			}
+			if !contains(shared.groups.groups[id].Hosts, r.Host) {
+				return "host_eligibility"
+			}
+			used, ok := shared.groups.charged(id, a)
+			if !ok {
+				return refusal
+			}
+			if reason := laneBudgetReason("group", used, size, shared.groups.groups[id].Limit); reason != "" {
+				return reason
+			}
+		}
+	case "repository_or_pool_limit":
+		p := shared.accounting(r.Pool)
+		if p.Resources != size {
+			return refusal
+		}
+		for _, id := range []string{shared.groups.byPool[r.Pool], shared.groups.subdivision[r.Pool]} {
+			if limit, ok := shared.groups.groups[id].ProfileLimits[p.SizeProfile]; ok &&
+				!fitsBounded(shared.profileRunners[id][p.SizeProfile], 1, limit) {
+				return "profile_runners"
+			}
+		}
+		if limit, ok := shared.poolLimits[r.Pool]; ok && !fitsBounded(a.Pools[r.Pool].Runners, 1, limit) {
+			return "pool_runners"
+		}
+		if limit, ok := shared.repoLimits[p.Repository]; ok && !fitsBounded(shared.runners[p.Repository], 1, limit) {
+			return "repository_runners"
+		}
+	}
+	return refusal
+}
+
+func laneBudgetReason(scope string, used, size, limit Resources) laneWaitReason {
+	switch {
+	case !fitsBounded(used.CPU, size.CPU, limit.CPU):
+		return laneWaitReason(scope + "_cpu")
+	case !fitsBounded(used.RAM, size.RAM, limit.RAM):
+		return laneWaitReason(scope + "_ram")
+	case !fitsBounded(used.Runners, size.Runners, limit.Runners):
+		return laneWaitReason(scope + "_runners")
+	case !fitsDisk(used.Disk, size.Disk, limit.Disk):
+		return laneWaitReason(scope + "_disk")
+	}
+	return ""
+}

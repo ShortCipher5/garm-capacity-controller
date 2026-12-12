@@ -99,8 +99,14 @@ ledger holds the exact scope.
 
 In **Repositories → Commissioned pools → Add server, repository & pool after
 activation**, select a staged host/pool recipe, a compatible saved runner size,
-commissioned host and pool budgets, an existing outer group (or create a new
-outer group with CPU/RAM/disk/runner ceilings), and repository weight/priority.
+commissioned host and pool budgets, and repository weight and priority.
+The staged recipe pins the outer group ID. For a new group, enter a name and
+CPU, memory, disk and runner ceilings. This adds only the commissioned pool.
+When the server or repository already exists, the preview shows its retained
+host budget or scheduling settings. Edit those separately in fleet policy.
+Review and confirmation both reread the deployment recipe and trust material.
+If a bundle was removed, changed or duplicated, restore the intended reviewed
+configuration or request a new review before committing.
 **Review scope enrollment** observes the live commissioning witness and stock
 pool, then returns a digest-bound impact preview. Confirming with an audit
 reason, the enrolled operator certificate and the management token commits in
@@ -115,10 +121,15 @@ reserve capacity.
 **Review drain & detach** on a commissioned scope lists every blocker to safe
 removal: non-zero repository/pool caps or warm idle, active or unknown
 reservations, live inventory, unused grants, unreleased guarded-dir lanes, or
-a stale inventory barrier. Once drained and paused, **Confirm detach drained
-scope** (`detach_active_scope`) removes the pool from active placement, removes
-the repository if it was its last pool, drops emptied groups, and removes the
-host while revoking its controller enrollment and monitor adoption. Immutable
+a stale inventory barrier. A server losing its last pool must be paused
+or draining with no remaining charges. Keep at least one configured server
+and move any other group members to eligible servers first. An edit to host
+policy or group policy invalidates the preview. Once drained and paused,
+**Confirm detach drained scope** (`detach_active_scope`) removes the pool from active placement, removes
+the repository if it was its last pool, and drops emptied groups. A server
+still serving sibling pools keeps its other memberships and enrollment. Only
+removing the final pool removes the host and revokes its controller enrollment
+and monitor adoption. Immutable
 pool profiles, native domain bindings, historical job records and audit events
 are preserved; native GARM unregistration remains operator-owned and GitHub
 repositories are never deleted. Both mutations are journaled by original

@@ -1,5 +1,5 @@
 import { chromium, expect } from "@playwright/test";
-import { readFile } from "node:fs/promises";
+import { readFile, rename } from "node:fs/promises";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 
 const fixture = JSON.parse(await readFile(process.argv[2], "utf8"));
@@ -61,7 +61,9 @@ try {
   await enrollForm.getByLabel("RAM MiB").first().fill("8192");
   await enrollForm.getByLabel("Disk MiB").first().fill("16384");
   await enrollForm.getByLabel("Runner slots").first().fill("1");
-  await enrollForm.getByLabel("Shared server group").selectOption(fixture.group_id);
+  const createGroup = fixture.group_id !== fixture.original_group;
+  await expect(enrollForm.getByLabel("Shared server group")).toHaveValue(fixture.group_id);
+  if (createGroup) await enrollForm.getByLabel("New group name").fill("Additional fleet");
   await enrollForm.getByLabel("Management write token").fill(fixture.write);
   await enrollForm.getByRole("button", { name: "Review scope enrollment" }).click();
 
@@ -69,8 +71,23 @@ try {
   await expect(confirmEnroll).toBeVisible();
   await expect(confirmEnroll).toContainText("host-c");
   await expect(confirmEnroll).toContainText(fixture.repo_c);
+  await expect(confirmEnroll).toContainText(fixture.group_id);
+  if (createGroup) await expect(confirmEnroll).toContainText("Additional fleet");
   await expect(confirmEnroll).toContainText("readiness until a fresh complete post-barrier inventory");
   await confirmEnroll.getByLabel("Audit reason").fill("add third host and repository after activation");
+  if (createGroup) {
+    // Withdraw the fixture bundle after review. Cached trust must not authorize
+    // enrollment, and no host should become visible before a valid commit.
+    await rename(fixture.bundle, fixture.bundle + ".withdrawn");
+    try {
+      await confirmEnroll.getByLabel("Management write token").fill(fixture.write);
+      await confirmEnroll.getByRole("button", { name: "Enroll scope (starts paused)" }).click();
+      await expect(scopes.getByText(/reviewed scope changed/)).toBeVisible();
+      await expect(page.locator('#servers [data-host="host-c"]')).toHaveCount(0);
+    } finally {
+      await rename(fixture.bundle + ".withdrawn", fixture.bundle);
+    }
+  }
   await confirmEnroll.getByLabel("Management write token").fill(fixture.write);
   await confirmEnroll.getByRole("button", { name: "Enroll scope (starts paused)" }).click();
   await expect(scopes.getByRole("status").first()).toContainText("Server, repository and pool scope enrolled");
@@ -95,17 +112,24 @@ try {
   const policy = page.locator("#broker-policy");
   await policy.getByRole("button", { name: "Reload policy (discard edits)", exact: true }).click();
   await expect(policy.getByText("Repository row 3", { exact: true })).toBeVisible();
-  const outer = policy.getByRole("group", { name: "Group 1", exact: true });
-  await outer.getByLabel("Runner slot ceiling").fill("3");
-  await policy.getByRole("button", { name: "Add scaling group", exact: true }).click();
-  const nested = policy.getByRole("group", { name: "Group 2", exact: true });
-  await nested.getByLabel("Group name", { exact: true }).fill("Third host builds");
-  await nested.getByLabel("Server host-c", { exact: true }).check();
-  await nested.getByLabel(`Pool ${fixture.pool_c}`, { exact: true }).check();
-  await nested.getByLabel("Runner slot ceiling", { exact: true }).fill("1");
-  await policy.getByLabel("Separate management token").fill(fixture.write);
-  await policy.getByRole("button", { name: "Save capacity policy", exact: true }).click();
-  await expect(policy.getByRole("status")).toContainText("Capacity policy saved");
+  if (createGroup) {
+    const added = policy.getByRole("group", { name: "Group 2", exact: true });
+    await expect(added.getByLabel("Group name", { exact: true })).toHaveValue("Additional fleet");
+    await expect(added.getByLabel("Server host-c", { exact: true })).toBeChecked();
+    await expect(added.getByLabel(`Pool ${fixture.pool_c}`, { exact: true })).toBeChecked();
+  } else {
+    const outer = policy.getByRole("group", { name: "Group 1", exact: true });
+    await outer.getByLabel("Runner slot ceiling").fill("3");
+    await policy.getByRole("button", { name: "Add scaling group", exact: true }).click();
+    const nested = policy.getByRole("group", { name: "Group 2", exact: true });
+    await nested.getByLabel("Group name", { exact: true }).fill("Third host builds");
+    await nested.getByLabel("Server host-c", { exact: true }).check();
+    await nested.getByLabel(`Pool ${fixture.pool_c}`, { exact: true }).check();
+    await nested.getByLabel("Runner slot ceiling", { exact: true }).fill("1");
+    await policy.getByLabel("Separate management token").fill(fixture.write);
+    await policy.getByRole("button", { name: "Save capacity policy", exact: true }).click();
+    await expect(policy.getByRole("status")).toContainText("Capacity policy saved");
+  }
 
   // 5. Detachment preview refuses an unpaused pool with explicit blockers.
   await scopes.getByRole("button", { name: "Load commissioned pools" }).click();

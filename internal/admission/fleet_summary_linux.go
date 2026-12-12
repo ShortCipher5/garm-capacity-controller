@@ -10,13 +10,24 @@ import (
 // The overview shares the transaction that totals charged capacity. Omitted
 // sections indicate unavailable evidence, including an older ledger format.
 type FleetSummary struct {
+	LiveSizes    *[]FleetLaneSize        `json:"live_lane_sizes,omitempty"`
 	Repositories int                     `json:"policy_repositories"`
 	Groups       int                     `json:"scaling_groups"`
 	Waits        *[]FleetLaneWait        `json:"recent_waits,omitempty"`
 	RecentLanes  *[]FleetLaneObservation `json:"recent_lanes,omitempty"`
 }
 
+// Group by the original dimensions. Editing the profile catalog must never
+// change the size displayed for a retained allocation.
+type FleetLaneSize struct {
+	Host     string    `json:"host"`
+	Size     Resources `json:"size"`
+	Reserved int64     `json:"reserved"`
+	Consumed int64     `json:"consumed"`
+}
+
 type FleetLaneObservation struct {
+	Size       *Resources        `json:"size,omitempty"`
 	Host       string            `json:"host"`
 	Pool       string            `json:"pool"`
 	JobID      string            `json:"job_id"`
@@ -62,6 +73,30 @@ func fleetLaneRelease(tx *sql.Tx, lane FleetLaneObservation) *FleetLaneRelease {
 	return &out
 }
 
+func liveLaneSizes(tx *sql.Tx) (*[]FleetLaneSize, error) {
+	rows, err := tx.Query(`SELECT r.host,s.cpu,s.ram,s.disk,s.runners,
+		sum(r.state='reserved'),sum(r.state='consumed')
+		FROM guarded_dir_lane_reservations r LEFT JOIN guarded_dir_lane_resources s ON s.lane_id=r.lane_id
+		WHERE r.state IN ('reserved','consumed')
+		GROUP BY r.host,s.cpu,s.ram,s.disk,s.runners ORDER BY r.host,s.cpu,s.ram,s.disk`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []FleetLaneSize{}
+	for rows.Next() {
+		var row FleetLaneSize
+		if err := rows.Scan(&row.Host, &row.Size.CPU, &row.Size.RAM, &row.Size.Disk, &row.Size.Runners, &row.Reserved, &row.Consumed); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 func fleetSummary(tx *sql.Tx, active bool, now time.Time) *FleetSummary {
 	policy, err := sqliteBrokerPolicy(tx)
 	if err != nil {
@@ -77,7 +112,14 @@ func fleetSummary(tx *sql.Tx, active bool, now time.Time) *FleetSummary {
 	}
 	lanes := []FleetLaneObservation{}
 	if exists {
-		rows, err := tx.Query("SELECT host,pool,workflow_job_id,workflow_definition_id,request_key,state FROM guarded_dir_lane_reservations ORDER BY rowid DESC LIMIT 20")
+		query := "SELECT host,pool,workflow_job_id,workflow_definition_id,request_key,state,NULL,NULL,NULL FROM guarded_dir_lane_reservations ORDER BY rowid DESC LIMIT 20"
+		if sizes, err := liveLaneSizes(tx); err == nil {
+			view.LiveSizes = sizes
+			query = `SELECT r.host,r.pool,r.workflow_job_id,r.workflow_definition_id,r.request_key,r.state,s.cpu,s.ram,s.disk
+				FROM guarded_dir_lane_reservations r LEFT JOIN guarded_dir_lane_resources s ON s.lane_id=r.lane_id
+				ORDER BY r.rowid DESC LIMIT 20`
+		}
+		rows, err := tx.Query(query)
 		if err != nil {
 			return view
 		}
@@ -85,8 +127,12 @@ func fleetSummary(tx *sql.Tx, active bool, now time.Time) *FleetSummary {
 		for rows.Next() {
 			var lane FleetLaneObservation
 			var job, workflow int64
-			if rows.Scan(&lane.Host, &lane.Pool, &job, &workflow, &lane.RequestKey, &lane.State) != nil || job <= 0 || workflow <= 0 || !nonZeroDigest(lane.RequestKey) {
+			var cpu, ram, disk sql.NullInt64
+			if rows.Scan(&lane.Host, &lane.Pool, &job, &workflow, &lane.RequestKey, &lane.State, &cpu, &ram, &disk) != nil || job <= 0 || workflow <= 0 || !nonZeroDigest(lane.RequestKey) {
 				return view
+			}
+			if cpu.Valid && ram.Valid && disk.Valid {
+				lane.Size = &Resources{CPU: cpu.Int64, RAM: ram.Int64, Disk: disk.Int64, Runners: 1}
 			}
 			lane.JobID = strconv.FormatInt(job, 10)
 			lane.WorkflowID = strconv.FormatInt(workflow, 10)

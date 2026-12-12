@@ -1004,7 +1004,7 @@ func (r *renderer) renderLaneProvisioner() map[string]any {
 				NativeServerKey: a.NativeServerKey, NativeScope: a.NativeScope, NativeOrigin: a.NativeOrigin, DomainID: a.DomainID,
 				PolicyDigest: a.PolicyDigest, OwnerIncarnation: a.OwnerIncarnation, OwnerScopeSHA256: a.OwnerScopeSHA256,
 				AllocatedBytes: a.AllocatedBytes, StorageLayout: a.StorageLayout,
-				BackingDirectory: "/var/lib/garm-dir-custody/backing", BackingFileName: "allocation.img", SourceDirectory: filepath.Join(dir, "mount"),
+				BackingDirectory: dedicated.BackingDirectory, BackingFileName: "allocation.img", SourceDirectory: filepath.Join(dir, "mount"),
 				ReservationDir: filepath.Join(dir, "reservations"), LoopReservationDir: filepath.Join(dir, "loop-locks"),
 				MKFSPath: "/usr/sbin/mkfs.ext4", MKFSSHA256: deterministicHex32("installed-binary", "mkfs.ext4")},
 		}

@@ -14,8 +14,6 @@ package laneprovision
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,20 +34,9 @@ var (
 	ErrIneligible = errors.New("host or workflow ineligible for a new lane")
 )
 
-// LaneKey identifies one allocation lane candidate. Lanes are per
-// (controller, group, host): one shared cap slot is occupied by at most one
-// live lane per group across all enrolled hosts.
-type LaneKey struct {
-	Controller string `json:"controller"`
-	GroupID    string `json:"group_id"`
-	Host       string `json:"host"`
-	// Epoch separates successive turnovers on the same host: sealing epoch N
-	// freezes that journal, and epoch N+1 is the next lane. Nothing pre-stages
-	// a future epoch; each epoch is created only by admitted demand.
-	Epoch uint64 `json:"epoch"`
-	// Pool is present on independently commissioned additional host pools. The original host route keeps its canonical #917 key.
-	Pool string `json:"pool,omitempty"`
-}
+// LaneKey adds local journal operations to the identity shared with the
+// admission transaction. Each independent pool has its own epoch sequence.
+type LaneKey admission.DirLaneIdentity
 
 func (k LaneKey) valid() bool {
 	return k.Controller != "" && k.GroupID != "" && k.Host != "" && k.Epoch >= 1 &&
@@ -57,9 +44,7 @@ func (k LaneKey) valid() bool {
 }
 
 func (k LaneKey) id() string {
-	raw, _ := json.Marshal(k)
-	sum := sha256.Sum256(append([]byte("garm-dir-lane/v1\x00"), raw...))
-	return hex.EncodeToString(sum[:])
+	return admission.DirLaneIdentity(k).Digest()
 }
 
 // dirID identifies the per-host journal directory (epoch-independent).

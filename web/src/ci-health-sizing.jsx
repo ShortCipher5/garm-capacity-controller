@@ -35,6 +35,7 @@ const rejectionText = {
   profile_changed: "changed runner profile shape",
   stale: "outside the review window (stale)",
   duplicate: "conflicting duplicate execution",
+  ambiguous_workload: "jobs in the same attempt without distinct workload identities",
 };
 const confidenceText = {
   insufficient: "Insufficient confidence",
@@ -57,7 +58,7 @@ const rightSizingReasonText = {
   risk_or_unsuccessful_outcomes_present: "Risk or unsuccessful outcomes are present.",
   increase_advised_or_blocked: "An increase is advised or the cohort is blocked.",
   p95_usage_not_below_half_of_installed: "p95 CPU or memory usage is not below half of the installed profile.",
-  sustained_low_p95_requires_manual_multi_window_review: "p95 CPU and memory stayed below half of the installed profile across multiple clean windows. Review manually before defining a smaller size; no reduction is applied automatically.",
+  sustained_low_p95_requires_manual_multi_window_review: "This window showed low p95 CPU and memory use. Verify comparable usage across multiple clean windows before considering a smaller size.",
 };
 const tierReasonText = {
   cohort_review_incomplete: "Cohort review is incomplete.",
@@ -115,7 +116,9 @@ export function CISizingAdvisory({snapshot}) {
         Workflow <code>{sizing.scope.workflow_id}</code>, repository <code>{sizing.scope.repository_id}</code>, source <code>{sizing.scope.source}</code>
         {sizing.identity.matrix !== "" && <>, matrix <code>{sizing.identity.matrix}</code></>}
         {" "}— profile <code>{sizing.identity.profile || "unknown"}</code>, revision <code>{sizing.identity.revision || "unknown"}</code>.
-        Distinct matrix cohorts and changed runner profiles are never combined.
+        {sizing.identity.matrix
+          ? " Distinct matrix cohorts and changed runner profiles are never combined."
+          : " Workflow-wide aggregate for this profile revision. Individual job definitions and matrix legs may differ across runs. Only runner-local usage is measured. Verify comparability and exclude external builds before acting."}
       </p>
       <dl className="ci-health-facts">
         <div><dt>Outcome</dt><dd><strong>{stateText[sizing.outcome] ?? "Unknown"}</strong></dd></div>
@@ -271,7 +274,7 @@ export function CISizingPanel({enabled, read}) {
         <button type="button" disabled={state === "loading"} onClick={refresh}>{snapshot ? "Refresh sizing snapshot" : "Load sizing snapshot"}</button>
       </div>
       <p className="muted">Read-only advisory runner-size recommendations aggregated from comparable, exactly attributable completed workflow executions. Advisory only: this view leaves every scaling setting unchanged, has no apply action, and never routes jobs or resizes runners automatically.</p>
-      <p className="muted">Loading reads the latest reviewed cohorts; it does not collect job data or start any reconciliation. Distinct workflows, matrix legs, runner profiles and profile revisions are never combined.</p>
+      <p className="muted">Loading reads the latest snapshot. Each group covers one workflow and profile revision. Where verified matrix identities exist, each leg is shown separately.</p>
       <div role="status">
         {state === "loading" && "Reading advisory runner sizing…"}
         {state === "unavailable" && "Advisory runner sizing is unavailable. Verified job resource and outcome history are not published."}
@@ -283,7 +286,7 @@ export function CISizingPanel({enabled, read}) {
           <select id="ci-sizing-cohort" value={selectedIndex} onChange={(event) => setCohortIndex(Number(event.target.value))}>
             {cohorts.map((cohort, index) => (
               <option key={[cohort.scope.source, cohort.scope.repository_id, cohort.scope.workflow_id, cohort.identity.matrix, cohort.identity.profile, cohort.identity.revision].join(":")} value={index}>
-                repo {cohort.scope.repository_id} · workflow {cohort.scope.workflow_id} · {cohort.identity.profile || "unknown"} rev {cohort.identity.revision || "unknown"} ({stateText[cohort.outcome] ?? cohort.outcome})
+                repo {cohort.scope.repository_id} · workflow {cohort.scope.workflow_id} · {cohort.identity.matrix || "workflow-wide"} · {cohort.identity.profile || "unknown"} rev {cohort.identity.revision || "unknown"} ({stateText[cohort.outcome] ?? cohort.outcome})
               </option>
             ))}
           </select>

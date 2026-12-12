@@ -20,11 +20,12 @@ import (
 )
 
 type fixtureLayout struct {
+	concurrent    bool
 	inventoryAge  time.Duration
 	poolKey       func(controller, group, host, pool string) string
 	shared        bool
 	firstKey      func(controller, group, host string) string
-	withThirdRepo bool
+	thirdRepoHost string
 }
 
 type prospectiveHostFixture struct {
@@ -73,6 +74,7 @@ func (h *prospectiveHostFixture) commission(t *testing.T, scope dircommission.Sc
 
 func (f *activeWriterFixture) commissionFirstScopes(t *testing.T, store *admission.SQLiteStore, spec *admission.Tier1ActivationSpec, layout fixtureLayout) {
 	t.Helper()
+	spec.ConcurrentDirPools = layout.concurrent
 	routes := f.unattendedRoutes(layout.shared)
 	for idx, route := range spec.Scopes {
 		r := routes[idx]
@@ -95,8 +97,12 @@ func (f *activeWriterFixture) commissionFirstScopes(t *testing.T, store *admissi
 		if err != nil {
 			t.Fatal(err)
 		}
+		profile := "small"
+		if layout.concurrent && route.PoolID == fourRoutePoolD {
+			profile = "heavy"
+		}
 		receipt, err := store.PrepareDirBirthScope(t.Context(), observed, stock, admission.BrokerPoolProfileRequest{
-			SourceIdentity: stock.SourceIdentity(), SizeProfile: "small", Authority: route.Authority, Execution: f.execImg,
+			SourceIdentity: stock.SourceIdentity(), SizeProfile: profile, Authority: route.Authority, Execution: f.execImg,
 		}, owner.Policy, h.birthLeaf)
 		if err != nil {
 			t.Fatalf("prepare first allocation on %s: %v", route.Host, err)

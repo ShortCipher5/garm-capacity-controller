@@ -49,6 +49,7 @@ type ActiveFixedScope struct {
 // controller. Caps always start at zero; enabling capacity is a separate
 // reviewed operation after a complete post-barrier inventory.
 type ActiveScopeEnrollment struct {
+	RecipeRevision     string            `json:"recipe_revision,omitempty"`
 	Host               string            `json:"host"`
 	GroupID            string            `json:"group_id"`
 	RepositoryID       string            `json:"repository_id"`
@@ -75,16 +76,19 @@ type ActiveScopeDetachment struct {
 }
 
 type ActiveScopeImpact struct {
-	NewHost        bool      `json:"new_host"`
-	NewRepository  bool      `json:"new_repository"`
-	NewGroup       bool      `json:"new_group"`
-	HostRemoved    bool      `json:"host_removed,omitempty"`
-	RepositoryGone bool      `json:"repository_removed,omitempty"`
-	GroupLimits    Resources `json:"group_limits"`
-	ChargedRunners int64     `json:"charged_runners"`
-	PolicyRevision int64     `json:"policy_revision"`
-	Generation     uint64    `json:"generation"`
-	ReadinessReset bool      `json:"readiness_reset"`
+	HostBudget         Resources `json:"host_budget"`
+	RepositoryWeight   uint32    `json:"repository_weight"`
+	RepositoryPriority uint32    `json:"repository_priority"`
+	NewHost            bool      `json:"new_host"`
+	NewRepository      bool      `json:"new_repository"`
+	NewGroup           bool      `json:"new_group"`
+	HostRemoved        bool      `json:"host_removed,omitempty"`
+	RepositoryGone     bool      `json:"repository_removed,omitempty"`
+	GroupLimits        Resources `json:"group_limits"`
+	ChargedRunners     int64     `json:"charged_runners"`
+	PolicyRevision     int64     `json:"policy_revision"`
+	Generation         uint64    `json:"generation"`
+	ReadinessReset     bool      `json:"readiness_reset"`
 }
 
 type ActiveScopeReview struct {
@@ -121,15 +125,16 @@ func checkActiveScopeExpansionCatalog(tx *sql.Tx, create bool) (bool, error) {
 	return activeScopeExpansionCatalog.check(tx, create)
 }
 
-func activeScopeDigest(generation uint64, activationHash string, revision int64, kind string, payload any) string {
+func activeScopeDigest(generation uint64, activationHash string, config Config, revision int64, kind string, payload any) string {
 	raw, _ := json.Marshal(struct {
 		Generation     uint64 `json:"generation"`
 		ActivationHash string `json:"activation_hash"`
+		ConfigRevision string `json:"config_revision"`
 		Revision       int64  `json:"revision"`
 		Kind           string `json:"kind"`
 		Payload        any    `json:"payload"`
-	}{generation, activationHash, revision, kind, payload})
-	return evidenceDigest(append([]byte("tier1-active-scope-review/v1\x00"), raw...))
+	}{generation, activationHash, PolicyRevision(config), revision, kind, payload})
+	return evidenceDigest(append([]byte("tier1-active-scope-review/v2\x00"), raw...))
 }
 
 func (in *ActiveScopeEnrollment) normalize() {
@@ -164,7 +169,7 @@ func (in ActiveScopeDetachment) unsigned() ActiveScopeDetachment {
 }
 
 func validActiveScopeEnrollment(in ActiveScopeEnrollment) bool {
-	if !validHostID(in.Host) || !routeUUID(in.GroupID) || !routeUUID(in.RepositoryID) || !routeUUID(in.PoolID) ||
+	if in.RecipeRevision != "" && !nonZeroDigest(in.RecipeRevision) || !validHostID(in.Host) || !routeUUID(in.GroupID) || !routeUUID(in.RepositoryID) || !routeUUID(in.PoolID) ||
 		!validStoredMagnitude(in.HostBudget) || !validStoredMagnitude(in.PoolBudget) ||
 		in.HostBudget.CPU <= 0 || in.HostBudget.RAM <= 0 || in.HostBudget.Disk <= 0 || in.HostBudget.Runners <= 0 ||
 		in.PoolBudget.CPU <= 0 || in.PoolBudget.RAM <= 0 || in.PoolBudget.Disk <= 0 || in.PoolBudget.Runners <= 0 ||
@@ -172,6 +177,7 @@ func validActiveScopeEnrollment(in ActiveScopeEnrollment) bool {
 		return false
 	}
 	if in.NewGroup != nil && (in.NewGroup.ID != in.GroupID || in.NewGroup.ParentID != "" || len(in.NewGroup.Hosts) > 1 ||
+		len(in.NewGroup.Repositories) != 0 || len(in.NewGroup.Pools) != 0 ||
 		len(in.NewGroup.Hosts) == 1 && in.NewGroup.Hosts[0] != in.Host) {
 		return false
 	}
@@ -237,7 +243,6 @@ func validateActiveBirthCandidate(tx *sql.Tx, lineage string, act Tier1Activatio
  EXISTS(SELECT 1 FROM broker_pool_profiles WHERE pool=:pool)
  OR EXISTS(SELECT 1 FROM tier1_dir_birth_enrollments WHERE pool=:pool)
  OR EXISTS(SELECT 1 FROM native_domain_bindings WHERE domain_id=:domain)
- OR EXISTS(SELECT 1 FROM reservations WHERE host=:host)
  OR EXISTS(SELECT 1 FROM inventory WHERE host=:host)
  OR EXISTS(SELECT 1 FROM host_binding_history_exclusions WHERE host=:host)`,
 		sql.Named("pool", sc.PoolID), sql.Named("domain", sc.DomainID), sql.Named("host", sc.Host)).Scan(&occupied); err != nil || occupied {
@@ -266,7 +271,62 @@ func validateActiveBirthCandidate(tx *sql.Tx, lineage string, act Tier1Activatio
 	if bound != siblingPromoted {
 		return fmt.Errorf("birth host binding state=%t sibling=%t: %w", bound, siblingPromoted, ErrTier1NotActivated)
 	}
-	return nil
+	return validateSiblingHistory(tx, act, b, siblingPromoted)
+}
+
+// A sibling enrolls a new pool and native principal, never a new identity for
+// an existing allocation. Every reservation, including a released one, must
+// still resolve to its commissioned generation on the same physical site.
+// Generic inventory remains a blocker because it lacks that proof.
+func validateSiblingHistory(tx *sql.Tx, spec Tier1ActivationSpec, candidate Tier1BirthScope, promoted bool) error {
+	host := candidate.Scope.Host
+	var hasReservations bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM reservations WHERE host=?)", host).Scan(&hasReservations); err != nil || !hasReservations {
+		return err
+	}
+	if !promoted {
+		return ErrTier1NotActivated
+	}
+	if exists, err := dirGenerationSchema(tx, false); err != nil || !exists {
+		return ErrTier1NotActivated
+	}
+	rows, err := tx.Query(`SELECT r.request_key, r.pool, c.allocation_sha, c.writer_generation, l.request_key IS NOT NULL
+        FROM reservations r LEFT JOIN guarded_dir_charges c USING(request_key)
+        LEFT JOIN releases l USING(request_key) WHERE r.host=?`, host)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key, pool, digest string
+		var generation uint64
+		var released bool
+		if rows.Scan(&key, &pool, &digest, &generation, &released) != nil || pool == candidate.Scope.PoolID || generation == 0 {
+			return ErrTier1NotActivated
+		}
+		idx := slices.IndexFunc(spec.BirthScopes, func(b Tier1BirthScope) bool {
+			return b.Scope.PoolID == pool && b.sameBirthSite(candidate)
+		})
+		if idx < 0 || spec.IsPoolDetached(pool) && !released {
+			return ErrTier1NotActivated
+		}
+		sibling := spec.BirthScopes[idx]
+		pin, _, err := readDirGeneration(tx.QueryRow("SELECT serial,allocation_sha,payload,payload_sha FROM guarded_dir_generations WHERE allocation_sha=?", digest))
+		a := pin.Allocation
+		if err != nil || !a.Staged() || a.Host != host || a.Controller != spec.ControllerID || a.BootID != sibling.BootID ||
+			a.GARMPoolID != pool || a.RepositoryID != sibling.Scope.RepositoryID || a.GroupID != sibling.Scope.GroupID {
+			return ErrTier1NotActivated
+		}
+		stock, err := readDirStockOrigin(tx, key, a)
+		if err != nil || stock.Authority != sibling.Authority {
+			return ErrTier1NotActivated
+		}
+		request, err := guardedDirCharge(tx, pin, generation)
+		if err != nil || request.Key != key || request.Host != host || request.Pool != pool {
+			return ErrTier1NotActivated
+		}
+	}
+	return rows.Err()
 }
 
 func applyActiveScopeExpansions(tx *sql.Tx, spec *Tier1ActivationSpec) error {
@@ -336,33 +396,9 @@ func applyActiveScopeExpansions(tx *sql.Tx, spec *Tier1ActivationSpec) error {
 		return err
 	}
 	spec.detachedPools = detached
-	return validateExpandedActiveRoles(*spec)
-}
-
-func validateExpandedActiveRoles(spec Tier1ActivationSpec) error {
-	if len(spec.Scopes)+len(spec.BirthScopes) > 128 || len(spec.Owners)+len(spec.BirthScopes) > 64 {
-		return ErrTier1NotActivated
-	}
-	roles := map[string]string{
-		spec.WriterAuthorityID:   "writer",
-		spec.GatewayClientLeaf:   "gateway",
-		spec.AllocatorClientLeaf: "allocator",
-		spec.OperatorClientLeaf:  "operator",
-	}
-	pools := map[string]bool{}
-	stock := map[string]bool{}
-	for _, sc := range spec.Scopes {
-		if slices.ContainsFunc(spec.BirthScopes, func(b Tier1BirthScope) bool { return b.Scope.PoolID == sc.PoolID }) {
-			continue
-		}
-		if pools[sc.PoolID] || stock[sc.Authority.ClientFingerprint] {
-			return ErrTier1NotActivated
-		}
-		pools[sc.PoolID] = true
-		stock[sc.Authority.ClientFingerprint] = true
-	}
-	spec.Owners = fixedActivationOwners(spec.Owners)
-	return validateBirthRoles(spec, roles, pools, stock)
+	// Replay expands the original activation before deriving promoted owners.
+	// Keep the same role, scope and distinct physical host checks as activation.
+	return ValidateTier1ActivationSpec(*spec)
 }
 
 // fixedActivationOwners excludes birth-promoted pool owners, which
@@ -409,7 +445,7 @@ func dirLaneLiveForPoolTx(tx *sql.Tx, pool string) (bool, error) {
 func evaluateActiveScopeEnrollmentTx(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState, in ActiveScopeEnrollment) (ActiveScopeReview, error) {
 	in.normalize()
 	out := ActiveScopeReview{Action: "enroll", Host: in.Host, GroupID: in.GroupID, Repository: in.RepositoryID, Pool: in.PoolID}
-	if !validActiveScopeEnrollment(in) {
+	if !validActiveScopeEnrollment(in) || (act.Spec.ConcurrentDirPools && in.Fixed != nil) {
 		return out, fmt.Errorf("enrollment candidate shape: %w", ErrDenied)
 	}
 	config, _, _, _, err := sqliteMetadata(tx)
@@ -437,7 +473,10 @@ func evaluateActiveScopeEnrollmentTx(tx *sql.Tx, act Tier1ActivationRecord, auth
 	if _, exists := config.Pools[in.PoolID]; exists {
 		return out, ErrActiveScopeConflict
 	}
-	if _, exists := config.Hosts[in.Host]; !exists {
+	if existing, exists := config.Hosts[in.Host]; exists {
+		out.Impact.HostBudget = existing.Budget
+	} else {
+		out.Impact.HostBudget = in.HostBudget
 		out.Impact.NewHost = true
 		var withdrawn bool
 		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM audit WHERE kind IN ('host_draft_removed','host_decommissioned') AND request_key=?)", in.Host).Scan(&withdrawn); err != nil {
@@ -458,15 +497,22 @@ func evaluateActiveScopeEnrollmentTx(tx *sql.Tx, act Tier1ActivationRecord, auth
 		}
 		out.Impact.NewGroup = true
 		group = *in.NewGroup
-	} else if in.NewGroup != nil {
+	} else if in.NewGroup != nil || group.ParentID != "" {
 		return out, ErrActiveScopeConflict
 	}
 	out.Impact.GroupLimits = group.Limit
 	repoIdx := slices.IndexFunc(policy.Repositories, func(r BrokerRepositoryPolicy) bool { return r.ID == in.RepositoryID })
 	if repoIdx < 0 {
 		out.Impact.NewRepository = true
-	} else if slices.ContainsFunc(policy.Repositories[repoIdx].Pools, func(p BrokerPoolPolicy) bool { return p.ID == in.PoolID }) {
-		return out, ErrActiveScopeConflict
+		out.Impact.RepositoryWeight = in.RepositoryWeight
+		out.Impact.RepositoryPriority = in.RepositoryPriority
+	} else {
+		repo := policy.Repositories[repoIdx]
+		if slices.ContainsFunc(repo.Pools, func(p BrokerPoolPolicy) bool { return p.ID == in.PoolID }) {
+			return out, ErrActiveScopeConflict
+		}
+		out.Impact.RepositoryWeight = repo.Weight
+		out.Impact.RepositoryPriority = repo.Priority
 	}
 	if in.Birth != nil {
 		b := *in.Birth
@@ -481,7 +527,7 @@ func evaluateActiveScopeEnrollmentTx(tx *sql.Tx, act Tier1ActivationRecord, auth
 	out.Impact.PolicyRevision = policy.Revision
 	out.Impact.Generation = auth.Generation
 	out.Impact.ReadinessReset = true
-	out.Review = activeScopeDigest(auth.Generation, act.PayloadHash, policy.Revision, "enroll", in.unsigned())
+	out.Review = activeScopeDigest(auth.Generation, act.PayloadHash, config, policy.Revision, "enroll", in.unsigned())
 	return out, nil
 }
 
@@ -578,12 +624,10 @@ func (s *SQLiteStore) EnrollActiveScope(ctx context.Context, env Tier1WriterEnve
 		if in.NewGroup != nil {
 			g := *in.NewGroup
 			g.Hosts = []string{in.Host}
-			g.Repositories = slices.Clone(in.NewGroup.Repositories)
-			g.Pools = append([]string{in.PoolID}, in.NewGroup.Pools...)
+			// Commissioning one route must not move any other repository pools.
+			g.Repositories = []string{}
+			g.Pools = []string{in.PoolID}
 			g.ProfileLimits = cloneProfileLimits(in.NewGroup.ProfileLimits)
-			if !g.includesPool(in.RepositoryID, in.PoolID) {
-				return nil, ErrGroupMembership
-			}
 			next.Groups = append(next.Groups, g)
 		} else {
 			gi := slices.IndexFunc(next.Groups, func(g ServerGroup) bool { return g.ID == in.GroupID })
@@ -636,6 +680,11 @@ func (s *SQLiteStore) EnrollActiveScope(ctx context.Context, env Tier1WriterEnve
 		}
 		rec := activeScopeExpansionRecord{Action: action, Enrollment: &in, Generation: auth.Generation, RecordedAt: now}
 		if err := insertActiveScopeExpansionTx(tx, in.PoolID, action, rec, env.OperationID, now); err != nil {
+			return nil, err
+		}
+		// A committed expansion must be readable after a restart. Refuse
+		// invalid role combinations and scope limits before recording success.
+		if _, _, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, true); err != nil {
 			return nil, err
 		}
 		out = ActiveScopeReceipt{OperationID: env.OperationID, Generation: auth.Generation, Action: action, Host: in.Host, RepositoryID: in.RepositoryID, PoolID: in.PoolID, BirthReceipt: birthReceipt}
@@ -730,7 +779,7 @@ func insertActiveScopeExpansionTx(tx *sql.Tx, pool, action string, rec activeSco
 	return err
 }
 
-func checkActiveScopeDetachmentTx(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState, in ActiveScopeDetachment) (ActiveScopeReview, bool, bool, error) {
+func checkActiveScopeDetachmentTx(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState, in ActiveScopeDetachment, now time.Time) (ActiveScopeReview, bool, bool, error) {
 	out := ActiveScopeReview{Action: "detach", Host: in.Host, GroupID: in.GroupID, Repository: in.RepositoryID, Pool: in.PoolID, Blockers: []string{}}
 	if !validHostID(in.Host) || !routeUUID(in.GroupID) || !routeUUID(in.RepositoryID) || !routeUUID(in.PoolID) || in.Revision < 0 {
 		return out, false, false, ErrDenied
@@ -785,10 +834,16 @@ func checkActiveScopeDetachmentTx(tx *sql.Tx, act Tier1ActivationRecord, auth Ti
 	if liveLane {
 		out.Blockers = append(out.Blockers, "A guarded-dir lane reservation has not completed authoritative retirement and release.")
 	}
-	if !ready {
+	if !ready || !sqliteObservationsFresh(config, now) {
 		out.Blockers = append(out.Blockers, "A fresh complete inventory reconciliation is required before detaching scope.")
 	}
-	out.Impact.ChargedRunners = int64(reservations + inventory + grants)
+	// Use canonical charges, which include pre-grant lanes and avoid
+	// counting inventory and reservations for the same runner twice.
+	allocated, err := groupEditAllocations(tx, config)
+	if err != nil {
+		return out, false, false, err
+	}
+	out.Impact.ChargedRunners = allocated.Pools[in.PoolID].Runners
 	removeRepo := repoIdx >= 0 && len(policy.Repositories[repoIdx].Pools) == 1
 	out.Impact.RepositoryGone = removeRepo
 	removeHost := true
@@ -798,11 +853,29 @@ func checkActiveScopeDetachmentTx(tx *sql.Tx, act Tier1ActivationRecord, auth Ti
 			break
 		}
 	}
+	if removeHost {
+		host, ok := config.Hosts[in.Host]
+		if !ok || len(config.Hosts) <= 1 {
+			out.Blockers = append(out.Blockers, "Keep at least one configured server in the active fleet.")
+		} else if host.Mode != "disabled" && host.Mode != "draining" {
+			out.Blockers = append(out.Blockers, "Pause or drain the server before removing its last pool.")
+		}
+		if allocated.Hosts[in.Host] != (Resources{}) {
+			out.Blockers = append(out.Blockers, "Retained charges remain on the server. Verify retirement and reconcile before removing its last pool.")
+		}
+	}
+	if _, err := detachedScopeGroups(policy.Groups, in, removeHost, removeRepo); err != nil {
+		out.Blockers = append(out.Blockers, "Move remaining group members to an eligible server before detaching this scope.")
+	}
+	out.Impact.HostBudget = config.Hosts[in.Host].Budget
 	out.Impact.HostRemoved = removeHost
 	out.Impact.PolicyRevision = policy.Revision
 	out.Impact.Generation = auth.Generation
 	out.Impact.ReadinessReset = true
-	out.Review = activeScopeDigest(auth.Generation, act.PayloadHash, policy.Revision, "detach", in.unsigned())
+	out.Review = activeScopeDigest(auth.Generation, act.PayloadHash, config, policy.Revision, "detach", struct {
+		Change   ActiveScopeDetachment
+		Blockers []string
+	}{in.unsigned(), out.Blockers})
 	return out, removeHost, removeRepo, nil
 }
 
@@ -817,7 +890,7 @@ func (s *SQLiteStore) ReviewActiveScopeDetachment(ctx context.Context, in Active
 			return err
 		}
 		var err2 error
-		out, _, _, err2 = checkActiveScopeDetachmentTx(tx, act, auth, in)
+		out, _, _, err2 = checkActiveScopeDetachmentTx(tx, act, auth, in, s.now().UTC())
 		return err2
 	})
 	return out, err
@@ -842,7 +915,7 @@ func (s *SQLiteStore) DetachActiveScope(ctx context.Context, env Tier1WriterEnve
 	env.RequestDigest = evidenceDigest(raw)
 	resp, replay, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState) ([]byte, error) {
 		now := s.now().UTC()
-		review, removeHost, removeRepo, err := checkActiveScopeDetachmentTx(tx, act, auth, in)
+		review, removeHost, removeRepo, err := checkActiveScopeDetachmentTx(tx, act, auth, in, s.now().UTC())
 		if err != nil {
 			return nil, err
 		}
@@ -885,26 +958,10 @@ func (s *SQLiteStore) DetachActiveScope(ctx context.Context, env Tier1WriterEnve
 		} else {
 			next.Repositories[repoIdx] = repo
 		}
-		keptGroups := make([]ServerGroup, 0, len(next.Groups))
-		dropped := map[string]bool{}
-		for _, g := range next.Groups {
-			g.Hosts = removeString(g.Hosts, in.Host)
-			g.Pools = removeString(g.Pools, in.PoolID)
-			if removeRepo {
-				g.Repositories = removeString(g.Repositories, in.RepositoryID)
-			}
-			if len(g.Hosts) == 0 || g.ID == in.GroupID && len(g.Repositories) == 0 && len(g.Pools) == 0 {
-				dropped[g.ID] = true
-				continue
-			}
-			keptGroups = append(keptGroups, g)
+		next.Groups, err = detachedScopeGroups(next.Groups, in, removeHost, removeRepo)
+		if err != nil {
+			return nil, err
 		}
-		for _, g := range keptGroups {
-			if dropped[g.ParentID] {
-				return nil, ErrActiveScopeBlocked
-			}
-		}
-		next.Groups = keptGroups
 		if err := ValidateBrokerPolicy(next); err != nil {
 			return nil, err
 		}
@@ -948,6 +1005,38 @@ func (s *SQLiteStore) DetachActiveScope(ctx context.Context, env Tier1WriterEnve
 	}
 	out.AuditSequence = seq
 	return out, replay, seq, nil
+}
+
+// Removing a route must not revoke sibling placements or silently drop
+// limits on unrelated members. A group with members needs a replacement
+// host before its last server can be removed.
+func detachedScopeGroups(groups []ServerGroup, in ActiveScopeDetachment, removeHost, removeRepo bool) ([]ServerGroup, error) {
+	kept := make([]ServerGroup, 0, len(groups))
+	dropped := map[string]bool{}
+	for _, g := range groups {
+		hadMembers := len(g.Pools)+len(g.Repositories) > 0
+		if removeHost {
+			g.Hosts = removeString(g.Hosts, in.Host)
+		}
+		g.Pools = removeString(g.Pools, in.PoolID)
+		if removeRepo {
+			g.Repositories = removeString(g.Repositories, in.RepositoryID)
+		}
+		if len(g.Repositories)+len(g.Pools) == 0 && (hadMembers || len(g.Hosts) == 0) {
+			dropped[g.ID] = true
+			continue
+		}
+		if len(g.Hosts) == 0 {
+			return nil, ErrActiveScopeBlocked
+		}
+		kept = append(kept, g)
+	}
+	for _, g := range kept {
+		if dropped[g.ParentID] {
+			return nil, ErrActiveScopeBlocked
+		}
+	}
+	return kept, nil
 }
 
 func fleetHostBudgetTableExists(tx *sql.Tx) (bool, error) {

@@ -80,19 +80,29 @@ func (s *Server) serveDirLaneReserve(w http.ResponseWriter, r *http.Request, pee
 			failed("dir_held")
 			return
 		}
-		if b, pending := act.Spec.PendingBirthScope(a.Pool); pending {
+		b, pending := act.Spec.PendingBirthScope(a.Pool)
+		if pending || act.Spec.ConcurrentDirPools {
+			if !pending {
+				b, _ = act.Spec.CommissionedBirthScope(a.Pool)
+			}
+			if b.BirthClientLeaf != peer {
+				failed("dir_held")
+				return
+			}
 			_, committed, err := s.store.LookupActiveTier1Operation(r.Context(), env.OperationID, env.Generation, role, peer, "reserve_guarded_dir_lane", digest)
 			if err != nil {
 				failed("dir_held")
 				return
 			}
 			if !committed {
-				fence.PendingHost, err = template.observeBirth(r.Context(), b)
-				if err != nil {
-					failed("dir_held")
-					return
+				if pending {
+					fence.PendingHost, err = template.observeBirth(r.Context(), b)
+					if err != nil {
+						failed("dir_held")
+						return
+					}
+					fence.PendingOwnership, err = template.ObservePool(r.Context(), b.Authority)
 				}
-				fence.PendingOwnership, err = template.ObservePool(r.Context(), b.Authority)
 				if err == nil {
 					fence.PendingJob, err = template.ObservePendingBirthJob(r.Context(), b, a)
 				}

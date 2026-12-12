@@ -51,6 +51,32 @@ func checkRetiredTurnoverHistory(t *testing.T, x *tier1writer.UnattendedFixture,
 	if err := snap.PublishDirFleetTiming(ctx, cycle, source, x.Server.Store()); err != nil {
 		t.Fatal(err)
 	}
+	// The A/B/A fixture runs only retries. They remain separately visible
+	// but cannot supply primary evidence for a sizing target.
+	sizing, err := adminview.NewCISizingSnapshot(scopes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sizing.Stop()
+	asOf := time.Now().UTC()
+	advisories, err := adminview.BuildDirFleetSizingAdvisories(ctx, x.Server.Store(), source, nil, asOf)
+	if err != nil || len(advisories) < 2 {
+		t.Fatalf("retired sizing history: %v (%d cohorts)", err, len(advisories))
+	}
+	retries := 0
+	for _, a := range advisories {
+		retries += a.Samples.Retried
+		if a.Samples.Primary != 0 || a.Confidence != cihealth.JobSizingConfidenceInsufficient ||
+			a.RunnerSize.State != cihealth.JobSizingTierUnavailable || a.Disk.Suggested != nil {
+			t.Fatalf("unexpected retry advice: %+v", a)
+		}
+	}
+	if retries != len(jobs) {
+		t.Fatalf("retired sizing history has %d retries, want %d", retries, len(jobs))
+	}
+	if err := sizing.PublishCohorts(asOf, advisories); err != nil {
+		t.Fatal(err)
+	}
 	snapshot, err := x.Server.Store().ReadSnapshot(ctx)
 	if err != nil || snapshot.FleetSummary == nil || snapshot.FleetSummary.RecentLanes == nil || len(*snapshot.FleetSummary.RecentLanes) != len(receipts) || snapshot.Allocated.Global != (admission.Resources{}) {
 		t.Fatalf("final live fleet: %+v %v", snapshot.FleetSummary, err)
@@ -78,7 +104,7 @@ func checkRetiredTurnoverHistory(t *testing.T, x *tier1writer.UnattendedFixture,
 	defer root.Close()
 	read := strings.Repeat("f", 64)
 	admin, err := adminview.New(x.Server.Store(), read, root, false)
-	if err != nil || admin.SetCIHealthSnapshot(snap) != nil {
+	if err != nil || admin.SetCIHealthSnapshot(snap) != nil || admin.SetCISizingSnapshot(sizing) != nil {
 		t.Fatalf("same-ledger dashboard: %v", err)
 	}
 	dashboard := httptest.NewTLSServer(admin)
@@ -95,9 +121,9 @@ func checkRetiredTurnoverHistory(t *testing.T, x *tier1writer.UnattendedFixture,
 	}
 	defer response.Body.Close()
 	type recordedJob struct {
-		Job    string          `json:"job_id"`
-		Runner string          `json:"runner_id"`
-		Usage  json.RawMessage `json:"measured_runner_allocation"`
+		Job    string                 `json:"job_id"`
+		Runner string                 `json:"runner_id"`
+		Usage  *cihealth.MeasuredWire `json:"measured_runner_allocation"`
 	}
 	var published struct {
 		History struct {
@@ -109,8 +135,15 @@ func checkRetiredTurnoverHistory(t *testing.T, x *tier1writer.UnattendedFixture,
 	}
 	for _, j := range jobs {
 		i := slices.IndexFunc(published.History.Jobs, func(v recordedJob) bool { return v.Job == fmt.Sprint(j.JobID) })
-		if i < 0 || published.History.Jobs[i].Runner != fmt.Sprint(j.RunnerID) || len(published.History.Jobs[i].Usage) == 0 {
+		if i < 0 || published.History.Jobs[i].Runner != fmt.Sprint(j.RunnerID) || published.History.Jobs[i].Usage == nil {
 			t.Fatalf("CI Health handler lost job %d attribution or usage", j.JobID)
+		}
+		disk := published.History.Jobs[i].Usage.Disk
+		if disk.State != cihealth.VerifiedUsageVerified || disk.Version != cihealth.DiskWireVersion ||
+			disk.Read == nil || disk.Read.Bytes != fmt.Sprint(j.JobID<<10) || disk.Read.Complete ||
+			disk.Write == nil || disk.Write.Bytes != fmt.Sprint(j.JobID<<11) || disk.Write.Complete ||
+			disk.Used == nil || disk.Used.SamplePeakBytes != fmt.Sprint(j.JobID<<20) || disk.Used.GaugeSamples != 2 {
+			t.Fatalf("retired runner %d job %d disk attribution: %+v", j.RunnerID, j.JobID, disk)
 		}
 	}
 	if !withBrowser {

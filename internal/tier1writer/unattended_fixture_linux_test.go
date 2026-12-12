@@ -120,7 +120,17 @@ func NewBirthUnattendedFixture(t *testing.T, firstKey func(controller, group, ho
 // scope expansion.
 func NewExpandableBirthFixture(t *testing.T, firstKey func(controller, group, host string) string) *UnattendedFixture {
 	t.Helper()
-	return newUnattendedFixture(t, fixtureLayout{firstKey: firstKey, withThirdRepo: true})
+	return newUnattendedFixture(t, fixtureLayout{firstKey: firstKey, thirdRepoHost: "host-c"})
+}
+
+// NewExpandableSiblingFixture stages an independent third repository on
+// host-a after the original two repositories have been commissioned.
+func NewExpandableSiblingFixture(t *testing.T, firstKey func(controller, group, host string) string, poolKey func(controller, group, host, pool string) string) *UnattendedFixture {
+	t.Helper()
+	x := newUnattendedFixture(t, fixtureLayout{firstKey: firstKey, thirdRepoHost: "host-a"})
+	x.firstKey = func(c, g, h string) string { return poolKey(c, g, h, x.f.poolC) }
+	x.Hosts[2].PoolScoped = true
+	return x
 }
 
 func NewSharedHostUnattendedFixture(t *testing.T, size admission.Profile) *UnattendedFixture {
@@ -136,8 +146,8 @@ func newUnattendedFixture(t *testing.T, layout fixtureLayout, size ...admission.
 	f := setupTier1PoolSizes(t, nativeidentity.DirStorageBackend, "bridge", true, false, poolBSize, layout)
 	x := &UnattendedFixture{t: t, f: f, Controller: f.controllerID, Group: f.groupID, firstKey: layout.firstKey}
 	rollout := &GuardedDirRolloutPolicy{Mode: GuardedDirModeCommissionedLive, AllowedRepositoryIDs: []int64{30, 31, 32}, AllowedWorkflowIDs: []int64{40, 41, 42}, AdmittedHosts: map[string]GuardedDirHostAdmission{}}
-	if layout.withThirdRepo {
-		f.addFixtureRoute(t, f.dirPolicySpec, f.dirPoolSpec, fixturePoolRoute{host: "host-c", pool: f.poolC, repo: f.repoC, git: "repo-c", numeric: 32, workflow: 42})
+	if layout.thirdRepoHost != "" {
+		f.addFixtureRoute(t, f.dirPolicySpec, f.dirPoolSpec, fixturePoolRoute{host: layout.thirdRepoHost, pool: f.poolC, repo: f.repoC, git: "repo-c", numeric: 32, workflow: 42})
 		f.extraStockPools.Store(f.poolC, map[string]any{
 			"id": f.poolC, "repo_id": f.repoC, "provider_name": "stock", "generation": 1, "enabled": true,
 			"max_runners": 2, "min_idle_runners": 0,
@@ -162,7 +172,7 @@ func newUnattendedFixture(t *testing.T, layout fixtureLayout, size ...admission.
 			e = obs.Record()
 		}
 		h := &UnattendedHost{PoolScoped: shared || layout.poolKey != nil, first: r.first, dispatch: r.dispatch, stockTLS: r.stockTLS, config: cfg, trust: trust, fx: x, Numeric: r.numeric, Workflow: r.workflow}
-		h.enrolled.Store(!layout.withThirdRepo || idx < 2)
+		h.enrolled.Store(layout.thirdRepoHost == "" || idx < 2)
 		h.Spec = dircustody.AllocateSpec{Host: host, Controller: f.controllerID, GroupID: f.groupID, RepositoryID: repo, GARMPoolID: pool,
 			AllocationID: strings.Repeat("1", 64), NativeServerKey: e.NativeServerKey, NativeOrigin: e.NativeOrigin, NativeScope: e.NativeScope, DomainID: e.DomainID,
 			PolicyDigest: e.PolicyDigest, OwnerIncarnation: e.Incarnation, OwnerScopeSHA256: e.ScopeSHA256, NativeProject: "default", NativePool: "storage",
@@ -260,14 +270,14 @@ func newUnattendedFixture(t *testing.T, layout fixtureLayout, size ...admission.
 			h.Template.ObserveInitialCommission = first.observe
 		}
 		x.Hosts = append(x.Hosts, h)
-		if idx < 2 || layout.withThirdRepo && idx == 2 {
+		if idx < 2 || layout.thirdRepoHost != "" && idx == 2 {
 			repos = append(repos, demandrepair.CIRepository{Repository: demandrepair.Repository{GarmID: repo, Host: "github.example", Owner: "example", Name: git}, GitHubID: h.Numeric})
 		}
 	}
 	source := f.dirStockSource
 	var err error
 	demandRepos := []string{f.repoA, f.repoB}
-	if layout.withThirdRepo {
+	if layout.thirdRepoHost != "" {
 		demandRepos = append(demandRepos, f.repoC)
 	}
 	x.Demand, err = garmapi.NewManagedDemand(source.Endpoint, source.ManagedServerKeyPin, f.controllerID, source.TLS, []string{"stock"}, demandRepos)
@@ -334,11 +344,11 @@ func (x *UnattendedFixture) ThirdHostEnrollment(t *testing.T) (admission.ActiveS
 	policy := h.Template.Provider.Policy
 	cfg := h.config
 	scope := dircommission.Scope{
-		BirthClientLeaf: h.first.birthLeaf, Controller: x.Controller, Host: "host-c", GroupID: x.Group,
+		BirthClientLeaf: h.first.birthLeaf, Controller: x.Controller, Host: h.Spec.Host, GroupID: x.Group,
 		RepositoryID: f.repoC, RepositoryNumericID: h.Numeric, PoolID: f.poolC,
 		DomainID: cfg.DomainID, PolicyDigest: cfg.PolicyDigest, OwnerIncarnation: cfg.ExpectedOwnerEpoch, OwnerScopeSHA256: cfg.ExpectedOwnerScope,
 		NativeServerKey: h.first.nativeSPKI, OwnerClientLeaf: cfg.OwnerClientLeaf, OwnerServerLeaf: cfg.OwnerServerLeaf,
-		RequestKey: x.firstKey(x.Controller, x.Group, "host-c"), HostIdentitySHA256: nativeidentity.Fingerprint([]byte("host-c")), OnboardingSHA256: strings.Repeat("1", 64),
+		RequestKey: x.firstKey(x.Controller, x.Group, h.Spec.Host), HostIdentitySHA256: nativeidentity.Fingerprint([]byte(h.Spec.Host)), OnboardingSHA256: strings.Repeat("1", 64),
 	}
 	hostObs := h.first.commission(t, scope, f.repoB)
 	h.Template.ObserveInitialCommission = h.first.observe
@@ -353,7 +363,7 @@ func (x *UnattendedFixture) ThirdHostEnrollment(t *testing.T) (admission.ActiveS
 	birth := admission.NewProspectiveBirthScope(f.lineageID, hostObs, stockObs, req, admission.Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1})
 	budget := admission.Resources{CPU: 4000, RAM: 8192, Disk: 16384, Runners: 4}
 	return admission.ActiveScopeEnrollment{
-		Host: "host-c", GroupID: f.groupID, RepositoryID: f.repoC, PoolID: f.poolC,
+		Host: h.Spec.Host, GroupID: f.groupID, RepositoryID: f.repoC, PoolID: f.poolC,
 		HostBudget: budget, PoolBudget: budget, Birth: &birth, Reason: "enroll third host and repository",
 	}, hostObs, stockObs, policy
 }
@@ -378,6 +388,13 @@ func (x *UnattendedFixture) RegisterExpandedHost(index int) {
 func (h *UnattendedHost) AllocationCount() int32 { return h.allocations.Load() }
 
 func (h *UnattendedHost) ActiveAllocation() *nativeidentity.DirAllocation { return h.active.Load() }
+
+func (h *UnattendedHost) RunningOriginal() *nativeidentity.DirIncarnation {
+	if o := h.current.Load(); o != nil && !o.closed.Load() {
+		return o.original.Load()
+	}
+	return nil
+}
 
 func (h *UnattendedHost) Retired() bool {
 	o := h.current.Load()
@@ -451,6 +468,15 @@ func (h *UnattendedHost) Allocate(ctx context.Context, spec dircustody.AllocateS
 	a := fixtureDirAllocation(f, obs)
 	a.Version, a.ID, a.RequestKey = nativeidentity.DirStagedAllocationVersion, spec.AllocationID, spec.AllocationID
 	a.Host, a.RepositoryID, a.GARMPoolID = spec.Host, spec.RepositoryID, spec.GARMPoolID
+	// Independent sibling mounts share only the host backing directory.
+	if spec.GARMPoolID == fourRoutePoolD || spec.GARMPoolID == f.poolC {
+		a.BackingFile.Inode += 10
+		a.SourceDirectory.MountID += 10
+		a.LoopIndex += 10
+		a.SourceDirectory.DeviceMinor = a.LoopIndex
+		a.DiskSequence += 10
+		a.FilesystemUUID = spec.GARMPoolID
+	}
 	if prev == nil {
 		h.fx.fixturePKI.Lock()
 		_, _, fence, promoter, _ := startFixtureDirFence(t, f, a)

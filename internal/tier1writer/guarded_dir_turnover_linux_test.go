@@ -47,6 +47,7 @@ type turnoverDirOwner struct {
 	closed            atomic.Bool
 	creates           atomic.Int32
 	retireWrites      atomic.Int32
+	diskSample        atomic.Uint64
 	retirementMu      sync.Mutex
 	deleteClaim       string
 	completedAt       time.Time
@@ -249,9 +250,19 @@ func (o *turnoverDirOwner) AllocationCounters(ctx context.Context, i nativeident
 		return cihealth.AllocationCounterPoint{}, err
 	}
 	now := time.Now().UTC()
+	// A different disk workload per job exposes accidental joins across
+	// successive occupants of the same host. Start above zero to distinguish
+	// the measured delta from the final absolute counter.
+	_, jobID, _ := o.wantDrain()
+	step := uint64(jobID) << 10
+	n := o.diskSample.Add(1)
 	return cihealth.AllocationCounterPoint{Before: now, After: now, Device: 4, Inode: i.CgroupInode,
-		CPUTimeNanos: cihealth.ResourceValue{Known: true, Value: uint64(now.UnixNano())},
-		MemoryBytes:  cihealth.ResourceValue{Known: true, Value: 256}}, nil
+		CPUTimeNanos:   cihealth.ResourceValue{Known: true, Value: uint64(now.UnixNano())},
+		MemoryBytes:    cihealth.ResourceValue{Known: true, Value: 256},
+		DiskReadBytes:  cihealth.ResourceValue{Known: true, Value: 4096 + n*step},
+		DiskWriteBytes: cihealth.ResourceValue{Known: true, Value: 8192 + 2*n*step},
+		DiskUsedBytes:  cihealth.ResourceValue{Known: true, Value: step << 10},
+	}, nil
 }
 
 func (m *muxTurnoverDirOwner) AllocationCounters(ctx context.Context, i nativeidentity.DirIncarnation) (cihealth.AllocationCounterPoint, error) {
@@ -648,7 +659,26 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	// charge. The normal provider still returns the exact intake hold, the
 	// ledger retains the original and its single charge, no retirement runs,
 	// and repository B remains blocked.
+	original, err := store.ReadGuardedDirProviderOriginal(ctx, f.authA, recovered.Handle, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row, err := stockidentity.ObserveInstance(ctx, f.dirStockSource, boot.Name); err != nil || !row.Valid() {
+		t.Fatalf("could not observe the fixture stock row before removal: %v", err)
+	}
 	f.dirStockRowRemoved.Store(true)
+	if row, err := stockidentity.ObserveInstance(ctx, f.dirStockSource, boot.Name); !errors.Is(err, stockidentity.ErrObservation) || row.Valid() {
+		t.Fatalf("removed stock row was still readable: %v", err)
+	}
+	if _, err := stockA.DeleteNativeStockProvider(ctx, deleteRequest); !errors.As(err, &held) || held.Reason != gateway.NativeStockBlockedDirIntake {
+		t.Fatalf("stock row disappearance changed the DELETE refusal: %v", err)
+	}
+	afterRemoval, err := store.ReadGuardedDirProviderOriginal(ctx, f.authA, recovered.Handle, nil)
+	if err != nil || afterRemoval.Original != original.Original || afterRemoval.Handle != original.Handle ||
+		afterRemoval.DeleteRecorded || afterRemoval.Release != nil || owner.retireWrites.Load() != 0 || owner.creates.Load() != 1 {
+		t.Fatalf("stock row disappearance changed the original or its retirement state: %v", err)
+	}
+
 	if resp, err := remove(); err == nil || resp.BlockedReason != gateway.NativeStockBlockedDirIntake || owner.retireWrites.Load() != 0 {
 		t.Fatalf("disappeared stock row weakened the intake hold: %+v %v", resp, err)
 	}

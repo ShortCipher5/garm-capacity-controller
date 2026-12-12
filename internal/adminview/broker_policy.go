@@ -43,8 +43,14 @@ func (h *Handler) serveBrokerPolicy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		profileSet := map[string]bool{}
-		for _, p := range state.PoolProfiles {
+		poolSizes := map[string]string{}
+		for pool, p := range state.PoolProfiles {
 			profileSet[p.SizeProfile] = true
+			poolSizes[pool] = p.SizeProfile
+		}
+		for pool, p := range state.PendingBirthPools {
+			profileSet[p.SizeProfile] = true
+			poolSizes[pool] = p.SizeProfile
 		}
 		profiles := make([]string, 0, len(profileSet))
 		for name := range profileSet {
@@ -52,19 +58,25 @@ func (h *Handler) serveBrokerPolicy(w http.ResponseWriter, r *http.Request) {
 		}
 		sort.Strings(profiles)
 		var workflowBound []string
+		concurrent := false
 		if h.fleetPolicyGeneration > 0 {
 			act, authority, err := h.store.LookupTier1Activation(r.Context())
 			if err != nil || authority.Generation != h.fleetPolicyGeneration || authority.Status != "active" {
 				fail(503, "active writer scope unavailable")
 				return
 			}
-			for _, sc := range act.Spec.Scopes {
-				if act.Spec.GuardsDirPool(sc.PoolID) {
-					workflowBound = append(workflowBound, sc.PoolID)
+			concurrent = act.Spec.ConcurrentDirPools
+			// A pool can be commissioned before its first native owner exists.
+			// Use the same predicate as the writer when displaying idle policy.
+			for _, repo := range state.Policy.Repositories {
+				for _, pool := range repo.Pools {
+					if act.Spec.GuardsDirPool(pool.ID) {
+						workflowBound = append(workflowBound, pool.ID)
+					}
 				}
 			}
 		}
-		raw, err := json.Marshal(map[string]any{"workflow_bound_pools": workflowBound, "eligible_profiles": profiles, "eligible_hosts": hosts, "group_charges": charged, "policy": state.Policy, "status": projectBrokerStatus(state, time.Now()), "advisory_only": true, "writes_enabled": h.management || h.fleetPolicyGeneration > 0})
+		raw, err := json.Marshal(map[string]any{"concurrent_dir_pools": concurrent, "pool_sizes": poolSizes, "workflow_bound_pools": workflowBound, "eligible_profiles": profiles, "eligible_hosts": hosts, "group_charges": charged, "policy": state.Policy, "status": projectBrokerStatus(state, time.Now()), "advisory_only": true, "writes_enabled": h.management || h.fleetPolicyGeneration > 0})
 		if err != nil || len(raw) > 2<<20 {
 			fail(503, "policy comparison unavailable")
 			return

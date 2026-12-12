@@ -120,12 +120,16 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			if err := manager.Load(ctx); err != nil {
 				return nil, err
 			}
-			writer.reviewEnroll = handler.ReviewActiveScopeEnrollment
+			writer.reviewEnroll = func(call context.Context, draft adminview.ActiveScopeEnrollmentDraft) (admission.ActiveScopeReview, error) {
+				return handler.ReviewActiveScopeEnrollment(call, draft, manager.currentRecipe)
+			}
 			writer.enroll = func(call context.Context, env admission.Tier1WriterEnvelope, draft adminview.ActiveScopeEnrollmentDraft, review string) (admission.ActiveScopeReceipt, bool, int64, error) {
-				receipt, replay, seq, err := handler.EnrollActiveScope(call, env, draft, review)
+				receipt, replay, seq, err := handler.EnrollActiveScope(call, env, draft, review, manager.currentRecipe)
 				if err == nil && !replay {
 					if loadErr := manager.Load(call); loadErr != nil {
-						return receipt, replay, seq, loadErr
+						// The ledger has committed. Even a configuration rejection
+						// here must preserve the operation ID for receipt recovery.
+						return receipt, replay, seq, admission.ErrUncertain
 					}
 				}
 				return receipt, replay, seq, err

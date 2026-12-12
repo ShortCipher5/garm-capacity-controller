@@ -143,7 +143,7 @@ the original bytes when producing a redacted copy for review.
 
 ### Choose the guarded fleet topology
 
-Each guarded server can run one live allocation at a time. Size the shared
+By default each guarded server can run one live allocation at a time. Size the shared
 runner limit using the number of eligible physical servers and the available
 CPU, RAM and disk after headroom. Each additional pool on the same server
 competes for that server’s slot. Routes on the same host use its commissioned
@@ -169,6 +169,44 @@ resets until a fresh complete inventory covers every host. To retire a scope,
 pause its repository, drain and retire its runners, wait for zero retained
 charges and released lanes, then use **Review drain & detach**. Historical
 profiles, domain bindings, job records and audit events are preserved.
+
+### Concurrent dir pools
+
+This configuration is for isolated qualification only. It requires a new
+activation with `concurrent_dir_pools` set to true and independently
+commissioned birth scopes for every pool. The default remains false.
+Raising a runner cap or adding a pool cannot change the activation mode.
+The four-route example alone does not enable concurrency.
+
+Use pool-scoped journal keys from epoch one on both the provisioner and
+birth service. Commission one distinct owner, domain, original request,
+generation fence and custody journal per pool. Sibling scopes must describe
+the same host, boot, onboarding record and backing directory. They must use
+distinct backing files, devices, filesystems and mounts. Preserve one complete
+physical inventory across all siblings and the shared backing free-space floor.
+Each pool has one live lane, even when the configured stock maximum is higher.
+Use separate pools for simultaneous jobs. The writer retains all shared
+limits, including group and size limits, across these pools.
+
+In **Fleet inventory**, compare the original dimensions of reserved lanes
+and lanes already transferred to grants or runners. These charges do not
+measure usage. Check the original request and retirement receipt on each
+job. A failed or ambiguous operation continues to occupy its own lane.
+A recent placement refusal reports the first binding constraint at the time
+of the request. The queue may have changed since then.
+
+Never edit an activation or replace an index in place. An existing
+host-exclusive ledger keeps its original constraint. For rollback, pause
+admission, drain stock intake, and retain the matching writer and journals
+until every outstanding original has an authoritative disposition. An older
+writer cannot resume a concurrent ledger. Preserve the ledger with a
+consistent SQLite backup and reconcile physical inventory before resuming.
+A snapshot predating live allocations cannot prove their absence.
+
+For local browser verification, build the web client, then run
+`GARM_TURNOVER_BROWSER_ASSETS="$PWD/web/dist" go test -race -count=1 -run '^TestConcurrentCommissionedPoolsPreserveSiblingCharges$' ./internal/tier1writer`.
+The fixture uses loopback authorities. Installed proof requires separate
+authorization under #907. ZFS requires its own qualification under #892.
 
 ### Pin the installation
 

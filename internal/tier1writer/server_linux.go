@@ -462,7 +462,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				workflowBound[b.Scope.PoolID] = true
 			}
 		}
-		writeJSON(w, http.StatusOK, PlanningStateResponse{Generation: auth.Generation, State: state, Charges: charges, LaneWork: work, LaneRoutes: routes, WorkflowBoundPools: workflowBound})
+		writeJSON(w, http.StatusOK, PlanningStateResponse{ConcurrentDirPools: act.Spec.ConcurrentDirPools, Generation: auth.Generation, State: state, Charges: charges, LaneWork: work, LaneRoutes: routes, WorkflowBoundPools: workflowBound})
 
 	case RouteGrantState:
 		if r.Method != http.MethodGet {

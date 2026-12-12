@@ -827,6 +827,10 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 			group.Name = "mixed-size builds"
 			group.Repositories = []string{f.repoA}
 			group.Pools = []string{f.poolB}
+			if layout.concurrent {
+				group.Repositories = []string{f.repoA, f.repoB}
+				group.Pools = []string{}
+			}
 			group.Limit = budget
 			group.ProfileLimits = map[string]int64{"small": 2, sizeName: 1}
 		}

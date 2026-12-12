@@ -62,8 +62,11 @@ func loadFleetEnrollmentBundles(dash *writerFleetDashboardConfig) []fleetEnrollm
 		var b fleetEnrollmentBundle
 		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.DisallowUnknownFields()
-		if dec.Decode(&b) != nil || dec.Decode(new(any)) != io.EOF || b.ID == "" || len(b.ID) > 128 || seen[b.ID] {
+		if dec.Decode(&b) != nil || dec.Decode(new(any)) != io.EOF || b.ID == "" || len(b.ID) > 128 {
 			continue
+		}
+		if seen[b.ID] {
+			return nil
 		}
 		seen[b.ID] = true
 		if len(b.ProfileRecipe) > 0 {
@@ -98,6 +101,33 @@ func newFleetEnrollmentManager(srv *tier1writer.Server, cfg writerServeConfig, r
 		srv: srv, cfg: cfg, reconciler: reconciler, jobs: jobs, handler: handler,
 		hosts: map[string]func(){}, templates: map[string]bool{},
 	}
+}
+
+// currentRecipe rejects a removed or ambiguous recipe even if a previous
+// directory load retained its reader for an existing allocation.
+func (m *fleetEnrollmentManager) currentRecipe(id string) (adminview.BrokerProfileRecipe, bool) {
+	var found adminview.BrokerProfileRecipe
+	dash := m.cfg.FleetDashboard
+	if dash.BrokerProfileRecipesFile != "" {
+		recipes, err := adminview.LoadBrokerProfileRecipes(dash.BrokerProfileRecipesFile)
+		if err != nil {
+			return found, false
+		}
+		for _, r := range recipes {
+			if r.ID == id {
+				found = r
+			}
+		}
+	}
+	for _, bundle := range loadFleetEnrollmentBundles(dash) {
+		if r := bundle.parsedRecipe; r != nil && r.ID == id {
+			if found.ID != "" {
+				return adminview.BrokerProfileRecipe{}, false
+			}
+			found = *r
+		}
+	}
+	return found, found.ID != ""
 }
 
 // Load registers only newly staged enrollment bundles whose exact scope or

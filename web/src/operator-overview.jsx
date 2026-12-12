@@ -97,17 +97,33 @@ export function SetupGuide({ data }) {
 }
 
 const waitReason = {
+  lane_occupied: "This allocation lane is occupied. Check its current job and retirement status.",
+  profile_disk_below_backing: "The runner profile reserves less disk than the storage requires. Review the profile disk size.",
   host_eligibility: "The selected server is ineligible for this pool. Review its enrollment and runner profile mapping.",
   placement_budget: "The runner did not fit the current placement limits. Review host mode, health, reserved headroom and available capacity.",
   group_budget: "The shared group could not fit this runner. Inspect group usage and held allocations.",
   repository_or_pool_limit: "The repository or pool could not accept another runner of this size. Review the configured runner limits.",
 };
 
+function describeWait(reason) {
+  if (Object.hasOwn(waitReason, reason)) return waitReason[reason];
+  const match = /^(global|host|pool|group|repository|profile)_(cpu|ram|disk|runners)$/.exec(reason);
+  if (!match) return "Review the placement decision.";
+  const scope = { global: "fleet", host: "server", pool: "pool", group: "shared group", repository: "repository", profile: "size profile" }[match[1]];
+  const resource = { cpu: "CPU", ram: "RAM", disk: "disk", runners: "runner count" }[match[2]];
+  return `The job would exceed the ${scope} ${resource} limit. Review reservations and held runners against this limit.`;
+}
+
 const laneStatus = {
   reserved: "Capacity reserved. The writer is waiting for the allocation and grant to be matched.",
   consumed: "Allocation charged. Capacity stays in use through verified retirement.",
   released: "The original retirement returned capacity to the shared budget.",
 };
+
+function originalSize(size) {
+  if (![size?.cpu_millis, size?.ram_mib, size?.disk_mib].every(n => Number.isSafeInteger(n) && n > 0)) return "Original size unavailable";
+  return `${size.cpu_millis / 1000} CPU · ${size.ram_mib} MiB RAM · ${size.disk_mib} MiB disk`;
+}
 
 export function FleetSummary({ data, historyAvailable, activity }) {
   const summary = data.fleet_summary;
@@ -134,7 +150,7 @@ export function FleetSummary({ data, historyAvailable, activity }) {
       <p className="muted">These were the writer's decisions at the times shown. A job may have since been cancelled upstream.</p>
       {summary.recent_waits.map(w => <article key={w.request_key}>
         <strong>Job {w.job_id} · {w.host}</strong>
-        <p>{Object.hasOwn(waitReason,w.reason) ? waitReason[w.reason] : "Review the placement decision."}</p>
+        <p>{describeWait(w.reason)}</p>
         <a href={`#wait-${w.operation_id}`} onClick={()=>{const row=document.getElementById(`wait-${w.operation_id}`);if(row) row.open=true;}}>View original decision for job {w.job_id}</a>
         <details id={`wait-${w.operation_id}`}><summary>Decision at <time dateTime={w.observed_at}>{new Date(w.observed_at).toLocaleString()}</time></summary>
           <p>Repository {w.repository_id} · workflow {w.workflow_id} · pool {w.pool}</p>
@@ -142,11 +158,18 @@ export function FleetSummary({ data, historyAvailable, activity }) {
         </details>
       </article>)}
     </section>}
+    {summary?.live_lane_sizes?.length > 0 && <section aria-label="Live allocations by original size">
+      <h3>Live allocations by original size</h3>
+      <p className="muted">These are capacity charges. Allocated runners stay charged through verified retirement, including holds.</p>
+      <ul>{summary.live_lane_sizes.map(({host, size, reserved, consumed}) =>
+        <li key={host + JSON.stringify(size)}><strong>{host}</strong> · {originalSize(size)} · {reserved} reserved · {consumed} charged to grants or runners</li>)}</ul>
+    </section>}
     {Array.isArray(summary?.recent_lanes) && <details><summary>Recent allocation receipts</summary>
       {summary.recent_lanes.length === 0 ? <p>No unattended allocations recorded.</p> : <ul>
         {summary.recent_lanes.map(lane => <li key={lane.request_key}><strong>Job {lane.job_id} · {lane.host}</strong>
           <p>{Object.hasOwn(laneStatus,lane.state) ? laneStatus[lane.state] : "Outcome unavailable."}</p>
-          <p>Pool {lane.pool} · Workflow {lane.workflow_id}</p>
+          <p>{originalSize(lane.size)}</p>
+          <p>Requested pool {lane.pool} · Workflow {lane.workflow_id}</p>
           <p>Original request <code>{lane.request_key}</code></p>
           {lane.release && <details id={`release-${lane.release.release_id}`}><summary>View retirement receipt</summary>
             <p>Released <time dateTime={lane.release.released_at}>{new Date(lane.release.released_at).toLocaleString()}</time>.</p>

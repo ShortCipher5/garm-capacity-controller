@@ -49,6 +49,15 @@ func (spec Tier1ActivationSpec) PendingBirthScope(pool string) (Tier1BirthScope,
 			return Tier1BirthScope{}, false
 		}
 	}
+	return spec.CommissionedBirthScope(pool)
+}
+
+// CommissionedBirthScope returns the original independently authorized
+// identity even after promotion. A detached pool cannot initiate new work.
+func (spec Tier1ActivationSpec) CommissionedBirthScope(pool string) (Tier1BirthScope, bool) {
+	if spec.IsPoolDetached(pool) {
+		return Tier1BirthScope{}, false
+	}
 	for _, b := range spec.BirthScopes {
 		if b.Scope.PoolID == pool {
 			return b, true
@@ -92,6 +101,12 @@ func validateBirthRoles(spec Tier1ActivationSpec, roles map[string]string, pools
 	sites := map[string]bool{}
 	for _, b := range spec.BirthScopes {
 		sc := b.Scope
+		if spec.ConcurrentDirPools {
+			first := DirLaneIdentity{Controller: sc.Controller, GroupID: sc.GroupID, Host: sc.Host, Pool: sc.PoolID, Epoch: 1}
+			if sc.RequestKey != first.AllocationID() {
+				return ErrTier1NotActivated
+			}
+		}
 		if !b.valid(spec.LineageID) || sc.Controller != spec.ControllerID || pools[sc.PoolID] || legacy[sc.Host] || keys[sc.RequestKey] {
 			return ErrTier1NotActivated
 		}

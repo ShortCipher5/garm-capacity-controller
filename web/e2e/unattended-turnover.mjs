@@ -46,9 +46,32 @@ try {
     await expect(row).toContainText(`average ${j.AverageCPU} mCPU, interval peak ${j.PeakCPU} mCPU`);
     await expect(row).toContainText(`time-weighted mean ${j.MeanRAM} B`);
     await expect(row).toContainText(`sampled peak ${j.PeakRAM} B`);
-    await expect(row.getByText(/^Disk (read|written|used)$/).first()).toBeVisible();
+    for (const [label, value] of [
+      ["Disk read", `${j.Job} KiB over`],
+      ["Disk written", `${2 * j.Job} KiB over`],
+      ["Disk used", `sampled peak ${j.Job} MiB across 2 gauge samples`],
+    ]) {
+      const term = row.getByText(label, { exact: true });
+      await expect(term).toBeVisible();
+      const measurement = term.locator("..").locator("dd");
+      await expect(measurement).toContainText(value);
+      if (label !== "Disk used") await expect(measurement).toContainText("partial coverage");
+    }
   }
-  console.log("Verified three retired jobs, CPU and RAM samples, three original retirement receipts and zero charged resources.");
+  const sizing = page.getByRole("region", {name: "Runner sizing (advisory)"});
+  await sizing.getByRole("button", {name: "Load sizing snapshot"}).click();
+  const choices = sizing.getByRole("combobox", {name: "Comparable workflow cohort"});
+  await expect(choices).toBeVisible();
+  for (const {Workflow, Repository, Profile, Revision} of fixture.jobs) {
+    const label = `repo ${Repository} · workflow ${Workflow} · workflow-wide · ${Profile} rev ${Revision} (`;
+    const option = choices.getByRole("option").filter({hasText: label});
+    await choices.selectOption(await option.getAttribute("value"));
+    await expect(sizing).toContainText("Workflow-wide aggregate");
+    await expect(sizing).toContainText("No confirmed primary completion");
+    await expect(sizing).toContainText("0 successful primary");
+    await expect(sizing).not.toContainText("Switch review target");
+  }
+  console.log("Verified three retired jobs, CPU, RAM and per-job disk samples, retry exclusion, three original retirement receipts and zero charged resources.");
 } finally {
   await browser.close();
 }

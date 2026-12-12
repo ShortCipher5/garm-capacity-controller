@@ -48,6 +48,8 @@ function ImpactSummary({ preview }) {
       : impact.new_repository ? " (newly linked, cap 0 until enabled)" : " (existing repository, new pool starts at cap 0)"}</dd>
     <dt>Pool</dt><dd><code>{preview.pool_id}</code>{detach ? " (detached from placement)" : ""}</dd>
     {!detach && <><dt>Group limits</dt><dd>{impact.group_limits.cpu_millis}m CPU · {impact.group_limits.ram_mib} MiB RAM · {impact.group_limits.disk_mib || "unbounded"} MiB disk · {impact.group_limits.runners} runner(s)</dd></>}
+    <dt>Shared server group</dt><dd><code>{preview.group_id}</code>{impact.new_group ? " (new)" : ""}</dd>
+    {detach && <><dt>Charged runners on this pool</dt><dd>{impact.charged_runners}</dd></>}
     <dt>Writer generation / policy revision</dt><dd>{impact.generation} / {impact.policy_revision}</dd>
   </dl>;
 }
@@ -58,7 +60,6 @@ export function FleetScopeEnrollment({ generation, scopes, readMappings, readPro
   const [policy, setPolicy] = useState(null);
   const [recipeID, setRecipeID] = useState("");
   const [sizeName, setSizeName] = useState("");
-  const [groupChoice, setGroupChoice] = useState("");
   const [preview, setPreview] = useState(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
@@ -75,7 +76,8 @@ export function FleetScopeEnrollment({ generation, scopes, readMappings, readPro
   const recipe = candidates.find(r => r.id === recipeID);
   const eligible = recipe ? eligibleMappingSizes(sizes, recipe, generation) : [];
   const selectedSize = eligible.find(p => p.name === sizeName);
-  const groups = (policy?.groups || []).filter(g => !g.parent_id);
+  const group = policy?.groups?.find(g => g.id === recipe?.group);
+  const createGroup = !!recipe && !!policy && !group;
 
   async function load() {
     if (active.current || !readMappings || !readProfiles) return;
@@ -93,8 +95,6 @@ export function FleetScopeEnrollment({ generation, scopes, readMappings, readPro
           const saved = await readPolicy();
           if (active.current !== op || op.signal.aborted) return;
           setPolicy(saved.policy);
-          const first = (saved.policy.groups || []).find(g => !g.parent_id);
-          setGroupChoice(first ? first.id : "__new__");
         } catch { if (active.current === op) setPolicy(null); }
       }
     } catch (err) {
@@ -120,6 +120,7 @@ export function FleetScopeEnrollment({ generation, scopes, readMappings, readPro
       setMessage("Staged enrollments reloaded. Loading available scopes…");
     } catch (err) {
       if (active.current === op) setMessage(err.message);
+      return;
     } finally {
       clearTimeout(timer);
       if (active.current === op) { active.current = null; setBusy(false); }
@@ -148,21 +149,19 @@ export function FleetScopeEnrollment({ generation, scopes, readMappings, readPro
       repository_weight: weight,
       repository_priority: priority,
     };
-    if (groupChoice === "__new__") {
+    if (!policy || group?.parent_id) throw new Error("Reload the policy and verify the commissioned outer group.");
+    draft.group_id = recipe.group;
+    if (createGroup) {
       const name = String(new FormData(form).get("new_group_name") || "").trim();
       if (!name) throw new Error("Enter a name for the new shared server group.");
-      draft.group_id = crypto.randomUUID();
       draft.new_group = {
         id: draft.group_id,
         name,
         hosts: [],
-        repositories: [recipe.repository],
+        repositories: [],
         pools: [],
         limit: readBudget(form, "group"),
       };
-    } else {
-      if (!groupChoice) throw new Error("Select a shared server group or create a new one.");
-      draft.group_id = groupChoice;
     }
     return draft;
   }
@@ -182,7 +181,10 @@ export function FleetScopeEnrollment({ generation, scopes, readMappings, readPro
     try {
       const result = await previewFleetScopeEnrollment(credential, generation, draft, { signal: op.signal });
       if (active.current !== op) return;
-      setPreview({ draft, ...result, operationId: newFleetOperationID() });
+      if (result.host !== recipe.host || result.repository_id !== recipe.repository || result.pool_id !== recipe.pool ||
+          result.group_id !== recipe.group || result.impact.new_group !== createGroup)
+        throw new Error("The reviewed scope differs from the staged enrollment. Reload and review again.");
+      setPreview({ ...result, draft, operationId: newFleetOperationID() });
     } catch (err) {
       if (active.current === op) setMessage(err.message);
     } finally {
@@ -227,7 +229,7 @@ export function FleetScopeEnrollment({ generation, scopes, readMappings, readPro
   if (!generation || (!readMappings && !pending)) return null;
   return <section className="fleet-scope-enrollment" aria-label="Add server, repository and pool scope">
     <h4>Add server, repository &amp; pool after activation</h4>
-    <p className="muted">Enrolls a deployment-staged host and disabled stock pool into this running writer without restarting existing CI. The host joins paused, the pool starts at zero runners, and readiness resets until a fresh complete inventory covers every host. Native GARM registration and enabling the pool in GARM remain separate operator handoffs.</p>
+    <p className="muted">Enrolls a deployment-staged host and disabled stock pool into this running writer without restarting existing CI. New servers join paused. Existing host budgets and repository scheduling settings stay unchanged. The pool starts at zero runners, and readiness resets until a fresh complete inventory covers every host. Native GARM registration and enabling the pool in GARM remain separate operator handoffs.</p>
     {!preview && <>
       <button type="button" className="quiet" disabled={busy || !!pending} onClick={load}>{busy ? "Loading…" : catalog ? "Refresh available enrollments" : "Load available enrollments"}</button>
       {catalog && <form ref={formRef} onSubmit={review} aria-label="Review scope enrollment">
@@ -242,18 +244,18 @@ export function FleetScopeEnrollment({ generation, scopes, readMappings, readPro
           </select></label>
           <BudgetInputs prefix="host" label="Commissioned host budget" defaults={selectedSize ? { cpu_millis: 4000, ram_mib: 8192, disk_mib: 16384, runners: 1 } : null} />
           <BudgetInputs prefix="pool" label="Pool budget ceiling" defaults={selectedSize ? { cpu_millis: selectedSize.cpu_millis, ram_mib: selectedSize.ram_mib, disk_mib: selectedSize.disk_mib, runners: 1 } : null} />
-          <label>Shared server group<select value={groupChoice} onChange={e => { setGroupChoice(e.target.value); setPreview(null); }}>
-            {groups.map(g => <option key={g.id} value={g.id}>{g.name} ({g.id})</option>)}
-            <option value="__new__">Create a new shared server group…</option>
-          </select></label>
-          {groupChoice === "__new__" && <>
+          {recipe && (!policy || group?.parent_id ? <p role="alert">Reload the policy and verify the commissioned outer group before enrolling.</p> :
+            <label>Shared server group<input readOnly value={recipe.group} />
+              <span>{createGroup ? "Create a shared group with the commissioned ID." : group.name}</span>
+            </label>)}
+          {createGroup && <>
             <label>New group name<input name="new_group_name" maxLength={80} required placeholder="e.g. Build fleet" /></label>
             <BudgetInputs prefix="group" label="New shared group ceilings" defaults={{ cpu_millis: 4000, ram_mib: 8192, disk_mib: 16384, runners: 1 }} />
           </>}
           <label>Repository fairness weight<input name="repo_weight" type="number" min="1" max="4294967295" defaultValue="1" required /></label>
           <label>Repository scheduling priority<input name="repo_priority" type="number" min="0" max="1000000" defaultValue="0" required /></label>
           <label>Management write token<input ref={token} type="password" autoComplete="off" spellCheck={false} required disabled={busy} /></label>
-          <button type="submit" disabled={busy || !!pending || !selectedSize}>Review scope enrollment</button>
+          <button type="submit" disabled={busy || !!pending || !selectedSize || !policy || !!group?.parent_id}>Review scope enrollment</button>
         </>}
       </form>}
       {catalog && <div className="fleet-enrollment-reload">
@@ -264,8 +266,10 @@ export function FleetScopeEnrollment({ generation, scopes, readMappings, readPro
     {preview && <form onSubmit={apply} aria-label="Confirm scope enrollment">
       <h5>Confirm scope enrollment</h5>
       <ImpactSummary preview={preview} />
+      {preview.draft.new_group && <p>New group name: {preview.draft.new_group.name}</p>}
       <p>Profile <code>{preview.draft.size_profile}</code>: {preview.draft.resources.cpu_millis}m CPU · {preview.draft.resources.ram_mib} MiB RAM · {preview.draft.resources.disk_mib} MiB disk.</p>
-      <p>Host budget: {preview.draft.host_budget.cpu_millis}m / {preview.draft.host_budget.ram_mib} MiB / {preview.draft.host_budget.disk_mib} MiB / {preview.draft.host_budget.runners} runner(s). Pool ceiling: {preview.draft.pool_budget.cpu_millis}m / {preview.draft.pool_budget.ram_mib} MiB / {preview.draft.pool_budget.disk_mib} MiB / {preview.draft.pool_budget.runners} runner(s).</p>
+      <p>Repository scheduling{preview.impact.new_repository ? "" : " (unchanged)"}: weight {preview.impact.repository_weight}, priority {preview.impact.repository_priority}.</p>
+      <p>Host budget{preview.impact.new_host ? "" : " (unchanged)"}: {preview.impact.host_budget.cpu_millis}m / {preview.impact.host_budget.ram_mib} MiB / {preview.impact.host_budget.disk_mib} MiB / {preview.impact.host_budget.runners} runner(s). Pool ceiling: {preview.draft.pool_budget.cpu_millis}m / {preview.draft.pool_budget.ram_mib} MiB / {preview.draft.pool_budget.disk_mib} MiB / {preview.draft.pool_budget.runners} runner(s).</p>
       <p className="drain-warning">Applying resets admission readiness until a fresh complete post-barrier inventory succeeds across every configured host. Existing allocations, running jobs, and historical charges are preserved. Original request <code>{preview.operationId}</code>.</p>
       <label>Audit reason<input name="reason" maxLength={256} required placeholder="No credentials or sensitive data" /></label>
       <label>Management write token<input ref={token} type="password" autoComplete="off" spellCheck={false} required disabled={busy} /></label>
@@ -314,7 +318,7 @@ export function FleetScopeDetachment({ scope, generation, revision, onChanged })
       const change = { host: scope.host, group_id: scope.group_id, repository_id: scope.repository_id, pool_id: scope.pool_id, revision };
       const result = await previewFleetScopeDetachment(credential, generation, change, { signal: op.signal });
       if (active.current !== op) return;
-      setPreview({ change, ...result, operationId: newFleetOperationID() });
+      setPreview({ ...result, change, operationId: newFleetOperationID() });
     } catch (err) {
       if (active.current === op) { setPreview(null); setMessage(err.message); }
     } finally {
@@ -380,6 +384,7 @@ export function FleetScopeDetachment({ scope, generation, revision, onChanged })
     </form>}
     {preview?.review_sha256 && preview.blockers.length > 0 && <div role="status" className="drain-warning">
       <p>Detachment is blocked until these conditions clear:</p>
+      <p>Charged runners on this pool: {preview.impact.charged_runners}</p>
       <ul>{preview.blockers.map((b, i) => <li key={i}>{b}</li>)}</ul>
       <button type="button" className="quiet" onClick={() => setPreview(null)}>Close</button>
     </div>}

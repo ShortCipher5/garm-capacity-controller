@@ -9,6 +9,13 @@ function DiskCounter({label, counter, windowNs}) {
       : <> (coverage not recorded for this counter)</>}
   </dd></div>;
 }
+function DiskRate({label, counter}) {
+  if (!counter?.covered || BigInt(counter.covered) <= 0n) return null;
+  const bytes = BigInt(counter.bytes);
+  const perSecond = (bytes * 1_000_000_000n) / BigInt(counter.covered);
+  const rate = bytes > 0n && perSecond === 0n ? "<1 B" : ciByteText(perSecond);
+  return <div><dt>{label}</dt><dd>{rate}/s over measured intervals</dd></div>;
+}
 function DiskUsage({disk, windowNs}) {
   const view = ciUsageDiskView(disk);
   if (view.state !== "verified") {
@@ -17,6 +24,8 @@ function DiskUsage({disk, windowNs}) {
   return <>
     {view.read && <DiskCounter label="Disk read" counter={view.read} windowNs={windowNs} />}
     {view.write && <DiskCounter label="Disk written" counter={view.write} windowNs={windowNs} />}
+    <DiskRate label="Average read rate" counter={view.read} />
+    <DiskRate label="Average write rate" counter={view.write} />
     {view.used && <div><dt>Disk used</dt><dd>
       sampled peak {ciByteText(view.used.peak)}
       {view.used.samples !== null && <> across {view.used.samples} gauge sample{view.used.samples === 1 ? "" : "s"}</>}

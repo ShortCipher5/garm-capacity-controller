@@ -67,7 +67,11 @@ func (s *SQLiteStore) ActiveIssueGuardedDirGrant(ctx context.Context, env Tier1W
 		if err != nil {
 			return nil, err
 		}
-		if err := consumeDirLaneReservation(tx, a, grant.Resources); err != nil {
+		var requiredGeneration uint64
+		if act.Spec.ConcurrentDirPools {
+			requiredGeneration = auth.Generation
+		}
+		if err := consumeDirLaneReservation(tx, a, grant.Resources, requiredGeneration); err != nil {
 			return nil, err
 		}
 		charges, err := sqliteAllocationsWithGrants(tx, cfg, reservations, inventory, released)

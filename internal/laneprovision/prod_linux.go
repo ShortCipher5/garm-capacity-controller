@@ -283,7 +283,7 @@ func (e *ProductionEffects) Eligible(ctx context.Context, key LaneKey) error {
 
 // Reserve claims the shared group slot in the writer's ledger BEFORE any
 // allocation, enrollment or attach runs. The claim is atomic and durable:
-// the writer checks the shared limits and enforces host exclusivity
+// the writer checks the shared limits and enforces the commissioned lane limit
 // inside the same BEGIN IMMEDIATE transaction that records it,
 // bound to the exact lane, epoch and admitted work. Retries reuse the same
 // deterministic operation id, so a lost acknowledgement replays the original
@@ -487,8 +487,7 @@ func (e *ProductionEffects) Allocate(ctx context.Context, key LaneKey, reservati
 }
 
 func laneAllocationID(key LaneKey) string {
-	sum := sha256.Sum256([]byte("garm-dir-lane-allocation/v1\x00" + key.id()))
-	return hex.EncodeToString(sum[:])
+	return admission.DirLaneIdentity(key).AllocationID()
 }
 
 // EnrollGeneration stages the wire-safe lane delta (the prior lookup runs mid-Drive, so the PriorLookup closure must be flock-free; Provisioner.SealedAllocationDigest reads the immutable archive without locking): the exact allocation
@@ -692,6 +691,7 @@ func (p *Provisioner) DriveDemand(ctx context.Context, cfg ProductionConfig, dem
 				if effects, ok := p.fx.(*ProductionEffects); ok {
 					for _, item := range queued {
 						if item.WaitOnly && effects.admits(cur.Key, host, item) {
+							item.BackingBytes = host.Allocation.AllocatedBytes
 							if _, err := effects.Reserve(ctx, cur.Key, cur.Key.id(), item); err != nil {
 								report.Holds[host.Host] = Classify(err)
 							}

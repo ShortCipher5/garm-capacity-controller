@@ -10,7 +10,7 @@ import {createServer} from "vite";
 const at = "2026-01-01T00:00:00Z";
 function sizingSnapshot(overrides = {}) {
   const sizing = {
-    policy_version: "job-sizing-cohort-policy/v1", advisory_version: "job-sizing-advisory/v2",
+    policy_version: "job-sizing-cohort-policy/v2", advisory_version: "job-sizing-advisory/v2",
     outcome: "increase_advised",
     scope: {source: "registry_1", repository_id: "9007199254740993", workflow_id: "17"},
     identity: {matrix: "ubuntu-24.04", profile: "small", revision: "rev-1"},
@@ -67,6 +67,13 @@ test("advisory runner sizing renders only qualified advice and never an apply ac
     assert.match(html, /Reviewed through:<\/strong> <time/);
     assert.match(html, /matrix <code>ubuntu-24\.04<\/code>/);
     assert.match(html, /Distinct matrix cohorts and changed runner profiles are never combined\./);
+    const aggregate = render(sizingSnapshot({
+      identity: {matrix: "", profile: "small", revision: "rev-1"},
+      rejected: [{...sizingSnapshot().sizing.rejected[0], reason: "ambiguous_workload"}],
+    }));
+    assert.match(aggregate, /Workflow-wide aggregate for this profile revision/);
+    assert.match(aggregate, /jobs in the same attempt without distinct workload identities/);
+    assert.doesNotMatch(aggregate, /Distinct matrix cohorts/);
     assert.match(html, /Eligible samples.*20 \(20 successful primary, 0 retried\)/s);
     assert.match(html, /<code>900<\/code> millicores \(20 near-saturated samples\)/);
     assert.match(html, /a sampled peak is not a complete upper bound/);

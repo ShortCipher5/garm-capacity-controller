@@ -22,24 +22,34 @@ func SelectStockLane(view tier1writer.PlanningStateResponse, obs garmapi.DemandO
 		return capacitybroker.JobPlan{}, time.Time{}, err
 	}
 	occupiedHosts := map[string]bool{}
+	occupiedPools := map[string]bool{}
 	claimed := map[string]bool{}
 	for _, hold := range view.LaneWork {
 		occupiedHosts[hold.Host] = true
+		occupiedPools[hold.Pool] = true
 		claimed[snap.Pools[hold.Pool].Repository+":"+strconv.FormatInt(hold.WorkflowJobID, 10)] = true
 	}
-	// All pool templates on a physical host share one live lane. Apply the
+	// Legacy pool templates on a physical host share one live lane. Apply the
 	// limit only to this new-lane plan; ordinary grant and group budgets
 	// still count every retained runner on each host.
-	for name, host := range snap.Hosts {
-		if occupiedHosts[name] {
-			host.AcceptNew = false
-		} else if charged := state.Allocated.Hosts[name].Runners; charged < host.Budget[3] {
-			host.Budget[3] = charged + 1
+	if !view.ConcurrentDirPools {
+		for name, host := range snap.Hosts {
+			if occupiedHosts[name] {
+				host.AcceptNew = false
+			} else if charged := state.Allocated.Hosts[name].Runners; charged < host.Budget[3] {
+				host.Budget[3] = charged + 1
+			}
+			snap.Hosts[name] = host
 		}
-		snap.Hosts[name] = host
 	}
 	for pool, p := range snap.Pools {
 		route, ok := view.LaneRoutes[pool]
+		// The claimed job was removed above. Its exclusive startup cannot
+		// satisfy a second job. Keep its entire ledger charge in the plan.
+		if view.ConcurrentDirPools && occupiedPools[pool] {
+			p.PendingWarm -= p.Inflight + p.OutstandingGrants
+			p.Inflight, p.OutstandingGrants = 0, 0
+		}
 		if birth, pending := state.PendingBirthPools[pool]; pending && birth.Host == route.Host {
 			p.Hosts = []string{birth.Host}
 		}
@@ -73,7 +83,11 @@ func SelectStockLane(view tier1writer.PlanningStateResponse, obs garmapi.DemandO
 			pool.WarmIdle = 0
 			// Each commissioned pool+host template can start one physical
 			// lane at a time, even if the stock pool has a higher cap.
-			pool.MaxRunners = min(pool.MaxRunners, state.Allocated.Pools[pool.ID].Runners+1)
+			ceiling := state.Allocated.Pools[pool.ID].Runners
+			if !occupiedPools[pool.ID] {
+				ceiling++
+			}
+			pool.MaxRunners = min(pool.MaxRunners, ceiling)
 		}
 	}
 	plan, err := Stock(snap, policy, obs, opt)

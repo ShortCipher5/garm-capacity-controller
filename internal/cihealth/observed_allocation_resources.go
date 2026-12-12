@@ -86,6 +86,7 @@ func SummarizeObservedAllocationWindow(scope JobResourceScope, series Allocation
 	diskSupported := false
 	riskKnown := true
 	var risks JobSizingRisk
+	var baseline AllocationCounterPoint
 	var prev AllocationCounterPoint
 	for i, p := range series.Points {
 		before, after := p.Before.UTC(), p.After.UTC()
@@ -124,20 +125,25 @@ func SummarizeObservedAllocationWindow(scope JobResourceScope, series Allocation
 		if p.OOMKills.Known {
 			lastOOM = p.OOMKills
 		}
-		diskSupported = diskSupported || p.DiskReadBytes.Known || p.DiskWriteBytes.Known || p.DiskUsedBytes.Known
 		prev = p
 		// Straddling either authenticated endpoint is not a basis for any
 		// numerical extrapolation, even if the CPU counter is monotonic.
 		if before.Before(start) || after.After(end) {
 			continue
 		}
-		if !p.ThrottledNanos.Known || !p.OOMKills.Known {
+		diskSupported = diskSupported || p.DiskReadBytes.Known || p.DiskWriteBytes.Known || p.DiskUsedBytes.Known
+		if !p.ThrottledNanos.Known || !p.OOMKills.Known || !p.DiskAvailableBytes.Known {
 			riskKnown = false
 		}
-		if p.ThrottledNanos.Known && p.ThrottledNanos.Value > 0 {
+		// Cumulative counters include runner boot. Only increases between
+		// fully bracketed readings belong to this job's observed interval.
+		if len(samples) == 0 {
+			baseline = p
+		}
+		if baseline.ThrottledNanos.Known && p.ThrottledNanos.Known && p.ThrottledNanos.Value > baseline.ThrottledNanos.Value {
 			risks |= JobSizingThrottled
 		}
-		if p.OOMKills.Known && p.OOMKills.Value > 0 {
+		if baseline.OOMKills.Known && p.OOMKills.Known && p.OOMKills.Value > baseline.OOMKills.Value {
 			risks |= JobSizingOOM
 		}
 		if p.DiskAvailableBytes.Known && p.DiskAvailableBytes.Value == 0 {
@@ -156,19 +162,6 @@ func SummarizeObservedAllocationWindow(scope JobResourceScope, series Allocation
 	reduced, err := SummarizeJobResources(scope, samples)
 	if err != nil || reduced.CPU == nil && reduced.RAM == nil && reduced.DiskRead == nil && reduced.DiskWrite == nil && reduced.DiskUsed == nil {
 		return fail()
-	}
-	if firstRisk := series.Points[0]; firstRisk.ThrottledNanos.Known && firstRisk.OOMKills.Known {
-		// Cumulative counters include runner boot before job start. Only an
-		// increase during the job window (or a positive closing reading when no
-		// earlier baseline existed) is attributed to this job.
-		if lastThrottled.Known && lastThrottled.Value == firstRisk.ThrottledNanos.Value {
-			risks &^= JobSizingThrottled
-		}
-		if lastOOM.Known && lastOOM.Value == firstRisk.OOMKills.Value {
-			risks &^= JobSizingOOM
-		}
-	} else {
-		riskKnown = false
 	}
 	// Complete coverage in the timing reducer means nominal sample
 	// completions meet both edges. If a read has a nonzero bracket, do
