@@ -1,6 +1,7 @@
 package admission
 
 import (
+	"bytes"
 	"database/sql"
 	"errors"
 	"os"
@@ -50,7 +51,22 @@ func TestTier1BackupWALAndRestoreRemainDisabled(t *testing.T) {
 	if err := RestoreSQLite(ctx, restored, filepath.Join(dir, "double-restore.db")); err == nil {
 		t.Fatal("restored a non-archive")
 	}
+	if report, err := AssessRecoverySQLiteFile(ctx, s.path, "", 1); err == nil || report.ResumeAuthorized || report.GlobalAllocated != nil {
+		t.Fatal("assessed active v33 writer")
+	}
 	for path, kind := range map[string]string{backup: "archive", file: "archive", restored: "restored"} {
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		report, err := AssessRecoverySQLiteFile(ctx, path, "", 1)
+		if err != nil || report.ArtifactKind != kind || report.ResumeAuthorized || len(report.Blockers) == 0 ||
+			report.GlobalAllocated == nil || report.GlobalAllocated.Runners != 1 || len(report.Entries) != 0 {
+			t.Fatalf("unreported reserved lane on %s: %+v %v", kind, report, err)
+		}
+		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+			t.Fatal("assessment changed disabled artifact", err)
+		}
 		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
 			if _, err := os.Stat(path + suffix); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("required %s", suffix)
@@ -124,6 +140,9 @@ func TestTier1BackupRefusesCatalogDrift(t *testing.T) {
 				t.Fatal(err)
 			}
 			db.Close()
+			if report, err := AssessRecoverySQLiteFile(ctx, copy, "", 1); err == nil || report.GlobalAllocated != nil {
+				t.Fatal("assessed damaged archive", tc.stmt)
+			}
 			output := filepath.Join(dir, "rejected.db")
 			if err := RestoreSQLite(ctx, copy, output); err == nil {
 				t.Fatal("accepted drift", tc.stmt)
@@ -166,6 +185,11 @@ func TestTier1BackupUnknownChargeSurvivesRestore(t *testing.T) {
 		t.Fatal("source changed")
 	}
 	for _, copy := range []string{backup, restored} {
+		report, err := AssessRecoverySQLiteFile(ctx, copy, "", 1)
+		if err != nil || report.ResumeAuthorized || report.GlobalAllocated == nil || *report.GlobalAllocated != req.Resources ||
+			len(report.Entries) != 1 || !report.Entries[0].LedgerCharged || report.Entries[0].State != "unknown" {
+			t.Fatalf("unknown missing from recovery assessment: %+v %v", report, err)
+		}
 		db, err := sql.Open("sqlite3", "file:"+copy+"?mode=ro")
 		if err != nil {
 			t.Fatal(err)
@@ -176,5 +200,42 @@ func TestTier1BackupUnknownChargeSurvivesRestore(t *testing.T) {
 		if err != nil || snap.Ready || snap.Reservations[req.Key].State != "unknown" || snap.Allocated.Global != req.Resources {
 			t.Fatalf("missing retained charge %+v %v", snap.Allocated, err)
 		}
+	}
+
+	// Disabled copies are standalone. Never ignore or clean a sidecar, or
+	// infer release from a row without the authenticated historical chain.
+	refuse := func(path string) {
+		t.Helper()
+		if got, err := AssessRecoverySQLiteFile(ctx, path, "", 1); err == nil || got.Entries != nil || got.GlobalAllocated != nil {
+			t.Fatalf("unsafe assessment: %+v %v", got, err)
+		}
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if err := os.WriteFile(restored+suffix, []byte("retained"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		refuse(restored)
+		if b, err := os.ReadFile(restored + suffix); err != nil || string(b) != "retained" {
+			t.Fatal("changed sidecar")
+		}
+		if err := os.Remove(restored + suffix); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for copy, stmt := range map[string]string{
+		restored: "DELETE FROM audit WHERE kind='backup_created'",
+		backup: `INSERT INTO releases(request_key,pool,host,cpu,ram,disk,runners,absence_digest,record,released_at)
+			SELECT request_key,pool,host,cpu,ram,disk,runners,lower(hex(zeroblob(32))),CAST('{}' AS BLOB),created_at FROM reservations`,
+	} {
+		db, err := sql.Open("sqlite3", copy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.Exec(stmt)
+		db.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		refuse(copy)
 	}
 }
