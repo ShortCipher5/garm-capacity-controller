@@ -31,6 +31,7 @@ type writerAnchorConfiguration struct {
 }
 
 type configuration struct {
+	AdditionalScopesFile           string                           `json:"additional_scopes_file,omitempty"`
 	SiteCutover                    *siteCutoverConfig               `json:"tier3_site_cutover,omitempty"`
 	SiteAssignments                bool                             `json:"tier3_site_assignments,omitempty"`
 	SiteCollectorLeaf              string                           `json:"tier3_collector_leaf,omitempty"`
@@ -99,6 +100,10 @@ func run(ctx context.Context, args []string) error {
 		defer releaseSite()
 		defer releaseOwner()
 	}
+	if c.AdditionalScopesFile != "" && managedgarm.ValidateSupervisorFilePath(c.AdditionalScopesFile) != nil {
+		return managedgarm.ErrBoundary
+	}
+	options.AdditionalScopesFile = c.AdditionalScopesFile
 	for _, path := range []string{c.TLS.CA, c.TLS.Certificate, c.TLS.Key, c.ClientCertificateFile, c.Journal} {
 		if managedgarm.ValidateSupervisorFilePath(path) != nil {
 			return managedgarm.ErrBoundary
@@ -178,9 +183,9 @@ func run(ctx context.Context, args []string) error {
 		defer custody.Close()
 		var service *managedwriter.Service
 		if anchor != nil {
-			service, e = managedwriter.NewReadOnlyServiceWithAnchor(ctx, c.Boundary, custody, anchor, trust, c.ClientLeaf, c.SourceInspectorLeaf, c.Providers, c.Pools, c.Repositories)
+			service, e = managedwriter.NewReadOnlyServiceWithAnchor(ctx, c.Boundary, custody, anchor, trust, c.ClientLeaf, c.SourceInspectorLeaf, c.Providers, c.Pools, c.Repositories, c.AdditionalScopesFile)
 		} else {
-			service, e = managedwriter.NewReadOnlyServiceWithCustody(ctx, c.Boundary, custody, trust, c.ClientLeaf, c.SourceInspectorLeaf, c.Providers, c.Pools, c.Repositories)
+			service, e = managedwriter.NewReadOnlyServiceWithCustody(ctx, c.Boundary, custody, trust, c.ClientLeaf, c.SourceInspectorLeaf, c.Providers, c.Pools, c.Repositories, c.AdditionalScopesFile)
 		}
 		if e != nil {
 			return e

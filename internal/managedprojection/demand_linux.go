@@ -3,13 +3,24 @@ package managedprojection
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 	"strings"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 )
 
 // Scope and strip at the credential boundary. Unknown provider-owned pools in
 // permitted repositories remain visible; visibility is not enrollment.
 func Demand(raw []byte, path string, providers, repositories map[string]bool) ([]byte, error) {
+	return FleetDemand(raw, path, providers, repositories, nil)
+}
+
+// FleetDemand keeps startup visibility unchanged. Added providers do not
+// authorize an arbitrary cross product of repositories and pools.
+func FleetDemand(raw []byte, path string, providers, repositories map[string]bool, pins map[string]PoolPin) ([]byte, error) {
+	extraRepos := map[string]bool{}
+	for _, p := range pins {
+		extraRepos[p.Repository] = true
+	}
 	single := strings.HasPrefix(path, "/api/v1/pools/")
 	jobs := path == "/api/v1/jobs"
 	if !single && path != "/api/v1/pools" && !jobs {
@@ -43,7 +54,7 @@ func Demand(raw []byte, path string, providers, repositories map[string]bool) ([
 				return nil, managedgarm.ErrBoundary
 			}
 		}
-		if !repositories[repo] {
+		if !repositories[repo] && !extraRepos[repo] {
 			if single {
 				return nil, managedgarm.ErrBoundary
 			}
@@ -54,17 +65,21 @@ func Demand(raw []byte, path string, providers, repositories map[string]bool) ([
 			if json.Unmarshal(obj["provider_name"], &provider) != nil || provider == "" {
 				return nil, managedgarm.ErrBoundary
 			}
-			if !providers[provider] {
+			var id string
+			if single || len(pins) > 0 {
+				if json.Unmarshal(obj["id"], &id) != nil || single && id != strings.TrimPrefix(path, "/api/v1/pools/") {
+					return nil, managedgarm.ErrBoundary
+				}
+			}
+			if pin, ok := pins[id]; ok {
+				if pin.Repository != repo || pin.Provider != provider {
+					return nil, managedgarm.ErrBoundary
+				}
+			} else if !providers[provider] || !repositories[repo] {
 				if single {
 					return nil, managedgarm.ErrBoundary
 				}
 				continue
-			}
-			if single {
-				var id string
-				if json.Unmarshal(obj["id"], &id) != nil || id != strings.TrimPrefix(path, "/api/v1/pools/") {
-					return nil, managedgarm.ErrBoundary
-				}
 			}
 		}
 		projected := map[string]json.RawMessage{}

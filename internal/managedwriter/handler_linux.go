@@ -22,27 +22,29 @@ import (
 // Options is immutable for a handler/service lifetime. ReadOnly removes mutation
 // routes; it never expands the existing authenticated read allowlist.
 type Options struct {
-	ReadOnly          bool
-	SiteAssignments   bool
-	SiteGuard         string
-	SiteEpoch         uint64
-	SiteCollectorLeaf string
+	AdditionalScopesFile string
+	ReadOnly             bool
+	SiteAssignments      bool
+	SiteGuard            string
+	SiteEpoch            uint64
+	SiteCollectorLeaf    string
 }
 
 type Handler struct {
-	readOnly        bool
-	siteAssignments bool
-	siteGuard       string
-	siteEpoch       uint64
-	inspector       *[32]byte
-	siteCollector   *[32]byte
-	providers       map[string]bool
-	repositories    map[string]bool
-	pools           map[string]bool
-	session         *managedgarm.Session
-	manager         *garmmanagement.Manager
-	custodied       *garmmanagement.CustodiedSettingsView
-	leaf            [32]byte
+	additionalScopesFile string
+	readOnly             bool
+	siteAssignments      bool
+	siteGuard            string
+	siteEpoch            uint64
+	inspector            *[32]byte
+	siteCollector        *[32]byte
+	providers            map[string]bool
+	repositories         map[string]bool
+	pools                map[string]bool
+	session              *managedgarm.Session
+	manager              *garmmanagement.Manager
+	custodied            *garmmanagement.CustodiedSettingsView
+	leaf                 [32]byte
 }
 
 func New(session *managedgarm.Session, journal *garmmanagement.Journal, clientLeaf string, providers, pools, repositories []string) (*Handler, error) {
@@ -65,7 +67,7 @@ func newHandler(ctx context.Context, session *managedgarm.Session, journal *garm
 	if e != nil {
 		return nil, e
 	}
-	h := &Handler{readOnly: options.ReadOnly, siteAssignments: options.SiteAssignments, siteGuard: options.SiteGuard, siteEpoch: options.SiteEpoch, session: session, providers: map[string]bool{}, repositories: map[string]bool{}, pools: map[string]bool{}}
+	h := &Handler{additionalScopesFile: options.AdditionalScopesFile, readOnly: options.ReadOnly, siteAssignments: options.SiteAssignments, siteGuard: options.SiteGuard, siteEpoch: options.SiteEpoch, session: session, providers: map[string]bool{}, repositories: map[string]bool{}, pools: map[string]bool{}}
 	if custody != nil {
 		h.custodied, e = garmmanagement.NewCustodiedSettingsView(ctx, remote, custody, journal)
 	} else {
@@ -132,7 +134,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.siteCollector != nil && subtle.ConstantTimeCompare(leaf[:], h.siteCollector[:]) == 1 {
-		h.serveSiteCollector(w, r, fail)
+		// The independently pinned site collector retains its complete
+		// startup assignment scope through the separate cutover protocol.
+		collector := *h
+		collector.additionalScopesFile = ""
+		collector.serveSiteCollector(w, r, fail)
 		return
 	}
 	if subtle.ConstantTimeCompare(leaf[:], h.leaf[:]) != 1 {
@@ -209,6 +215,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pool := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, prefix), suffix)
+	if !h.pools[pool] {
+		fail(http.StatusNotFound)
+		return
+	}
 	media, _, e := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if e != nil || media != "application/json" {
 		fail(415)

@@ -48,23 +48,23 @@ func NewServiceWithOptions(ctx context.Context, boundary managedgarm.Specificati
 // NewReadOnlyServiceWithCustody holds the caller-owned local custody for
 // startup and every protected Resume. It cannot install a mutation route.
 // The caller must keep ownership until after the service is stopped/closed.
-func NewReadOnlyServiceWithCustody(ctx context.Context, boundary managedgarm.Specification, custody *garmmanagement.WriterCustody, trust *tls.Config, clientLeaf, inspectorLeaf string, providers, pools, repositories []string) (*Service, error) {
+func NewReadOnlyServiceWithCustody(ctx context.Context, boundary managedgarm.Specification, custody *garmmanagement.WriterCustody, trust *tls.Config, clientLeaf, inspectorLeaf string, providers, pools, repositories []string, additionalScopesFile string) (*Service, error) {
 	journal := custody.Journal()
 	if journal == nil {
 		return nil, garmmanagement.ErrWriterCustodyUnavailable
 	}
-	return newService(ctx, boundary, journal, trust, clientLeaf, inspectorLeaf, providers, pools, repositories, Options{ReadOnly: true}, custody, nil)
+	return newService(ctx, boundary, journal, trust, clientLeaf, inspectorLeaf, providers, pools, repositories, Options{ReadOnly: true, AdditionalScopesFile: additionalScopesFile}, custody, nil)
 }
 
 // NewReadOnlyServiceWithAnchor adds an external, independently pinned
 // high-water observation to local custody. The installation's roles and
 // restore domains must be reviewed separately. It installs no writable route.
-func NewReadOnlyServiceWithAnchor(ctx context.Context, boundary managedgarm.Specification, custody *garmmanagement.WriterCustody, anchor *writeranchor.Client, trust *tls.Config, clientLeaf, inspectorLeaf string, providers, pools, repositories []string) (*Service, error) {
+func NewReadOnlyServiceWithAnchor(ctx context.Context, boundary managedgarm.Specification, custody *garmmanagement.WriterCustody, anchor *writeranchor.Client, trust *tls.Config, clientLeaf, inspectorLeaf string, providers, pools, repositories []string, additionalScopesFile string) (*Service, error) {
 	journal := custody.Journal()
 	if journal == nil || anchor == nil {
 		return nil, writeranchor.ErrUnavailable
 	}
-	return newService(ctx, boundary, journal, trust, clientLeaf, inspectorLeaf, providers, pools, repositories, Options{ReadOnly: true}, custody, anchor)
+	return newService(ctx, boundary, journal, trust, clientLeaf, inspectorLeaf, providers, pools, repositories, Options{ReadOnly: true, AdditionalScopesFile: additionalScopesFile}, custody, anchor)
 }
 
 func newService(ctx context.Context, boundary managedgarm.Specification, journal *garmmanagement.Journal, trust *tls.Config, clientLeaf, inspectorLeaf string, providers, pools, repositories []string, options Options, custody *garmmanagement.WriterCustody, anchor *writeranchor.Client) (*Service, error) {

@@ -214,6 +214,10 @@ the corresponding approval and bundle. Detached pools are skipped on restart.
 
 ### Refresh gateway and host demand without a restart
 
+First approve the exact pool, repository and provider on each
+[managed stock service](managed-stock-additions.md). The gateway and host
+files below cannot extend the stock service's independent read scope.
+
 Configure these optional paths during initial commissioning. Each file must
 be an absolute path to an owner-only regular file under the control of the
 respective service operator. Publish by atomic replacement. Keep each

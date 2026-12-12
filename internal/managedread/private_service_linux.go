@@ -17,6 +17,7 @@ import (
 // PrivateStockConfig is read exclusively by the inventory process. The
 // dashboard must not mount this configuration, bearer or private TLS key.
 type PrivateStockConfig struct {
+	AdditionalScopesFile   string               `json:"additional_scopes_file,omitempty"`
 	Listen                 string               `json:"listen"`
 	StockEndpoint          string               `json:"stock_endpoint"`
 	StockController        string               `json:"stock_controller"`
@@ -45,6 +46,7 @@ func privateServer(source Source, c PrivateStockConfig, inbound *tls.Config) (*h
 	if err != nil {
 		return nil, err
 	}
+	h.additionalScopesFile = c.AdditionalScopesFile
 	// Accept only the credentials actually loaded for the service. Normal
 	// chain and clientAuth verification runs before the Handler's exact leaf check.
 	mtls := &tls.Config{Certificates: inbound.Certificates, ClientCAs: inbound.RootCAs.Clone(),
