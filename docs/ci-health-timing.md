@@ -347,6 +347,16 @@ one rotation takes at least 100 minutes. Workflows without a positive observatio
 in the current batch do not publish archived assignments. Capacity accounting
 and owner counter sampling operate independently of the GitHub batch.
 
+For [active fleet enrollment](guarded-dir-scaling.md#adding-a-repository-to-an-active-guarded-writer),
+the dashboard picks up each newly approved repository in its polling rotation.
+Restart restores the committed templates and their approvals before the first
+poll. A new reader uses the same frozen GitHub trust and dashboard rate limit.
+It must observe each workflow again before displaying its recorded jobs.
+Queue sightings, active-run locators and link permissions do not transfer
+between readers. Running jobs keep their original lifecycle reader. Sizing
+continues to use the original assignment, workflow, consumed grant and profile
+revision, including for runners that have already retired.
+
 The fleet listener polls the authenticated original directory owner every
 30 seconds. The owner verifies the running instance around a read through
 the payload cgroup descriptor it retained at START. After an exact job

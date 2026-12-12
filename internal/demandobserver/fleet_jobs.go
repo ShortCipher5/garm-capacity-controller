@@ -11,12 +11,14 @@ import (
 // FleetJobSources is owned by one writer. New approvals can bind an additional
 // exact repository but must never replace the reader for a running assignment.
 type FleetJobSources struct {
-	mu         sync.RWMutex
-	base       *CIHealthSource
-	open       func(demandrepair.Repository) (*demandrepair.GitHubClient, error)
-	configured []demandrepair.Repository
-	readers    map[string]*CIHealthSource
-	ids        map[int64]string
+	mu          sync.RWMutex
+	base        *CIHealthSource
+	history     *CIHealthSource
+	openHistory func([]demandrepair.Repository) (*demandrepair.GitHubClient, error)
+	open        func([]demandrepair.Repository) (*demandrepair.GitHubClient, error)
+	configured  []demandrepair.Repository
+	readers     map[string]*CIHealthSource
+	ids         map[int64]string
 }
 
 func NewFleetJobSources(c Config, in CIHealthInput) (*FleetJobSources, error) {
@@ -30,12 +32,17 @@ func NewFleetJobSources(c Config, in CIHealthInput) (*FleetJobSources, error) {
 		f.readers[repo.GarmID] = base
 		f.ids[repo.GitHubID] = repo.GarmID
 	}
+	if err := f.replaceHistory(base.Repositories()); err != nil {
+		base.Close()
+		return nil, err
+	}
 	return f, nil
 }
 
 func (f *FleetJobSources) Close() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.history.Close()
 	for _, reader := range f.readers {
 		reader.Close()
 	}
@@ -75,7 +82,7 @@ func (f *FleetJobSources) ApprovedReader(repo demandrepair.CIRepository, publish
 	if f.readers[repo.GarmID] != nil || len(f.readers) >= 100 {
 		return nil, ErrObserver
 	}
-	client, err := f.open(repo.Repository)
+	client, err := f.open([]demandrepair.Repository{repo.Repository})
 	if err != nil {
 		return nil, ErrObserver
 	}
@@ -86,10 +93,44 @@ func (f *FleetJobSources) ApprovedReader(repo demandrepair.CIRepository, publish
 	if !publish {
 		return nil, nil
 	}
+	if err := f.replaceHistory(append(f.history.Repositories(), repo)); err != nil {
+		return nil, err
+	}
 	life, cancel := context.WithCancel(f.base.life)
 	view := &CIHealthSource{life: life, cancel: cancel, client: client, source: source, queued: f.base.queued}
 	f.readers[repo.GarmID] = view
 	f.ids[repo.GitHubID] = repo.GarmID
 	f.configured = append(f.configured, repo.Repository)
 	return view, nil
+}
+
+// HistoryReader returns an immutable view of all approved repositories. Each
+// successful addition retires the previous dashboard reader, including its
+// link leases. Running jobs keep their original, separate reader.
+func (f *FleetJobSources) HistoryReader() *CIHealthSource {
+	if f == nil {
+		return nil
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.history
+}
+
+func (f *FleetJobSources) replaceHistory(repos []demandrepair.CIRepository) error {
+	approved := make([]demandrepair.Repository, len(repos))
+	for i, repo := range repos {
+		approved[i] = repo.Repository
+	}
+	client, err := f.openHistory(approved)
+	if err != nil {
+		return ErrObserver
+	}
+	source, err := demandrepair.NewCIHealthSource(client, repos)
+	if err != nil || source.SourceID() != f.base.SourceID() {
+		return ErrObserver
+	}
+	life, cancel := context.WithCancel(f.base.life)
+	f.history.Close()
+	f.history = &CIHealthSource{life: life, cancel: cancel, client: client, source: source, queued: make(chan struct{}, 1)}
+	return nil
 }

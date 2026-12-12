@@ -30,12 +30,42 @@ import (
 func checkRetiredTurnoverHistory(t *testing.T, x *tier1writer.UnattendedFixture, receipts []tier1writer.GatewayDeleteResponse) {
 	ctx := t.Context()
 	t.Helper()
-	source, jobs := x.TurnoverSource()
+	original, jobs := x.TurnoverSource()
+	readers := x.InitialHistoryReaders()
+	first := readers.HistoryReader()
+	snap, sizing, err := adminview.NewDirFleetSnapshots(readers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Stop()
+	defer sizing.Stop()
+	// The ledger already holds the second repository's retired runner.
+	// It cannot appear in this dashboard until the reader is approved.
+	before := time.Now().UTC()
+	prior, err := adminview.BuildDirFleetSizingAdvisories(ctx, x.Server.Store(), first, nil, before)
+	if err != nil || len(prior) == 0 {
+		t.Fatal("initial history unavailable", err)
+	}
+	for _, row := range prior {
+		if row.Scope.RepositoryID != first.Repositories()[0].GitHubID {
+			t.Fatal("unenrolled cohort reached the dashboard")
+		}
+	}
+	if err := sizing.PublishCohorts(before, prior); err != nil {
+		t.Fatal(err)
+	}
 	var repos []string
-	var scopes []adminview.CIHealthRepository
-	for _, r := range source.Repositories() {
+	for _, r := range original.Repositories() {
 		repos = append(repos, r.GarmID)
-		scopes = append(scopes, adminview.CIHealthRepository{Source: source.SourceID(), RepositoryID: r.GitHubID})
+		if readers.Reader(r.GarmID) == nil {
+			if _, err := readers.ApprovedReader(r, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	source := readers.HistoryReader()
+	if first.LifetimeActive() || source == first || source.SourceID() != original.SourceID() || len(source.Repositories()) != len(repos) {
+		t.Fatal("dynamic dashboard lost approved source")
 	}
 	// The source accepts GitHub query bounds with whole-second precision.
 	end := time.Now().UTC().Truncate(time.Second)
@@ -43,21 +73,14 @@ func checkRetiredTurnoverHistory(t *testing.T, x *tier1writer.UnattendedFixture,
 	if err != nil || cycle.State() != cihealthsource.CycleObserved || len(cycle.Facts()) != len(receipts) {
 		t.Fatalf("shared GitHub cycle: state=%v attempts=%d err=%v", cycle.State(), len(cycle.Facts()), err)
 	}
-	snap, err := adminview.NewCIHealthSnapshot(scopes)
-	if err != nil {
-		t.Fatal(err)
+	if err := snap.PublishDirFleetTiming(ctx, cycle, original, x.Server.Store()); err == nil {
+		t.Fatal("same-origin reader borrowed another source's cycle")
 	}
-	defer snap.Stop()
 	if err := snap.PublishDirFleetTiming(ctx, cycle, source, x.Server.Store()); err != nil {
 		t.Fatal(err)
 	}
 	// The A/B/A fixture runs only retries. They remain separately visible
 	// but cannot supply primary evidence for a sizing target.
-	sizing, err := adminview.NewCISizingSnapshot(scopes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sizing.Stop()
 	asOf := time.Now().UTC()
 	advisories, err := adminview.BuildDirFleetSizingAdvisories(ctx, x.Server.Store(), source, nil, asOf)
 	if err != nil || len(advisories) < 2 {

@@ -242,7 +242,7 @@ func run(ctx context.Context, cfg configuration, checkOnly bool) error {
 			return strings.TrimSpace(string(raw)), nil
 		}
 		var ghClient *demandrepair.GitHubClient
-		var extend func(demandrepair.Repository) (*demandrepair.GitHubClient, error)
+		var extend func([]demandrepair.Repository) (*demandrepair.GitHubClient, error)
 		if gd.AdditionalDemandFile != "" {
 			ghClient, extend, err = demandrepair.NewFleetJobGitHub(gh.Endpoint, gh.Authority, gh.Reference, resolve, ghTLS, repos)
 		} else {

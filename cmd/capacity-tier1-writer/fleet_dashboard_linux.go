@@ -156,8 +156,9 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		return mux, nil
 	}
 	commissioned := cfg.GuardedDirRollout != nil && cfg.GuardedDirRollout.CommissionedLiveReady()
+	historyReady := make(chan struct{})
 	if usage == nil && cfg.GuardedDirJobs != nil {
-		snapshot, sizing, stopHistory, err = startDirFleetHistory(ctx, srv, cfg)
+		snapshot, sizing, stopHistory, err = startDirFleetHistory(ctx, srv, jobs, historyReady)
 		if err != nil {
 			return nil, err
 		}
@@ -167,6 +168,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		stopHistory()
 		return nil, err
 	}
+	close(historyReady)
 	stopFleetHistory, err := hostmetrics.StartFleetObservations(ctx, cfg.FleetDashboard.HostObservations, store, authority.Generation, func(event string) { log.Print(event) })
 	if err != nil {
 		stop()

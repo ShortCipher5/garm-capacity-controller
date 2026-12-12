@@ -93,6 +93,14 @@ func newCIHealthSource(c Config, in CIHealthInput, fleet *FleetJobSources) (*CIH
 	var client *demandrepair.GitHubClient
 	if fleet != nil {
 		client, fleet.open, err = demandrepair.NewFleetJobGitHub(c.GitHubEndpoint, c.GitHubAuthority, ref, resolve, roots, allowed)
+		if err == nil {
+			// Keep the dashboard's existing independent polling budget. Freeze
+			// exactly the same endpoint, credential path, and roots as lifecycle.
+			_, fleet.openHistory, err = demandrepair.NewFleetJobGitHub(c.GitHubEndpoint, c.GitHubAuthority, ref, resolve, roots, allowed)
+			if err != nil {
+				client.Close()
+			}
+		}
 	} else {
 		client, err = demandrepair.NewCIHealthGitHub(c.GitHubEndpoint, c.GitHubAuthority, ref, resolve, roots, allowed)
 	}

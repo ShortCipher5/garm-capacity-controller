@@ -131,7 +131,7 @@ func ciHistoryMetricView(m cihealth.RetainedTrendMetric) ciHistoryMetric {
 // timing cycle. The source supplied an opaque permission/retention lease.
 // No historical data is attached to the ordinary timing-only path.
 func (s *CIHealthSnapshot) PublishRetainedTrends(source cihealthsource.WorkflowTrendsSnapshot) error {
-	if s == nil || s.clock == nil {
+	if s == nil || s.clock == nil || s.scopes == nil {
 		return ErrConfiguration
 	}
 	at, expires, rows, ok := source.Summary()
@@ -142,10 +142,11 @@ func (s *CIHealthSnapshot) PublishRetainedTrends(source cihealthsource.WorkflowT
 	seen := make(map[cihealth.TrendScope]bool, len(rows))
 	jobs := make(map[string]ciJobLinkTarget)
 	runs := make(map[string]ciRunLinkTarget)
+	scopes := s.scopes()
 	for _, row := range rows {
 		key := row.Scope
 		allowed := false
-		for _, scope := range s.scopes {
+		for _, scope := range scopes {
 			if scope.source == key.Source && scope.repository == key.RepositoryID {
 				allowed = true
 				break

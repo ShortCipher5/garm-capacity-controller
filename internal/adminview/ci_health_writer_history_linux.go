@@ -13,6 +13,30 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 )
 
+// NewDirFleetSnapshots is restricted to a writer-owned, independently
+// approved repository set. Ordinary dashboard snapshots remain fixed to
+// their startup enrollment. HTTP reads still serve only pre-encoded data.
+func NewDirFleetSnapshots(jobs *demandobserver.FleetJobSources) (*CIHealthSnapshot, *CISizingSnapshot, error) {
+	current := func() []ciViewScope {
+		reader := jobs.HistoryReader()
+		if !reader.LifetimeActive() {
+			return nil
+		}
+		var repos []CIHealthRepository
+		for _, r := range reader.Repositories() {
+			repos = append(repos, CIHealthRepository{Source: reader.SourceID(), RepositoryID: r.GitHubID})
+		}
+		scopes, _ := approvedCIScopes(repos)
+		return scopes
+	}
+	if len(current()) == 0 {
+		return nil, nil, ErrConfiguration
+	}
+	observed := func(c cihealthsource.Cycle) bool { return c.ObservedBy(jobs.HistoryReader()) }
+	return &CIHealthSnapshot{scopes: current, dirCycle: observed, clock: time.Now, generation: &ciHealthGeneration{}},
+		&CISizingSnapshot{scopes: current, clock: time.Now, generation: &ciSizingGeneration{}}, nil
+}
+
 type ciRecordedJob struct {
 	Conclusion      cihealth.Conclusion    `json:"conclusion,omitempty"`
 	Source          string                 `json:"source"`
@@ -45,6 +69,9 @@ type ciRecordedHistory struct {
 }
 
 func (s *CIHealthSnapshot) PublishDirFleetTiming(ctx context.Context, cycle cihealthsource.Cycle, source *demandobserver.CIHealthSource, ledger *admission.SQLiteStore) error {
+	if s == nil || !cycle.ObservedBy(source) || s.dirCycle != nil && !s.dirCycle(cycle) {
+		return ErrConfiguration
+	}
 	if err := s.PublishLiveTiming(cycle, source); err != nil {
 		return err
 	}

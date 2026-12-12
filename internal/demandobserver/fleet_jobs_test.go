@@ -26,7 +26,7 @@ func TestFleetJobSourcesFrozenAuthorizationAndSharedThrottle(t *testing.T) {
 			fmt.Fprint(w, `{"id":4,"run_id":7,"status":"queued","labels":[]}`)
 		case "/repos/team/new/actions/runs/7":
 			fmt.Fprint(w, `{"id":7,"workflow_id":42,"repository":{"id":32}}`)
-		case "/repos/team/new/actions/jobs/5":
+		case "/repos/team/new/actions/jobs/5", "/repos/team/old/actions/runs":
 			w.Header().Set("Retry-After", "60")
 			w.WriteHeader(http.StatusTooManyRequests)
 		default:
@@ -71,10 +71,23 @@ func TestFleetJobSourcesFrozenAuthorizationAndSharedThrottle(t *testing.T) {
 	if _, err := f.ApprovedReader(repo, false); err != nil || f.Reader("two") != nil {
 		t.Fatal("review changed active readers", err)
 	}
+	history := f.HistoryReader()
+	query := demandrepair.CIRunQuery{Status: "queued", Page: 1}
+	if _, err := history.ListCIRuns(t.Context(), "one", query); err == nil || calls.Load() != 1 {
+		t.Fatal("dashboard rate limit not observed")
+	}
 	second, err := f.ApprovedReader(repo, true)
 	if err != nil {
 		t.Fatal(err)
 	}
+	next := f.HistoryReader()
+	if history.LifetimeActive() || !next.LifetimeActive() || len(next.Repositories()) != 2 {
+		t.Fatal("history reader did not rotate")
+	}
+	if _, err := next.ListCIRuns(t.Context(), "two", query); err == nil || calls.Load() != 1 {
+		t.Fatal("new enrollment reset dashboard rate limit")
+	}
+	calls.Store(0)
 	first := f.Reader("one")
 	if first.queued != second.queued || len(first.Repositories()) != 1 || first.Repositories()[0].GarmID != "one" {
 		t.Fatal("original source changed or throttle diverged")
@@ -92,7 +105,7 @@ func TestFleetJobSourcesFrozenAuthorizationAndSharedThrottle(t *testing.T) {
 		t.Fatal("sibling escaped shared rate limit")
 	}
 	f.Close()
-	if first.LifetimeActive() || second.LifetimeActive() {
+	if first.LifetimeActive() || second.LifetimeActive() || next.LifetimeActive() {
 		t.Fatal("reader outlived writer")
 	}
 }

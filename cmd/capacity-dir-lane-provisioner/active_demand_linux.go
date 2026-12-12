@@ -23,7 +23,7 @@ type fleetDemand struct {
 	laneprovision.GarmDemandSource
 	config *garmDemandConfig
 	reader *garmapi.DemandClient
-	extend func(demandrepair.Repository) (*demandrepair.GitHubClient, error)
+	extend func([]demandrepair.Repository) (*demandrepair.GitHubClient, error)
 }
 
 type demandAdditions struct {
@@ -61,7 +61,7 @@ func (f fleetDemand) current() (laneprovision.GarmDemandSource, error) {
 		if names[name] || r.GitHubID <= 0 || numeric[r.GitHubID] || source.NumericByGarmRepo[r.GarmID] != 0 {
 			return empty, errConfig
 		}
-		reader, err := f.extend(demandrepair.Repository{Host: c.GitHub.Authority, GarmID: r.GarmID, Owner: r.Owner, Name: r.Name})
+		reader, err := f.extend([]demandrepair.Repository{{Host: c.GitHub.Authority, GarmID: r.GarmID, Owner: r.Owner, Name: r.Name}})
 		if err != nil {
 			return empty, errConfig
 		}

@@ -31,7 +31,7 @@ type dirSizingCohortKey struct {
 // are never blended, and missing usage or risk evidence stays explicit.
 // The result is strictly advisory and performs no settings or capacity write.
 func BuildDirFleetSizingAdvisories(ctx context.Context, ledger *admission.SQLiteStore, source *demandobserver.CIHealthSource, scopes []cihealth.TrendScope, at time.Time) ([]cihealth.JobSizingAdvisory, error) {
-	if ledger == nil || source == nil || ctx == nil || ctx.Err() != nil || at.IsZero() || len(scopes) > maxDirSizingScopes {
+	if ledger == nil || !source.LifetimeActive() || ctx == nil || ctx.Err() != nil || at.IsZero() || len(scopes) > maxDirSizingScopes {
 		return nil, ErrConfiguration
 	}
 	at = at.UTC()

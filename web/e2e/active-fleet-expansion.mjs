@@ -53,6 +53,8 @@ try {
 
   // 1. Enroll a third server, repository and disabled pool on the live writer.
   const scopes = page.getByRole("region", { name: "Commissioned pools" });
+  await scopes.getByText("Before enrolling a new pool", {exact:true}).click();
+  await expect(scopes.getByText(/managed stock reader and gateway approvals/)).toBeVisible();
   await scopes.getByRole("button", { name: "Load available enrollments" }).click();
   const enrollForm = scopes.getByRole("form", { name: "Review scope enrollment" });
   await enrollForm.getByLabel("Staged server / pool").selectOption("host-c-pool-c");

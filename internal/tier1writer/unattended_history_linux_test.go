@@ -34,6 +34,7 @@ type turnoverHistorySource struct {
 	demand    *demandrepair.GitHubClient
 	exact     *demandrepair.CIHealthSource
 	dashboard *demandobserver.CIHealthSource
+	config    demandobserver.Config
 }
 
 func newTurnoverHistorySource(t *testing.T, repos []demandrepair.CIRepository) *turnoverHistorySource {
@@ -74,6 +75,7 @@ func newTurnoverHistorySource(t *testing.T, repos []demandrepair.CIRepository) *
 	if err != nil {
 		t.Fatal(err)
 	}
+	h.config = cfg
 	h.dashboard, err = demandobserver.NewCIHealthSource(cfg, input)
 	if err != nil || h.dashboard.SourceID() != h.exact.SourceID() {
 		t.Fatalf("shared authenticated source: %v", err)
@@ -178,4 +180,19 @@ func (x *UnattendedFixture) TurnoverSource() (*demandobserver.CIHealthSource, []
 		}
 	}
 	return x.history.dashboard, out
+}
+
+// InitialHistoryReaders starts with just the original repository. Keep
+// the second repository outside both the startup pins and the locator file.
+func (x *UnattendedFixture) InitialHistoryReaders() *demandobserver.FleetJobSources {
+	x.t.Helper()
+	cfg := x.history.config
+	first := x.history.repos[0]
+	cfg.Repositories = []demandrepair.Repository{first.Repository}
+	readers, err := demandobserver.NewFleetJobSources(cfg, demandobserver.CIHealthInput{Enabled: true, Repositories: []demandobserver.CIHealthRepositoryPin{{GarmID: first.GarmID, GitHubID: first.GitHubID}}})
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	x.t.Cleanup(readers.Close)
+	return readers
 }

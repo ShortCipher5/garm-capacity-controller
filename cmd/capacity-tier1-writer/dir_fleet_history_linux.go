@@ -15,32 +15,16 @@ import (
 
 // Use the existing exact GitHub repository enrollment. Read-only observations
 // never provision runners or advance a retirement and share no writer token.
-func startDirFleetHistory(ctx context.Context, srv *tier1writer.Server, cfg writerServeConfig) (*adminview.CIHealthSnapshot, *adminview.CISizingSnapshot, func(), error) {
-	if cfg.GuardedDirJobs == nil || srv == nil {
+func startDirFleetHistory(ctx context.Context, srv *tier1writer.Server, jobs *demandobserver.FleetJobSources, ready <-chan struct{}) (*adminview.CIHealthSnapshot, *adminview.CISizingSnapshot, func(), error) {
+	if jobs == nil || srv == nil {
 		return nil, nil, nil, errConfig
 	}
 	_, authority, err := srv.Store().LookupTier1Activation(ctx)
 	if err != nil || authority.Status != "active" || authority.AuthorityID != srv.AuthorityID() {
 		return nil, nil, nil, errConfig
 	}
-	source, err := openWriterLifecycleSource(*cfg.GuardedDirJobs)
+	snapshot, sizing, err := adminview.NewDirFleetSnapshots(jobs)
 	if err != nil {
-		return nil, nil, nil, err
-	}
-	var scopes []adminview.CIHealthRepository
-	var repos []string
-	for _, r := range source.Repositories() {
-		scopes = append(scopes, adminview.CIHealthRepository{Source: source.SourceID(), RepositoryID: r.GitHubID})
-		repos = append(repos, r.GarmID)
-	}
-	snapshot, err := adminview.NewCIHealthSnapshot(scopes)
-	if err != nil {
-		source.Close()
-		return nil, nil, nil, err
-	}
-	sizing, err := adminview.NewCISizingSnapshot(scopes)
-	if err != nil {
-		source.Close()
 		return nil, nil, nil, err
 	}
 	life, cancel := context.WithCancel(ctx)
@@ -49,22 +33,48 @@ func startDirFleetHistory(ctx context.Context, srv *tier1writer.Server, cfg writ
 	go func() { defer close(sampled); sampleDirFleet(life, srv, authority.Generation) }()
 	go func() {
 		defer close(done)
-		defer source.Close()
 		defer snapshot.Stop()
 		defer sizing.Stop()
+		// Let startup restore every committed bundle before taking the first
+		// immutable reader. Don't consume an entire polling interval on a
+		// partially restored repository list.
+		select {
+		case <-life.Done():
+			return
+		case <-ready:
+		}
 		timer := time.NewTimer(0)
 		defer timer.Stop()
 		// Each pass uses the timing reader's existing four-repository budget.
 		// Rotate larger enrollments and retain witnesses only within the batch.
 		const perPass = 4
-		continuations := make([]*cihealthsource.ActiveContinuation, (len(repos)+perPass-1)/perPass)
-		queues := make([]cihealthsource.QueueSightings, len(continuations))
+		var source *demandobserver.CIHealthSource
+		var repos []string
+		var continuations []*cihealthsource.ActiveContinuation
+		var queues []cihealthsource.QueueSightings
 		batch := 0
 		for {
 			select {
 			case <-life.Done():
 				return
 			case <-timer.C:
+				// A new approved reader means a new source instance even when
+				// the API origin is unchanged. Never carry one-use witnesses or
+				// queue sightings between instances.
+				if next := jobs.HistoryReader(); next != source {
+					source = next
+					repos = nil
+					for _, repo := range source.Repositories() {
+						repos = append(repos, repo.GarmID)
+					}
+					continuations = make([]*cihealthsource.ActiveContinuation, (len(repos)+perPass-1)/perPass)
+					queues = make([]cihealthsource.QueueSightings, len(continuations))
+					batch %= len(continuations)
+				}
+				if !source.LifetimeActive() {
+					timer.Reset(4 * time.Minute)
+					continue
+				}
 				end := time.Now().UTC().Truncate(time.Second)
 				first := batch * perPass
 				selected := repos[first:min(first+perPass, len(repos))]

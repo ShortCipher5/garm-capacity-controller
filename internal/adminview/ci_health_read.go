@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealthsource"
 )
 
 const (
@@ -29,8 +30,8 @@ type ciTimingResponse struct {
 	View           ciTimingView `json:"timing"`
 }
 
-// CIHealthRepository is an exact identity from already-authorized startup
-// configuration. Authenticated dashboard readers have the existing owner-wide
+// CIHealthRepository is an exact identity from an independently authorized
+// repository mapping. Authenticated dashboard readers have the existing owner-wide
 // read role, not individual per-repository permissions.
 type CIHealthRepository struct {
 	Source       string
@@ -41,7 +42,8 @@ type CIHealthRepository struct {
 // Request handling serves bounded, pre-encoded data from memory only.
 // A zero-value instance is not a configured source.
 type CIHealthSnapshot struct {
-	scopes     []ciViewScope
+	scopes     func() []ciViewScope
+	dirCycle   func(cihealthsource.Cycle) bool
 	clock      func() time.Time
 	mu         sync.Mutex
 	latest     time.Time
@@ -59,7 +61,7 @@ type CIHealthSnapshot struct {
 
 type ciHealthGeneration struct{ reserved byte }
 
-func NewCIHealthSnapshot(approved []CIHealthRepository) (*CIHealthSnapshot, error) {
+func approvedCIScopes(approved []CIHealthRepository) ([]ciViewScope, error) {
 	if len(approved) == 0 || len(approved) > maxCIScopes {
 		return nil, ErrConfiguration
 	}
@@ -73,7 +75,15 @@ func NewCIHealthSnapshot(approved []CIHealthRepository) (*CIHealthSnapshot, erro
 		scopes = append(scopes, scope)
 		seen[scope] = true
 	}
-	return &CIHealthSnapshot{scopes: scopes, clock: time.Now, generation: &ciHealthGeneration{}}, nil
+	return scopes, nil
+}
+
+func NewCIHealthSnapshot(approved []CIHealthRepository) (*CIHealthSnapshot, error) {
+	scopes, err := approvedCIScopes(approved)
+	if err != nil {
+		return nil, err
+	}
+	return &CIHealthSnapshot{scopes: func() []ciViewScope { return scopes }, clock: time.Now, generation: &ciHealthGeneration{}}, nil
 }
 
 func ciHealthSourceLabel(label string) bool {
@@ -103,7 +113,7 @@ func (s *CIHealthSnapshot) PublishTiming(observedAt time.Time, facts []cihealth.
 }
 
 func (s *CIHealthSnapshot) publishTiming(observedAt time.Time, facts []cihealth.AttemptFacts, boundedPartial bool, selectJob ciJobLinkSelector, selectRun ciRunLinkSelector) error {
-	if s == nil || len(s.scopes) == 0 {
+	if s == nil || s.scopes == nil {
 		return ErrConfiguration
 	}
 	at := observedAt.UTC()
@@ -111,7 +121,11 @@ func (s *CIHealthSnapshot) publishTiming(observedAt time.Time, facts []cihealth.
 	if lease == nil {
 		return errCIProjection
 	}
-	view, err := projectCIHealthTiming(s.scopes, facts)
+	scopes := s.scopes()
+	if len(scopes) == 0 {
+		return ErrConfiguration
+	}
+	view, err := projectCIHealthTiming(scopes, facts)
 	if err != nil {
 		return err
 	}
@@ -281,7 +295,7 @@ func (s *CIHealthSnapshot) timingResponse(leasedUsage, leasedRetainedUsage, reco
 // SetCIHealthSnapshot is a one-time explicit startup attachment. This adds no
 // route without a configured source and does not initiate I/O or poll GitHub.
 func (h *Handler) SetCIHealthSnapshot(s *CIHealthSnapshot) error {
-	if s == nil || len(s.scopes) == 0 || !h.ciHealth.CompareAndSwap(nil, s) {
+	if s == nil || s.scopes == nil || !h.ciHealth.CompareAndSwap(nil, s) {
 		return ErrConfiguration
 	}
 	return nil

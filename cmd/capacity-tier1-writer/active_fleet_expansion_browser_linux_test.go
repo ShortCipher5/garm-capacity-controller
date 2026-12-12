@@ -486,7 +486,7 @@ func runActiveFleetExpansion(t *testing.T, assetPath string, createGroup bool) {
 			t.Fatal(err)
 		}
 		recipe, ok := m.currentRecipe("host-c-pool-c")
-		if !ok || jobsSource.Reader(repoC) != nil {
+		if !ok || jobsSource.Reader(repoC) != nil || len(jobsSource.HistoryReader().Repositories()) != 2 {
 			t.Fatal("preview should not install a reader")
 		}
 		hostObs, err := recipe.FirstBirth.Host.Observe(ctx)
@@ -519,7 +519,7 @@ func runActiveFleetExpansion(t *testing.T, assetPath string, createGroup bool) {
 			t.Fatal(err)
 		}
 		reader := jobsSource.Reader(repoC)
-		if reader == nil || !m.templates[hC.host+"\x00"+poolC] {
+		if reader == nil || !exactJobReader(jobsSource.HistoryReader(), bundle["lane_template"].(writerGuardedDirConfig)) || !m.templates[hC.host+"\x00"+poolC] {
 			t.Fatal("missing committed template or reader")
 		}
 		if err := os.WriteFile(cfg.FleetDashboard.EnrollmentApprovalsFile, []byte("[]"), 0600); err != nil {
@@ -554,7 +554,7 @@ func runActiveFleetExpansion(t *testing.T, assetPath string, createGroup bool) {
 		if err := next.Load(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if !next.templates[hC.host+"\x00"+poolC] || !exactJobReader(jobs.Reader(repoC), bundle["lane_template"].(writerGuardedDirConfig)) {
+		if !exactJobReader(jobs.HistoryReader(), bundle["lane_template"].(writerGuardedDirConfig)) || !next.templates[hC.host+"\x00"+poolC] || !exactJobReader(jobs.Reader(repoC), bundle["lane_template"].(writerGuardedDirConfig)) {
 			t.Fatal("restart lost dynamic jobs or template")
 		}
 		return

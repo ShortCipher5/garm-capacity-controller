@@ -230,6 +230,16 @@ export function FleetScopeEnrollment({ generation, scopes, readMappings, readPro
   return <section className="fleet-scope-enrollment" aria-label="Add server, repository and pool scope">
     <h4>Add server, repository &amp; pool after activation</h4>
     <p className="muted">Enrolls a deployment-staged host and disabled stock pool into this running writer without restarting existing CI. New servers join paused. Existing host budgets and repository scheduling settings stay unchanged. The pool starts at zero runners, and readiness resets until a fresh complete inventory covers every host. Native GARM registration and enabling the pool in GARM remain separate operator handoffs.</p>
+    <details>
+      <summary>Before enrolling a new pool</summary>
+      <ol>
+        <li>Have the site administrator register the repository and disabled pool in GARM. Verify the returned pool and repository IDs. Leave minimum idle at zero for workflow-bound runners.</li>
+        <li>Match those IDs and the provider name in the managed stock reader and gateway approvals. Confirm the independent provider certificate and the writer’s approved host, repository and workflows.</li>
+        <li>Stage the inventory reader, size recipe and lane template. Include the new demand scope on every participating host so competing jobs remain visible.</li>
+        <li>After enrollment, wait for a complete inventory. Check host readiness, enable capacity and verify the native pool handoff before expecting a runner.</li>
+      </ol>
+      <p>If setup stops, keep the original bundle and approvals. Check the original request before retrying. A saved scope alone cannot verify all external services.</p>
+    </details>
     {!preview && <>
       <button type="button" className="quiet" disabled={busy || !!pending} onClick={load}>{busy ? "Loading…" : catalog ? "Refresh available enrollments" : "Load available enrollments"}</button>
       {catalog && <form ref={formRef} onSubmit={review} aria-label="Review scope enrollment">
@@ -374,6 +384,7 @@ export function FleetScopeDetachment({ scope, generation, revision, onChanged })
         {preview.impact.repository_removed && <li>Removes repository <code>{preview.repository_id}</code> from controller policy (its last pool).</li>}
         {preview.impact.host_removed && <li>Removes server <code>{preview.host}</code> from the active fleet and revokes its controller enrollment and monitor adoption.</li>}
         <li>Preserves all historical allocations, job records, size profiles, native domain bindings and audit events.</li>
+        <li>Keep the original provider routes and approvals through retirement. Withdraw them only after verifying the detachment receipt.</li>
         <li>Does not unregister the pool or repository in native GARM and never deletes the GitHub repository.</li>
       </ul>
       <p>Original request <code>{preview.operationId}</code>.</p>

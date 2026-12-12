@@ -18,7 +18,7 @@ import (
 // state. The active writer's fleet dashboard publishes bounded comparable
 // cohorts from retained guarded-dir history; recommendations stay advisory.
 type CISizingSnapshot struct {
-	scopes     []ciViewScope
+	scopes     func() []ciViewScope
 	clock      func() time.Time
 	mu         sync.Mutex
 	latest     time.Time
@@ -31,25 +31,16 @@ type CISizingSnapshot struct {
 type ciSizingGeneration struct{ reserved byte }
 
 func NewCISizingSnapshot(approved []CIHealthRepository) (*CISizingSnapshot, error) {
-	if len(approved) == 0 || len(approved) > maxCIScopes {
-		return nil, ErrConfiguration
+	scopes, err := approvedCIScopes(approved)
+	if err != nil {
+		return nil, err
 	}
-	scopes := make([]ciViewScope, 0, len(approved))
-	seen := make(map[ciViewScope]bool, len(approved))
-	for _, repo := range approved {
-		scope := ciViewScope{repo.Source, repo.RepositoryID}
-		if !ciHealthSourceLabel(scope.source) || scope.repository <= 0 || seen[scope] {
-			return nil, ErrConfiguration
-		}
-		scopes = append(scopes, scope)
-		seen[scope] = true
-	}
-	return &CISizingSnapshot{scopes: scopes, clock: time.Now, generation: &ciSizingGeneration{}}, nil
+	return &CISizingSnapshot{scopes: func() []ciViewScope { return scopes }, clock: time.Now, generation: &ciSizingGeneration{}}, nil
 }
 
 // Publish replaces the visible advisory computed and reviewed by a trusted
 // producer. The publication time must equal the advisory review time and the
-// advisory must belong to an approved startup scope; versions must match the
+// advisory must belong to an approved repository scope; versions must match the
 // pinned policy and advisory derivations. On a failed publication the caller
 // must Withdraw.
 func (s *CISizingSnapshot) Publish(observedAt time.Time, advisory cihealth.JobSizingAdvisory) error {
@@ -57,10 +48,10 @@ func (s *CISizingSnapshot) Publish(observedAt time.Time, advisory cihealth.JobSi
 }
 
 // PublishCohorts atomically replaces the visible comparable-workload sizing
-// cohorts for the approved startup scopes. The first cohort is also projected
+// cohorts for the approved repository scopes. The first cohort is also projected
 // into "sizing" for single-cohort readers. Nothing here resizes a profile.
 func (s *CISizingSnapshot) PublishCohorts(observedAt time.Time, advisories []cihealth.JobSizingAdvisory) error {
-	if s == nil || len(s.scopes) == 0 || len(advisories) == 0 || len(advisories) > 16 {
+	if s == nil || s.scopes == nil || len(advisories) == 0 || len(advisories) > 16 {
 		return ErrConfiguration
 	}
 	at := observedAt.UTC()
@@ -68,10 +59,11 @@ func (s *CISizingSnapshot) PublishCohorts(observedAt time.Time, advisories []cih
 	if lease == nil {
 		return errCIProjection
 	}
+	scopes := s.scopes()
 	views := make([]ciSizingView, 0, len(advisories))
 	for _, advisory := range advisories {
 		if advisory.Version != cihealth.JobSizingAdvisoryVersion || advisory.PolicyVersion != cihealth.JobSizingCohortPolicyVersion ||
-			!advisory.Window.AsOf.Equal(at) || !s.withinScopes(advisory.Scope) || !validCISizingAdvisory(advisory) {
+			!advisory.Window.AsOf.Equal(at) || !withinSizingScopes(scopes, advisory.Scope) || !validCISizingAdvisory(advisory) {
 			return errCIProjection
 		}
 		views = append(views, ciSizingViewFor(advisory))
@@ -94,8 +86,8 @@ func (s *CISizingSnapshot) PublishCohorts(observedAt time.Time, advisories []cih
 	return nil
 }
 
-func (s *CISizingSnapshot) withinScopes(scope cihealth.TrendScope) bool {
-	for _, approved := range s.scopes {
+func withinSizingScopes(scopes []ciViewScope, scope cihealth.TrendScope) bool {
+	for _, approved := range scopes {
 		if approved.source == scope.Source && approved.repository == scope.RepositoryID {
 			return true
 		}
@@ -227,7 +219,7 @@ func (s *CISizingSnapshot) read() []byte {
 // route without a configured source and does not initiate I/O or enable
 // recommendations.
 func (h *Handler) SetCISizingSnapshot(s *CISizingSnapshot) error {
-	if s == nil || len(s.scopes) == 0 || !h.ciSizing.CompareAndSwap(nil, s) {
+	if s == nil || s.scopes == nil || !h.ciSizing.CompareAndSwap(nil, s) {
 		return ErrConfiguration
 	}
 	return nil
