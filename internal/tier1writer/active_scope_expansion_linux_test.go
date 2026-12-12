@@ -293,17 +293,29 @@ func TestActiveFleetExpansionAddsThirdHostAndRepoAndDetachesDrainedScope(t *test
 }
 
 func TestActiveFleetExpansionEnrollsSibling(t *testing.T) {
-	t.Run("busy", func(t *testing.T) { testSiblingExpansion(t, true) })
-	t.Run("released", func(t *testing.T) { testSiblingExpansion(t, false) })
+	t.Run("busy", func(t *testing.T) { testScopeExpansion(t, true, true) })
+	t.Run("released", func(t *testing.T) { testScopeExpansion(t, false, true) })
 }
 
-func testSiblingExpansion(t *testing.T, busy bool) {
+func TestActiveFleetExpansionEnrollsThirdHostDuringJob(t *testing.T) {
+	testScopeExpansion(t, true, false)
+}
+
+func testScopeExpansion(t *testing.T, busy, sibling bool) {
 	ctx := t.Context()
-	x := tier1writer.NewExpandableSiblingFixture(t, func(c, g, h string) string {
+	key := func(c, g, h string) string {
 		return (laneprovision.LaneKey{Controller: c, GroupID: g, Host: h, Epoch: 1}).AllocationID()
-	}, func(c, g, h, p string) string {
-		return (laneprovision.LaneKey{Controller: c, GroupID: g, Host: h, Pool: p, Epoch: 1}).AllocationID()
-	})
+	}
+	var x *tier1writer.UnattendedFixture
+	wantHosts := 3
+	if sibling {
+		wantHosts = 2
+		x = tier1writer.NewExpandableSiblingFixture(t, key, func(c, g, h, p string) string {
+			return (laneprovision.LaneKey{Controller: c, GroupID: g, Host: h, Pool: p, Epoch: 1}).AllocationID()
+		})
+	} else {
+		x = tier1writer.NewExpandableBirthFixture(t, key)
+	}
 	store := x.Server.Store()
 	d := openUnattendedDaemon(t, x, x.Hosts[0], t.TempDir())
 	if err := os.WriteFile(d.cfg.Hosts[0].OnboardedMarker, []byte("commissioned"), 0600); err != nil {
@@ -328,7 +340,7 @@ func testSiblingExpansion(t *testing.T, busy bool) {
 	}
 	in, host, stock, policy := x.ThirdHostEnrollment(t)
 	preview, err := store.ReviewActiveScopeEnrollment(ctx, in)
-	if err != nil || preview.Impact.NewHost || !preview.Impact.NewRepository {
+	if err != nil || preview.Impact.NewHost == sibling || !preview.Impact.NewRepository {
 		t.Fatalf("unexpected review: %+v %v", preview, err)
 	}
 	in.Review = preview.Review
@@ -337,8 +349,8 @@ func testSiblingExpansion(t *testing.T, busy bool) {
 		t.Fatal(err)
 	}
 	after, err := store.ReadSnapshot(ctx)
-	if err != nil || after.Ready || len(after.Config.Hosts) != 2 || len(after.Config.Pools) != 3 || after.Allocated.Global != before.Allocated.Global || after.Allocated.Pools[in.PoolID].Runners != 0 {
-		t.Fatalf("sibling stole or duplicated a charge: %+v %v", after.Allocated, err)
+	if err != nil || after.Ready || len(after.Config.Hosts) != wantHosts || len(after.Config.Pools) != 3 || after.Allocated.Global != before.Allocated.Global || after.Allocated.Pools[in.PoolID].Runners != 0 {
+		t.Fatalf("enrollment stole or duplicated a charge: %+v %v", after.Allocated, err)
 	}
 	if busy {
 		// This unattended fixture uses the non-capsule storage layout. A
