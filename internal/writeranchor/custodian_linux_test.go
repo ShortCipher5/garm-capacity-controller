@@ -336,3 +336,69 @@ func TestCustodianPrivateAddressSpace(t *testing.T) {
 		}
 	}
 }
+
+// A separate owner's BEGIN IMMEDIATE can outlast one SQLite busy interval.
+// The waiting owner must observe the committed hold within its request budget.
+func TestCustodianContendedPrepareReadsDurableWinner(t *testing.T) {
+	ctx := t.Context()
+	path, b, first, winner := fixture(t)
+	waiter, err := Open(ctx, path, b, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer waiter.Close()
+	held := Advance{RequestID: repeated("5"), Previous: first, Next: Head{Epoch: 2, CheckpointSHA256: repeated("7")}}
+	other := Advance{RequestID: repeated("6"), Previous: first, Next: Head{Epoch: 2, CheckpointSHA256: repeated("8")}}
+	tx, err := winner.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "INSERT INTO advances VALUES(?,?,?,?,?,'held')", held.Next.Epoch, held.RequestID, held.Previous.Epoch, held.Previous.CheckpointSHA256, held.Next.CheckpointSHA256); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() { result <- waiter.Prepare(ctx, other) }()
+	select {
+	case err := <-result:
+		t.Fatalf("premature outcome before writer released lock: %v", err)
+	case <-time.After(450 * time.Millisecond):
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; !errors.Is(err, ErrHeld) {
+		t.Fatalf("competing prepare: %v", err)
+	}
+	got, err := waiter.Inspect(ctx)
+	if err != nil || got.Pending == nil || *got.Pending != held || got.Head != first {
+		t.Fatalf("winner changed: %+v %v", got, err)
+	}
+}
+
+func TestCustodianContendedPrepareDeadlineLeavesNoHold(t *testing.T) {
+	path, b, first, owner := fixture(t)
+	waiter, err := Open(t.Context(), path, b, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer waiter.Close()
+	tx, err := owner.db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	a := Advance{RequestID: repeated("5"), Previous: first, Next: Head{Epoch: 2, CheckpointSHA256: repeated("7")}}
+	if err := waiter.Prepare(ctx, a); !errors.Is(err, ErrUnavailable) || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("prepare must respect the shorter deadline: %v %v", err, ctx.Err())
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := owner.Inspect(t.Context())
+	if err != nil || got.Pending != nil || got.Head != first {
+		t.Fatalf("timeout changed durable state: %+v %v", got, err)
+	}
+}

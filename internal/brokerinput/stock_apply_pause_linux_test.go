@@ -148,11 +148,14 @@ func TestStockApplySnapshotAcrossHandlesDuringSettlement(t *testing.T) {
 	enableStockApplyFixtureInterface(t)
 	reader, scope, path, lineage := stockApplyTestController(t)
 	writer := reopenStockApplyController(t, path, lineage)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
 	plan, now := validatedStockApplyPlan(t, 1)
 	claim := stockApplyFixtureClaim()
-	for round := 0; round < 16; round++ {
+	// Each settlement has its own bounded context. Time spent on prior
+	// SQLite commits must not cancel an unrelated snapshot in a later round.
+	settle := func() {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
 		if err := writer.Resume(ctx, scope, "prepare fixture", now); err != nil {
 			t.Fatal(err)
 		}
@@ -192,6 +195,9 @@ func TestStockApplySnapshotAcrossHandlesDuringSettlement(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("pause and settlement timed out")
 		}
+	}
+	for range 16 {
+		settle()
 	}
 }
 
