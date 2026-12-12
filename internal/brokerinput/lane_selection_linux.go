@@ -90,7 +90,7 @@ func SelectStockLane(view tier1writer.PlanningStateResponse, obs garmapi.DemandO
 			pool.MaxRunners = min(pool.MaxRunners, ceiling)
 		}
 	}
-	plan, err := Stock(snap, policy, obs, opt)
+	plan, err := stockPlanWithClaims(snap, policy, obs, opt, false, false, occupiedPools)
 	if err != nil {
 		return capacitybroker.JobPlan{}, time.Time{}, err
 	}

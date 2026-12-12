@@ -112,6 +112,12 @@ try {
   const policy = page.locator("#broker-policy");
   await policy.getByRole("button", { name: "Reload policy (discard edits)", exact: true }).click();
   await expect(policy.getByText("Repository row 3", { exact: true })).toBeVisible();
+  const newRepository = policy.locator(".card").filter({has: page.getByRole("heading", {name: "Repository row 3", exact: true})}).last();
+  await expect(newRepository).toContainText("New runners need an approved queued job.");
+  await expect(newRepository).toContainText("Effective warm idle is 0.");
+  await expect(newRepository).toContainText("Commissioned size");
+  await expect(newRepository.getByLabel("Warm idle target")).toHaveValue("0");
+  await expect(newRepository.getByLabel("Warm idle target")).toBeDisabled();
   if (createGroup) {
     const added = policy.getByRole("group", { name: "Group 2", exact: true });
     await expect(added.getByLabel("Group name", { exact: true })).toHaveValue("Additional fleet");

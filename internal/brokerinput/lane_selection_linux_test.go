@@ -259,3 +259,18 @@ func TestPendingBirthPoolsRankRealJobsWithoutGrantDomains(t *testing.T) {
 		t.Fatalf("promoted grant %+v %v", batch, err)
 	}
 }
+
+func TestExclusiveJobCannotCoverSecondJobDuringRegistration(t *testing.T) {
+	s, p, d, opt := fixture()
+	p.Repositories[0].Pools[0].MaxRunners = 1
+	s.Charges = []capacitybroker.Charge{{ID: "original", Host: "host", Pool: pool, Resources: s.Pools[pool].Size}}
+	d.Supply[0].Idle = 1
+	plan, err := stockPlanWithClaims(s, p, d, opt, false, false, map[string]bool{pool: true})
+	if err != nil || len(plan.RemainingJobs) != 1 || len(plan.Assignments) != 0 || len(plan.CoveredByIdle) != 0 {
+		t.Fatal("reused original", plan, err)
+	}
+	normal, err := Stock(s, p, d, opt)
+	if err != nil || normal.CoveredByIdle[repo+":1"] != pool {
+		t.Fatal("unbound spare not matched", normal, err)
+	}
+}
