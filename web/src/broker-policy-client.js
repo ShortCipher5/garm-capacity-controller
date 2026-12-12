@@ -59,7 +59,7 @@ export function validateBrokerSaveInput(token, policy) {
   validateBrokerPolicy(policy);
   if (!/^[0-9a-f]{64}$/.test(token)) throw new Error('Enter the separate 64-character management token.');
 }
-export async function saveBrokerPolicy(token, policy, { signal, fleetGeneration, fetcher = globalThis.fetch } = {}) {
+export async function saveBrokerPolicy(token, policy, /** @type {import("./client.js").FetchOptions & {fleetGeneration?: number}} */ { signal, fleetGeneration, fetcher = globalThis.fetch } = {}) {
   validateBrokerSaveInput(token, policy);
   if (fleetGeneration) return saveFleetChange(token, fleetGeneration, { policy }, { signal, fetcher });
   let response;

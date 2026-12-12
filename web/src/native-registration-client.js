@@ -29,7 +29,12 @@ export function validateRegistrationReview(v,configuration,view){
  report(v,['configuration_review_only']);const inventory=view.inventory_targets.find(t=>t.target.id===configuration.inventory_target_id);
  if(v.target_id!==configuration.inventory_target_id||v.preparation_id!==configuration.preparation_id||v.revision!==configuration.revision||v.binding.host!==configuration.host||!equal(v.binding.native_target,configuration.native_target)||!equal(v.binding.inventory_target,inventory?.target)||!refs.every(k=>v[k]===configuration[k]))throw Error('Server review differs from the exact selected configuration.');return v;
 }
-export async function nativeRegistrationRequest(token,action,{view,form,review,fetcher=globalThis.fetch,signal}={}){
+/**
+ * @typedef {import("./client.js").FetchOptions & {
+ *   view?: object, form?: object, review?: {target_id: string, registration_digest: string}
+ * }} RegistrationOptions
+ */
+export async function nativeRegistrationRequest(token,action,/** @type {RegistrationOptions} */ {view,form,review,fetcher=globalThis.fetch,signal}={}){
  if(!hash(token))throw Error('Enter the separate native preparation token.');let body;
  if(action){if(!['review','register'].includes(action))throw Error('Unsupported registration action.');const configuration=registrationConfiguration(view,form);body={action,configuration};if(action==='register'){validateRegistrationReview(review,configuration,view);body={...body,review_digest:review.registration_digest,confirm_register:true};}}
  const uncertain='Registration outcome unknown. Load registration history; never automatically retry or reuse reserved identities.';

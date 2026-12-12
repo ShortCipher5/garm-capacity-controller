@@ -2,7 +2,7 @@ const object=v=>v&&typeof v==='object'&&!Array.isArray(v);
 const id=v=>typeof v==='string'&&/^[A-Za-z0-9_-]{1,64}$/.test(v);
 export function validateConnectionToken(token){if(!/^[0-9a-f]{64}$/.test(token))throw new Error('Enter the 64-character management token.');}
 function record(v){return object(v)&&id(v.id)&&id(v.credential_ref)&&Number.isSafeInteger(v.revision)&&v.revision>0&&['draft','approved','revoked'].includes(v.state)&&typeof v.endpoint==='string'&&typeof v.project==='string'&&/^[0-9a-f]{64}$/.test(v.server_key_sha256);}
-export async function connectionRequest(token,body,{fetcher=globalThis.fetch,signal}={}){
+export async function connectionRequest(token,body,/** @type {import("./client.js").FetchOptions} */ {fetcher=globalThis.fetch,signal}={}){
  validateConnectionToken(token);
  const unknown=message=>Object.assign(new Error(message),{unknown:true});
  let response;

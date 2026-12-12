@@ -21,7 +21,7 @@ export function validateMixView(v, host) {
   if (mix.revision === 0 && (mix.entries.length || v.profiles_match)) throw new Error('Invalid unsaved mix.');
   return {sequence:v.sequence,mix,profiles_match:v.profiles_match};
 }
-export async function saveRunnerMix(token, view, {fetcher=globalThis.fetch,signal}={}) {
+export async function saveRunnerMix(token, view, /** @type {import("./client.js").FetchOptions} */ {fetcher=globalThis.fetch,signal}={}) {
   if (!/^[a-f0-9]{64}$/.test(token)) throw new Error('Enter the management token.');
   const mix = validateMix(view.mix);
   if (!integer(view.sequence)) throw new Error('Reload the saved mix first.');

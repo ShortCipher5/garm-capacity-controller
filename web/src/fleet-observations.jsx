@@ -26,7 +26,7 @@ const runnerMetrics = [
   ["reservedDisk", "Reserved storage", "MiB", (_, row) => row.charged?.disk_mib],
 ];
 
-function MetricHistory({ samples, metrics, dimension, setDimension, os, historical }) {
+function MetricHistory({ samples, metrics, dimension, setDimension, os = false, historical }) {
   const selected = metrics.find(row => row[0] === dimension);
   const [key, label, unit, measure] = selected;
   const source = os ? "Signed Linux OS observation" : "Controller ledger";

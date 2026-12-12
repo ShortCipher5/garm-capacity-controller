@@ -241,7 +241,7 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
               </div>}
               {confirmAction!=="verify-removal" && <label>
                 Audit reason
-                <input value={reason} onChange={(e) => setReason(e.target.value)} maxLength="256" required placeholder="No credentials or sensitive data" />
+                <input value={reason} onChange={(e) => setReason(e.target.value)} maxLength={256} required placeholder="No credentials or sensitive data" />
               </label>}
               <label>
                 Management write token

@@ -96,7 +96,7 @@ export function validateRepositoryPreactivation(value) {
   }
   return value;
 }
-export async function confirmOriginalRegistrationReadback(token, requestID, {signal, fetcher = globalThis.fetch} = {}) {
+export async function confirmOriginalRegistrationReadback(token, requestID, /** @type {import("./client.js").FetchOptions} */ {signal, fetcher = globalThis.fetch} = {}) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the separate 64-character management token.");
   if (typeof requestID !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(requestID) ||
       requestID === "00000000-0000-0000-0000-000000000000") throw new Error("Refresh and review the original request.");
@@ -120,7 +120,7 @@ export async function confirmOriginalRegistrationReadback(token, requestID, {sig
   }
   return view;
 }
-export async function applyGarmChange(token, kind, change, { signal, fetcher = globalThis.fetch } = {}) {
+export async function applyGarmChange(token, kind, change, /** @type {import("./client.js").FetchOptions} */ { signal, fetcher = globalThis.fetch } = {}) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the separate 64-character management token.");
   if (!["pool","repository"].includes(kind)) throw new Error("Unsupported management action.");
   let response;
@@ -135,7 +135,7 @@ export async function applyGarmChange(token, kind, change, { signal, fetcher = g
   try { if ((await response.json()).recorded_confirmed !== true) throw new Error(); }
   catch { throw new Error("Garm change confirmation unavailable. Refresh journal status. Do not retry the write."); }
 }
-export async function resolveGarmPending(token, requestID, { signal, fetcher = globalThis.fetch } = {}) {
+export async function resolveGarmPending(token, requestID, /** @type {import("./client.js").FetchOptions} */ { signal, fetcher = globalThis.fetch } = {}) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the separate 64-character management token.");
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(requestID)) throw new Error("Unsupported pending request identity.");
   let response;
@@ -153,7 +153,7 @@ export async function resolveGarmPending(token, requestID, { signal, fetcher = g
 
 const repoUUIDRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-export async function fetchRepositoryLifecycle(token, repositoryID, { signal, poolRecipeID = "", fetcher = globalThis.fetch } = {}) {
+export async function fetchRepositoryLifecycle(token, repositoryID, /** @type {import("./client.js").FetchOptions & {poolRecipeID?: string}} */ { signal, poolRecipeID = "", fetcher = globalThis.fetch } = {}) {
   if (!repoUUIDRe.test(repositoryID)) throw new Error("Invalid repository UUID.");
   if (poolRecipeID && !repoUUIDRe.test(poolRecipeID)) throw new Error("Invalid pool recipe.");
   const query = poolRecipeID ? "?pool_recipe_id="+poolRecipeID : "";
@@ -185,7 +185,7 @@ export function resumeRepositoryClaims(token, request, options) {
   return changeRepositoryClaims("resume", token, request, options);
 }
 
-async function changeRepositoryClaims(action, token, { revision, repository_id, reason }, { signal, fetcher = globalThis.fetch } = {}) {
+async function changeRepositoryClaims(action, token, { revision, repository_id, reason }, /** @type {import("./client.js").FetchOptions} */ { signal, fetcher = globalThis.fetch } = {}) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the separate 64-character management token.");
   const response = await fetcher.call(globalThis, "/admin/api/v1/garm/repository-"+action, {
     method: "POST",
@@ -207,7 +207,9 @@ async function changeRepositoryClaims(action, token, { revision, repository_id, 
   return receipt;
 }
 
-export async function unlinkRepository(token, { revision, repository_id, reason, dormant_revision,pool_id,pool_recipe_id }, { signal, fetcher = globalThis.fetch } = {}) {
+export async function unlinkRepository(token,
+  /** @type {{ revision: number, repository_id: string, reason: string, dormant_revision?: number, pool_id?: string, pool_recipe_id?: string }} */
+  { revision, repository_id, reason, dormant_revision,pool_id,pool_recipe_id }, /** @type {import("./client.js").FetchOptions} */ { signal, fetcher = globalThis.fetch } = {}) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the separate 64-character management token.");
   const response = await fetcher.call(globalThis, "/admin/api/v1/garm/repository-unlink", {
     method: "POST",
@@ -233,7 +235,7 @@ export async function unlinkRepository(token, { revision, repository_id, reason,
   return view;
 }
 
-export async function removeGarmRepository(token, { request_id, repository_id, reason }, { signal, fetcher = globalThis.fetch } = {}) {
+export async function removeGarmRepository(token, { request_id, repository_id, reason }, /** @type {import("./client.js").FetchOptions} */ { signal, fetcher = globalThis.fetch } = {}) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the separate 64-character management token.");
   const response = await fetcher.call(globalThis, "/admin/api/v1/garm/repository-remove", {
     method: "POST",
@@ -257,7 +259,7 @@ export async function removeGarmRepository(token, { request_id, repository_id, r
   return receipt;
 }
 
-export async function applyStockRepositoryLifecycle(token, action, request, { signal, fetcher = globalThis.fetch } = {}) {
+export async function applyStockRepositoryLifecycle(token, action, request, /** @type {import("./client.js").FetchOptions} */ { signal, fetcher = globalThis.fetch } = {}) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the separate 64-character management token.");
   if (!repoUUIDRe.test(request.repository_id) || !["link-policy", "verify-removal"].includes(action)) {
     throw new Error("Invalid repository lifecycle request.");

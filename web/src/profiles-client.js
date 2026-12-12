@@ -58,7 +58,7 @@ async function serverError(response, fallback) {
   } catch {}
   return fallback;
 }
-async function request(token, method, path, body, { signal, fetcher = globalThis.fetch } = {}) {
+async function request(token, method, path, body, /** @type {import("./client.js").FetchOptions} */ { signal, fetcher = globalThis.fetch } = {}) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new ProfileResponseError(method === "GET" ? "Enter the 64-character lowercase hexadecimal read token." : "Enter the 64-character lowercase hexadecimal management token.");
   let response;
   try {

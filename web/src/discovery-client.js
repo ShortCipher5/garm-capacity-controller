@@ -116,7 +116,7 @@ async function serverError(response, fallback) {
   } catch {}
   return fallback;
 }
-export async function fetchProfileDiscovery(token, profile, { signal, fetcher = globalThis.fetch } = {}) {
+export async function fetchProfileDiscovery(token, profile, /** @type {import("./client.js").FetchOptions} */ { signal, fetcher = globalThis.fetch } = {}) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new DiscoveryResponseError("Enter the 64-character lowercase hexadecimal management token.");
   if (!profileID(profile)) throw new DiscoveryResponseError("Choose an allowlisted onboarding profile.");
   let response;
@@ -148,7 +148,7 @@ export async function fetchProfileDiscovery(token, profile, { signal, fetcher = 
 // enrollHost posts one reviewed explicit enrollment. The server rejects
 // duplicate names, enabled initial modes and invalid budgets; those durable
 // outcomes are rendered as returned. Enrollment never adopts an existing host.
-export async function enrollHost(token, request, { signal, fetcher = globalThis.fetch } = {}) {
+export async function enrollHost(token, request, /** @type {import("./client.js").FetchOptions} */ { signal, fetcher = globalThis.fetch } = {}) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new ProfileResponseError("Enter the 64-character lowercase hexadecimal management token.");
   const { name, budget, review, detected, mode } = request || {};
   if (typeof name !== "string" || name.length < 1 || name.length > 256 || /[\u0000-\u001f\u007f]/.test(name)) throw new ProfileResponseError("Host names use 1–256 characters without control characters.");

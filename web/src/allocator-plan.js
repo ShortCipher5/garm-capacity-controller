@@ -43,7 +43,9 @@ export function allocatorPlanStale(v,now=Date.now()){return !v||Date.parse(v.exp
 
 // Both sequences come from the controller's saved-ledger snapshot. An equal
 // sequence is only a linked captured comparison, not evidence of a live ledger.
-export function allocatorComparisonState(view,{policyRevision,ledgerSequence,policyStale=false,now=Date.now()}={}){
+export function allocatorComparisonState(view,
+ /** @type {{ policyRevision?: number, ledgerSequence?: number, policyStale?: boolean, now?: number }} */
+ {policyRevision,ledgerSequence,policyStale=false,now=Date.now()}={}){
  if(!view)return "unavailable";
  if(allocatorPlanStale(view,now))return "preview_expired";
  if(policyStale)return "saved_comparison_stale";
@@ -91,6 +93,11 @@ const wireTimestamp = value => typeof value === "string" &&
 export function stockMaximumPreviewView(plan, comparison, now=Date.now()){
  return stockMaximumView(plan,plan?.stock_maximum_preview,comparison,now,false);
 }
+/**
+ * @typedef {{pool_id: string, repository_id: string, observed: number, suggested: number, observed_min_idle?: number}} MaximumProposal
+ * @typedef {{state: string, proposals: MaximumProposal[], expiresAt?: number, reason?: string, hostEvidence?: string}} MaximumPreview
+ */
+/** @returns {MaximumPreview | null} */
 export function stockMaximumBatchPreviewView(plan, comparison, now=Date.now()){
  const batch=stockMaximumView(plan,plan?.stock_maximum_batch_preview,comparison,now,true);
  if(batch?.state!=="proposed")return batch;
@@ -99,6 +106,7 @@ export function stockMaximumBatchPreviewView(plan, comparison, now=Date.now()){
   r.pool_id===p.pool_id&&r.repository_id===p.repository_id&&r.observed===p.observed&&r.suggested===p.suggested&&r.observed_min_idle===p.observed_min_idle))))return {state:"unavailable",proposals:[]};
  return batch;
 }
+/** @returns {MaximumPreview | null} */
 function stockMaximumView(plan,preview,comparison,now,batch){
  if(preview===undefined)return null;
  const unavailable={state:"unavailable",proposals:[]};

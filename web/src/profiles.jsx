@@ -218,7 +218,7 @@ export function Profiles({ readProfiles, readMix, hosts, managementEnabled, flee
                         <button className="quiet" type="button" disabled={busy} onClick={() => { if(!capability.current)return; setEditing(profile.retired ? {...profile,name:""} : profile); setConfirming(""); setRetiring(""); setMessage(""); }}>{profile.retired ? "Create new version" : "Edit"}</button>{" "}
                         {!profile.retired && (retiring === profile.name ? (
                           <form className="inline-confirm" onSubmit={retire}>
-                            <label>Retire reason<input aria-label="Profile retire reason" value={retireReason} onChange={(e) => setRetireReason(e.target.value)} maxLength="256" required disabled={busy} placeholder="Stops new selections only" /></label>
+                            <label>Retire reason<input aria-label="Profile retire reason" value={retireReason} onChange={(e) => setRetireReason(e.target.value)} maxLength={256} required disabled={busy} placeholder="Stops new selections only" /></label>
                             <label>Management token<input aria-label="Retire management token" ref={retireToken} type="password" autoComplete="off" spellCheck={false} required disabled={busy} /></label>
                             <button className="primary" type="submit" disabled={busy}>{busy ? "Working…" : `Confirm retire ${profile.name}`}</button>
                             <button className="quiet" type="button" disabled={busy} onClick={() => { setRetiring(""); setRetireReason(""); if (retireToken.current) retireToken.current.value = ""; }}>Cancel</button>

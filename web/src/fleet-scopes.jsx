@@ -37,7 +37,8 @@ export function FleetScopes({read, generation, readMappings, readProfiles, readP
     if(active.current || pending || !review || !generation || view?.generation!==generation) return;
     const max=Number(limit), credential=token.current?.value || "";
     if (!Number.isSafeInteger(max)||max<1||max>review.max_runners) return;
-    const reason=new FormData(event.currentTarget).get("reason").trim();
+    const input = new FormData(event.currentTarget).get("reason");
+    const reason = typeof input === "string" ? input.trim() : "";
     if (!reason || !/^[a-f0-9]{64}$/.test(credential)) {setMessage("Enter an audit reason and the management token.");return;}
     token.current.value="";
     const {host,group_id,repository_id,pool_id,review_sha256}=review;

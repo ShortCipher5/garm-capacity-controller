@@ -20,6 +20,17 @@ function visiblePool(pool, target) {
 // Compare only the visible settings for one exact unresolved repository-pool
 // receipt. A late write or another writer can produce any of these readings.
 // This must never classify dispatch, change an intent, or influence a control.
+/**
+ * @typedef {{id: string, generation: number}} PoolObservation
+ * @typedef {{kind: string, state: string, request_id: string, target: string}} PoolOperation
+ * @typedef {{
+ *   write_blocked?: boolean, settings_available?: boolean, maximum_reduction_only?: boolean, managed_history_available?: boolean,
+ *   pending?: PoolOperation & {started_at: string},
+ *   history?: Array<PoolOperation & {created_at: string, result?: unknown, before?: PoolObservation, desired?: PoolObservation}>,
+ *   settings?: {pools?: PoolObservation[]}
+ * }} PoolSnapshot
+ */
+/** @param {{snapshot?: PoolSnapshot, unavailable?: boolean, conflict?: boolean}} [options] */
 export function observePendingPoolSettings({ snapshot, unavailable = false, conflict = false } = {}) {
   // A retained draft can combine old settings and new history. Never compare it.
   if (unavailable || conflict || snapshot?.write_blocked !== true || snapshot.settings_available !== true ||

@@ -163,9 +163,9 @@ export function Management({ data, refresh, hostRequest, readHostLifecycle }) {
       {action !== "global_budget" && <label>Policy target<select value={target} onChange={(e) => {setBudgetDraft(null);setTarget(e.target.value);}}>{choices.map((v) => <option key={v.id} value={v.id}>{v.id}</option>)}</select></label>}
       {action === "host_mode" ? <label>New host mode<select key={target} name="mode" defaultValue="disabled"><option value="disabled">Pause new claims</option><option value="draining">Request drain</option><option value="enabled" disabled={blockers.length > 0}>Enable placement after reconciliation</option></select></label> : action === "host_metadata" ? <div className="metadata-fields" key={`meta:${target}:${data.policy_revision}`}>
         <p className="muted">Use <a href="#broker-policy">server group policy</a> to assign this host. Edit connection and trust through re-enrollment.</p>
-        <label>Operator label<input name="meta_label" maxLength="80" defaultValue={selected?.metadata?.label ?? ""} placeholder="Optional human label (no secrets)" /></label>
-        <label>Operator notes<input name="meta_notes" maxLength="256" defaultValue={selected?.metadata?.notes ?? ""} placeholder="Optional maintenance or rack notes" /></label>
-        <label>Group preferences (comma-separated)<input name="meta_groups" maxLength="256" defaultValue={selected?.metadata?.eligible_groups?.join(", ") ?? ""} placeholder="e.g. linux-small, linux-medium" /></label>
+        <label>Operator label<input name="meta_label" maxLength={80} defaultValue={selected?.metadata?.label ?? ""} placeholder="Optional human label (no secrets)" /></label>
+        <label>Operator notes<input name="meta_notes" maxLength={256} defaultValue={selected?.metadata?.notes ?? ""} placeholder="Optional maintenance or rack notes" /></label>
+        <label>Group preferences (comma-separated)<input name="meta_groups" maxLength={256} defaultValue={selected?.metadata?.eligible_groups?.join(", ") ?? ""} placeholder="e.g. linux-small, linux-medium" /></label>
       </div> : budgetAction && <div className="budget-fields" key={`${action}:${target}:${data.policy_revision}:${headroomAvailable}`}>
         {[["cpu_millis", "CPU millicores"], ["ram_mib", "memory MiB"], ["disk_mib", "disk MiB"], ["runners", "runners"]].map(([key, label]) => {
           const reserve = headroomAction && key !== "runners";
@@ -200,7 +200,7 @@ export function Management({ data, refresh, hostRequest, readHostLifecycle }) {
         ? "The ledger checks for retained state before removing an unused discovery enrollment."
         : "Removal is blocked. Only an unused, unbound, disabled discovery enrollment can be removed here."}</p>}
       {budgetAction && <BudgetWarnings selected={selected} budget={budgetDraft?.key === `${action}:${target}:${data.policy_revision}` ? budgetDraft.value : selected?.budget} host={!generation && (action === "host_budget" || headroomAction)} />}
-      <label>Audit reason<input name="reason" maxLength="256" required placeholder="No credentials or sensitive data" /></label>
+      <label>Audit reason<input name="reason" maxLength={256} required placeholder="No credentials or sensitive data" /></label>
       <button className="primary" type="submit" disabled={!selected || (headroomAction && !headroomAvailable) || (action === "pool_detach_host" && detachHosts.length===0) || (action === "host_draft_remove" && !draftRemovable) || (action === "host_decommission" && !decommissionable)}>Review change</button>
     </form> : <form key="review-policy" onSubmit={apply}>
       <h3>Review policy change</h3>

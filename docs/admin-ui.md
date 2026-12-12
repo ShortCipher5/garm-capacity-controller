@@ -10,6 +10,7 @@ Requires Node 22.12+ (or a supported newer version) and npm:
 cd web
 npm ci
 npm test
+npm run typecheck
 npm run build
 ```
 

@@ -28,7 +28,7 @@ export function validatePoolMappings(v) {
      !v.recipes.every(r=>r.purpose===undefined || (r.purpose==="prepare_first_birth" && [r.host,r.repository,r.group].every(id) && !!r.allowed_sizes))) throw new Error("Unsupported first-birth configuration.");
  return v;
 }
-export async function registerPoolMapping(token, input, {signal,fetcher=globalThis.fetch}={}) {
+export async function registerPoolMapping(token, input, /** @type {import("./client.js").FetchOptions} */ {signal,fetcher=globalThis.fetch}={}) {
  if (!/^[a-f0-9]{64}$/.test(token) || !id(input.recipe)||!id(input.pool)||!/^[a-f0-9]{64}$/.test(input.recipe_revision)||!id(input.size_profile)||!integer(input.expected_sequence)||!validMappingSize(input.resources)) throw new Error('Review the mapping and enter the separate management token.');
  let response;
  try { response=await fetcher('/admin/api/v1/broker-profiles',{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify({recipe:input.recipe,recipe_revision:input.recipe_revision,size_profile:input.size_profile,expected_sequence:input.expected_sequence,resources:input.resources}),credentials:'omit',cache:'no-store',redirect:'error',signal}); } catch { throw new Error('Registration outcome unknown. Reload mappings before another action. No retry was made.'); }

@@ -1,7 +1,7 @@
 const digest=v=>typeof v==='string'&&/^[0-9a-f]{64}$/.test(v);
 const id=v=>typeof v==='string'&&/^[A-Za-z0-9_-]{1,64}$/.test(v);
 export function validBootstrapOperation(v){return v&&id(v.target_id)&&digest(v.review_digest)&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v.request_id)&&['unknown','installed'].includes(v.state)&&Number.isInteger(v.attempts)&&v.attempts>=1&&v.attempts<=100}
-export async function bootstrapRequest(token,body,{fetcher=fetch,signal}={}){
+export async function bootstrapRequest(token,body,/** @type {import("./client.js").FetchOptions} */ {fetcher=fetch,signal}={}){
  if(!digest(token))throw new Error('Enter the separate bootstrap token.');
  if(body&&(!id(body.target_id)||!digest(body.review_digest)||body.confirm_install!==true||typeof body.retry_unknown!=='boolean'||! /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(body.request_id)))throw new Error('Confirm this exact installation first.');
  let r;try{r=await fetcher('/admin/api/v1/bootstrap',{method:body?'POST':'GET',headers:{Authorization:`Bearer ${token}`,Accept:'application/json',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{}),credentials:'omit',redirect:'error',cache:'no-store',signal})}catch{throw new Error('Outcome unknown. Closing or cancelling does not undo installation. Reload durable status before considering an explicit same-plan retry.');}

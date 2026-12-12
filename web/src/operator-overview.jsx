@@ -83,7 +83,7 @@ export function FleetNavigation({ catalog, history, sizing, managesRepos }) {
   return <nav aria-label="Fleet navigation">{links.map(([id, label]) =>
     <a className={hash === id ? "nav active" : "nav"} href={`#${id}`} key={id}
       aria-current={hash === id ? "location" : undefined}
-      onClick={id === "notification-settings" ? () => { const el = document.getElementById(id); if (el) el.open = true; } : undefined}>{label}</a>
+      onClick={id === "notification-settings" ? () => { const el = document.getElementById(id); if (el instanceof HTMLDetailsElement) el.open = true; } : undefined}>{label}</a>
   )}</nav>;
 }
 
@@ -151,7 +151,7 @@ export function FleetSummary({ data, historyAvailable, activity }) {
       {summary.recent_waits.map(w => <article key={w.request_key}>
         <strong>Job {w.job_id} · {w.host}</strong>
         <p>{describeWait(w.reason)}</p>
-        <a href={`#wait-${w.operation_id}`} onClick={()=>{const row=document.getElementById(`wait-${w.operation_id}`);if(row) row.open=true;}}>View original decision for job {w.job_id}</a>
+        <a href={`#wait-${w.operation_id}`} onClick={()=>{const row=document.getElementById(`wait-${w.operation_id}`);if (row instanceof HTMLDetailsElement) row.open = true;}}>View original decision for job {w.job_id}</a>
         <details id={`wait-${w.operation_id}`}><summary>Decision at <time dateTime={w.observed_at}>{new Date(w.observed_at).toLocaleString()}</time></summary>
           <p>Repository {w.repository_id} · workflow {w.workflow_id} · pool {w.pool}</p>
           <p>Operation <code>{w.operation_id}</code> · request <code>{w.request_key}</code></p>

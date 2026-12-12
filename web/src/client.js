@@ -1,3 +1,6 @@
+/** @typedef {{ signal?: AbortSignal }} ReadOptions */
+/** @typedef {ReadOptions & { fetcher?: typeof globalThis.fetch }} FetchOptions */
+
 import {validateFleetScopes} from "./fleet-scopes.js";
 import {validateOverhead} from "./overhead.js";
 import {validateDemandObserverStatus} from "./demand-observer-status.js";
@@ -241,7 +244,7 @@ export class ReadSession {
       throw new OnboardingResponseError("Onboarding preflight discovery failed. No server was enrolled.");
     } finally { clearTimeout(timeout); }
   }
-  async entityInventorySnapshot({signal} = {}) {
+  async entityInventorySnapshot(/** @type {ReadOptions} */ {signal} = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     this.#entityRequest?.abort();
     const generation = ++this.#entityGeneration;
@@ -261,7 +264,7 @@ export class ReadSession {
       throw new Error("Existing Garm scope observation unavailable.");
     } finally {clearTimeout(timeout);signal?.removeEventListener("abort",abort);}
   }
-  async allocatorPlanSnapshot({signal}={}) {
+  async allocatorPlanSnapshot(/** @type {ReadOptions} */ {signal}={}) {
     if(!this.#token) throw new SessionEnded();
     this.#planRequest?.abort(); const generation=++this.#planGeneration;
     const controller=new AbortController();this.#planRequest=controller;
@@ -284,7 +287,7 @@ export class ReadSession {
       return result;
     } finally {clearTimeout(timeout);signal?.removeEventListener('abort',abort);}
   }
-  async nativeEnrollmentSnapshot({signal}={}) {
+  async nativeEnrollmentSnapshot(/** @type {ReadOptions} */ {signal}={}) {
     if(!this.#token) throw new SessionEnded();
     this.#enrollmentRequest?.abort(); const generation=++this.#enrollmentGeneration;
     const controller=new AbortController();this.#enrollmentRequest=controller;
@@ -300,7 +303,7 @@ export class ReadSession {
       return result;
     } finally {clearTimeout(timeout);signal?.removeEventListener('abort',abort);}
   }
-  async overheadRefreshSnapshot({signal}={}) {
+  async overheadRefreshSnapshot(/** @type {ReadOptions} */ {signal}={}) {
     if(!this.#token) throw new SessionEnded();
     this.#collectionRequest?.abort(); const generation=++this.#collectionGeneration;
     const controller=new AbortController();this.#collectionRequest=controller;
@@ -316,7 +319,7 @@ export class ReadSession {
       return result;
     } finally {clearTimeout(timeout);signal?.removeEventListener('abort',abort);}
   }
-  async demandObserverStatusSnapshot({signal}={}) {
+  async demandObserverStatusSnapshot(/** @type {ReadOptions} */ {signal}={}) {
     if(!this.#token) throw new SessionEnded();
     this.#demandObserverRequest?.abort(); const generation=++this.#demandObserverGeneration;
     const controller=new AbortController();this.#demandObserverRequest=controller;
@@ -332,7 +335,7 @@ export class ReadSession {
       return result;
     } finally {clearTimeout(timeout);signal?.removeEventListener('abort',abort);}
   }
-  async ciHealthSnapshot({signal} = {}) {
+  async ciHealthSnapshot(/** @type {ReadOptions} */ {signal} = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     this.#ciHealthRequest?.abort();
     this.#ciJobLinkRequest?.abort();
@@ -370,7 +373,7 @@ export class ReadSession {
       if (this.#ciHealthRequest === controller) this.#ciHealthRequest = undefined;
     }
   }
-  async ciHealthSizingSnapshot({signal} = {}) {
+  async ciHealthSizingSnapshot(/** @type {ReadOptions} */ {signal} = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     this.#ciSizingRequest?.abort();
     const controller = new AbortController();
@@ -407,7 +410,7 @@ export class ReadSession {
       if (this.#ciSizingRequest === controller) this.#ciSizingRequest = undefined;
     }
   }
-  async ciHealthJobDestination(selection, {signal} = {}) {
+  async ciHealthJobDestination(selection, /** @type {ReadOptions} */ {signal} = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     if (!validCIJobHandle(selection?.handle)) return null;
     this.#ciJobLinkRequest?.abort();
@@ -444,7 +447,7 @@ export class ReadSession {
       if (this.#ciJobLinkRequest === controller) this.#ciJobLinkRequest = undefined;
     }
   }
-  async ciHealthRunDestination(selection, {signal} = {}) {
+  async ciHealthRunDestination(selection, /** @type {ReadOptions} */ {signal} = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     if (!validCIRunHandle(selection?.handle)) return null;
     this.#ciRunLinkRequest?.abort();
@@ -481,7 +484,7 @@ export class ReadSession {
       if (this.#ciRunLinkRequest === controller) this.#ciRunLinkRequest = undefined;
     }
   }
-  async allocatorStatusSnapshot({signal}={}) {
+  async allocatorStatusSnapshot(/** @type {ReadOptions} */ {signal}={}) {
     if(!this.#token) throw new SessionEnded();
     this.#allocatorRequest?.abort(); const generation=++this.#allocatorGeneration;
     const controller=new AbortController();this.#allocatorRequest=controller;
@@ -497,7 +500,7 @@ export class ReadSession {
       return result;
     } finally {clearTimeout(timeout);signal?.removeEventListener('abort',abort);}
   }
-  async nativeRetirementStatusSnapshot({signal}={}) {
+  async nativeRetirementStatusSnapshot(/** @type {ReadOptions} */ {signal}={}) {
     if(!this.#token) throw new SessionEnded();
     this.#retirementRequest?.abort(); const generation=++this.#retirementGeneration;
     const controller=new AbortController();this.#retirementRequest=controller;
@@ -513,7 +516,7 @@ export class ReadSession {
       return result;
     } finally {clearTimeout(timeout);signal?.removeEventListener('abort',abort);}
   }
-  async repositoryPreactivationSnapshot({signal} = {}) {
+  async repositoryPreactivationSnapshot(/** @type {ReadOptions} */ {signal} = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     this.#repositoryPreactivationRequest?.abort();
     const controller = new AbortController();
@@ -547,7 +550,7 @@ export class ReadSession {
       if (this.#repositoryPreactivationRequest === controller) this.#repositoryPreactivationRequest = undefined;
     }
   }
-  async fleetScopes({signal}={}) {
+  async fleetScopes(/** @type {ReadOptions} */ {signal}={}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     const generation=this.#generation;
     const response=await this.fetcher("/admin/api/v1/fleet-scopes", {method:"GET",mode:"same-origin",credentials:"omit",
@@ -559,7 +562,7 @@ export class ReadSession {
     if (generation!==this.#generation || signal?.aborted) throw new SessionEnded();
     return result;
   }
-  async hostLifecycle(hostID, { signal } = {}) {
+  async hostLifecycle(hostID, /** @type {ReadOptions} */ { signal } = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     const generation = this.#generation;
     try {
@@ -576,7 +579,7 @@ export class ReadSession {
       throw error;
     }
   }
-  async repositoryLifecycle(repositoryID, { signal, poolRecipeID } = {}) {
+  async repositoryLifecycle(repositoryID, /** @type {ReadOptions & {poolRecipeID?: string}} */ { signal, poolRecipeID } = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     const generation = this.#generation;
     try {
@@ -592,7 +595,7 @@ export class ReadSession {
       throw error;
     }
   }
-  async scalingSummary({ signal } = {}) {
+  async scalingSummary(/** @type {ReadOptions} */ { signal } = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     const generation = this.#generation;
     try {
@@ -616,7 +619,7 @@ export class ReadSession {
       throw error;
     }
   }
-  async disabledPoolStageSnapshot({signal} = {}) {
+  async disabledPoolStageSnapshot(/** @type {ReadOptions} */ {signal} = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     this.#disabledPoolStageRequest?.abort();
     const controller = new AbortController();
@@ -656,7 +659,7 @@ export class ReadSession {
     this.#repositoryCatalogRequest = undefined;
   }
 
-  async repositoryCatalogSnapshot({id, signal} = {}) {
+  async repositoryCatalogSnapshot(/** @type {ReadOptions & {id?: string}} */ {id, signal} = {}) {
     if (!this.#token || !this.#repositoryCatalogAvailable) throw new SessionEnded();
     if ((id !== undefined && !repositoryCatalogID(id)) || signal?.aborted) throw new Error("Repository catalog unavailable.");
     this.#repositoryCatalogRequest?.abort();
@@ -836,7 +839,7 @@ export class ReadSession {
   fleetHistory(host, options) {
     return this.#hostHistory("server-observations", validateFleetHistory, host, options);
   }
-  async #hostHistory(route, validate, host, { since, until, limit, order, signal } = {}) {
+  async #hostHistory(route, validate, host, /** @type {ReadOptions & {since?: Date|string, until?: Date|string, limit?: number, order?: string}} */ { since, until, limit, order, signal } = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     // Concurrent calls are independent: every host card owns its request.
     // A shared single-flight abort here would strand every card but the last
@@ -931,7 +934,7 @@ export class ReadSession {
 
 // One reviewed action only: no credential persistence, automatic retries,
 // cookies, redirects, query tokens or configurable remote endpoint.
-export async function applyPolicyChange(token, change, { signal, fetcher = globalThis.fetch } = {}) {
+export async function applyPolicyChange(token, change, /** @type {FetchOptions} */ { signal, fetcher = globalThis.fetch } = {}) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the 64-character lowercase hexadecimal management token.");
   let response;
   try {
@@ -966,7 +969,7 @@ export async function applyPolicyChange(token, change, { signal, fetcher = globa
   }
 }
 
-export async function fetchHostLifecycle(token, hostID, { signal, fetcher = globalThis.fetch } = {}) {
+export async function fetchHostLifecycle(token, hostID, /** @type {FetchOptions} */ { signal, fetcher = globalThis.fetch } = {}) {
   if (typeof hostID !== "string" || !hostID.trim() || hostID.includes("/")) {
     throw new Error("Invalid server identifier.");
   }

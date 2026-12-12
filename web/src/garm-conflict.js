@@ -10,10 +10,10 @@ export function garmConflictDetails(previous, latest) {
     const text = value === undefined ? 'Not reported' : Array.isArray(value) ? value.join(', ') : String(value);
     return text.length > 512 ? text.slice(0, 512) + '… (truncated)' : text;
   };
-  for (const [kind, collection, fields] of [
+  for (const [kind, collection, fields] of /** @type {const} */ ([
     ['Pool', 'pools', ['provider_name', 'owner_kind', 'owner_id', 'configured', 'enabled', 'max_runners', 'min_idle_runners', 'priority', 'generation', 'tags']],
     ['Repository', 'repositories', ['owner', 'name', 'pool_balancing_type']],
-  ]) {
+  ])) {
     const before = new Map(previous.settings[collection].map(value => [value.id, value]));
     const after = new Map(latest.settings[collection].map(value => [value.id, value]));
     for (const id of [...new Set([...before.keys(), ...after.keys()])].sort()) {

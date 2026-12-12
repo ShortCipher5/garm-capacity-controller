@@ -2,9 +2,9 @@ import React,{useEffect,useState} from "react";
 import {ExistingEntityOnboarding} from "./entity-onboarding.jsx";
 import {createEntityOnboardingFlow} from "./entity-onboarding-flow.js";
 export function ExistingEntityOnboardingPanel({readEntities,readEntityPools}){
- const [state,setState]=useState({snapshot:{available:false,entities:[]},pools:[],entity:null,busy:false,message:""});
+ const [state,setState]=useState({snapshot:{available:false,entities:[]},pools:[],entity:null,busy:false,message:"",changes:null});
  const [flow,setFlow]=useState(null);
- useEffect(()=>{setState({snapshot:{available:false,entities:[]},pools:[],entity:null,busy:false,message:""});const next=createEntityOnboardingFlow({readEntities,readEntityPools,onChange:setState});setFlow(next);return()=>next.dispose();},[readEntities,readEntityPools]);
+ useEffect(()=>{setState({snapshot:{available:false,entities:[]},pools:[],entity:null,busy:false,message:"",changes:null});const next=createEntityOnboardingFlow({readEntities,readEntityPools,onChange:setState});setFlow(next);return()=>next.dispose();},[readEntities,readEntityPools]);
  useEffect(()=>{if(!flow)return;const refresh=()=>{if(document.visibilityState!=="hidden")void flow.refreshViewed();};const timer=setInterval(refresh,15000);window.addEventListener("focus",refresh);document.addEventListener("visibilitychange",refresh);return()=>{clearInterval(timer);window.removeEventListener("focus",refresh);document.removeEventListener("visibilitychange",refresh);};},[flow]);
  return <section aria-label="Existing GARM onboarding"><button type="button" disabled={!flow} onClick={()=>flow?.refresh()}>Refresh existing entities</button>
  {state.busy&&<button type="button" onClick={()=>flow?.cancel()}>Cancel reading</button>}

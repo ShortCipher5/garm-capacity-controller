@@ -384,7 +384,7 @@ function useCIEnrichmentExpiry(snapshot, field, lease, setView) {
 // Only an explicit user click during the authorized dashboard session invokes
 // the optional route. Timer and tab visibility handlers clear expired content;
 // neither automatically fetches or updates observations.
-export function CIHealthPanel({enabled, read, onActivity}) {
+export function CIHealthPanel({enabled, read, onActivity = undefined}) {
   const [view, setView] = useState(null);
   const request = useRef(null);
   const jobRequest = useRef(null);

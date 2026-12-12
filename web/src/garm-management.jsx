@@ -26,7 +26,7 @@ function PoolDisableChoice({ enabled }) {
     <p>Leave unchecked to keep the pool enabled.</p></>;
 }
 
-export function GarmManagement({ read, readEntities, readEntityPools, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle, readBrokerPolicy, readFleetScopes, readPoolMappings, readProfiles, stockRepositoryID, stockRepositoryIDs, fleetGeneration, fleetConsole, refresh }) {
+export function GarmManagement({ read, readEntities = undefined, readEntityPools = undefined, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle, readBrokerPolicy, readFleetScopes, readPoolMappings, readProfiles, stockRepositoryID, stockRepositoryIDs, fleetGeneration, fleetConsole, refresh }) {
   const [snapshot,setSnapshot] = useState(null), [message,setMessage] = useState(""), [busy,setBusy] = useState(false), [review,setReview] = useState(null), [kind,setKind] = useState("pool"), [target,setTarget] = useState("");
   const [formEpoch,setFormEpoch] = useState(0), [draftDirty,setDraftDirty] = useState(false);
   const [conflictLatest,setConflictLatest] = useState(null);
@@ -266,9 +266,9 @@ export function GarmManagement({ read, readEntities, readEntityPools, readReposi
         <label>Pool priority<input name="priority" type="number" min="0" max="1000000" step="1" defaultValue={selected.priority} required /></label></>}
         <label>Maximum runners<input name="max_runners" type="number" min={reductionOnly?Math.max(1,selected.min_idle_runners):selected.min_idle_runners} max={reductionOnly?Math.max(0,selected.max_runners-1):1000000} step="1" defaultValue={selected.max_runners} required /></label>
         {reductionOnly?<p>Current maximum {selected.max_runners}; unchanged idle minimum {selected.min_idle_runners}. Only a strictly lower positive maximum is permitted. Pools already at their minimum have no available reduction.</p>:<><label>Minimum idle runners<input name="min_idle_runners" type="number" min={selected.min_idle_runners} max="1000000" step="1" defaultValue={selected.min_idle_runners} required /></label>
-        <label>Future-runner tags, one per line<textarea name="tags" defaultValue={selected.tags.join("\n")} maxLength="8192" /></label></>}
+        <label>Future-runner tags, one per line<textarea name="tags" defaultValue={selected.tags.join("\n")} maxLength={8192} /></label></>}
       </div>:<label key={selected.fingerprint}>Repository balancing<select aria-label="Repository balancing" name="balancer" defaultValue={selected.pool_balancing_type}>{selected.pool_balancing_type===""&&<option value="">Upstream default</option>}<option value="roundrobin">Round robin</option><option value="pack">Pack</option></select></label>)}
-      <label>Garm audit reason<input name="reason" maxLength="256" required placeholder="No credentials or sensitive data" /></label>
+      <label>Garm audit reason<input name="reason" maxLength={256} required placeholder="No credentials or sensitive data" /></label>
       <button className="primary" disabled={blocked||!selected||(reductionOnly&&selected.max_runners<=Math.max(1,selected.min_idle_runners))} type="submit">Review Garm change</button>
     </fieldset></form></GarmSettingsPresentation></div>}
     {review && canEditGarm(snapshot) && <form onSubmit={apply}>

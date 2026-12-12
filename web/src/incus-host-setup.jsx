@@ -257,6 +257,7 @@ function VerifiedZFSWitness({preflight}) {
 }
 
 export function HostPreflight({preflight, incusState, rootDriver}) {
+  /** @type {[string, string, Record<string, string[]>][]} */
   const rows=[["incus","Incus",incusPreflight],["zfs","ZFS",zfsPreflight],["monitor","Host monitor",monitorPreflight]];
   const stockZFSLimitation = preflight?.zfs?.limitation==="stock_openzfs_no_safe_noload_topology_source";
   return <section aria-label="Host preflight">

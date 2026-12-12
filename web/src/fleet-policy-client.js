@@ -1,14 +1,14 @@
+/** @typedef {import("./client.js").FetchOptions & {operationId?: string}} FleetOptions */
+
 // Active writer edits use its enrolled operator client certificate as well as
 // the explicit one-use management token. Credentials stay on this origin.
-export async function saveFleetChange(token, generation, change, { signal, operationId, fetcher = globalThis.fetch } = {}) {
+export async function saveFleetChange(token, generation, change, /** @type {FleetOptions} */ { signal, operationId, fetcher = globalThis.fetch } = {}) {
   if (!/^[0-9a-f]{64}$/.test(token) || !Number.isSafeInteger(generation) || generation < 1)
     throw new Error("Refresh the writer generation and enter the separate management token.");
   const operation = operationId ?? Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("");
   if (!/^[a-f0-9]{64}$/.test(operation)) throw new Error("Invalid original operation ID.");
   function uncertain(message) {
-    const error = new Error(message);
-    error.operationId = operation;
-    return error;
+    return Object.assign(new Error(message), { operationId: operation });
   }
   const response = await fetcher("/admin/api/v1/fleet-policy", {
     method: "POST", signal, mode: "same-origin", credentials: "same-origin", redirect: "error", cache: "no-store",
@@ -26,7 +26,7 @@ export async function saveFleetChange(token, generation, change, { signal, opera
   return receipt;
 }
 
-async function postFleetPolicy(token, generation, body, { signal, operationId, fetcher = globalThis.fetch, preview = false } = {}) {
+async function postFleetPolicy(token, generation, body, /** @type {FleetOptions & {preview?: boolean}} */ { signal, operationId, fetcher = globalThis.fetch, preview = false } = {}) {
   if (!/^[0-9a-f]{64}$/.test(token) || !Number.isSafeInteger(generation) || generation < 1)
     throw new Error("Refresh the writer generation and enter the separate management token.");
   if (!preview && !/^[a-f0-9]{64}$/.test(operationId || ""))
@@ -37,9 +37,7 @@ async function postFleetPolicy(token, generation, body, { signal, operationId, f
     body: JSON.stringify({ generation, ...(preview ? {} : { operation_id: operationId }), ...body }),
   }).catch(() => {
     if (preview) throw new Error("Scope preview unavailable. Check the staged enrollment and writer connection.");
-    const error = new Error("Outcome unknown. Check the original policy receipt before another edit.");
-    error.operationId = operationId;
-    throw error;
+    throw Object.assign(new Error("Outcome unknown. Check the original policy receipt before another edit."), { operationId });
   });
   if (preview) {
     if (!response.ok) throw new Error(response.status === 401 || response.status === 403
@@ -60,20 +58,14 @@ async function postFleetPolicy(token, generation, body, { signal, operationId, f
   if (response.status === 409) throw new Error("The writer, policy revision or reviewed scope changed. Reload and review again.");
   if (response.status === 422) throw new Error("Scope change refused. Drain retained runners, release lanes, pause caps, or verify fresh inventory and memberships.");
   if (!response.ok) {
-    const error = new Error("Save outcome unavailable. Check the original policy receipt.");
-    error.operationId = operationId;
-    throw error;
+    throw Object.assign(new Error("Save outcome unavailable. Check the original policy receipt."), { operationId });
   }
   const receipt = await response.json().catch(() => {
-    const error = new Error("Unreadable writer receipt. Inspect the original operation.");
-    error.operationId = operationId;
-    throw error;
+    throw Object.assign(new Error("Unreadable writer receipt. Inspect the original operation."), { operationId });
   });
   if (receipt?.operation_id !== operationId || receipt.generation !== generation ||
       !Number.isSafeInteger(receipt.audit_sequence) || receipt.audit_sequence <= 0 || typeof receipt.replayed !== "boolean") {
-    const error = new Error("The writer receipt did not match this edit. Check the original policy receipt.");
-    error.operationId = operationId;
-    throw error;
+    throw Object.assign(new Error("The writer receipt did not match this edit. Check the original policy receipt."), { operationId });
   }
   return receipt;
 }
@@ -92,7 +84,7 @@ export async function previewFleetScopeEnrollment(token, generation, draft, opti
   return preview;
 }
 
-export function enrollFleetScope(token, generation, draft, reviewSha256, { signal, operationId, fetcher } = {}) {
+export function enrollFleetScope(token, generation, draft, reviewSha256, /** @type {FleetOptions} */ { signal, operationId, fetcher } = {}) {
   if (!/^[a-f0-9]{64}$/.test(reviewSha256 || "")) return Promise.reject(new Error("Review the scope enrollment before applying it."));
   return postFleetPolicy(token, generation, { scope_enrollment: { draft, review_sha256: reviewSha256, confirm: true } }, { signal, operationId, fetcher });
 }
@@ -108,7 +100,7 @@ export async function previewFleetScopeDetachment(token, generation, change, opt
   return preview;
 }
 
-export function detachFleetScope(token, generation, change, { signal, operationId, fetcher } = {}) {
+export function detachFleetScope(token, generation, change, /** @type {FleetOptions} */ { signal, operationId, fetcher } = {}) {
   if (!/^[a-f0-9]{64}$/.test(change?.review_sha256 || "")) return Promise.reject(new Error("Review the scope detachment before applying it."));
   return postFleetPolicy(token, generation, { scope_detachment: { change, confirm: true } }, { signal, operationId, fetcher });
 }
