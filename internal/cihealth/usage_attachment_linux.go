@@ -22,7 +22,7 @@ import (
 // v1 timing history stays rollback-compatible and v2 timing snapshots are
 // untouched. An attachment carries only the minimized display projection for
 // one exact JobKey, the accepted evidence time and the attach time; it never
-// stores credentials, raw samples, host identities, job output or commands.
+// stores credentials, raw samples, host connection details, job output or commands.
 // Nothing here authorizes sizing, enforcement, dispatch or any mutation: the
 // attachment is a read-only display fact with explicit unavailable/stale
 // states preserved exactly as verified.
@@ -434,6 +434,9 @@ func (a UsageAttachment) valid(now time.Time, matrix AttributionCapabilityMatrix
 		!validUsageDisk(m.Disk, a, window, m.Samples, matrix) {
 		return false
 	}
+	if m.Placement != nil && !m.Placement.Valid() {
+		return false
+	}
 	if c := m.CPU; c != nil {
 		mean, ok := usageQuantity(c.AverageMilliCPU, 63)
 		peak, okPeak := usageQuantity(c.PeakMilliCPU, 63)
@@ -660,6 +663,13 @@ func (s *UsageAttachmentStore) attachLocked(ctx context.Context, claim JobAttrib
 	next := UsageAttachment{Job: a.Job, RunnerDigest: runner, InputDigest: inputDigest,
 		WindowStart: set.Scope.StartedAt.UTC(), WindowEnd: set.Scope.EndAt.UTC(),
 		Evidence: record.Wire(s.matrix), EvidenceAsOf: record.AsOf.UTC(), AttachedAt: now}
+	if window != nil && set.Placement != nil && next.Evidence.Measured != nil {
+		placement := *set.Placement
+		if !placement.Valid() || placement.RunnerID != a.AgentID {
+			return ErrUsageAttachment
+		}
+		next.Evidence.Measured.Placement = &placement
+	}
 	next.Integrity = next.checksum()
 	if !next.valid(now, s.matrix) {
 		return ErrUsageAttachment
@@ -669,6 +679,10 @@ func (s *UsageAttachmentStore) attachLocked(ctx context.Context, claim JobAttrib
 		old := rows[pos]
 		if old.RunnerDigest != runner || !old.WindowStart.Equal(next.WindowStart) ||
 			!old.WindowEnd.Equal(next.WindowEnd) || !old.EvidenceAsOf.Before(next.EvidenceAsOf) {
+			return ErrUsageAttachmentConflict
+		}
+		if previous := old.Evidence.Measured; previous != nil && previous.Placement != nil &&
+			(next.Evidence.Measured == nil || next.Evidence.Measured.Placement == nil || *previous.Placement != *next.Evidence.Measured.Placement) {
 			return ErrUsageAttachmentConflict
 		}
 		rows[pos] = next

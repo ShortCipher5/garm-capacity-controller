@@ -86,3 +86,30 @@ func TestRootPublicRecordRejectsNonCanonicalOrUntrustedPathWithoutReading(t *tes
 		}
 	}
 }
+
+func TestPublicGenerationPublishRetainsExactOriginal(t *testing.T) {
+	dir := t.TempDir()
+	f, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	owner := uint32(os.Geteuid())
+	path := []string{"terminal-1.json"}
+	data := []byte("signed original release")
+	for i := 0; i < 2; i++ {
+		if err := publishPublicGenerationAt(int(f.Fd()), path, owner, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := publishPublicGenerationAt(int(f.Fd()), path, owner, []byte("different")); err == nil {
+		t.Fatal("replaced original")
+	}
+	if err := publishPublicGenerationAt(int(f.Fd()), []string{"unsafe.json"}, ^owner, data); err == nil {
+		t.Fatal("wrong directory owner")
+	}
+	got, err := readPublicRecordAt(int(f.Fd()), path, owner)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatal(got, err)
+	}
+}

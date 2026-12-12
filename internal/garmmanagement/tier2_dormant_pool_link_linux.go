@@ -118,6 +118,10 @@ func (l *Tier2DormantPoolLinker) observe(ctx context.Context) (admission.Tier2Li
 		v.Pool.Generation == 0 || v.GitHubID <= 0 || v.GitHubOwnerID <= 0 {
 		return empty, time.Time{}, admission.ErrTier2LinkManual
 	}
+	return v.stockPins(), v.Pool.ObservedAt, nil
+}
+
+func (v repositoryPreactivationObservation) stockPins() admission.Tier2LinkStockPins {
 	return admission.Tier2LinkStockPins{
 		RegistrationID: v.OriginRequestID, StageID: v.Pool.RequestID,
 		RepositoryID: v.Pool.RepositoryID, PoolID: v.Pool.PoolID,
@@ -126,5 +130,5 @@ func (l *Tier2DormantPoolLinker) observe(ctx context.Context) (admission.Tier2Li
 		GitHubSource: v.GitHubSource, PoolFingerprint: v.Pool.PoolFingerprint,
 		SpecFingerprint: v.Pool.SpecFingerprint, PoolGeneration: v.Pool.Generation,
 		GitHubRepositoryID: v.GitHubID, GitHubOwnerID: v.GitHubOwnerID,
-	}, v.Pool.ObservedAt, nil
+	}
 }

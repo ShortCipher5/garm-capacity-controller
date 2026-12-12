@@ -251,3 +251,20 @@ func TestSampledSocketDriftLatchesBeforeDial(t *testing.T) {
 		}
 	}
 }
+
+func TestGuardedDirBirthHoldsBeforeOpeningOrConsumingAnything(t *testing.T) {
+	parent := t.TempDir()
+	birth := filepath.Join(parent, "must-not-be-created")
+	binary := filepath.Join(parent, "never-opened")
+	pin := strings.Repeat("a", 64)
+	domain, err := StartFreshPinned(t.Context(), birth, binary, binary, pin, pin, func(context.Context) error {
+		t.Fatal("the storage boundary callback must not run without egress custody")
+		return nil
+	})
+	if domain != nil || !errors.Is(err, ErrDirEgressAttachment) {
+		t.Fatalf("guarded dir birth was not held: %v", err)
+	}
+	if _, err := os.Stat(birth); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a held birth consumed its directory: %v", err)
+	}
+}

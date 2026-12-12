@@ -10,6 +10,7 @@ Requires Node 22.12+ (or a supported newer version) and npm:
 cd web
 npm ci
 npm test
+npm run typecheck
 npm run build
 ```
 
@@ -19,7 +20,17 @@ Set the gateway's optional admin asset directory to the absolute path of `web/di
 
 Enter the admin service's 64-character lowercase hexadecimal read token. It grants only read access to this admin API, not provisioning permission. The client sends it in the Authorization header, never in a URL, cookie, localStorage or sessionStorage. The input clears immediately on submission. The token and rendered ledger data are discarded on disconnect, cancel, request failure, rejected authentication, or page exit. Reloading requires reconnection. The browser or a password manager may have its own behavior; client-side memory is not an operating-system secret vault.
 
-Requests are same-origin, omit credentials, disallow redirects, and disable caching. Only one current request can update the screen. Cancellation, disconnect and reconnection fence late responses so an interrupted request cannot reopen an old session. There is no automatic retry, polling, token persistence or background data collection.
+Requests are same-origin, omit credentials, disallow redirects, and disable caching. Only one current request can update the screen. Cancellation, disconnect and reconnection fence late responses so an interrupted request cannot reopen an old session. The read token stays in memory. Manual refresh is the default.
+
+**Refresh overview every minute** opts the connected session into polling
+while the tab is visible and online. The scaling summary follows only after
+you load it successfully. Automatic reads skip measured host histories.
+Refresh manually to reload them. A hidden tab or lost connection invalidates
+the displayed health until a fresh read. The controller's
+`observation_valid_until` bounds freshness even between reads.
+Warning preferences are local to this browser. Disk warnings apply to
+both bytes and inodes. Resetting preferences removes the saved thresholds.
+These controls provide no unattended alert delivery.
 
 Refresh obtains another snapshot without changing the ledger. The displayed timestamp identifies the snapshot's server time. Host health and freshness reflect the stored observation, not a new physical-host probe. Admission readiness and experimental provisioning enablement are separate indicators, not a certification of operational safety.
 
@@ -30,7 +41,19 @@ Refresh obtains another snapshot without changing the ledger. The displayed time
 - Conservative accounted resource-state counts and ledger audit events, newest first.
 - Explicit empty states when the real ledger has no hosts, pools, resources or audit records.
 
-Allocations are not measured CPU/RAM utilization. Unallocated capacity is not a guarantee of availability. Unknown and failed resources remain charged. Paused admission does not stop existing idle runners receiving jobs, and a draining mode is not drain completion. Historical usage telemetry and safe retirement/release are not supplied by this UI. Separately configured experimental Garm settings controls are documented below.
+Server cards show charged runner slots by recorded state, available filesystem readings and Incus project guest observations. The guest chart supports UTC dates and hours and displays up to 500 recorded points from the selected window, grouped by source. CPU rates are in millicores and memory and disk usage are in MiB. With `--allow-experimental-monitoring`, the gateway collects from its existing verified Incus endpoints every minute and prunes guest history older than seven days in bounded batches. The **Whole-server and runner history** panel shows retained runner states and independently authenticated OS measurements when configured. [Signed server history](#signed-server-history)
+
+Budgets and allocations describe policy and ledger charges. Unknown and failed resources remain charged. Existing idle runners may receive jobs after admission pauses. Check the drain assessment for remaining work before removing a server. Separately configured experimental Garm settings controls are documented below.
+
+### Signed server history
+
+An activated writer with its fleet dashboard enabled retains runner-state observations every minute. The ordinary gateway retains these observations when monitoring is enabled or `admin.host_observations` is set. History keeps up to one sample per server per minute. Set `host_observations.retention_days` to a value from 1 to 7 on the collector. The default is seven days. Each sweep prunes expired observations in batches of up to 5,000. Open **Whole-server and runner history** on a server card to choose a metric, a UTC day and hour, or the latest observations. The runner history selector also shows reserved CPU, RAM and storage recorded in the same ledger snapshot. Older observations without those values remain unavailable for that interval. Each point carries its source timestamp. On hosts with Linux PSI, the signed OS history shows memory and I/O stall percentages from the kernel’s ten-second average. I/O stall time covers the host, while throughput covers the identified root block device. Failed or unsupported measurements leave gaps and previously recorded readings stay historical.
+
+For Linux OS readings, use the reviewed `garm-inventory` SSH account and install the updated restricted inventory helper that implements `garm-host-metrics-v2`. The helper uses a dedicated lowercase hex Ed25519 seed in an owner-only file at `/etc/garm-capacity/host-metrics.seed`. An approved wrapper may select a different protected path through `GARM_HOST_METRICS_SIGNING_SEED_FILE`. The collector authenticates the existing SSH host key and verifies the signed challenge response with the independently enrolled observation public key.
+
+Set `host_observations` under `admin` in the ordinary gateway configuration or `fleet_dashboard` in the active writer configuration. Its `ssh_key_files` object maps existing SSH credential aliases to absolute protected key paths. The `hosts` object keys each source by its enrolled controller server ID. Each value has the existing `inventory` settings, `signing_public_key` as lowercase hex, and `host_binding_sequence` from that server's `monitoring_binding_sequence` in the authenticated overview. Confirm the SSH target is the OS associated with that server before recording the mapping. Configurations with a changed host binding require fresh review. Older inventory helpers produce unavailable OS measurements while the ledger history continues.
+
+CPU non-idle includes I/O wait and steal. Load averages cover one, five and fifteen minutes. Memory availability uses Linux `MemAvailable`. Storage capacity covers `/`. Disk throughput uses the exact root block device in Linux diskstats and is absent when the filesystem cannot be matched to one block device. The observer continues to provide separately reviewed pressure diagnostics where enabled. [Observer dashboard](observer-dashboard.md)
 
 ## Verification
 
@@ -40,11 +63,123 @@ npm test
 npm run test:ui
 ```
 
-The browser suite builds the production assets and launches a disposable loopback TLS server using the **actual Go admin handler and SQLite store**, with explicitly test-only inventory. It never contacts Garm, Incus, runner infrastructure or any external API. Go 1.25+, CGO and a C compiler are required. Set `GO_BINARY` if `go` is not on PATH. Install Playwright's Chromium using its official installer, or set `CHROMIUM_PATH` to an existing Chromium executable. The fixture generates a fresh in-memory TLS key on every run. Its SHA256 public-key (SPKI) fingerprint is written to an ignored, temporary `.admin-test-spki` file before the server becomes ready and removed at shutdown. The browser trusts only that exact test key using a worker-scoped Chromium SPKI allowlist, including for credentialless fetches. Browser-wide certificate bypass is not enabled, and production application TLS and `credentials: "omit"` remain unchanged. Playwright’s server-readiness probe alone ignores the disposable self-signed certificate.
+The browser suite builds the production assets and launches a disposable loopback TLS server using the **actual Go admin handler and SQLite store**, with explicitly test-only inventory. It never contacts Garm, Incus, runner infrastructure or any external API. Go 1.26.11 or newer, CGO and a C compiler are required. Set `GO_BINARY` if `go` is not on PATH. Install Playwright's Chromium using its official installer, or set `CHROMIUM_PATH` to an existing Chromium executable. The fixture generates a fresh in-memory TLS key on every run. Its SHA256 public-key (SPKI) fingerprint is written to an ignored, temporary `.admin-test-spki` file before the server becomes ready and removed at shutdown. The browser trusts only that exact test key using a worker-scoped Chromium SPKI allowlist, including for credentialless fetches. Browser-wide certificate bypass is not enabled, and production application TLS and `credentials: "omit"` remain unchanged. Playwright’s server-readiness probe alone ignores the disposable self-signed certificate.
+
+The fleet listener shows servers and repositories already commissioned on its
+writer. To offer the operator a direct route into the site's existing private
+setup gateway, set `fleet_dashboard.commissioning_console_origin` to its HTTPS
+origin (scheme, host and optional port). **Prepare a server** and **Prepare a
+repository** open that gateway's Add Server workflow in a separate browser
+session/tab requiring its own credentials. When the address is omitted, the
+fleet view identifies the required gateway workflow. The stateless active
+gateway has no admin listener. Initial host/pool commissioning precedes the
+first writer activation. Handover changes the writer authority and generation
+while retaining the enrolled scopes. On the fleet listener, open
+**Repositories → Commissioned pools**, load the writer's current view and
+select **Review pool capacity** on an enrolled zero-limit pool. Review the
+original host, group, pool, size, receipt sequences and resulting repository
+limit, then authorize the change with the enrolled operator certificate and
+separate token. Reload to verify the saved limit. A paused repository uses its
+saved-limit resume workflow. [Prepared stock onboarding](production-handoff/tier2-prepared-stock-onboarding.md)
+
+## Expanding and contracting an active fleet
+
+An already activated writer can enroll additional guarded-dir hosts,
+repositories and pools without restarting the writer process or interrupting
+running jobs. Set `fleet_dashboard.enrollment_dir` to an absolute, owner-only
+(`0700`) directory containing one `<name>.json` bundle per staged scope:
+
+- `id`: unique bundle identifier.
+- `inventory`: the host's `dirinventory` client configuration (endpoint, pinned
+  server SPKI, mTLS files, host alias and host identity digest). Pre-staged
+  readers for hosts not yet enrolled in the ledger are ignored by
+  reconciliation until enrollment commits.
+- `profile_recipe`: the same deployment-owned first-birth recipe object used by
+  `broker_profile_recipes_file` (managed stock endpoint and client TLS, pool
+  authority, execution image, `first_birth` commissioning witness and native
+  policy, and `allowed_sizes`).
+- `lane_template` (optional): a `lane_template_only` guarded-dir writer entry
+  with pinned custody/fence/owner TLS references, initial commissioning reader,
+  numeric repository ID and approved workflow IDs.
+
+The writer loads bundles at startup, after each committed enrollment, or when
+the operator selects **Reload staged enrollment bundles**. Loading a bundle
+registers only its inventory reader and profile recipe while its pool is
+unenrolled; its lane template and provisioner identity activate only after the
+ledger holds the exact scope. Each staged first-birth recipe requires a
+matching inventory reader. Review and confirmation challenge that reader
+and compare the machine identity and boot with the independent host
+witness. These checks cannot satisfy the post-commit reconciliation barrier.
+Unreadable or ambiguous JSON files block reload. Check the staged directory,
+inventory pins and independent rollout approvals before retrying.
+
+In **Repositories → Commissioned pools → Add server, repository & pool after
+activation**, select a staged host/pool recipe, a compatible saved runner size,
+commissioned host and pool budgets, and repository weight and priority.
+The staged recipe pins the outer group ID. For a new group, enter a name and
+CPU, memory, disk and runner ceilings. This adds only the commissioned pool.
+When the server or repository already exists, the preview shows its retained
+host budget or scheduling settings. Edit those separately in fleet policy.
+Review and confirmation both reread the deployment recipe and trust material.
+If a bundle was removed, changed or duplicated, restore the intended reviewed
+configuration or request a new review before committing.
+**Review scope enrollment** observes the live commissioning witness and stock
+pool, then returns a digest-bound impact preview. Confirming with an audit
+reason, the enrolled operator certificate and the management token commits in
+one `BEGIN IMMEDIATE` writer transaction (`enroll_active_scope`): the host is
+added paused, the repository/pool caps start at zero, group membership is
+validated against fresh uncharged state, and readiness closes until a fresh
+complete post-barrier inventory covers every host. Enable the host under
+**Servers → Ledger policy management**, enable first-generation pool capacity,
+and complete the native GARM pool-enable handoff before queued jobs can
+reserve capacity.
+
+**Review drain & detach** on a commissioned scope lists every blocker to safe
+removal: non-zero repository/pool caps or warm idle, active or unknown
+reservations, live inventory, unused grants, unreleased guarded-dir lanes, or
+a stale inventory barrier. A server losing its last pool must be paused
+or draining with no remaining charges. Keep at least one configured server
+and move any other group members to eligible servers first. An edit to host
+policy or group policy invalidates the preview. Once drained and paused,
+**Confirm detach drained scope** (`detach_active_scope`) removes the pool from active placement, removes
+the repository if it was its last pool, and drops emptied groups. A server
+still serving sibling pools keeps its other memberships and enrollment. Only
+removing the final pool removes the host and revokes its controller enrollment
+and monitor adoption. Immutable
+pool profiles, native domain bindings, historical job records and audit events
+are preserved; native GARM unregistration remains operator-owned and GitHub
+repositories are never deleted. Both mutations are journaled by original
+`operation_id` and recoverable through **Recover a reviewed policy change**.
+
+The active writer smoke uses the same production assets with a disposable activated ledger. It verifies that a browser must present the enrolled operator TLS certificate and the separate write token to save a profile, remap an existing pool to a commissioned size, or change commissioned group limits. To run it from the repository root after building the web assets and installing Chromium, use `GARM_ACTIVE_FLEET_BROWSER_ASSETS="$PWD/web/dist" go test ./cmd/capacity-tier1-writer -run '^TestActiveFleetBrowser$' -count=1`. To run the active expansion and drained-detachment journey in Chromium against a two-host/two-repository activated ledger, use `GARM_EXPANSION_BROWSER_ASSETS="$PWD/web/dist" go test ./cmd/capacity-tier1-writer -run '^TestActiveFleetExpansionBrowser$' -count=1`.
 
 Browser checks cover real authentication and ledger values, repeated refresh, failed authentication and reconnect, interrupted login cancellation, logout and late-response fencing, failed refresh, page exit, reload and back/forward behavior, empty browser storage, mobile overflow, and desktop/mobile screenshots. The client unit suite separately verifies exact read-only fetch options, malformed payload rejection, disconnect fencing and stale-failure isolation.
 
 These tests are local evidence, not live deployment or infrastructure qualification.
+
+## Scheduling across groups
+
+In **Scaling groups**, set the outer group priority and fairness weight.
+A higher priority wins among jobs that fit. A job waiting 30 minutes takes
+precedence in queue order. Queued jobs precede spare capacity. Hard limits
+and placement checks apply at every priority.
+
+With all group weights at zero, equal-priority groups use the repository
+ranking directly. A positive weight enables group sharing. The planner
+compares each group's largest share of global CPU, RAM, disk or slots
+divided by its weight. Smaller values go first. Groups at zero use weight
+one in this mode. A group with weight two can therefore use twice the
+dominant share of a peer with weight one at equal priority. The result
+depends on demand, sizes and which servers have room. A subdivision
+inherits its parent’s scheduling order and retains its own caps.
+Review the change, save it with operator authorization and reload to verify.
+Editing priorities or weights never preempts an existing runner.
+
+## Changing an active pool's runner size
+
+Set `fleet_dashboard.broker_profile_recipes_file` to an absolute path to a private recipe file and configure `fleet_dashboard.write_token_file`. The writer loads the file at startup. Each recipe contains the existing pool authority, its managed stock endpoint and TLS identity, the enrolled native policies, and an `allowed_sizes` object keyed by saved profile name. For example, `"allowed_sizes":{"medium":{"cpu_millis":2000,"ram_mib":4096,"disk_mib":8192,"runners":1}}` commissions that exact size for the recipe. Updating a saved profile requires the deployment recipe to cover its new dimensions before it can be mapped.
+
+In **Pools → Pool runner-size mappings**, load the current mappings, select the template and saved size, review the previous revision, then submit with the enrolled operator certificate and separate management token. The writer checks the original stock repository, provider, pool, image and native domains, requires a fresh reconciliation and refuses the change while any pool allocation is retained. A successful receipt identifies the audit event and future grants use the new mapping. Previous mapping revisions remain available to job history. If the response is lost, use **Recover a reviewed policy change** in the same panel to look up the original operation ID.
 
 ## Experimental ledger policy editor
 
@@ -130,3 +265,8 @@ qualified evidence source in this diagnostic, so its verdict conveys no release
 authority. The endpoint returns the complete bounded result or HTTP 503.
 Released history is excluded. For guarded dir, use the hold counts and next
 action in the [Tier 1 writer's status](guarded-dir-scaling.md).
+
+For a new repository or provider, also complete the [independent writer,
+gateway and provisioner approvals](guarded-dir-scaling.md#refresh-gateway-and-host-demand-without-a-restart).
+A saved fleet entry alone does not authorize provider requests or extend
+the provisioner's local workflow list.

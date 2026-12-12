@@ -89,7 +89,7 @@ func TestCapacityJoinUsesActualMTLSObservationAndExactEnrollment(t *testing.T) {
 	makeState := func() profilesnapshot.Snapshot {
 		return profilesnapshot.Snapshot{Sequence: 3, Controller: "controller", Payload: profilesnapshot.Payload{Profiles: map[string]admission.BrokerPoolProfile{"pool": {Domains: []admission.BrokerProfileDomain{ref}}}, NativeDomains: map[int64]admission.NativeDomainBinding{2: domain}, HostBindings: map[string]int64{"host": 1}, PoolHosts: map[string][]string{"pool": {"host"}}}, Accounting: profilesnapshot.Accounting{DomainOverheads: []admission.NativeDomainOverhead{{Sequence: 3, DomainBindingSequence: 2, Host: "host", DomainID: owner.DomainID, CapsuleBirthID: owner.DomainID, Resources: admission.Resources{CPU: 2000, RAM: 2048, Disk: 4096}, Evidence: observed.Record(), RecordedAt: time.Now()}}, LedgerReady: true, Budgets: admission.Allocations{Global: budget, Hosts: map[string]admission.Resources{"host": budget}, Pools: map[string]admission.Resources{"pool": budget}}, Allocated: admission.Allocations{Global: admission.Resources{CPU: 2000, RAM: 2048, Disk: 4096}, DomainOverhead: admission.Resources{CPU: 2000, RAM: 2048, Disk: 4096}, Hosts: map[string]admission.Resources{"host": {CPU: 2000, RAM: 2048, Disk: 4096}}, Pools: map[string]admission.Resources{}}}}
 	}
-	for _, mode := range []string{"valid", "missing-overhead", "overhead-owner", "overhead-image", "overhead-raised-limit", "role", "binding", "physical-budget", "unknown-overbudget", "artifact-overbudget", "not-ready", "duplicate", "missing"} {
+	for _, mode := range []string{"valid", "scoped", "wrong-scoped", "missing-overhead", "overhead-owner", "overhead-image", "overhead-raised-limit", "role", "binding", "physical-budget", "unknown-overbudget", "artifact-overbudget", "not-ready", "duplicate", "missing"} {
 		t.Run(mode, func(t *testing.T) {
 			s := makeState()
 			proofs := []nativeenforcement.Observation{observed}
@@ -106,6 +106,11 @@ func TestCapacityJoinUsesActualMTLSObservationAndExactEnrollment(t *testing.T) {
 				d := domain
 				d.Spec.OwnerServerLeaf = strings.Repeat("2", 64)
 				s.Payload.NativeDomains[2] = d
+			case "scoped":
+				s.Payload.HostBindings["host"] = 3
+				s.Payload.PoolBindings = map[string]profilesnapshot.PoolBinding{"pool": {Host: "host", Sequence: 1}}
+			case "wrong-scoped":
+				s.Payload.PoolBindings = map[string]profilesnapshot.PoolBinding{"pool": {Host: "other", Sequence: 1}}
 			case "binding":
 				s.Payload.HostBindings["host"] = 3
 			case "physical-budget":
@@ -132,10 +137,11 @@ func TestCapacityJoinUsesActualMTLSObservationAndExactEnrollment(t *testing.T) {
 				proofs = nil
 			}
 			err := validatePoolCapacityJoin(s, "pool", proofs)
-			if mode == "valid" && err != nil {
+			valid := mode == "valid" || mode == "scoped"
+			if valid && err != nil {
 				t.Fatal(err)
 			}
-			if mode != "valid" && err == nil {
+			if !valid && err == nil {
 				t.Fatal("mismatched authority accepted")
 			}
 		})

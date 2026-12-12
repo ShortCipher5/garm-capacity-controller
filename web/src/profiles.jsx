@@ -2,6 +2,11 @@ import { RunnerMix } from "./runner-mix.jsx";
 import React, { useEffect, useRef, useState } from "react";
 import { fetchProfiles, upsertProfile, deleteProfile, retireProfile, validateProfileInput } from "./profiles-client.js";
 
+const sizeTemplates = [
+  {name:"small", cpu_millis:1000, ram_mib:2048, disk_mib:10240},
+  {name:"medium", cpu_millis:2000, ram_mib:4096, disk_mib:20480},
+  {name:"heavy", cpu_millis:4000, ram_mib:8192, disk_mib:40960},
+];
 const fmt = (n) => n.toLocaleString();
 const date = (value) => new Date(value).toLocaleString();
 export function ProfileEstimates({ estimates }) {
@@ -18,7 +23,7 @@ export function ProfileEstimates({ estimates }) {
     </ul>
   );
 }
-export function Profiles({ readProfiles, readMix, hosts, managementEnabled }) {
+export function Profiles({ readProfiles, readMix, hosts, managementEnabled, fleetGeneration }) {
   const [view, setView] = useState(null);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
@@ -26,7 +31,7 @@ export function Profiles({ readProfiles, readMix, hosts, managementEnabled }) {
   const [confirming, setConfirming] = useState("");
   const [retiring, setRetiring] = useState("");
   const [retireReason, setRetireReason] = useState("");
-  const canManage = managementEnabled === true;
+  const canManage = managementEnabled === true || Number.isSafeInteger(fleetGeneration) && fleetGeneration > 0;
   const capability = useRef(canManage), activeWrite = useRef(null), capabilityEpoch = useRef(0);
   if (capability.current !== canManage) capabilityEpoch.current++;
   capability.current = canManage;
@@ -84,7 +89,7 @@ export function Profiles({ readProfiles, readMix, hosts, managementEnabled }) {
     const timeout = setTimeout(() => controller.abort(), 15000);
     setBusy(true); setMessage("");
     try {
-      await upsertProfile(credential, profile, { signal: controller.signal });
+      await upsertProfile(credential, profile, { signal: controller.signal, fleetGeneration, expectedUpdatedAt: view?.profiles.find(p => p.name === profile.name)?.updated_at });
       if (mounted.current && writeEpoch === capabilityEpoch.current && capability.current && current === generation.current) {
         active.current = null;
         activeWrite.current = null;
@@ -116,7 +121,7 @@ export function Profiles({ readProfiles, readMix, hosts, managementEnabled }) {
     const timeout = setTimeout(() => controller.abort(), 15000);
     setBusy(true); setMessage("");
     try {
-      await deleteProfile(credential, confirming, { signal: controller.signal });
+      await deleteProfile(credential, confirming, { signal: controller.signal, fleetGeneration, expectedUpdatedAt: view?.profiles.find(p => p.name === confirming)?.updated_at });
       if (mounted.current && writeEpoch === capabilityEpoch.current && capability.current && current === generation.current) {
         const removed = confirming;
         active.current = null;
@@ -149,7 +154,7 @@ export function Profiles({ readProfiles, readMix, hosts, managementEnabled }) {
     const timeout = setTimeout(() => controller.abort(), 15000);
     setBusy(true); setMessage("");
     try {
-      await retireProfile(credential, retiring, retireReason, { signal: controller.signal });
+      await retireProfile(credential, retiring, retireReason, { signal: controller.signal, fleetGeneration, expectedUpdatedAt: view?.profiles.find(p => p.name === retiring)?.updated_at });
       if (mounted.current && writeEpoch === capabilityEpoch.current && capability.current && current === generation.current) {
         const name = retiring;
         active.current = null; activeWrite.current = null; clearTimeout(timeout);
@@ -213,7 +218,7 @@ export function Profiles({ readProfiles, readMix, hosts, managementEnabled }) {
                         <button className="quiet" type="button" disabled={busy} onClick={() => { if(!capability.current)return; setEditing(profile.retired ? {...profile,name:""} : profile); setConfirming(""); setRetiring(""); setMessage(""); }}>{profile.retired ? "Create new version" : "Edit"}</button>{" "}
                         {!profile.retired && (retiring === profile.name ? (
                           <form className="inline-confirm" onSubmit={retire}>
-                            <label>Retire reason<input aria-label="Profile retire reason" value={retireReason} onChange={(e) => setRetireReason(e.target.value)} maxLength="256" required disabled={busy} placeholder="Stops new selections only" /></label>
+                            <label>Retire reason<input aria-label="Profile retire reason" value={retireReason} onChange={(e) => setRetireReason(e.target.value)} maxLength={256} required disabled={busy} placeholder="Stops new selections only" /></label>
                             <label>Management token<input aria-label="Retire management token" ref={retireToken} type="password" autoComplete="off" spellCheck={false} required disabled={busy} /></label>
                             <button className="primary" type="submit" disabled={busy}>{busy ? "Working…" : `Confirm retire ${profile.name}`}</button>
                             <button className="quiet" type="button" disabled={busy} onClick={() => { setRetiring(""); setRetireReason(""); if (retireToken.current) retireToken.current.value = ""; }}>Cancel</button>
@@ -239,15 +244,19 @@ export function Profiles({ readProfiles, readMix, hosts, managementEnabled }) {
           )
         )}
         {canManage && editing && (
-          <form className="profile-form" onSubmit={save}>
+          <form className="profile-form" key={editing.template || editing.name || "custom"} onSubmit={save}>
             <h3>{editing.name ? `Edit profile ${editing.name}` : "New runner-size profile"}</h3>
+            {!editing.name && <label>Starting size<select aria-label="Starting size" value={editing.template || ""} onChange={e=>{
+              const preset = sizeTemplates.find(p=>p.name===e.target.value);
+              setEditing(preset ? {...preset, name:"", template:preset.name} : {name:"",cpu_millis:0,ram_mib:0,disk_mib:0});
+            }}><option value="">Custom</option>{sizeTemplates.map(p=><option key={p.name} value={p.name}>{p.name} · {p.cpu_millis / 1000} vCPU · {p.ram_mib} MiB RAM</option>)}</select></label>}
             <label>Profile name
-              <input aria-label="Profile name" name="name" defaultValue={editing.name} maxLength={64} required disabled={Boolean(editing.name)} title="1–64 lowercase letters, digits or hyphens" />
+              <input aria-label="Profile name" name="name" defaultValue={editing.name || editing.template || ""} maxLength={64} required disabled={Boolean(editing.name)} title="1–64 lowercase letters, digits or hyphens" />
             </label>
             <div className="budget-fields">
-              <label>CPU (vCPUs)<input aria-label="CPU (vCPUs)" name="cpu" type="number" min="1" max={Number.MAX_SAFE_INTEGER / 1000} step="1" defaultValue={editing.name ? editing.cpu_millis / 1000 : ""} required /></label>
-              <label>Memory (MiB)<input aria-label="Memory (MiB)" name="ram" type="number" min="1" max={Number.MAX_SAFE_INTEGER} step="1" defaultValue={editing.name ? editing.ram_mib : ""} required /></label>
-              <label>Disk (MiB)<input aria-label="Disk (MiB)" name="disk" type="number" min="0" max={Number.MAX_SAFE_INTEGER} step="1" defaultValue={editing.name ? editing.disk_mib : 0} required /></label>
+              <label>CPU (vCPUs)<input aria-label="CPU (vCPUs)" name="cpu" type="number" min="1" max={Number.MAX_SAFE_INTEGER / 1000} step="1" defaultValue={editing.cpu_millis ? editing.cpu_millis / 1000 : ""} required /></label>
+              <label>Memory (MiB)<input aria-label="Memory (MiB)" name="ram" type="number" min="1" max={Number.MAX_SAFE_INTEGER} step="1" defaultValue={editing.ram_mib || ""} required /></label>
+              <label>Disk (MiB)<input aria-label="Disk (MiB)" name="disk" type="number" min="0" max={Number.MAX_SAFE_INTEGER} step="1" defaultValue={editing.disk_mib ?? 0} required /></label>
             </div>
             <label>Management write token<input aria-label="Profile management write token" ref={writeToken} type="password" autoComplete="off" spellCheck={false} required disabled={busy} /></label>
             <p className="muted">Used once and cleared on submission. Saving replaces the size for this name; it never changes pool policies.</p>

@@ -1,0 +1,133 @@
+{
+  "listen": "127.0.0.1:9440",
+  "controller": "<CONTROLLER-ID>",
+  "database": "/var/lib/garm-tier1-writer/active-v33.db",
+  "identity_file": "/etc/garm-tier1-writer/writer-identity.json",
+  "server_tls": {
+    "ca": "/etc/garm-tier1-writer/ca.pem",
+    "certificate": "/etc/garm-tier1-writer/server.pem",
+    "key": "/etc/garm-tier1-writer/server.key"
+  },
+  "garm": {
+    "managed_proxy": true,
+    "proxy_server_key_pin": "<64-HEX-GARM-PROXY-SPKI>",
+    "endpoint": "https://127.0.0.1:9430",
+    "tls": {
+      "ca": "/etc/garm-tier1-writer/garm-ca.pem",
+      "certificate": "/etc/garm-tier1-writer/garm-client.pem",
+      "key": "/etc/garm-tier1-writer/garm-client.key"
+    }
+  },
+  "pools": {},
+  "guarded_dir_rollout": {
+    "mode": "observation_only",
+    "allowed_repository_ids": [
+      <REPOSITORY-NUMERIC-ID>
+    ],
+    "allowed_workflow_ids": [
+      <ALLOWED-WORKFLOW-ID>
+    ],
+    "allow_arbitrary_shared_workflows": false,
+    "admitted_hosts": {
+      "disposable-host-a": {
+        "host": "disposable-host-a",
+        "host_mode": "coexistence_scoped",
+        "onboarding_config_sha256": "<64-HEX-HOST-A-ONBOARDING-CONFIG-DIGEST>",
+        "eligible": false,
+        "commissioned": false
+      }
+    }
+  },
+  "guarded_dir": [
+    {
+      "retained_only": false,
+      "repository_numeric_id": "<REPOSITORY-NUMERIC-ID>",
+      "route": {
+        "allocation": <STAGED-ALLOCATION-JSON>,
+        "owner_public_key_hex": "<64-HEX-HOST-A-OWNER-ED25519-PUB>",
+        "storage_public_key_hex": "<64-HEX-HOST-A-STORAGE-ED25519-PUB>",
+        "free_floor_bytes": 1073741824,
+        "policy_generation": 1,
+        "exclusion_policy_sha256": "<COMPUTED-BY-ComputePlatformPolicySHA256>"
+      },
+      "custodian_endpoint": "https://127.0.0.1:9444",
+      "custodian_spki_sha256": "<64-HEX-CUSTODIAN-A-SPKI>",
+      "lease_tls": {
+        "ca": "/etc/garm-tier1-writer/custody-ca.pem",
+        "certificate": "/etc/garm-tier1-writer/custody-lease-a.pem",
+        "key": "/etc/garm-tier1-writer/custody-lease-a.key"
+      },
+      "reader_tls": {
+        "ca": "/etc/garm-tier1-writer/custody-ca.pem",
+        "certificate": "/etc/garm-tier1-writer/custody-reader-a.pem",
+        "key": "/etc/garm-tier1-writer/custody-reader-a.key"
+      },
+      "owner_endpoint": "https://127.0.0.1:9443",
+      "owner_tls": {
+        "ca": "/etc/garm-tier1-writer/owner-ca.pem",
+        "certificate": "/etc/garm-tier1-writer/owner-client-a.pem",
+        "key": "/etc/garm-tier1-writer/owner-client-a.key"
+      },
+      "create_seed_file": "/etc/garm-tier1-writer/create-a.seed",
+      "generation_fence": {
+        "endpoint": "https://127.0.0.1:9445",
+        "server_spki_sha256": "<64-HEX-FENCE-A-SPKI>",
+        "tls": {
+          "ca": "/etc/garm-tier1-writer/fence-ca.pem",
+          "certificate": "/etc/garm-tier1-writer/fence-reader-a.pem",
+          "key": "/etc/garm-tier1-writer/fence-reader-a.key"
+        }
+      },
+      "provider": {
+        "policy": {
+          "version": "garm-native-dir-policy/v1",
+          "controller": "<CONTROLLER-ID>",
+          "host": "disposable-host-a",
+          "domain_id": "<64-HEX-DOMAIN-ID>",
+          "native_sha256": "<64-HEX-NATIVE-BIN-SHA256>",
+          "launcher_sha256": "<64-HEX-LAUNCHER-BIN-SHA256>",
+          "server_version": "7.0.2",
+          "egress_digest": "<64-HEX-EGRESS-POLICY-DIGEST>",
+          "pools": {}
+        },
+        "metadata_url": "https://127.0.0.1:9430/api/v1/metadata",
+        "github_url": "https://github.com/<OWNER>/<TEST-REPO-A>",
+        "runner_arch": "x64",
+        "repository_numeric_id": "<REPOSITORY-NUMERIC-ID>",
+        "allowed_workflow_ids": [
+          <ALLOWED-WORKFLOW-ID>
+        ],
+        "require_broker_commission": true
+      },
+      "intake_authority": {
+        "endpoint": "https://127.0.0.1:9447",
+        "server_spki_sha256": "<64-HEX-INTAKE-BROKER-A-SPKI>",
+        "public_key_hex": "<64-HEX-INTAKE-BROKER-A-ED25519-PUB>",
+        "tls": {
+          "ca": "/etc/garm-tier1-writer/intake-ca.pem",
+          "certificate": "/etc/garm-tier1-writer/intake-reader-a.pem",
+          "key": "/etc/garm-tier1-writer/intake-reader-a.key"
+        },
+        "continuity_authority": {
+          "endpoint": "https://<INDEPENDENT-PRIVATE-ADDRESS>:9449",
+          "server_spki_sha256": "<64-HEX-EGRESS-AUTHORITY-SERVER-SPKI>",
+          "tls": {
+            "ca": "/etc/garm-tier1-writer/egress-authority-ca.pem",
+            "certificate": "/etc/garm-tier1-writer/egress-reader-a.pem",
+            "key": "/etc/garm-tier1-writer/egress-reader-a.key"
+          },
+          "pin": {
+            "public_key_hex": "<64-HEX-EGRESS-AUTHORITY-ED25519-PUB>",
+            "lease_id": "<64-HEX-EXACT-ALLOCATION-EGRESS-LEASE>",
+            "enforcement_sha256": "<64-HEX-INDEPENDENT-ENFORCEMENT-MANIFEST>"
+          }
+        },
+        "commission_tls": {
+          "ca": "/etc/garm-tier1-writer/intake-ca.pem",
+          "certificate": "/etc/garm-tier1-writer/intake-commissioner-a.pem",
+          "key": "/etc/garm-tier1-writer/intake-commissioner-a.key"
+        }
+      }
+    }
+  ]
+}

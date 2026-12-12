@@ -29,7 +29,7 @@ go build -o ./capacity-ledger ./cmd/capacity-ledger
 ./capacity-ledger restore --source /private/backups/new-snapshot.db \
     --destination /private/recovery/new-ledger.db --old-writers-fenced
 
-# Read-only diagnostic on a current ledger (not authority to resume).
+# Read-only diagnostic on the ordinary v32 schema only.
 ./capacity-ledger assess-recovery --source /private/recovery/new-ledger.db
 ```
 
@@ -127,6 +127,42 @@ retry over the same path. Keep the old database, inspect the named output, and
 use a fresh destination for another attempt. Filesystem/hardware power-loss
 behavior still requires deployment-specific qualification.
 
+## Tier 1 writer snapshots on schema v33
+
+Both backup entry points accept the active v33 writer ledger, including a
+migrated ledger awaiting activation. The exporter checks the application ID,
+lineage guards, Tier 1 schema, migration audit, saved policy and any activation
+record on the isolated copy. It keeps the v33 schema, the original lineage,
+operation receipts, grant and lane history, and unresolved charges. The source
+retains its current reconciliation barrier. Archive publication clears the
+copy's readiness, nonce and barrier timestamp and sets its runtime kind to
+`archive`.
+
+For v33, `restore` requires a disabled archive ending in the backup audit
+event. Its output has runtime kind `restored` and remains disabled. Use the
+original archive again for another restore. Backup rejects archived and
+restored v33 inputs. Restore rejects an active v33 database. Neither artifact
+can be opened by an active writer, the pre-activation opener or ordinary
+`OpenSQLite`, even with the original independent identity file. Retained
+authority rows describe historical decisions only. The v32
+`assess-recovery` and offline model procedures below do not apply to v33.
+Keep the standalone copy private and use a read-only inspection tool that
+understands its schema.
+
+For staged DIR retirements the exporter checks the frozen generation,
+charged request, deletion claim, signatures and retained process terminal
+against the recorded release time. Guarded ZFS release records must match the
+physical binding and active release journal. A legacy fixed DIR retirement
+whose verification keys only existed in external configuration cannot be
+verified from this ledger and blocks export. Historical offline stock
+release formats without the active release journal also remain unsupported.
+If export refuses a ledger, keep the original, WAL and journals protected
+together. Use a consistent SQLite snapshot or a clean closed, checkpointed
+database for independent forensic review. Never rewrite receipts to make
+an archive pass validation. Archive checks establish
+historical consistency. Independent checkpoint and lineage evidence is still
+needed to assess rollback or prove a live installation.
+
 ## Recovery boundary and operator procedure
 
 A backup, including one taken from a ready source, is **never admission-ready**.
@@ -134,7 +170,7 @@ Restore invalidates fences again, even if a caller opened and reconciled the
 backup after it was created. Passing SQLite integrity checks, restarting a
 process, or finding an old healthy snapshot is not permission to provision.
 
-For an offline recovery assessment of a restored path:
+For an offline recovery assessment of an ordinary v32 restored path, follow these steps.
 
 1. Establish a maintenance window and stop/fence **every old gateway writer**,
    provider execution path, and collector. Preserve the original database and

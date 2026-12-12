@@ -16,7 +16,7 @@ import sys
 
 PLATFORM = "linux/amd64"
 TARGETS = ("gateway", "stock-ingress")
-SOURCE_SHA256 = "e3e203278b79fea4450f5adbe13227dfc74075af386260b09c76f84082e48798"
+SOURCE_SHA256 = "c5e10dd1e68b9bab9e0d9e13d35b4ff9b9847af2f880c803f0af14b69377e713"
 ANCHORS = {
     "frontend": ("# syntax=docker/dockerfile:1", "# syntax=docker.io/docker/dockerfile@{}"),
     "node": (

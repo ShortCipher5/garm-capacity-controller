@@ -37,16 +37,49 @@ func (h *Handler) serveBrokerPolicy(w http.ResponseWriter, r *http.Request) {
 			hosts = append(hosts, id)
 		}
 		sort.Strings(hosts)
-		charged := map[string]admission.Resources{}
-		for _, g := range state.Policy.Groups {
-			v, ok := g.Charged(state.Allocated)
-			if !ok {
-				fail(503, "group accounting unavailable")
+		charged, ok := state.Policy.GroupCharges(state.Allocated)
+		if !ok {
+			fail(503, "group accounting unavailable")
+			return
+		}
+		profileSet := map[string]bool{}
+		poolSizes := map[string]string{}
+		for pool, p := range state.PoolProfiles {
+			profileSet[p.SizeProfile] = true
+			poolSizes[pool] = p.SizeProfile
+		}
+		for pool, p := range state.PendingBirthPools {
+			profileSet[p.SizeProfile] = true
+			poolSizes[pool] = p.SizeProfile
+		}
+		profiles := make([]string, 0, len(profileSet))
+		for name := range profileSet {
+			profiles = append(profiles, name)
+		}
+		sort.Strings(profiles)
+		var workflowBound, preparationEligible []string
+		concurrent := false
+		if h.fleetPolicyGeneration > 0 {
+			act, authority, err := h.store.LookupTier1Activation(r.Context())
+			if err != nil || authority.Generation != h.fleetPolicyGeneration || authority.Status != "active" {
+				fail(503, "active writer scope unavailable")
 				return
 			}
-			charged[g.ID] = v
+			concurrent = act.Spec.ConcurrentDirPools
+			// A pool can be commissioned before its first native owner exists.
+			// Use the same predicate as the writer when displaying idle policy.
+			for _, repo := range state.Policy.Repositories {
+				for _, pool := range repo.Pools {
+					if act.Spec.CanPrepareDirPool(pool.ID) {
+						preparationEligible = append(preparationEligible, pool.ID)
+					}
+					if act.Spec.GuardsDirPool(pool.ID) {
+						workflowBound = append(workflowBound, pool.ID)
+					}
+				}
+			}
 		}
-		raw, err := json.Marshal(map[string]any{"eligible_hosts": hosts, "group_charges": charged, "policy": state.Policy, "status": projectBrokerStatus(state, time.Now()), "advisory_only": true, "writes_enabled": h.management})
+		raw, err := json.Marshal(map[string]any{"group_scheduling": true, "preparation_eligible_pools": preparationEligible, "concurrent_dir_pools": concurrent, "pool_sizes": poolSizes, "workflow_bound_pools": workflowBound, "eligible_profiles": profiles, "eligible_hosts": hosts, "group_charges": charged, "policy": state.Policy, "status": projectBrokerStatus(state, time.Now()), "advisory_only": true, "writes_enabled": h.management || h.fleetPolicyGeneration > 0})
 		if err != nil || len(raw) > 2<<20 {
 			fail(503, "policy comparison unavailable")
 			return
@@ -77,11 +110,19 @@ func (h *Handler) serveBrokerPolicy(w http.ResponseWriter, r *http.Request) {
 			fail(400, "invalid advisory policy")
 			return
 		}
-		commissionedRepo := ""
-		if h.stockRepositoryHandoff != nil {
-			commissionedRepo = h.stockRepositoryHandoff.handoff.RepositoryID()
+		if len(h.stockScopes) > 0 {
+			err = h.store.ReplaceBrokerPolicyForHandoffs(r.Context(), p, h.commissionedRepositoryIDs(""))
+		} else {
+			id := ""
+			if h.stockRepositoryHandoff != nil {
+				id = h.stockRepositoryHandoff.handoff.RepositoryID()
+			}
+			err = h.store.ReplaceBrokerPolicyForHandoff(r.Context(), p, id)
 		}
-		err = h.store.ReplaceBrokerPolicyForHandoff(r.Context(), p, commissionedRepo)
+		if errors.Is(err, admission.ErrRepositoryUnlinkBlocked) {
+			fail(422, "use repository lifecycle to unlink a saved repository; a detached pool needs zero limits and settled reservations, inventory and grants")
+			return
+		}
 		if errors.Is(err, admission.ErrGroupMembership) {
 			fail(422, "membership changes require a current, charge-free ledger for each affected member")
 			return

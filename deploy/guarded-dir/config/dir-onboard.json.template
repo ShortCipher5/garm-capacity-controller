@@ -1,0 +1,51 @@
+{
+  "host": "<LOGICAL-HOST-NAME>",
+  "host_mode": "coexistence_scoped",
+  "use_device_mapper": true,
+  "backing_directory": "/var/lib/garm-dir-custody/backing",
+  "source_root_directory": "/var/lib/garm-dir-custody/mounts",
+  "journal_directory": "/var/lib/garm-dir-custody/journal",
+  "loop_reservation_dir": "/var/lib/garm-dir-custody/locks",
+  "anchor_state_directory": "/var/lib/garm-dir-anchor",
+  "setup_state_file": "/var/lib/garm-dir-custody/setup-state.json",
+  "dedicated_slice": "garmdirpilot.slice",
+  "daemon_apparmor_profile": "garm-dir-private-daemon-host-a",
+  "owner_apparmor_profile": "garm-dir-capsule-owner",
+  "existing_incus_pools": [
+    "/var/lib/incus/storage-pools/default"
+  ],
+  "preserved_boot_mounts": [
+    "/"
+  ],
+  "required_unit_ordering": [
+    {
+      "unit_path": "/etc/systemd/system/garm-dir-custodian.service",
+      "required_after": ["local-fs.target"],
+      "required_before": ["garm-dir-owner.service", "garm-tier1-writer-dir.service"]
+    },
+    {
+      "unit_path": "/etc/systemd/system/garm-dir-exclusion-authority.service",
+      "required_after": ["local-fs.target", "garm-dir-fence.service"],
+      "required_requires": ["garm-dir-fence.service"],
+      "required_before": ["garm-dir-owner.service", "garm-tier1-writer-dir.service"]
+    },
+    {
+      "unit_path": "/etc/systemd/system/garm-dir-owner.service",
+      "required_after": ["local-fs.target", "garm-dir-custodian.service", "garm-dir-exclusion-authority.service", "garm-dir-fence.service"],
+      "required_before": ["garm-tier1-writer-dir.service"]
+    }
+  ],
+  "signer_seed_paths": {
+    "owner": "/etc/garm-dir-owner/owner-receipt.seed",
+    "custodian": "/etc/garm-dir-custody/storage-receipt.seed",
+    "exclusion": "/etc/garm-dir-exclusion-authority/enforcer.seed",
+    "intake": "/etc/garm-dir-intake-broker/intake.seed",
+    "egress": "/etc/garm-dir-egress-authority/egress.seed"
+  },
+  "custody_preflight_path": "/var/lib/garm-dir-acceptance/custodian-preflight.json",
+  "exclusion_preflight_path": "/var/lib/garm-dir-acceptance/exclusion-preflight.json",
+  "fence_preflight_path": "/var/lib/garm-dir-acceptance/fence-preflight.json",
+  "min_free_bytes": 10737418240,
+  "subordinate_id_account": "garm-capacity-native",
+  "require_clean_setup_record": true
+}

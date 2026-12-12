@@ -14,7 +14,7 @@ import (
 )
 
 // serveUsage returns recorded host utilization monitoring history for one
-// host: GET /admin/api/v1/usage/{host}?since=<RFC3339>&limit=<n>&order=recent.
+// host: GET /admin/api/v1/usage/{host}?since=<RFC3339>&until=<RFC3339>&limit=<n>&order=recent.
 // Without order, the oldest matching rows are selected; order=recent selects
 // the newest instead. Both return rows in chronological order. This is a
 // read surface guarded by the read token. A host without samples yields an
@@ -48,18 +48,18 @@ func (h *Handler) serveUsage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for key, entries := range values {
-		if (key != "since" && key != "limit" && key != "order") || len(entries) != 1 {
+		if (key != "since" && key != "until" && key != "limit" && key != "order") || len(entries) != 1 {
 			fail(http.StatusBadRequest, "invalid usage query")
 			return
 		}
 	}
-	read := h.store.UsageHistory
+	recent := false
 	if order, present := values["order"]; present {
 		if order[0] != "recent" {
 			fail(http.StatusBadRequest, "invalid usage order")
 			return
 		}
-		read = h.store.RecentUsageHistory
+		recent = true
 	}
 	var since time.Time
 	if raw := values.Get("since"); raw != "" {
@@ -69,6 +69,15 @@ func (h *Handler) serveUsage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		since = parsed
+	}
+	var until time.Time
+	if entries, present := values["until"]; present {
+		parsed, err := time.Parse(time.RFC3339Nano, entries[0])
+		if err != nil || parsed.IsZero() || (!since.IsZero() && since.After(parsed)) {
+			fail(http.StatusBadRequest, "invalid until")
+			return
+		}
+		until = parsed
 	}
 	limit := 0
 	if raw := values.Get("limit"); raw != "" {
@@ -81,7 +90,7 @@ func (h *Handler) serveUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	history, err := read(ctx, host, since, limit)
+	history, err := h.store.UsageHistoryWindow(ctx, host, since, until, limit, recent)
 	switch {
 	case errors.Is(err, admission.ErrDenied):
 		fail(http.StatusBadRequest, "invalid usage request")

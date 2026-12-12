@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
+	"crypto/x509"
 	"net"
 	"net/http"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 )
 
@@ -35,6 +37,14 @@ func (c writerJobUsageDashboardConfig) valid() bool {
 // own owner read token. Its configured usage repositories were validated
 // against the canonical writer routes before any publication.
 func startWriterJobUsageDashboard(usage *writerJobUsage, cfg writerJobUsageDashboardConfig) (func(), error) {
+	return startWriterDashboard(cfg, usage.store, usage.snapshot, false, nil, func(h *adminview.Handler, token string) (http.Handler, error) {
+		return readOnlyUsageDashboard(h, token, usage.current), nil
+	})
+}
+
+// The service owns the only writable active ledger. Both dashboards read through
+// that same store and install different HTTP authorization boundaries.
+func startWriterDashboard(cfg writerJobUsageDashboardConfig, store *admission.SQLiteStore, snapshot *adminview.CIHealthSnapshot, provision bool, operatorRoots *x509.CertPool, wrap func(*adminview.Handler, string) (http.Handler, error)) (func(), error) {
 	if !cfg.valid() {
 		return nil, errConfig
 	}
@@ -52,19 +62,29 @@ func startWriterJobUsageDashboard(usage *writerJobUsage, cfg writerJobUsageDashb
 	if err != nil {
 		return nil, err
 	}
-	handler, err := adminview.New(usage.store, token, assets, false)
-	if err != nil || handler.SetCIHealthSnapshot(usage.snapshot) != nil {
+	handler, err := adminview.New(store, token, assets, provision)
+	if err != nil || snapshot != nil && handler.SetCIHealthSnapshot(snapshot) != nil {
 		_ = assets.Close()
 		return nil, errConfig
+	}
+	guarded, err := wrap(handler, token)
+	if err != nil {
+		_ = assets.Close()
+		return nil, err
 	}
 	listener, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		_ = assets.Close()
 		return nil, err
 	}
+	listenerTLS := &tls.Config{Certificates: tlsCreds.Certificates, MinVersion: tls.VersionTLS13}
+	if operatorRoots != nil {
+		listenerTLS.ClientCAs = operatorRoots
+		listenerTLS.ClientAuth = tls.VerifyClientCertIfGiven
+	}
 	server := &http.Server{
-		Handler:           readOnlyUsageDashboard(handler, token, usage.current),
-		TLSConfig:         &tls.Config{Certificates: tlsCreds.Certificates, MinVersion: tls.VersionTLS13},
+		Handler:           guarded,
+		TLSConfig:         listenerTLS,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
 		WriteTimeout: 15 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10,
 	}

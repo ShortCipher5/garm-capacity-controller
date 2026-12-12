@@ -287,9 +287,8 @@ func (s *SQLiteStore) checkOrBindNativeOwnerEpoch(ctx context.Context, domainBin
 			spec.OwnerClientLeaf != live.OwnerClientLeaf || spec.OwnerServerLeaf != live.OwnerServerLeaf {
 			return ErrNativeOwnerFence
 		}
-		host, err := scanHostBinding(tx.QueryRow(`SELECT host,server_key,origin,scope,server_name,server_version,bound_sequence,bound_at
-FROM host_bindings WHERE host=?`, spec.Host).Scan)
-		if err != nil || host.Sequence != spec.HostBindingSequence || !nativeAuditMatches(tx, host.Sequence, "host_identity_bound", host.Host) {
+		host, err := exactNativeHostTx(tx, spec.Host, spec.HostBindingSequence)
+		if err != nil || host.Sequence != spec.HostBindingSequence || !nativeHostAuditMatches(tx, host) {
 			return ErrNativeOwnerFence
 		}
 		if !host.Matches(HostBinding{
@@ -341,7 +340,11 @@ FROM host_bindings WHERE host=?`, spec.Host).Scan)
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`INSERT INTO guarded_native_owner_epochs
+		table, err := epochTableForDomain(tx, domainBindingSequence)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO `+table+`
 (domain_binding_sequence,domain_id,owner_scope_sha256,owner_incarnation,payload,payload_hash,record_sequence)
 VALUES(?,?,?,?,?,?,?)`,
 			domainBindingSequence, bound.DomainID, bound.OwnerScopeSHA256, bound.OwnerIncarnation,
@@ -382,8 +385,11 @@ func nativeOwnerEpochRecordTx(tx *sql.Tx, domainBindingSequence int64) (NativeOw
 	refuse := func() (NativeOwnerEpochBinding, error) { return NativeOwnerEpochBinding{}, ErrNativeOwnerFence }
 	var domainID, scopeHash, incarnation, raw, digest string
 	var seq int64
-	err := tx.QueryRow(`SELECT domain_id,owner_scope_sha256,owner_incarnation,payload,payload_hash,record_sequence
-FROM guarded_native_owner_epochs WHERE domain_binding_sequence=?`, domainBindingSequence).Scan(
+	table, err := epochTableForDomain(tx, domainBindingSequence)
+	if err != nil {
+		return refuse()
+	}
+	err = tx.QueryRow(`SELECT domain_id,owner_scope_sha256,owner_incarnation,payload,payload_hash,record_sequence FROM `+table+` WHERE domain_binding_sequence=?`, domainBindingSequence).Scan(
 		&domainID, &scopeHash, &incarnation, &raw, &digest, &seq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return NativeOwnerEpochBinding{}, sql.ErrNoRows
@@ -413,8 +419,7 @@ FROM guarded_native_owner_epochs WHERE domain_binding_sequence=?`, domainBinding
 		domain.Spec.OwnerClientLeaf != stored.OwnerClientLeaf || domain.Spec.OwnerServerLeaf != stored.OwnerServerLeaf {
 		return refuse()
 	}
-	host, err := scanHostBinding(tx.QueryRow(`SELECT host,server_key,origin,scope,server_name,server_version,bound_sequence,bound_at
-FROM host_bindings WHERE host=?`, stored.Host).Scan)
+	host, err := exactNativeHostTx(tx, stored.Host, stored.HostBindingSequence)
 	if err != nil || host.Sequence != stored.HostBindingSequence || host.ServerKeyFingerprint != stored.NativeServerKey {
 		return refuse()
 	}

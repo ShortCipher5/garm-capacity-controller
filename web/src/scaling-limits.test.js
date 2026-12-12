@@ -65,6 +65,8 @@ test("ScalingLimitsSummary displays desired controller policy vs effective upstr
             repository_id: "11111111-2222-4333-8444-555555555555",
             controller_max_runners: 1,
             controller_warm_idle: 0,
+            controller_min_prepared: 0,
+            preparation_state: "withdrawing",
             live_allocated_runners: 2,
             over_limit_new_placements_stopped: true,
             size_profile: "linux-small",
@@ -102,6 +104,8 @@ test("ScalingLimitsSummary displays desired controller policy vs effective upstr
     }));
     assert.match(html, /Over limit — new placements stopped/);
     assert.match(html, /Differs from controller policy/);
+    assert.match(html, /Unregistered prepared minimum 0/);
+    assert.match(html, /Includes one held preparation \(withdrawing\)/);
     assert.match(html, /Weight 3 · Cap 1 runners/);
     assert.match(html, /max=5, min_idle=1, priority=100, enabled/);
     assert.match(html, /Size profile: <code>linux-small<\/code> \(rev 4\)/);

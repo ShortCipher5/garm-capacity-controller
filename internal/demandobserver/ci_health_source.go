@@ -2,6 +2,7 @@ package demandobserver
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 
@@ -29,9 +30,14 @@ type CIHealthSource struct {
 	client *demandrepair.GitHubClient
 	source *demandrepair.CIHealthSource
 	close  sync.Once
+	queued chan struct{}
 }
 
 func NewCIHealthSource(c Config, in CIHealthInput) (*CIHealthSource, error) {
+	return newCIHealthSource(c, in, nil)
+}
+
+func newCIHealthSource(c Config, in CIHealthInput, fleet *FleetJobSources) (*CIHealthSource, error) {
 	if !in.Enabled {
 		return nil, nil
 	}
@@ -74,7 +80,7 @@ func NewCIHealthSource(c Config, in CIHealthInput) (*CIHealthSource, error) {
 	}()
 	const ref = "ci-health-existing-demand-observer"
 	path := c.GitHubTokenFile // Frozen, not a caller-supplied per-query operand.
-	client, err := demandrepair.NewCIHealthGitHub(c.GitHubEndpoint, c.GitHubAuthority, ref, func(ctx context.Context, received string) (string, error) {
+	resolve := func(ctx context.Context, received string) (string, error) {
 		if received != ref || ctx == nil || ctx.Err() != nil || life.Err() != nil {
 			return "", ErrObserver
 		}
@@ -83,7 +89,21 @@ func NewCIHealthSource(c Config, in CIHealthInput) (*CIHealthSource, error) {
 			return "", ErrObserver
 		}
 		return secret, nil
-	}, roots, allowed)
+	}
+	var client *demandrepair.GitHubClient
+	if fleet != nil {
+		client, fleet.open, err = demandrepair.NewFleetJobGitHub(c.GitHubEndpoint, c.GitHubAuthority, ref, resolve, roots, allowed)
+		if err == nil {
+			// Keep the dashboard's existing independent polling budget. Freeze
+			// exactly the same endpoint, credential path, and roots as lifecycle.
+			_, fleet.openHistory, err = demandrepair.NewFleetJobGitHub(c.GitHubEndpoint, c.GitHubAuthority, ref, resolve, roots, allowed)
+			if err != nil {
+				client.Close()
+			}
+		}
+	} else {
+		client, err = demandrepair.NewCIHealthGitHub(c.GitHubEndpoint, c.GitHubAuthority, ref, resolve, roots, allowed)
+	}
 	if err != nil {
 		return nil, ErrObserver
 	}
@@ -93,7 +113,7 @@ func NewCIHealthSource(c Config, in CIHealthInput) (*CIHealthSource, error) {
 		return nil, ErrObserver
 	}
 	failed = false
-	return &CIHealthSource{life: life, cancel: cancel, client: client, source: source}, nil
+	return &CIHealthSource{life: life, cancel: cancel, client: client, source: source, queued: make(chan struct{}, 1)}, nil
 }
 
 func (s *CIHealthSource) Close() {
@@ -125,6 +145,28 @@ func (s *CIHealthSource) Repositories() []demandrepair.CIRepository {
 		return nil
 	}
 	return s.source.Repositories()
+}
+
+// QueuedWorkflowDefinitionID reads the queued job and its parent run on the
+// same authenticated GitHub origin and immutable repository as job history.
+func (s *CIHealthSource) QueuedWorkflowDefinitionID(ctx context.Context, repository string, job, numericRepository int64) (int64, error) {
+	return ciHealthRead(s, ctx, func(ctx context.Context, source *demandrepair.CIHealthSource) (int64, error) {
+		if !slices.ContainsFunc(source.Repositories(), func(r demandrepair.CIRepository) bool {
+			return r.GarmID == repository && r.GitHubID == numericRepository
+		}) {
+			return 0, ErrObserver
+		}
+		// The transport deliberately refuses overlapping requests. Serialize
+		// each job/run pair from concurrent provisioners before entering it.
+		// Never retry a refused request or override the transport rate gate.
+		select {
+		case s.queued <- struct{}{}:
+			defer func() { <-s.queued }()
+		case <-ctx.Done():
+			return 0, ErrObserver
+		}
+		return s.client.QueuedWorkflowDefinitionID(ctx, repository, job, numericRepository)
+	})
 }
 
 // BindLocalLifetime derives a cancellable context for an operation already
@@ -215,5 +257,18 @@ func (s *CIHealthSource) PrepareObservedWorkflowRunLink(ctx context.Context, att
 			return demandrepair.WorkflowRunLink{}, ErrObserver
 		}
 		return link, nil
+	})
+}
+
+// EnrolledRunLink supplies a canonical destination from this reader's existing
+// repository enrollment. The history publisher separately verifies the exact
+// retained attempt and its current workflow permission before releasing it.
+func (s *CIHealthSource) EnrolledRunLink(ctx context.Context, repository, run int64) (demandrepair.WorkflowRunLink, error) {
+	return ciHealthRead(s, ctx, func(ctx context.Context, source *demandrepair.CIHealthSource) (demandrepair.WorkflowRunLink, error) {
+		link, err := source.WorkflowRunLink(source.SourceID(), repository, run)
+		if err != nil {
+			return demandrepair.WorkflowRunLink{}, err
+		}
+		return link.WithLocalLifetime(s.life), nil
 	})
 }

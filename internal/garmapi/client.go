@@ -136,6 +136,9 @@ func (c *Client) Instances(ctx context.Context) ([]gateway.GarmInstance, error) 
 	if json.Unmarshal(body, &rows) != nil {
 		return nil, ErrInventory
 	}
+	if len(rows) > 10000 || response.Header.Get("Content-Range") != "" || response.Header.Get("Link") != "" {
+		return nil, ErrInventory
+	}
 	result := []gateway.GarmInstance{}
 	seen := map[string]bool{}
 	seenRows := map[string]bool{}

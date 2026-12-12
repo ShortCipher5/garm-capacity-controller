@@ -18,6 +18,7 @@ function pagesPerSecond(n) {
   return decimal.format(n === 0 ? 0 : n) + ' pages/s';
 }
 
+/** @type {Array<[string, string, (value: number) => string | null]>} */
 const metrics = [
   ['memoryAvailableBytes', 'RAM available', bytes],
   ['memoryTotalBytes', 'Total RAM', bytes],

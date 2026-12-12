@@ -7,7 +7,7 @@ permissions:
 jobs:
   browser:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: web
@@ -68,6 +68,21 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - run: npx playwright install --with-deps chromium
       - run: npm run test:ui
+      - name: Check the active fleet console with the operator certificate
+        working-directory: .
+        env:
+          GARM_ACTIVE_FLEET_BROWSER_ASSETS: ${{ github.workspace }}/web/dist
+        run: go test ./cmd/capacity-tier1-writer -run '^TestActiveFleetBrowser$' -count=1
+      - name: Expand and contract an active fleet in Chromium
+        working-directory: .
+        env:
+          GARM_EXPANSION_BROWSER_ASSETS: ${{ github.workspace }}/web/dist
+        run: go test ./cmd/capacity-tier1-writer -run '^TestActiveFleetExpansionBrowser$' -count=1
+      - name: Verify retired unattended jobs and receipts in Chromium
+        working-directory: .
+        env:
+          GARM_TURNOVER_BROWSER_ASSETS: ${{ github.workspace }}/web/dist
+        run: go test ./internal/tier1writer -run '^Test(Unattended|FirstCommissioned)TwoHostThreeJobTurnover$' -count=1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

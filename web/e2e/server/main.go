@@ -69,7 +69,7 @@ func main() {
 		log.Fatal(err)
 	}
 	now = time.Now()
-	err = store.CompleteReconciliation(context.Background(), fence, admission.InventorySnapshot{Hosts: []admission.HostObservation{{Host: "host-a", ObservedAt: now, Healthy: true, GarmComplete: true, IncusComplete: true, OperationsComplete: true, Bounded: true}}, Resources: []admission.InventoryResource{{ID: "test-only-instance", Host: "host-a", Pool: "pool-a", Resources: admission.Resources{CPU: 1000, RAM: 1024, Runners: 1}, State: "unknown"}}})
+	err = store.CompleteReconciliation(context.Background(), fence, admission.InventorySnapshot{Hosts: []admission.HostObservation{{Host: "host-a", ObservedAt: now, Healthy: true, GarmComplete: true, IncusComplete: true, OperationsComplete: true, Bounded: true}}, Resources: browserFixtureInventory()})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -93,7 +93,11 @@ func main() {
 			log.Fatalf("usage sample %d: %v", index, err)
 		}
 	}
-	root, err := os.OpenRoot("dist")
+	assets := os.Getenv("GARM_E2E_ASSET_DIR")
+	if assets == "" {
+		assets = "dist"
+	}
+	root, err := os.OpenRoot(assets)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -121,11 +125,20 @@ func main() {
 	if err := handler.SetOnboarding(onboardingManager, strings.Repeat("c", 64)); err != nil {
 		log.Fatal(err)
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:4173")
+	closeWorkflows, err := browserWorkflows(dir, handler)
 	if err != nil {
 		log.Fatal(err)
 	}
-	server := httptest.NewUnstartedServer(handler)
+	defer closeWorkflows()
+	address := os.Getenv("GARM_E2E_LISTEN")
+	if address != "127.0.0.1:0" {
+		address = "127.0.0.1:4173"
+	}
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		log.Fatal(err)
+	}
+	server := httptest.NewUnstartedServer(fleetJourneyFixture(handler, store, os.Getenv("GARM_E2E_RECONCILE_TOKEN")))
 	server.Listener.Close()
 	server.Listener = listener
 	certificate, spki, err := testCertificate()
@@ -133,14 +146,18 @@ func main() {
 		log.Fatal(err)
 	}
 	// Worker fixtures read this only after Playwright's readiness probe succeeds.
-	if err := os.WriteFile(".admin-test-spki", []byte(spki+"\n"), 0600); err != nil {
+	spkiFile := os.Getenv("GARM_E2E_SPKI_FILE")
+	if spkiFile == "" {
+		spkiFile = ".admin-test-spki"
+	}
+	if err := os.WriteFile(spkiFile, []byte(spki+"\n"), 0600); err != nil {
 		log.Fatal(err)
 	}
-	defer os.Remove(".admin-test-spki")
+	defer os.Remove(spkiFile)
 	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}}
 	server.StartTLS()
 	defer server.Close()
-	log.Print("Disposable browser fixture ready on https://127.0.0.1:4173")
+	log.Printf("Disposable browser fixture ready on %s", server.URL)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	<-ctx.Done()

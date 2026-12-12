@@ -20,6 +20,10 @@ function singleIdleDecisionView(plan,d,comparison,now){
  return {state:'proposed',direction:d.direction,proposals:[d],expiresAt:expires,hostEvidence:'configured_only'};
 }
 
+/**
+ * @typedef {{pool_id: string, repository_id: string, observed_min_idle: number, suggested_min_idle: number, unchanged_maximum: number}} IdleProposal
+ * @returns {{state: string, proposals: IdleProposal[], direction?: string, expiresAt?: number, reason?: string, hostEvidence?: string} | null}
+ */
 export function stockIdlePreviewView(plan,comparison,now=Date.now()){
  // The new DTO selects one scoped recommendation. Don't mix it with legacy
  // cuts or revive those cuts when the selected recommendation is stale.

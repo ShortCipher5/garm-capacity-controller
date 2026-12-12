@@ -53,6 +53,7 @@ type ciHealthRuntime struct {
 	// cycleMu serializes periodic timing cycles with bounded on-demand timing
 	// sync triggered off the critical path when an authoritative job completes.
 	cycleMu sync.Mutex
+	queue   cihealthsource.QueueSightings
 	// Optional owner-supplied history; ordinary timing construction never opens it.
 	historyMu       sync.Mutex
 	history         *cihealthsource.BackgroundCycleHistory
@@ -245,6 +246,7 @@ func (c *ciHealthRuntime) runCycleContinuing(ctx context.Context, next **cihealt
 	}
 	to := time.Now().UTC().Truncate(time.Second)
 	cycle, err := cihealthsource.ReadCycleContinuing(ctx, c.source, c.repos, to.Add(-ciHealthRecentWindow), to, prior)
+	cycle = c.queue.Observe(cycle)
 	if err != nil || ctx.Err() != nil || cycle.State() == cihealthsource.CycleUnavailable {
 		c.snapshot.Withdraw()
 		c.disableHistory()

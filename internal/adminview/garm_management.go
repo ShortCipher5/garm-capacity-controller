@@ -99,7 +99,7 @@ type GarmChange struct {
 // SetGarmManager is startup-only. A separate opt-in controls remote writes even
 // when local ledger policy writes are enabled. Discovery still needs read auth.
 func (h *Handler) SetGarmManager(manager GarmManager, writes bool) error {
-	if manager == nil || (writes && !h.management) {
+	if manager == nil || (writes && (!h.management || len(h.stockScopes) > 0)) {
 		return ErrConfiguration
 	}
 	h.garm = manager
@@ -164,6 +164,7 @@ func (h *Handler) serveGarm(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(r.URL.Path, "/admin/api/v1/garm/repository-lifecycle/") ||
 		r.URL.Path == "/admin/api/v1/garm/repository-pause" ||
+		r.URL.Path == "/admin/api/v1/garm/repository-resume" ||
 		r.URL.Path == "/admin/api/v1/garm/repository-unlink" ||
 		r.URL.Path == "/admin/api/v1/garm/repository-link-policy" ||
 		r.URL.Path == "/admin/api/v1/garm/repository-verify-removal" ||

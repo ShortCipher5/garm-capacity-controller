@@ -17,8 +17,8 @@ function fixture() {
   initial.distinct_runs = 2;
   initial.attempts = {...none(), observed: 2, success: 1, failure: 1, completed: 2};
   initial.jobs = {...none(), observed: 3, success: 1, failure: 1, unknown: 1, completed: 3,
-    duration: {samples: 2, mean_ns: "1000000000", p95_ns: "2000000000"}};
-  initial.steps = {...none(), observed: 1, success: 1, completed: 1, duration: {samples: 1, mean_ns: "0", p95_ns: "0"}};
+    duration: {samples: 2, mean_ns: "1000000000", p50_ns: "0", p95_ns: "2000000000"}};
+  initial.steps = {...none(), observed: 1, success: 1, completed: 1, duration: {samples: 1, mean_ns: "0", p50_ns: "0", p95_ns: "0"}};
   return {state: "observed", observed_at: at, coverage: "observed_subset",
     timing: {attempts: [{...scope, run_id: "9223372036854775807", attempt: "2", observed_at: at, status: "running", jobs: []}]},
     history: {coverage: "retained_subset", test_results: "unavailable", expires_at: "2026-01-21T00:01:00.123456789Z",
@@ -265,7 +265,7 @@ test("retained view labels coverage, actual denominator, unsupported tests and m
     assert.doesNotMatch(render(recoveries), /Successful retry observed/);
     assert.equal(render(recoveries, {showHistory: true, now: Date.parse(at) + 120_000}), "");
     assert.match(markup, /1\/2 \(50\.0%\)/);
-    assert.match(markup, /Jobs \(pooled\).*<td>2 of 3<\/td><td>1 s<\/td><td>2 s<\/td>/);
+    assert.match(markup, /Jobs \(pooled\).*<td>2 of 3<\/td><td>1 s<\/td><td>0 s<\/td><td>2 s<\/td>/);
     assert.match(markup, /Steps \(pooled\).*<td>1 of 1<\/td><td>0 s<\/td><td>0 s<\/td>/);
     assert.match(markup, /<td>0 of 2<\/td><td><span class="muted">Unavailable<\/span><\/td>/);
     assert.match(markup, /<td>0 of 0<\/td><td><span class="muted">Unavailable<\/span><\/td>/);
@@ -282,5 +282,48 @@ test("retained view labels coverage, actual denominator, unsupported tests and m
     assert.equal(render(snapshot, {showHistory: true, now: Date.parse(at) + 120_000}), "");
   } finally {
     try { await server?.close(); } finally { await rm(cacheDir, {recursive: true, force: true}); }
+  }
+});
+
+test("writer assignment history requires scoped exact identity, valid endpoints and a live proof", () => {
+  const s = fixture();
+  delete s.history;
+  const a = s.timing.attempts[0];
+  const row = {source:a.source,repository_id:a.repository_id,workflow_id:a.workflow_id,run_id:"10",attempt:"2",job_id:"9007199254740998",runner_id:"9007199254740994",
+    server:"test-a",profile:"heavy",revision:"4",started_at:"2026-01-20T00:00:00.000000001Z",completed_at:"2026-01-20T00:00:01.000000003Z",observed_at:"2026-01-20T00:01:00Z",
+    execution:{basis:"observed_endpoints",nanoseconds:"1000000002"},allocated_millicpu:"2000",allocated_ram_mib:"1024",allocated_disk_mib:"10240"};
+  s.recorded_jobs = {jobs:[row],expires_at:"2026-01-21T00:00:20Z"};
+  assert.equal(validateCIHealthSnapshot(s),s);
+  assert.equal(ciHealthLease(s,Date.parse(at),50).wallDeadline,Date.parse(s.recorded_jobs.expires_at));
+  row.conclusion = "failure";
+  assert.equal(validateCIHealthSnapshot(s),s);
+  const incomplete = structuredClone(s);
+  delete incomplete.recorded_jobs.jobs[0].completed_at;
+  delete incomplete.recorded_jobs.jobs[0].execution;
+  assert.throws(() => validateCIHealthSnapshot(incomplete));
+  row.first_sample_at="2026-01-20T00:00:00.000001000Z";
+  row.last_sample_at="2026-01-20T00:00:00.000101000Z";
+  row.measured_runner_allocation={samples:2,window_ns:row.execution.nanoseconds,
+    cpu:{average_millicpu:"24",peak_interval_millicpu:"24",covered_ns:"100000",complete:false},
+    ram:{mean_bytes:"20",sample_peak_bytes:"30",gauge_samples:2,covered_ns:"100000",complete:false},
+    disk:{state:"unavailable",reason:"disk_not_independently_measured"}};
+  assert.equal(validateCIHealthSnapshot(s),s);
+  row.measured_runner_allocation.disk = {
+    state:"verified",version:"disk-measured/v2",
+    read:{bytes:"0",covered_ns:"100000",complete:false},
+    write:{bytes:"4096",covered_ns:"100000",complete:false},
+    used:{sample_peak_bytes:"2048",gauge_samples:2,peak_at:row.first_sample_at,latest_sample_at:row.last_sample_at}
+  };
+  assert.equal(validateCIHealthSnapshot(s),s);
+  for(const bend of [
+    d=>{d.read.covered_ns="2000000000";},
+    d=>{d.used.latest_sample_at="2026-01-20T00:00:02Z";},
+    d=>{d.read_bytes="0";},
+    d=>{d.state="unavailable";d.reason="disk_not_independently_measured";},
+  ]) {
+    const bad=structuredClone(s);bend(bad.recorded_jobs.jobs[0].measured_runner_allocation.disk);assert.throws(()=>validateCIHealthSnapshot(bad));
+  }
+  for(const mutate of [r=>r.conclusion="unexpected", r=>r.first_sample_at=r.last_sample_at, r=>r.measured_runner_allocation.window_ns="1", r=>r.measured_runner_allocation.samples=242, r=>r.workflow_id="54",r=>r.completed_at=r.started_at,r=>delete r.revision,r=>r.execution.nanoseconds="0",r=>r.runner_id=22]) {
+    const bad=structuredClone(s);mutate(bad.recorded_jobs.jobs[0]);assert.throws(()=>validateCIHealthSnapshot(bad));
   }
 });

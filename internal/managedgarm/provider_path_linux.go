@@ -481,7 +481,7 @@ func validateProviderBindings(p profilesnapshot.Payload) error {
 		}
 		seen := map[string]bool{}
 		for _, host := range hosts {
-			seq, ok := p.HostBindings[host]
+			seq, ok := p.BindingSequence(id, host)
 			if !ok || seq <= 0 || seen[host] || domains[host] != seq {
 				return ErrBoundary
 			}

@@ -79,6 +79,9 @@ type Dossier struct {
 	// substituted, and exclusive assignment still holds. It must not perform
 	// network I/O and must never enter a store.
 	Current func() bool
+	// Disk optionally binds this exact runner incarnation to its own block
+	// device and occupied-volume reader. Nil leaves per-job disk unmeasured.
+	Disk *DiskCustody
 }
 
 // Producer is the installed provider-local exact-job counter producer. It
@@ -98,12 +101,14 @@ type Producer struct {
 	createdAt          time.Time
 	allocAt            time.Time
 	originalResourceID string
+	placement          cihealth.ExecutionPlacement
 
 	cgroup    *os.File
 	initPID   int
 	bootID    string
 	startTick uint64
 	dev, ino  uint64
+	disk      DiskCustody
 
 	digest string
 	lease  lease
@@ -140,6 +145,9 @@ func Open(ctx context.Context, d Dossier) (*Producer, error) {
 		runtime: d.Runtime, createdAt: d.InstanceCreatedAt.UTC(), allocAt: d.AllocationObservedAt.UTC(),
 		cgroup: d.Cgroup, initPID: d.InitPID, boundary: d.Current, originalResourceID: d.OriginalResourceID,
 	}
+	if d.Disk != nil {
+		p.disk = *d.Disk
+	}
 	if err := p.confirmIdentity(); err != nil {
 		return nil, err
 	}
@@ -152,7 +160,7 @@ func Open(ctx context.Context, d Dossier) (*Producer, error) {
 	p.lease = lease{
 		job: p.job, runnerID: p.agent,
 		origin: p.digest, scope: scopeDigest(p.enrolled), epoch: p.bootID + "/" + strconv.FormatUint(p.startTick, 10),
-		device: "", dev: p.dev, ino: p.ino,
+		device: p.disk.Device, dev: p.dev, ino: p.ino,
 		notBefore: now, expires: now.Add(cihealth.MaxJobResourceWindow),
 	}
 	p.session = &captureSession{initial: p.lease, current: p.attest}
@@ -181,11 +189,16 @@ func openFromProvisional(ctx context.Context, d Dossier, openPt provisionalRingP
 		runtime: d.Runtime, createdAt: d.InstanceCreatedAt.UTC(), allocAt: d.AllocationObservedAt.UTC(),
 		cgroup: d.Cgroup, initPID: d.InitPID, boundary: d.Current, originalResourceID: d.OriginalResourceID,
 	}
+	if d.Disk != nil {
+		p.disk = *d.Disk
+	}
 	if err := p.confirmIdentity(); err != nil {
 		return nil, err
 	}
-	if openPt.point.CgroupDev != p.dev || openPt.point.CgroupIno != p.ino {
-		return nil, fmt.Errorf("%w: provisional opening bracket cgroup mismatch", ErrProducer)
+	if openPt.point.CgroupDev != p.dev || openPt.point.CgroupIno != p.ino || openPt.point.Device != p.disk.Device ||
+		p.disk.Device == "" && (openPt.point.DiskReadBytes != nil || openPt.point.DiskWriteBytes != nil || openPt.point.DiskUsedBytes != nil) ||
+		p.disk.Device != "" && openPt.point.DiskUsedBytes == nil {
+		return nil, fmt.Errorf("%w: provisional opening bracket cgroup or disk mismatch", ErrProducer)
 	}
 	nowMonotonic := time.Now()
 	if !freshProbeActive(ctx, nowMonotonic) {
@@ -203,7 +216,7 @@ func openFromProvisional(ctx context.Context, d Dossier, openPt provisionalRingP
 	p.lease = lease{
 		job: p.job, runnerID: p.agent,
 		origin: p.digest, scope: scopeDigest(p.enrolled), epoch: p.bootID + "/" + strconv.FormatUint(p.startTick, 10),
-		device: "", dev: p.dev, ino: p.ino,
+		device: p.disk.Device, dev: p.dev, ino: p.ino,
 		notBefore: openUTC, expires: openUTC.Add(cihealth.MaxJobResourceWindow),
 	}
 	p.session = &captureSession{initial: p.lease, current: p.attest}
@@ -214,20 +227,27 @@ func openFromProvisional(ctx context.Context, d Dossier, openPt provisionalRingP
 		Runtime: p.runtime, ObservedAt: openUTC, State: cihealth.StockRunnerObservedRunning,
 	}
 	if len(inWindow) > 0 {
-		var prevCPU uint64
-		hasCPU := false
+		var prevCPU, prevRead, prevWrite uint64
+		hasCPU, hasRead, hasWrite := false, false, false
 		if openPt.point.CPUNanos != nil {
 			prevCPU, hasCPU = *openPt.point.CPUNanos, true
 		}
+		if openPt.point.DiskReadBytes != nil {
+			prevRead, hasRead = *openPt.point.DiskReadBytes, true
+		}
+		if openPt.point.DiskWriteBytes != nil {
+			prevWrite, hasWrite = *openPt.point.DiskWriteBytes, true
+		}
 		p.session.points = make([]Point, 0, len(inWindow))
 		for _, pt := range inWindow {
-			if pt.CgroupDev != p.dev || pt.CgroupIno != p.ino || pt.Device != "" ||
-				pt.DiskReadBytes != nil || pt.DiskWriteBytes != nil ||
+			if pt.CgroupDev != p.dev || pt.CgroupIno != p.ino || pt.Device != p.lease.device ||
+				p.lease.device == "" && (pt.DiskReadBytes != nil || pt.DiskWriteBytes != nil || pt.DiskUsedBytes != nil) ||
+				p.lease.device != "" && pt.DiskUsedBytes == nil ||
 				pt.Before.IsZero() || pt.After.Before(pt.Before) || pt.After.After(nowUTC) ||
 				pt.Before.Before(openUTC) || pt.After.After(p.lease.expires) ||
 				pt.After.Sub(pt.Before) > cihealth.MaxJobResourceGap ||
 				(!p.session.last.IsZero() && !pt.Before.After(p.session.last)) ||
-				(pt.CPUNanos == nil && pt.MemoryBytes == nil) {
+				(pt.CPUNanos == nil && pt.MemoryBytes == nil && pt.DiskReadBytes == nil && pt.DiskWriteBytes == nil && pt.DiskUsedBytes == nil) {
 				return nil, fmt.Errorf("%w: provisional in-window point invalid", ErrProducer)
 			}
 			if pt.CPUNanos != nil {
@@ -235,6 +255,18 @@ func openFromProvisional(ctx context.Context, d Dossier, openPt provisionalRingP
 					return nil, fmt.Errorf("%w: provisional CPU counter reset", ErrProducer)
 				}
 				prevCPU, hasCPU = *pt.CPUNanos, true
+			}
+			if pt.DiskReadBytes != nil {
+				if hasRead && *pt.DiskReadBytes < prevRead {
+					return nil, fmt.Errorf("%w: provisional disk read counter reset", ErrProducer)
+				}
+				prevRead, hasRead = *pt.DiskReadBytes, true
+			}
+			if pt.DiskWriteBytes != nil {
+				if hasWrite && *pt.DiskWriteBytes < prevWrite {
+					return nil, fmt.Errorf("%w: provisional disk write counter reset", ErrProducer)
+				}
+				prevWrite, hasWrite = *pt.DiskWriteBytes, true
 			}
 			cloned := clonePoint(pt)
 			p.session.points = append(p.session.points, cloned)
@@ -290,9 +322,23 @@ func (p *Producer) confirmIdentity() error {
 	if err != nil {
 		return err
 	}
+	if p.disk.Device != "" || p.disk.UsedBytes != nil {
+		if !p.disk.valid() {
+			return fmt.Errorf("%w: disk custody binding incomplete", ErrProducer)
+		}
+		if _, err := p.disk.readUsed(); err != nil {
+			return fmt.Errorf("%w: disk occupied-volume reading unavailable", ErrProducer)
+		}
+	}
 	p.bootID, p.startTick, p.dev, p.ino = boot, ticks, dev, ino
 	p.digest = runnerDigest(p.runtime, p.row)
 	return nil
+}
+
+// DiskQualified reports whether this producer positively bound an exact
+// block device and occupied-volume reader for the workload incarnation.
+func (p *Producer) DiskQualified() bool {
+	return p != nil && p.lease.device != ""
 }
 
 // confirmCgroup stats the held descriptor, requires a non-root cgroup v2
@@ -411,7 +457,10 @@ func (p *Producer) Sample(ctx context.Context) error {
 		return fmt.Errorf("%w: custody is closed", ErrProducer)
 	}
 	return p.session.record(ctx, func(device string) (Point, error) {
-		point, err := pointCapturer(ctx, p.cgroup, device)
+		if device != p.disk.Device {
+			return Point{}, ErrUnverified
+		}
+		point, err := captureDisk(ctx, p.cgroup, p.disk)
 		if err == nil {
 			// Exclusive assignment was positively held through this captured
 			// point; advance the lease horizon to its completion time.
@@ -484,10 +533,18 @@ func (p *Producer) CloseFromOriginalRegistration(ctx context.Context, store *adm
 		f, ok := completion.Facts()
 		return ok && f == facts && p.freshCustodyActive(ctx, time.Now())
 	}
-	return p.closeLocked(cihealth.StockJobExecutionObservation{
+	reg, valid := registration.Facts()
+	if !valid {
+		return ErrUnverified
+	}
+	err = p.closeLocked(cihealth.StockJobExecutionObservation{
 		Job: facts.Job, RunnerAgentID: facts.RunnerID, State: cihealth.StockJobObservedEnded,
 		StartedAt: facts.StartedAt, EndedAt: facts.CompletedAt, ObservedAt: facts.ObservedAt,
 	}, nil, current)
+	if err == nil && reg.Placement.Valid() && reg.Placement.RunnerID == p.agent {
+		p.placement = reg.Placement
+	}
+	return err
 }
 
 func (p *Producer) matchesOriginalCompletion(f admission.CompletedRunnerFacts) bool {
@@ -546,6 +603,7 @@ func (p *Producer) closeLocked(execution cihealth.StockJobExecutionObservation, 
 // same job, incarnation and epoch, and Current revalidates provenance, lease
 // and epoch locally around and before publication.
 type ExactWindow struct {
+	Placement cihealth.ExecutionPlacement
 	Runtime   cihealth.StockRunnerIncarnation
 	CreatedAt time.Time
 	AllocAt   time.Time
@@ -581,7 +639,7 @@ func (p *Producer) ExactWindow() (ExactWindow, bool) {
 	}
 	exec := *p.execution
 	window := ExactWindow{
-		Runtime: p.runtime, CreatedAt: p.createdAt, AllocAt: p.allocAt,
+		Placement: p.placement, Runtime: p.runtime, CreatedAt: p.createdAt, AllocAt: p.allocAt,
 		Initial: p.initial, Closing: *p.closing, Execution: exec,
 		Row: p.row, MaxGap: cihealth.MaxJobResourceGap, Count: len(points),
 	}
@@ -604,6 +662,8 @@ func (p *Producer) ExactWindow() (ExactWindow, bool) {
 		sample := cihealth.JobResourceSample{
 			Job: p.job, RunnerIncarnation: p.digest, At: pt.After,
 			CPUTimeNanos: resourceValue(pt.CPUNanos), RAMBytes: resourceValue(pt.MemoryBytes),
+			DiskReadBytes: resourceValue(pt.DiskReadBytes), DiskWriteBytes: resourceValue(pt.DiskWriteBytes),
+			DiskUsedBytes: resourceValue(pt.DiskUsedBytes),
 		}
 		if typed && (!p.retainedWindowCurrentLocked() || !freshProbeActive(ctx, time.Now())) {
 			return cihealth.JobResourceSample{}, cihealth.StockRunnerIncarnation{}, ErrUnverified

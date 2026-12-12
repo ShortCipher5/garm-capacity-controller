@@ -45,4 +45,7 @@ export function NativePlanning(){
  <button type="button" onClick={clear}>{busy?'Close native planning request view':'Clear native planning review'}</button>{message&&<p role="status">{message}</p>}
  </details>;
 }
-function ResourceFields({label,value,change,disabled}){return <fieldset><legend>{label}</legend>{[['CPUMilli','CPU millicores',1],['MemoryBytes','RAM MiB',MIB],['Tasks','Task limit',1]].map(([key,title,scale])=><label key={key}>{title}<input aria-label={`${label} ${title}`} type="number" min="1" step="1" disabled={disabled} value={value[key]===''?'':value[key]/scale} onChange={e=>change(key,e.target.value===''?'':Number(e.target.value)*scale)}/></label>)}</fieldset>;}
+function ResourceFields({label,value,change,disabled}){
+ /** @type {[string, string, number][]} */
+ const fields = [['CPUMilli','CPU millicores',1],['MemoryBytes','RAM MiB',MIB],['Tasks','Task limit',1]];
+ return <fieldset><legend>{label}</legend>{fields.map(([key,title,scale])=><label key={key}>{title}<input aria-label={`${label} ${title}`} type="number" min="1" step="1" disabled={disabled} value={value[key]===''?'':value[key]/scale} onChange={e=>change(key,e.target.value===''?'':Number(e.target.value)*scale)}/></label>)}</fieldset>;}

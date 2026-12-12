@@ -29,21 +29,30 @@ type ServerConfig struct {
 	Database     string
 	IdentityFile string
 	ServerTLS    *tls.Config
+	// DirLaneProvisioners pins the certificate leaf SHA-256 fingerprints of lane
+	// provisioner identities allowed to use the runtime lane-attach
+	// replenishment route. Nil or empty keeps the route refused (default
+	// off until installed qualification authorizes it).
+	DirLaneProvisioners []string
 }
 
 // Server serves typed, mTLS 1.3 role-separated RPC over the canonical active
 // v33 Tier 1 ledger. Every mutation passes through one BEGIN IMMEDIATE
 // transaction enforcing generation, role, scope, operation ID, digest, and CAS.
 type Server struct {
-	mu                sync.Mutex
-	store             *admission.SQLiteStore
-	nativeStock       *gateway.NativeStock
-	siteAssignments   *garmapi.DemandClient
-	placementPressure PlacementPressureReader
-	guardedDir        map[string]GuardedDirWriterEnrollment
-	serverLeafFP      string
-	tlsConfig         *tls.Config
-	expectedLineageID string
+	laneApproval        sync.RWMutex
+	suspendedDirPools   map[string]bool
+	mu                  sync.Mutex
+	store               *admission.SQLiteStore
+	nativeStock         *gateway.NativeStock
+	siteAssignments     *garmapi.DemandClient
+	placementPressure   PlacementPressureReader
+	guardedDir          map[string]GuardedDirWriterEnrollment
+	dirLaneTemplates    map[laneTemplateKey]GuardedDirWriterEnrollment
+	dirLaneProvisioners map[string]struct{}
+	serverLeafFP        string
+	tlsConfig           *tls.Config
+	expectedLineageID   string
 }
 
 // LeafFingerprint returns the lowercase SHA-256 fingerprint of a leaf certificate.
@@ -113,12 +122,48 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 		MaxVersion:             tls.VersionTLS13,
 		SessionTicketsDisabled: true,
 	}
+	provisioners := make(map[string]struct{}, len(cfg.DirLaneProvisioners))
+	for _, fp := range cfg.DirLaneProvisioners {
+		enrolled := false
+		for _, b := range act.Spec.BirthScopes {
+			if equalDigest(fp, b.BirthClientLeaf) {
+				enrolled = true
+				break
+			}
+		}
+		for _, owner := range act.Spec.Owners {
+			if !act.Spec.ConcurrentDirPools && owner.OwnerClientLeaf == fp {
+				enrolled = true
+				break
+			}
+		}
+		if !validProvisionerPin(fp) || !enrolled {
+			_ = store.Close()
+			return nil, ErrUnavailable
+		}
+		provisioners[fp] = struct{}{}
+	}
 	return &Server{
-		store:             store,
-		serverLeafFP:      serverFP,
-		tlsConfig:         tlsCfg,
-		expectedLineageID: act.Spec.LineageID,
+		store:               store,
+		serverLeafFP:        serverFP,
+		tlsConfig:           tlsCfg,
+		expectedLineageID:   act.Spec.LineageID,
+		dirLaneProvisioners: provisioners,
 	}, nil
+}
+
+// validProvisionerPin reports whether fp is a lowercase 64-char hex certificate
+// SHA-256 fingerprint suitable for pinning a lane provisioner identity.
+func validProvisionerPin(fp string) bool {
+	if len(fp) != 64 {
+		return false
+	}
+	for _, c := range fp {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // Close closes the canonical active ledger connection owned by this writer.
@@ -143,6 +188,54 @@ func (s *Server) AuthorityID() string {
 		return ""
 	}
 	return s.serverLeafFP
+}
+
+func (s *Server) isDirLaneProvisioner(peer string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.dirLaneProvisioners[peer]
+	return ok
+}
+
+// RegisterDirLaneProvisioner authorizes an already enrolled birth or owner
+// leaf for runtime lane reservation and attachment after an active scope
+// expansion. Unknown or detached leaves are refused.
+func (s *Server) RegisterDirLaneProvisioner(peer string) error {
+	if s == nil || !validProvisionerPin(peer) {
+		return ErrUnavailable
+	}
+	act, _, err := s.store.LookupTier1Activation(context.Background())
+	if err != nil {
+		return err
+	}
+	enrolled := false
+	for _, b := range act.Spec.BirthScopes {
+		if equalDigest(b.BirthClientLeaf, peer) && !act.Spec.IsPoolDetached(b.Scope.PoolID) {
+			enrolled = true
+			break
+		}
+	}
+	if !enrolled && !act.Spec.ConcurrentDirPools {
+		for _, sc := range act.Spec.Scopes {
+			if act.Spec.IsPoolDetached(sc.PoolID) {
+				continue
+			}
+			if owner, ok := act.Spec.OwnerForPool(sc.Host, sc.PoolID); ok && equalDigest(owner.OwnerClientLeaf, peer) {
+				enrolled = true
+				break
+			}
+		}
+	}
+	if !enrolled {
+		return ErrUnavailable
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dirLaneProvisioners == nil {
+		s.dirLaneProvisioners = make(map[string]struct{})
+	}
+	s.dirLaneProvisioners[peer] = struct{}{}
+	return nil
 }
 
 // Store returns the writer's sole canonical active store for internal status
@@ -179,9 +272,19 @@ func (s *Server) authenticate(ctx context.Context, r *http.Request) (admission.T
 	case equalDigest(peerFP, act.Spec.OperatorClientLeaf):
 		return admission.Tier1RoleOperator, peerFP, act, auth, http.StatusOK
 	default:
+		for _, b := range act.Spec.BirthScopes {
+			if equalDigest(peerFP, b.BirthClientLeaf) && !act.Spec.IsPoolDetached(b.Scope.PoolID) {
+				return admission.Tier1RoleBirth, peerFP, act, auth, http.StatusOK
+			}
+		}
 		for _, owner := range act.Spec.Owners {
-			if equalDigest(peerFP, owner.OwnerClientLeaf) {
-				return admission.Tier1RoleOwner, peerFP, act, auth, http.StatusOK
+			if !equalDigest(peerFP, owner.OwnerClientLeaf) {
+				continue
+			}
+			for _, scope := range act.Spec.Scopes {
+				if scope.Host == owner.Host && (owner.PoolID == "" || owner.PoolID == scope.PoolID) && !act.Spec.IsPoolDetached(scope.PoolID) {
+					return admission.Tier1RoleOwner, peerFP, act, auth, http.StatusOK
+				}
 			}
 		}
 		return "", "", admission.Tier1ActivationRecord{}, admission.Tier1WriterAuthorityState{}, http.StatusForbidden
@@ -202,6 +305,8 @@ func writeError(w http.ResponseWriter, status int, code, msg string) {
 
 func mapAdmissionError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, admission.ErrDirLaneUpgradeRequired):
+		writeError(w, http.StatusConflict, "legacy_lane_reconciliation_required", "unbound legacy lane retained; reconcile its original host and ledger")
 	case errors.Is(err, admission.ErrTier1OperationConflict):
 		writeError(w, http.StatusConflict, "operation_conflict", "operation id reused with conflicting payload")
 	case errors.Is(err, admission.ErrTier1WriterAuthority):
@@ -265,6 +370,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if role == admission.Tier1RoleBirth {
+		switch r.URL.Path {
+		case RouteReadPreparation, RouteReportPreparation, RoutePlanningState, RouteGuardedDirLaneAuthority, RouteGuardedDirLaneStatus, RouteGuardedDirLaneReserve, RouteGuardedDirLaneAttach, RouteGuardedDirLaneRelease, RouteGuardedDirLaneTerminal:
+		default:
+			writeError(w, http.StatusForbidden, "role_forbidden", "lane provisioner route required")
+			return
+		}
+	}
 	if s.serveGuardedDir(w, r, role, peerFP) {
 		return
 	}
@@ -276,8 +389,25 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch r.URL.Path {
+	case routePreparationEligibility:
+		s.servePreparationEligibility(w, r, role, act, auth)
+	case RouteReadPreparation, RouteReportPreparation, RoutePlanPreparation:
+		s.servePreparation(w, r, role, peerFP, act)
 	case RouteSiteAssignments:
 		s.serveSiteAssignments(w, r, role, auth)
+	case RouteGuardedDirLaneAuthority:
+		if r.Method != http.MethodGet || r.ContentLength != 0 || !s.isDirLaneProvisioner(peerFP) ||
+			!hasActiveLaneScope(act.Spec, role, peerFP) {
+			writeError(w, http.StatusForbidden, "role_forbidden", "enrolled lane provisioner required")
+			return
+		}
+		if auth.Status != "active" {
+			writeError(w, http.StatusConflict, "dir_held", "lane authority unavailable")
+			return
+		}
+		writeJSON(w, http.StatusOK, DirLaneAuthority{Generation: auth.Generation, ControllerID: act.Spec.ControllerID,
+			LineageID: act.Spec.LineageID, Provisioning: !auth.GrantsPaused})
+
 	case RouteStatus:
 		if r.Method != http.MethodGet {
 			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")
@@ -290,10 +420,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		out := StatusReport{Tier1ActiveStatusReport: report}
 		if auth.Status == "active" && report.Generation == auth.Generation {
+			out.LaneReplenishmentReady = s.laneReplenishmentReady(r.Context(), act, report)
 			s.mu.Lock()
 			stock := s.nativeStock
+			hasDir := len(s.guardedDir) > 0
 			s.mu.Unlock()
-			if stock != nil && stock.VerifyInstalledRetirementCustody(r.Context()) == nil {
+			custodyOK := false
+			if stock != nil {
+				custodyOK = stock.VerifyInstalledRetirementCustody(r.Context()) == nil
+			} else if hasDir {
+				custodyOK = s.verifyInstalledGuardedDirCustody(r.Context(), act)
+			}
+			if custodyOK {
 				_, _, _, current, checked := s.authenticate(r.Context(), r)
 				s.mu.Lock()
 				sameStock := s.nativeStock == stock
@@ -309,16 +447,56 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")
 			return
 		}
-		if role != admission.Tier1RoleAllocator {
+		pinnedLaneOwner := s.isDirLaneProvisioner(peerFP)
+		if role != admission.Tier1RoleAllocator && !((role == admission.Tier1RoleOwner || role == admission.Tier1RoleBirth) && pinnedLaneOwner) {
 			writeError(w, http.StatusForbidden, "role_forbidden", "allocator role required")
 			return
 		}
-		state, charges, err := s.store.ReadBrokerPlanningState(r.Context())
+		var state admission.BrokerGrantState
+		var charges []admission.BrokerPlanningCharge
+		var work []admission.LanePlanningWork
+		var err error
+		suspended := s.SuspendedDirPools()
+		var routes map[string]LanePlanningRoute
+		var readyJobs map[string]int64
+		if role == admission.Tier1RoleOwner || role == admission.Tier1RoleBirth {
+			state, charges, work, err = s.store.ReadNewLanePlanningState(r.Context())
+			routes = map[string]LanePlanningRoute{}
+			s.mu.Lock()
+			for k, t := range s.dirLaneTemplates {
+				if act.Spec.IsPoolDetached(k.pool) || suspended[k.pool] {
+					continue
+				}
+				routes[k.pool] = LanePlanningRoute{Host: k.host, Group: t.Route.Allocation.GroupID, Workflows: append([]int64(nil), t.AllowedWorkflowIDs...)}
+			}
+			s.mu.Unlock()
+		} else if act.Spec.ConcurrentDirPools {
+			state, charges, readyJobs, err = s.store.ReadConcurrentDirGrantPlan(r.Context(), s.GuardedDirRoutes())
+		} else {
+			state, charges, err = s.store.ReadBrokerPlanningState(r.Context())
+		}
 		if err != nil {
 			mapAdmissionError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, PlanningStateResponse{Generation: auth.Generation, State: state, Charges: charges})
+		workflowBound := make(map[string]bool, len(act.Spec.Scopes))
+		for _, scope := range act.Spec.Scopes {
+			if !act.Spec.IsPoolDetached(scope.PoolID) {
+				workflowBound[scope.PoolID] = act.Spec.GuardsDirPool(scope.PoolID)
+			}
+		}
+		for _, b := range act.Spec.BirthScopes {
+			if !act.Spec.IsPoolDetached(b.Scope.PoolID) {
+				workflowBound[b.Scope.PoolID] = true
+			}
+		}
+		prepPools := map[string]string{}
+		for _, b := range act.Spec.BirthScopes {
+			if act.Spec.CanPrepareDirPool(b.Scope.PoolID) {
+				prepPools[b.Scope.PoolID] = b.Scope.Host
+			}
+		}
+		writeJSON(w, http.StatusOK, PlanningStateResponse{SuspendedDirPools: suspended, PreparationPools: prepPools, ReadyDirJobs: readyJobs, ConcurrentDirPools: act.Spec.ConcurrentDirPools, Generation: auth.Generation, State: state, Charges: charges, LaneWork: work, LaneRoutes: routes, WorkflowBoundPools: workflowBound})
 
 	case RouteGrantState:
 		if r.Method != http.MethodGet {

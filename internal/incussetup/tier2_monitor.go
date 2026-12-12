@@ -38,6 +38,9 @@ type Tier2MonitorReview struct {
 	NextAction Tier2MonitorAction     `json:"next_action"`
 	Activation Tier2MonitorActivation `json:"activation,omitempty"`
 	Adopted    bool                   `json:"adopted,omitempty"`
+	// Lineage records which independently commissioned authority was checked:
+	// "prepared_image", "existing_host", or empty for diagnostic-only reads.
+	Lineage string `json:"lineage,omitempty"`
 }
 
 func tier2MonitorResult(state Tier2MonitorState, activation Tier2MonitorActivation) Tier2MonitorReview {

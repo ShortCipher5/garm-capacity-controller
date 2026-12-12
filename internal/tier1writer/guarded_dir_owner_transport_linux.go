@@ -19,6 +19,7 @@ import (
 )
 
 const (
+	dirOwnerStockPath   = "/v1/native/dir/stock-registration"
 	dirOwnerPreparePath = "/v1/native/dir/prepare"
 	dirOwnerCreatePath  = "/v1/native/dir/create"
 	dirOwnerObservePath = "/v1/native/dir/observe"
@@ -31,6 +32,10 @@ type dirOwnerCreateRequest struct {
 	Allocation nativeidentity.DirAllocation `json:"allocation"`
 	Plan       admission.ExecutionPlan      `json:"plan"`
 	Bootstrap  string                       `json:"bootstrap"`
+}
+
+type guardedDirStockRegistrar interface {
+	RegisterStock(context.Context, nativeidentity.DirStockRegistration) error
 }
 
 type guardedDirOriginalObserver interface {
@@ -99,6 +104,10 @@ func (c *guardedDirOwnerClient) call(ctx context.Context, path string, in, out a
 	return nil
 }
 
+func (c *guardedDirOwnerClient) RegisterStock(ctx context.Context, request nativeidentity.DirStockRegistration) error {
+	return c.call(ctx, dirOwnerStockPath, request, new(struct{}))
+}
+
 func (c *guardedDirOwnerClient) Prepare(ctx context.Context, a nativeidentity.DirAllocation) (dircustody.LeaseRequest, error) {
 	var out dircustody.LeaseRequest
 	err := c.call(ctx, dirOwnerPreparePath, a, &out)
@@ -125,7 +134,7 @@ func (c *guardedDirOwnerClient) Retire(ctx context.Context, generation uint64, o
 func GuardedDirOwnerHandler(base http.Handler, owner GuardedDirProviderOwner, writerLeaf string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case dirOwnerPreparePath, dirOwnerCreatePath, dirOwnerObservePath, dirOwnerRetirePath:
+		case dirOwnerStockPath, dirOwnerPreparePath, dirOwnerCreatePath, dirOwnerObservePath, dirOwnerRetirePath, dirOwnerCountersPath:
 		default:
 			if base != nil {
 				base.ServeHTTP(w, r)
@@ -148,6 +157,14 @@ func GuardedDirOwnerHandler(base http.Handler, owner GuardedDirProviderOwner, wr
 		var value any
 		var err error
 		switch r.URL.Path {
+		case dirOwnerStockPath:
+			var requested nativeidentity.DirStockRegistration
+			registrar, ok := owner.(guardedDirStockRegistrar)
+			if !ok || !decode(&requested) || !requested.Valid() {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			err, value = registrar.RegisterStock(r.Context(), requested), struct{}{}
 		case dirOwnerPreparePath:
 			var a nativeidentity.DirAllocation
 			if !decode(&a) || !a.Staged() {
@@ -170,6 +187,14 @@ func GuardedDirOwnerHandler(base http.Handler, owner GuardedDirProviderOwner, wr
 				return
 			}
 			err, value = observer.Observe(r.Context(), original), struct{}{}
+		case dirOwnerCountersPath:
+			var original nativeidentity.DirIncarnation
+			reader, ok := owner.(dirCounterReader)
+			if !ok || !decode(&original) || !original.Valid() {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			value, err = reader.AllocationCounters(r.Context(), original)
 		case dirOwnerRetirePath:
 			var in dirOwnerRetireRequest
 			retirer, ok := owner.(guardedDirOriginalRetirer)

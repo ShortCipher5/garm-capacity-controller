@@ -22,16 +22,35 @@ var ErrGuardedDirLifecycle = errors.New("guarded dir original or authority unava
 // GuardedDirRoute is a protected writer-side pin. Never decode it from a
 // provider or owner RPC body. The stock scope must also match active enrollment.
 type GuardedDirRoute struct {
-	Allocation            nativeidentity.DirAllocation `json:"allocation"`
-	PreviousAllocationSHA string                       `json:"previous_allocation_sha256,omitempty"`
-	OwnerKey              string                       `json:"owner_public_key_hex"`
-	StorageKey            string                       `json:"storage_public_key_hex"`
-	FreeFloor             uint64                       `json:"free_floor_bytes"`
+	ContinuityLeaseID           string                       `json:"continuity_lease_id,omitempty"`
+	ContinuityEnforcementSHA256 string                       `json:"continuity_enforcement_sha256,omitempty"`
+	Allocation                  nativeidentity.DirAllocation `json:"allocation"`
+	PreviousAllocationSHA       string                       `json:"previous_allocation_sha256,omitempty"`
+	OwnerKey                    string                       `json:"owner_public_key_hex"`
+	StorageKey                  string                       `json:"storage_public_key_hex"`
+	FreeFloor                   uint64                       `json:"free_floor_bytes"`
+	PolicyGeneration            uint64                       `json:"policy_generation,omitempty"`
+	ExclusionPolicySHA256       string                       `json:"exclusion_policy_sha256,omitempty"`
+}
+
+// PolicyPinned reports whether the route carries both deployed writer-side
+// exclusion-policy pins: a positive policy_generation and a valid nonzero
+// 64-char lowercase hex exclusion_policy_sha256.
+func (r GuardedDirRoute) PolicyPinned() bool {
+	return r.PolicyGeneration > 0 && nonZeroDigest(r.ExclusionPolicySHA256)
+}
+
+// ValidDeployed reports whether the route is valid for a deployed guarded-dir
+// lane that can admit or release a live charge, including retained-only
+// release routes. Legacy unpinned fixture routes use Valid separately.
+func (r GuardedDirRoute) ValidDeployed() bool {
+	return r.Valid() && r.PolicyPinned()
 }
 
 func (r GuardedDirRoute) Valid() bool {
-	return r.Allocation.Valid() && r.Allocation.NativeProject == "default" && nonZeroDigest(r.OwnerKey) && nonZeroDigest(r.StorageKey) &&
-		r.OwnerKey != r.StorageKey && r.FreeFloor > 0 &&
+	policyOK := (r.PolicyGeneration == 0 && r.ExclusionPolicySHA256 == "") || r.PolicyPinned()
+	return (r.ContinuityLeaseID == "" && r.ContinuityEnforcementSHA256 == "" || nonZeroDigest(r.ContinuityLeaseID) && nonZeroDigest(r.ContinuityEnforcementSHA256)) && r.Allocation.Valid() && r.Allocation.NativeProject == "default" && nonZeroDigest(r.OwnerKey) && nonZeroDigest(r.StorageKey) &&
+		r.OwnerKey != r.StorageKey && r.FreeFloor > 0 && policyOK &&
 		(r.PreviousAllocationSHA == "" || r.Allocation.Staged() && nonZeroDigest(r.PreviousAllocationSHA) && r.PreviousAllocationSHA != r.Allocation.Digest())
 }
 
@@ -108,12 +127,8 @@ func (pin GuardedDirRoute) ActivatedOwner(act Tier1ActivationRecord) (Tier1Owner
 	}) {
 		return Tier1OwnerIdentityPin{}, false
 	}
-	for _, owner := range act.Spec.Owners {
-		if owner.Host == a.Host && (owner.DomainID == a.DomainID && owner.PolicyDigest == a.PolicyDigest || pin.PreviousAllocationSHA != "") {
-			return owner, true
-		}
-	}
-	return Tier1OwnerIdentityPin{}, false
+	owner, ok := act.Spec.OwnerForPool(a.Host, a.GARMPoolID)
+	return owner, ok && (owner.DomainID == a.DomainID && owner.PolicyDigest == a.PolicyDigest || pin.PreviousAllocationSHA != "")
 }
 
 func guardedDirRouteMatches(act Tier1ActivationRecord, pin GuardedDirRoute, ownerLeaf string, stock *StockProviderAuthority) bool {
@@ -145,6 +160,9 @@ func guardedDirCheckOwner(tx *sql.Tx, now time.Time, act Tier1ActivationRecord, 
 	if !ok || !pin.MatchesOwnerEpoch(observation) {
 		return ErrGuardedDirLifecycle
 	}
+	if !pin.Allocation.Staged() && slices.ContainsFunc(act.Spec.BirthScopes, func(b Tier1BirthScope) bool { return b.Scope.PoolID == pin.Allocation.GARMPoolID }) {
+		return ErrGuardedDirLifecycle
+	}
 	if pin.Allocation.Staged() {
 		installed, err := dirGenerationSchema(tx, false)
 		if err != nil {
@@ -166,7 +184,9 @@ func guardedDirCheckOwner(tx *sql.Tx, now time.Time, act Tier1ActivationRecord, 
 				return err
 			}
 		}
-		if pin.PreviousAllocationSHA != "" {
+		if pin.PreviousAllocationSHA != "" || slices.ContainsFunc(act.Spec.BirthScopes, func(b Tier1BirthScope) bool { return b.Scope.PoolID == pin.Allocation.GARMPoolID }) {
+			// A prospective route cannot fall back to the original static-epoch
+			// qualification during recovery between promotion and enrollment.
 			return ErrGuardedDirLifecycle
 		}
 	}
@@ -218,7 +238,7 @@ func (s *SQLiteStore) ActiveAdmitGuardedDirStockPlacement(ctx context.Context, e
 		return ExecutionPlan{}, false, 0, ErrGuardedDirLifecycle
 	}
 	return s.admitGuardedDirStockPlacement(ctx, env, request, stockProviderOrigin{Authority: authority, CommandDigest: digest},
-		pin, nil, owner, lease, sample, pressure)
+		pin, nil, "", owner, lease, sample, pressure)
 }
 
 // ActiveAdmitStagedDirStockCreate joins the original provider command and JIT
@@ -234,21 +254,20 @@ func (s *SQLiteStore) ActiveAdmitStagedDirStockCreate(ctx context.Context, env T
 	}
 	// Commit the stable exact registration identity for this operation.
 	// Observation times and renewable bootstrap credentials are never inputs.
-	identity := stock
-	identity.Runner.ObservedAt = time.Time{}
-	identity.CreateSHA = ""
-	identity.CreateBodySHA = ""
-	identity.BootstrapSHA = ""
-	raw, err := json.Marshal([]any{env.RequestDigest, identity})
+	pendingIdentity, err := dirPendingCreateIdentity(env, pin, stock)
+	if err != nil {
+		return ExecutionPlan{}, false, 0, err
+	}
+	raw, err := json.Marshal([]any{env.RequestDigest, stock.registrationIdentity()})
 	if err != nil || !nonZeroDigest(env.RequestDigest) {
 		return ExecutionPlan{}, false, 0, ErrGuardedDirLifecycle
 	}
 	env.RequestDigest = evidenceDigest(raw)
-	return s.admitGuardedDirStockPlacement(ctx, env, request, origin, pin, &stock, owner, lease, sample, pressure)
+	return s.admitGuardedDirStockPlacement(ctx, env, request, origin, pin, &stock, pendingIdentity, owner, lease, sample, pressure)
 }
 
 func (s *SQLiteStore) admitGuardedDirStockPlacement(ctx context.Context, env Tier1WriterEnvelope, request PlacementRequest,
-	origin stockProviderOrigin, pin GuardedDirRoute, stock *GuardedDirStockOrigin, owner nativeidentity.OwnerEpochObservation,
+	origin stockProviderOrigin, pin GuardedDirRoute, stock *GuardedDirStockOrigin, pendingIdentity string, owner nativeidentity.OwnerEpochObservation,
 	lease nativeidentity.DirCustodyLease, sample nativeidentity.DirHeadroomEvidence, pressure []*Tier1PlacementPressure) (ExecutionPlan, bool, int64, error) {
 	a := pin.Allocation
 	authority := origin.Authority
@@ -266,6 +285,10 @@ func (s *SQLiteStore) admitGuardedDirStockPlacement(ctx context.Context, env Tie
 		if err := guardedDirOwnerCurrent(tx, s.now(), act, pin, owner); err != nil {
 			return nil, err
 		}
+		pendingDirGrantID, err := requiredPendingDirGrant(tx, pin, stock, pendingIdentity)
+		if err != nil {
+			return nil, err
+		}
 		if stock != nil {
 			if err := validateDirStockOriginTx(tx, *stock, pin, s.now()); err != nil {
 				return nil, err
@@ -277,22 +300,8 @@ func (s *SQLiteStore) admitGuardedDirStockPlacement(ctx context.Context, env Tie
 		if err := checkTier1PlacementPressureTx(tx, act, auth, authority, s.now, pressure); err != nil {
 			return nil, err
 		}
-		_, key := pin.keys()
-		guard := func(charges Allocations, b HostBinding, r Request, grant *BrokerGrant) error {
-			var linkage string
-			if grant == nil || tx.QueryRow("SELECT allocation_sha FROM guarded_dir_grant_links WHERE grant_id=? AND request_key=?", grant.ID, a.RequestKey).Scan(&linkage) != nil ||
-				linkage != a.Digest() {
-				return ErrGuardedDirLifecycle
-			}
-			now := s.now()
-			available, _, ok := sample.Current(a, now)
-			if r.Host != a.Host || !guardedDirHostMatches(pin, b) || !ok || !sample.SameCustodyChallenge(lease) || !lease.SignedBy(key) || !lease.PermitsCreate(a, now) ||
-				!meetsDirHeadroom(available, pin.FreeFloor, a.AllocatedBytes, charges.Hosts[r.Host].Disk) {
-				return ErrGuardedDirLifecycle
-			}
-			return nil
-		}
-		plan, denied, err := s.admitPlacementTx(tx, request, &origin, placementGuard{dirAllocationKey: a.RequestKey, check: guard})
+		guard := s.guardedDirPlacementGuard(tx, pin, lease, sample)
+		plan, denied, err := s.admitPlacementTx(tx, request, &origin, placementGuard{dirAllocationKey: a.RequestKey, pendingDirGrantID: pendingDirGrantID, check: guard})
 		if err != nil {
 			return nil, err
 		}
@@ -518,4 +527,23 @@ func (s *SQLiteStore) ReadActiveGuardedDirDelete(ctx context.Context, pin Guarde
 		return DirRetainedDelete{}, err
 	}
 	return out, nil
+}
+
+func (s *SQLiteStore) guardedDirPlacementGuard(tx *sql.Tx, pin GuardedDirRoute, lease nativeidentity.DirCustodyLease, sample nativeidentity.DirHeadroomEvidence) func(Allocations, HostBinding, Request, *BrokerGrant) error {
+	a := pin.Allocation
+	_, key := pin.keys()
+	return func(charges Allocations, b HostBinding, r Request, grant *BrokerGrant) error {
+		var linkage string
+		if grant == nil || tx.QueryRow("SELECT allocation_sha FROM guarded_dir_grant_links WHERE grant_id=? AND request_key=?", grant.ID, a.RequestKey).Scan(&linkage) != nil ||
+			linkage != a.Digest() {
+			return ErrGuardedDirLifecycle
+		}
+		now := s.now()
+		available, _, ok := sample.Current(a, now)
+		if r.Host != a.Host || !guardedDirHostMatches(pin, b) || !ok || !sample.SameCustodyChallenge(lease) || !lease.SignedBy(key) || !lease.PermitsCreate(a, now) ||
+			!meetsDirHeadroom(available, pin.FreeFloor, a.AllocatedBytes, charges.Hosts[r.Host].Disk) {
+			return ErrGuardedDirLifecycle
+		}
+		return nil
+	}
 }

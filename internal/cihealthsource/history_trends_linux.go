@@ -2,6 +2,8 @@ package cihealthsource
 
 import (
 	"context"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
@@ -9,12 +11,14 @@ import (
 
 type historyTrendVersion struct{ at, sealedAt time.Time }
 
-// ObservedWorkflowTrend carries only aggregates and exact numeric scope.
-// It contains no retained rows, artifact data, or read credentials.
+// ObservedWorkflowTrend carries aggregate timing and bounded completed attempt
+// detail for the same short-lived, positively authorized workflow selection.
 type ObservedWorkflowTrend struct {
-	Scope   cihealth.TrendScope
-	Trends  cihealth.RetainedTrends
-	Limited cihealth.HistorySelectionLimit
+	Scope         cihealth.TrendScope
+	Trends        cihealth.RetainedTrends
+	Limited       cihealth.HistorySelectionLimit
+	Completed     []cihealth.AttemptFacts
+	DetailLimited bool
 }
 
 // WorkflowTrendsSnapshot is bound to this exact source, the earliest selected
@@ -53,6 +57,10 @@ func (l WorkflowTrendsSnapshot) Summary() (time.Time, time.Time, []ObservedWorkf
 	}
 	out := append([]ObservedWorkflowTrend(nil), l.workflows...)
 	for i := range out {
+		out[i].Completed = append([]cihealth.AttemptFacts(nil), out[i].Completed...)
+		for j := range out[i].Completed {
+			out[i].Completed[j] = cloneFacts(out[i].Completed[j])
+		}
 		tr := &out[i].Trends
 		for _, b := range []*cihealth.RetainedTrendBucket{&tr.Previous.Initial, &tr.Previous.Retries, &tr.Current.Initial, &tr.Current.Retries} {
 			for _, m := range []*cihealth.RetainedTrendMetric{&b.Attempts, &b.Jobs, &b.Steps} {
@@ -70,7 +78,7 @@ func (l WorkflowTrendsSnapshot) Summary() (time.Time, time.Time, []ObservedWorkf
 }
 
 // SummarizeObservedTrends reads only the exact owned revision already checked
-// into this background cycle. No raw row crosses the source boundary. A new
+// into this background cycle. A new
 // observation, failed read or closed owner cannot re-authorize old aggregates.
 func (s *BackgroundCycleHistory) SummarizeObservedTrends(ctx context.Context, cycle Cycle) (WorkflowTrendsSnapshot, error) {
 	return s.SummarizeObservedTrendsWithUsage(ctx, cycle, nil)
@@ -167,5 +175,79 @@ func summarizeObservedWorkflow(ctx context.Context, cell *ownedCycleHistoryCell,
 	if cursor, err := cell.history.Cursor(ctx, expected.Scope); err != nil || cursor != expected.Cursor || !current() {
 		return fail()
 	}
-	return ObservedWorkflowTrend{Scope: scope, Trends: trends, Limited: page.Limited}, page, nil
+	details, limited := selectCompletedDetails(page.Attempts, trends.Previous.From)
+	return ObservedWorkflowTrend{Scope: scope, Trends: trends, Limited: page.Limited, Completed: details, DetailLimited: limited}, page, nil
+}
+
+// The retained prefix is newest first. A sparse newer observation replaces the
+// entire earlier job set for detail. Historical numbers retain their own dates.
+func selectCompletedDetails(rows []cihealth.AttemptFacts, from time.Time) ([]cihealth.AttemptFacts, bool) {
+	const maxAttempts, maxJobs = 12, 64
+	seen := make(map[cihealth.AttemptKey]bool)
+	var out []cihealth.AttemptFacts
+	jobs := 0
+	limited := false
+	for _, row := range rows {
+		if row.AsOf.Before(from) || seen[row.Key] {
+			continue
+		}
+		seen[row.Key] = true
+		if row.Clock.Phase != cihealth.Completed {
+			continue
+		}
+		if len(out) == maxAttempts {
+			return out, true
+		}
+		count := min(len(row.Jobs), maxJobs-jobs)
+		limited = limited || count < len(row.Jobs)
+		row.Jobs = append([]cihealth.JobFacts(nil), row.Jobs[:count]...)
+		for j := range row.Jobs {
+			row.Jobs[j].Steps = nil
+			row.Jobs[j].CreatedAt = time.Time{}
+		}
+		jobs += count
+		out = append(out, row)
+	}
+	return out, limited
+}
+
+// CompletedDestination returns an in-memory resolver for one displayed exact
+// history row. Its permission and retained revision are checked on every use.
+// A zero job selects the logical run, whose URL is also the canonical base for
+// GitHub's numbered attempt page. No URL or repository path is persisted.
+func (l WorkflowTrendsSnapshot) CompletedDestination(key cihealth.AttemptKey, job int64) (func() (string, bool), bool) {
+	if job < 0 || !l.Current() {
+		return nil, false
+	}
+	for _, w := range l.workflows {
+		if w.Scope.Source != key.Source || w.Scope.RepositoryID != key.RepositoryID || w.Scope.WorkflowID != key.WorkflowID {
+			continue
+		}
+		for _, a := range w.Completed {
+			if a.Key != key {
+				continue
+			}
+			if job != 0 && !slices.ContainsFunc(a.Jobs, func(j cihealth.JobFacts) bool { return j.Key == (cihealth.JobKey{Attempt: key, JobID: job}) }) {
+				return nil, false
+			}
+			link, err := l.proofs[0].owner.observer.EnrolledRunLink(l.caller, key.RepositoryID, key.RunID)
+			if err != nil || !link.Available() {
+				return nil, false
+			}
+			return func() (string, bool) {
+				if !l.Current() {
+					return "", false
+				}
+				base := link.URL()
+				if base == "" || !l.Current() {
+					return "", false
+				}
+				if job == 0 {
+					return base, true
+				}
+				return base + "/job/" + strconv.FormatInt(job, 10), true
+			}, true
+		}
+	}
+	return nil, false
 }

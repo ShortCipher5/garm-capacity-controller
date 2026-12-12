@@ -22,6 +22,7 @@ const (
 	Tier1RoleGateway   Tier1WriterRole = "gateway"
 	Tier1RoleAllocator Tier1WriterRole = "allocator"
 	Tier1RoleOwner     Tier1WriterRole = "owner"
+	Tier1RoleBirth     Tier1WriterRole = "birth"
 	Tier1RoleOperator  Tier1WriterRole = "operator"
 )
 
@@ -54,26 +55,28 @@ type Tier1HandoverReceipt struct {
 // Tier1ActiveStatusReport is the operator-facing read-only status view of the
 // canonical active Tier 1 ledger and writer authority.
 type Tier1ActiveStatusReport struct {
-	State                     string                 `json:"state"`
-	Activated                 bool                   `json:"activated"`
-	Fenced                    bool                   `json:"fenced"`
-	HandoverPending           bool                   `json:"handover_pending"`
-	GrantsPaused              bool                   `json:"grants_paused"`
-	Generation                uint64                 `json:"generation"`
-	AuthorityID               string                 `json:"authority_id,omitempty"`
-	LineageID                 string                 `json:"lineage_id,omitempty"`
-	ControllerID              string                 `json:"controller_id,omitempty"`
-	QualificationID           string                 `json:"qualification_id,omitempty"`
-	AuditSequence             int64                  `json:"audit_sequence"`
-	PendingOperationCount     int                    `json:"pending_operation_count"`
-	UnresolvedCreateCount     int                    `json:"unresolved_create_count"`
-	UnresolvedDispatchCount   int                    `json:"unresolved_dispatch_count"`
-	UnresolvedRetirementCount int                    `json:"unresolved_retirement_count"`
-	HeldChargeCount           int                    `json:"held_charge_count"`
-	ActiveGrantCount          int                    `json:"active_grant_count"`
-	GroupCharged              map[string]int64       `json:"group_charged,omitempty"`
-	PendingHandover           *Tier1HandoverReceipt  `json:"pending_handover,omitempty"`
-	GuardedDirPools           []GuardedDirPoolStatus `json:"guarded_dir_pools,omitempty"`
+	State                     string `json:"state"`
+	Activated                 bool   `json:"activated"`
+	Fenced                    bool   `json:"fenced"`
+	HandoverPending           bool   `json:"handover_pending"`
+	GrantsPaused              bool   `json:"grants_paused"`
+	Generation                uint64 `json:"generation"`
+	AuthorityID               string `json:"authority_id,omitempty"`
+	LineageID                 string `json:"lineage_id,omitempty"`
+	ControllerID              string `json:"controller_id,omitempty"`
+	QualificationID           string `json:"qualification_id,omitempty"`
+	AuditSequence             int64  `json:"audit_sequence"`
+	PendingOperationCount     int    `json:"pending_operation_count"`
+	UnresolvedCreateCount     int    `json:"unresolved_create_count"`
+	UnresolvedDispatchCount   int    `json:"unresolved_dispatch_count"`
+	UnresolvedRetirementCount int    `json:"unresolved_retirement_count"`
+	HeldChargeCount           int    `json:"held_charge_count"`
+	ActiveGrantCount          int    `json:"active_grant_count"`
+	// PreparationCounts is the portion of GroupCharged awaiting a lane.
+	PreparationCounts map[string]int64       `json:"-"`
+	GroupCharged      map[string]int64       `json:"group_charged,omitempty"`
+	PendingHandover   *Tier1HandoverReceipt  `json:"pending_handover,omitempty"`
+	GuardedDirPools   []GuardedDirPoolStatus `json:"guarded_dir_pools,omitempty"`
 }
 
 func tier1RoleAuthorized(act Tier1ActivationRecord, role Tier1WriterRole, callerFP string) bool {
@@ -87,6 +90,13 @@ func tier1RoleAuthorized(act Tier1ActivationRecord, role Tier1WriterRole, caller
 		return callerFP == act.Spec.AllocatorClientLeaf
 	case Tier1RoleOperator:
 		return callerFP == act.Spec.OperatorClientLeaf
+	case Tier1RoleBirth:
+		for _, b := range act.Spec.BirthScopes {
+			if b.BirthClientLeaf == callerFP {
+				return true
+			}
+		}
+		return false
 	case Tier1RoleOwner:
 		for _, owner := range act.Spec.Owners {
 			if owner.OwnerClientLeaf == callerFP {
@@ -106,6 +116,11 @@ func validateWriterEnvelope(env Tier1WriterEnvelope) error {
 		return ErrTier1WriterAuthority
 	}
 	switch env.Role {
+	case Tier1RoleBirth:
+		if env.OpKind != "reserve_guarded_dir_lane" && env.OpKind != "release_guarded_dir_lane" {
+			return ErrTier1WriterAuthority
+		}
+		return nil
 	case Tier1RoleGateway, Tier1RoleAllocator, Tier1RoleOwner, Tier1RoleOperator:
 		return nil
 	default:
@@ -140,13 +155,23 @@ func (s *SQLiteStore) ExecuteActiveTier1Mutation(
 			return ErrTier1WriterAuthority
 		}
 
+		// Birth credentials have a separate immutable operation namespace. The
+		// original v33 role constraints and native operation receipts stay intact.
+		ledger := "tier1_writer_operations"
+		if env.Role == Tier1RoleBirth {
+			if _, err := birthLaneOperations.check(tx, true); err != nil {
+				return err
+			}
+			ledger = birthLaneOperations.table
+		}
+
 		// Inspect durable operation ledger FIRST for exact replay or conflict.
 		var prevGen uint64
 		var prevRole, prevCaller, prevKind, prevDigest, prevState, prevResp, prevRespHash string
 		var prevAudit sql.NullInt64
 		scanErr := tx.QueryRow(
 			`SELECT generation,role,caller_fingerprint,op_kind,request_digest,state,response_json,response_hash,audit_sequence
- FROM tier1_writer_operations WHERE operation_id=?`,
+ FROM `+ledger+` WHERE operation_id=?`,
 			env.OperationID,
 		).Scan(&prevGen, &prevRole, &prevCaller, &prevKind, &prevDigest, &prevState, &prevResp, &prevRespHash, &prevAudit)
 		if scanErr == nil {
@@ -212,7 +237,7 @@ func (s *SQLiteStore) ExecuteActiveTier1Mutation(
 		}
 		nowStr := s.now().UTC().Format(time.RFC3339Nano)
 		if _, err := tx.Exec(
-			`INSERT INTO tier1_writer_operations(
+			`INSERT INTO `+ledger+`(
  operation_id,generation,role,caller_fingerprint,op_kind,request_digest,
  expected_sequence,state,response_json,response_hash,audit_sequence,created_at,completed_at
 ) VALUES(?,?,?,?,?,?,?,'committed',?,?,?,?,?)`,
@@ -274,11 +299,19 @@ func (s *SQLiteStore) LookupActiveTier1Operation(
 		if !tier1RoleAuthorized(act, role, callerFingerprint) {
 			return ErrTier1WriterAuthority
 		}
+		ledger := "tier1_writer_operations"
+		if role == Tier1RoleBirth {
+			ok, err := birthLaneOperations.check(tx, false)
+			if !ok || err != nil {
+				return err
+			}
+			ledger = birthLaneOperations.table
+		}
 		var prevGen uint64
 		var prevRole, prevCaller, prevKind, prevDigest, prevState, prevResp, prevRespHash string
 		scanErr := tx.QueryRow(
 			`SELECT generation,role,caller_fingerprint,op_kind,request_digest,state,response_json,response_hash
- FROM tier1_writer_operations WHERE operation_id=?`,
+ FROM `+ledger+` WHERE operation_id=?`,
 			operationID,
 		).Scan(&prevGen, &prevRole, &prevCaller, &prevKind, &prevDigest, &prevState, &prevResp, &prevRespHash)
 		if errors.Is(scanErr, sql.ErrNoRows) {
@@ -350,7 +383,9 @@ func (s *SQLiteStore) ActiveIssueBrokerGrants(ctx context.Context, env Tier1Writ
 		// an additional consistency assertion, not proof.
 		scopeByPool := make(map[string]Tier1ScopePin, len(act.Spec.Scopes))
 		for _, sc := range act.Spec.Scopes {
-			scopeByPool[sc.PoolID] = sc
+			if !act.Spec.IsPoolDetached(sc.PoolID) {
+				scopeByPool[sc.PoolID] = sc
+			}
 		}
 		ownerByHost := make(map[string]Tier1OwnerIdentityPin, len(act.Spec.Owners))
 		for _, ow := range act.Spec.Owners {
@@ -446,10 +481,9 @@ func activeGrantOwnerCurrent(tx *sql.Tx, now time.Time, owner Tier1OwnerIdentity
 	if len(expectedOwnerEpochs) > 0 && expectedOwnerEpochs[owner.Host] != bound.OwnerIncarnation {
 		return ErrNativeOwnerFence
 	}
-	host, err := scanHostBinding(tx.QueryRow(`SELECT host,server_key,origin,scope,server_name,server_version,bound_sequence,bound_at
- FROM host_bindings WHERE host=?`, owner.Host).Scan)
+	host, err := exactNativeHostTx(tx, owner.Host, bound.HostBindingSequence)
 	if err != nil || host.Sequence != bound.HostBindingSequence ||
-		!nativeAuditMatches(tx, host.Sequence, "host_identity_bound", host.Host) ||
+		!nativeHostAuditMatches(tx, host) ||
 		!host.Matches(HostBinding{Host: owner.Host, ServerKeyFingerprint: live.NativeServerKey,
 			OriginFingerprint: live.NativeOrigin, ScopeFingerprint: live.NativeScope,
 			ServerName: live.NativeServerName, ServerVersion: live.NativeServerVersion}) {
@@ -497,7 +531,7 @@ func (s *SQLiteStore) ActiveAdmitStockProviderPlacement(ctx context.Context, env
 	respBytes, replayed, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState) ([]byte, error) {
 		matchedScope := false
 		for _, sc := range act.Spec.Scopes {
-			if sc.PoolID == request.Pool && sc.Authority == authority {
+			if sc.PoolID == request.Pool && sc.Authority == authority && !act.Spec.IsPoolDetached(sc.PoolID) {
 				matchedScope = true
 				break
 			}
@@ -619,6 +653,46 @@ func countUnresolvedMutationsTx(tx *sql.Tx) (pendingOps, unresolvedCreates, unre
 	return
 }
 
+// Fixed and pre-concurrency DIR placements can have no lane reservation.
+// Their immutable charge still pins the writer generation needed for retirement.
+// Both phases of handover must see the matching release in this transaction.
+func checkDirHandover(tx *sql.Tx) error {
+	if exists, err := dirLaneTableExists(tx); err != nil {
+		return err
+	} else if exists {
+		var live bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM guarded_dir_lane_reservations WHERE state!='released')").Scan(&live); err != nil {
+			return err
+		}
+		if live {
+			return ErrTier1UnresolvedHandover
+		}
+	}
+	if preparations, e := readDirPreparations(tx); e != nil || len(preparations) > 0 {
+		return ErrTier1UnresolvedHandover
+	}
+
+	var installed bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+        WHERE tbl_name IN ('guarded_dir_charges','guarded_dir_identity_events','guarded_dir_grant_links'))`).Scan(&installed); err != nil || !installed {
+		return err
+	}
+	if err := initGuardedDirCatalog(tx); err != nil {
+		return err
+	}
+	var held bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM guarded_dir_charges c
+      WHERE NOT EXISTS (SELECT 1 FROM releases r JOIN guarded_dir_identity_events e ON e.request_key=r.request_key
+      WHERE r.request_key=c.request_key AND e.event='release' AND e.payload_sha=r.absence_digest
+        AND e.payload=CAST(r.record AS TEXT)))`).Scan(&held); err != nil {
+		return err
+	}
+	if held {
+		return ErrTier1UnresolvedHandover
+	}
+	return nil
+}
+
 // PrepareActiveTier1Handover prepares a durable single-hold generation handover
 // (fromGen -> fromGen+1). It NEVER uses elapsed time to drop unresolved work:
 // any pending operation, unresolved CREATE intent, in-flight dispatch, or
@@ -634,6 +708,9 @@ func (s *SQLiteStore) PrepareActiveTier1Handover(ctx context.Context, env Tier1W
 		}
 		pendingOps, unresolvedCreates, unresolvedDispatches, unresolvedRetirements, err := countUnresolvedMutationsTx(tx)
 		if err != nil {
+			return nil, err
+		}
+		if err := checkDirHandover(tx); err != nil {
 			return nil, err
 		}
 		if pendingOps > 0 || unresolvedCreates > 0 || unresolvedDispatches > 0 || unresolvedRetirements > 0 {
@@ -689,6 +766,9 @@ func (s *SQLiteStore) CommitActiveTier1Handover(ctx context.Context, env Tier1Wr
 		}
 		pendingOps, unresolvedCreates, unresolvedDispatches, unresolvedRetirements, err := countUnresolvedMutationsTx(tx)
 		if err != nil {
+			return nil, err
+		}
+		if err := checkDirHandover(tx); err != nil {
 			return nil, err
 		}
 		if pendingOps > 0 || unresolvedCreates > 0 || unresolvedDispatches > 0 || unresolvedRetirements > 0 {
@@ -816,9 +896,25 @@ func (s *SQLiteStore) InspectActiveTier1Status(ctx context.Context) (Tier1Active
 			return err
 		}
 		out.GroupCharged = make(map[string]int64, len(policy.Groups))
-		for _, g := range policy.Groups {
-			if used, ok := g.Charged(allocated); ok {
-				out.GroupCharged[g.ID] = used.Runners
+		charges, ok := policy.GroupCharges(allocated)
+		if !ok {
+			return ErrBrokerGrant
+		}
+		for id, used := range charges {
+			out.GroupCharged[id] = used.Runners
+		}
+		preparations, err := readDirPreparations(tx)
+		if err != nil {
+			return err
+		}
+		if len(preparations) > 0 {
+			out.PreparationCounts = make(map[string]int64)
+			for _, p := range preparations {
+				b, ok := act.Spec.CommissionedBirthScope(p.Pool)
+				if !ok || !p.matches(act, auth, b) {
+					return ErrDenied
+				}
+				out.PreparationCounts[p.GroupID]++
 			}
 		}
 		out.GuardedDirPools, err = readGuardedDirPoolStatus(tx, act.Spec, allocated, out.GroupCharged)

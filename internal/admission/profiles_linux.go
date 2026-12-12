@@ -50,6 +50,7 @@ PRAGMA user_version=29;
 `
 const sqliteUsageHistorySelect = "SELECT host,sampled_at,cpu_used_millis,ram_used_mib,disk_used_mib,source FROM usage_samples WHERE host=?"
 const sqliteUsageHistorySince = " AND " + sqliteUsageTimeKey + ">=replace(?,'Z','!')"
+const sqliteUsageHistoryUntil = " AND " + sqliteUsageTimeKey + "<=replace(?,'Z','!')"
 const sqliteUsageHistoryRecentOrder = " ORDER BY " + sqliteUsageTimeKey + " DESC LIMIT ?"
 const sqliteUsageHistoryOrder = " ORDER BY " + sqliteUsageTimeKey + " ASC LIMIT ?"
 
@@ -145,81 +146,87 @@ func profileName(value string) bool {
 // IMMEDIATE transaction. CPU must be a positive whole vCPU count, RAM positive
 // MiB and disk non-negative MiB (zero means the profile ignores disk).
 func (s *SQLiteStore) ProfileUpsert(ctx context.Context, name string, cpuMillis, ramMiB, diskMiB int64) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error { return s.profileUpsertTx(tx, name, cpuMillis, ramMiB, diskMiB, s.now().UTC()) })
+}
+
+func (s *SQLiteStore) profileUpsertTx(tx *sql.Tx, name string, cpuMillis, ramMiB, diskMiB int64, at time.Time) error {
 	if !profileName(name) || cpuMillis <= 0 || cpuMillis%1000 != 0 || ramMiB <= 0 || diskMiB < 0 {
 		return ErrDenied
 	}
-	return s.transaction(ctx, func(tx *sql.Tx) error {
-		retired, err := profileRetiredTx(tx, name)
-		if err != nil {
-			return err
-		}
-		if retired {
-			return ErrProfileRetired
-		}
-		now := s.now().UTC().Format(time.RFC3339Nano)
-		if _, err := tx.Exec(`INSERT INTO profiles(name,cpu,ram,disk,created_at,updated_at) VALUES(?,?,?,?,?,?)
+	retired, err := profileRetiredTx(tx, name)
+	if err != nil {
+		return err
+	}
+	if retired {
+		return ErrProfileRetired
+	}
+	now := at.Format(time.RFC3339Nano)
+	if _, err := tx.Exec(`INSERT INTO profiles(name,cpu,ram,disk,created_at,updated_at) VALUES(?,?,?,?,?,?)
 ON CONFLICT(name) DO UPDATE SET cpu=excluded.cpu,ram=excluded.ram,disk=excluded.disk,updated_at=excluded.updated_at`, name, cpuMillis, ramMiB, diskMiB, now, now); err != nil {
-			return err
-		}
-		return sqliteAudit(tx, "profile_upserted", name, s.now())
-	})
+		return err
+	}
+	return sqliteAudit(tx, "profile_upserted", name, at)
 }
 
 // ProfileRetire marks an existing runner-size profile retired inside one BEGIN
 // IMMEDIATE transaction. Retiring stops new pool-profile selections without
 // rewriting live runners or breaking existing immutable pool mappings.
 func (s *SQLiteStore) ProfileRetire(ctx context.Context, name, reason string) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error { return s.profileRetireTx(ctx, tx, name, reason) })
+}
+
+func (s *SQLiteStore) profileRetireTx(ctx context.Context, tx *sql.Tx, name, reason string) error {
 	if !profileName(name) || !validAdminText(reason, 256) {
 		return ErrDenied
 	}
-	return s.transaction(ctx, func(tx *sql.Tx) error {
-		var exists int
-		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM profiles WHERE name=?", name).Scan(&exists); err != nil {
-			return err
-		}
-		if exists != 1 {
-			return ErrProfile
-		}
-		if _, err := tx.ExecContext(ctx, profileRetirementsSchemaSQL); err != nil {
-			return err
-		}
-		now := s.now().UTC()
-		result, err := tx.ExecContext(ctx, `INSERT INTO profile_retirements(name,retired_at,reason) VALUES(?,?,?)
+	var exists int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM profiles WHERE name=?", name).Scan(&exists); err != nil {
+		return err
+	}
+	if exists != 1 {
+		return ErrProfile
+	}
+	if _, err := tx.ExecContext(ctx, profileRetirementsSchemaSQL); err != nil {
+		return err
+	}
+	now := s.now().UTC()
+	result, err := tx.ExecContext(ctx, `INSERT INTO profile_retirements(name,retired_at,reason) VALUES(?,?,?)
 ON CONFLICT(name) DO NOTHING`, name, now.Format(time.RFC3339Nano), reason)
-		if err != nil {
-			return err
-		}
-		count, err := result.RowsAffected()
-		if err != nil || count == 0 {
-			return err
-		}
-		return sqliteAudit(tx, "profile_retired", name, now)
-	})
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil || count == 0 {
+		return err
+	}
+	return sqliteAudit(tx, "profile_retired", name, now)
 }
 
 // ProfileDelete removes one runner-size profile. Unknown names fail closed.
 func (s *SQLiteStore) ProfileDelete(ctx context.Context, name string) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error { return s.profileDeleteTx(ctx, tx, name) })
+}
+
+func (s *SQLiteStore) profileDeleteTx(ctx context.Context, tx *sql.Tx, name string) error {
 	if !profileName(name) {
 		return ErrDenied
 	}
-	return s.transaction(ctx, func(tx *sql.Tx) error {
-		retired, err := profileRetiredTx(tx, name)
-		if err != nil {
-			return err
-		}
-		if retired {
-			return ErrProfileRetired
-		}
-		result, err := tx.Exec("DELETE FROM profiles WHERE name=?", name)
-		if err != nil {
-			return err
-		}
-		count, err := result.RowsAffected()
-		if err != nil || count != 1 {
-			return ErrProfile
-		}
-		return sqliteAudit(tx, "profile_deleted", name, s.now())
-	})
+	retired, err := profileRetiredTx(tx, name)
+	if err != nil {
+		return err
+	}
+	if retired {
+		return ErrProfileRetired
+	}
+	result, err := tx.Exec("DELETE FROM profiles WHERE name=?", name)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil || count != 1 {
+		return ErrProfile
+	}
+	return sqliteAudit(tx, "profile_deleted", name, s.now())
 }
 
 // Profiles lists every runner-size profile ordered by name, enriched with
@@ -340,17 +347,18 @@ func (s *SQLiteStore) RecordUsageSample(ctx context.Context, host string, at tim
 // rejected. A host without samples yields an empty result: monitoring absence
 // means unavailable, never a fabricated zero-filled series.
 func (s *SQLiteStore) UsageHistory(ctx context.Context, host string, since time.Time, limit int) ([]UsageSample, error) {
-	return s.usageHistory(ctx, host, since, limit, false)
+	return s.UsageHistoryWindow(ctx, host, since, time.Time{}, limit, false)
 }
 
 // RecentUsageHistory selects the latest bounded samples at or after since,
 // then returns them in chronological order for display.
 func (s *SQLiteStore) RecentUsageHistory(ctx context.Context, host string, since time.Time, limit int) ([]UsageSample, error) {
-	return s.usageHistory(ctx, host, since, limit, true)
+	return s.UsageHistoryWindow(ctx, host, since, time.Time{}, limit, true)
 }
 
-func (s *SQLiteStore) usageHistory(ctx context.Context, host string, since time.Time, limit int, recent bool) ([]UsageSample, error) {
-	if !validAdminText(host, 256) {
+// UsageHistoryWindow optionally bounds the query by both inclusive timestamps.
+func (s *SQLiteStore) UsageHistoryWindow(ctx context.Context, host string, since, until time.Time, limit int, recent bool) ([]UsageSample, error) {
+	if !validAdminText(host, 256) || (!since.IsZero() && !until.IsZero() && since.After(until)) {
 		return nil, ErrDenied
 	}
 	if limit == 0 {
@@ -366,6 +374,10 @@ func (s *SQLiteStore) usageHistory(ctx context.Context, host string, since time.
 		if !since.IsZero() {
 			query += sqliteUsageHistorySince
 			args = append(args, since.UTC().Format(time.RFC3339Nano))
+		}
+		if !until.IsZero() {
+			query += sqliteUsageHistoryUntil
+			args = append(args, until.UTC().Format(time.RFC3339Nano))
 		}
 		if recent {
 			query += sqliteUsageHistoryRecentOrder

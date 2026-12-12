@@ -97,10 +97,14 @@ func TestDirCustodianHoldsUnknownAndRecoversOnlyPositiveTerminal(t *testing.T) {
 		physicalFailure bool
 		wantPhysical    int
 		wantProof       bool
+		// resumeOK reports whether re-driving the same retired operation after
+		// the first failure may complete: the anchor checkpoint evidence is
+		// conclusive (committed head equals the deterministic prediction).
+		resumeOK bool
 	}{
-		{"lost_spend_ack", 2, false, 0, false},
-		{"uncertain_teardown", 0, true, 1, false},
-		{"lost_terminal_ack", 3, false, 1, true},
+		{"lost_spend_ack", 2, false, 0, true, true},
+		{"uncertain_teardown", 0, true, 1, false, false},
+		{"lost_terminal_ack", 3, false, 1, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, original := testEnrollment()
@@ -156,7 +160,14 @@ func TestDirCustodianHoldsUnknownAndRecoversOnlyPositiveTerminal(t *testing.T) {
 				t.Fatalf("unexpected physical outcome: %d, %v", physical, err)
 			}
 			c = reopen()
-			if c.retire(t.Context(), req) == nil || physical != tc.wantPhysical {
+			if tc.resumeOK {
+				// The checkpoint evidence is conclusive (the anchor head equals
+				// the deterministic spend prediction), so re-driving the same
+				// operation completes it exactly once without a second spend.
+				if err := c.retire(t.Context(), req); err != nil || physical != tc.wantPhysical+1 {
+					t.Fatalf("resumable retirement did not complete exactly once: %v physical=%d", err, physical)
+				}
+			} else if c.retire(t.Context(), req) == nil || physical != tc.wantPhysical {
 				t.Fatal("retried physical teardown")
 			}
 			read := RetainedReceiptRequest{original, strings.Repeat("9", 64), req.DeleteClaim, req.DeleteID}

@@ -15,7 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"github.com/ShortCipher5/garm-capacity-controller/internal/managedprojection"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/managedfleet"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedsource"
 )
 
@@ -38,6 +38,7 @@ type Source interface {
 }
 
 type Handler struct {
+	additionalScopesFile           string
 	revoked                        atomic.Bool
 	source                         Source
 	identity, controller           string
@@ -124,17 +125,25 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		pool = strings.TrimPrefix(path, prefix)
-		if !uuid.MatchString(pool) || !h.pools[pool] {
+		if !uuid.MatchString(pool) {
 			fail(http.StatusNotFound)
 			return
 		}
+	}
+	view, err := managedfleet.Open(h.additionalScopesFile, pool, h.pools)
+	if err != nil {
+		fail(http.StatusServiceUnavailable)
+		return
+	}
+	if pool != "" && !view.Allows(pool, h.pools) {
+		fail(http.StatusNotFound)
+		return
 	}
 	if r.Context().Err() != nil || !h.sameSource() {
 		fail(http.StatusServiceUnavailable)
 		return
 	}
 	var raw []byte
-	var err error
 	switch path {
 	case "/api/v1/instances":
 		raw, err = h.source.Instances(r.Context())
@@ -150,11 +159,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if path == "/api/v1/instances" {
-		raw, err = managedprojection.Instances(raw, h.providers)
+		raw, err = view.Instances(raw, h.providers)
 	} else {
-		raw, err = managedprojection.Demand(raw, path, h.providers, h.repositories)
+		raw, err = view.Demand(raw, path, h.providers, h.repositories)
 	}
-	if err != nil {
+	if err != nil || !view.Current() {
 		fail(http.StatusServiceUnavailable)
 		return
 	}

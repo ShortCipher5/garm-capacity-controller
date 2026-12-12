@@ -1,0 +1,37 @@
+# Reviewed Debian 13 / Linux 6.12 AppArmor profile for a private guarded-dir
+# Incus daemon capsule. Replace <PROFILE_NAME>, <BACKING_DIR>, <SOURCE_DIR>,
+# and <DOMAIN_DIR> during host commissioning, load in ENFORCE mode
+# (`apparmor_parser -r`), and record the exact file SHA-256 into
+# platform_enforcement.apparmor_profile_sha256.
+
+include <tunables/global>
+
+profile <PROFILE_NAME> flags=(attach_disconnected) {
+  include <abstractions/base>
+
+  # Explicitly deny backing directory traversal (including O_PATH), backing
+  # image access, all loop/DM block devices, and /dev/loop-control.
+  deny <BACKING_DIR>/ rwklmx,
+  deny <BACKING_DIR>/** rwklmx,
+  deny /dev/loop* rwklmx,
+  deny /dev/loop-control rwklmx,
+  deny /dev/mapper/** rwklmx,
+  deny /dev/dm-* rwklmx,
+
+  # Block open_by_handle_at(), raw block I/O, and kernel module loading.
+  deny capability dac_read_search,
+  deny capability sys_rawio,
+  deny capability sys_module,
+
+  # Deny host mount/umount mutations targeting the backing filesystem or loop devices.
+  deny mount -> <BACKING_DIR>/,
+  deny mount -> <BACKING_DIR>/**,
+  deny umount <BACKING_DIR>/,
+  deny umount <BACKING_DIR>/**,
+
+  # Permit private daemon state and the sole exported ext4 dir source mount.
+  <DOMAIN_DIR>/** rwk,
+  <SOURCE_DIR>/** rwklm,
+  /usr/libexec/incus/incusd rix,
+  /usr/libexec/garm-capacity/capacity-native-launch rix,
+}

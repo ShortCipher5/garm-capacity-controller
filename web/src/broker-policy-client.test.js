@@ -38,3 +38,21 @@ test('draft diagnostics locate the problem without echoing entered identifiers',
  }
  assert.equal(calls,0);
 });
+
+test('preparation needs an exclusive bounded target and independently commissioned pool',()=>{
+ const p=policy(), pool=p.repositories[0].pools[0];
+ pool.min_prepared=1;
+ assert.throws(()=>validateBrokerPolicy(p),/prepared minimum/);
+ pool.warm_idle=0;
+ const view={policy:p,advisory_only:true,writes_enabled:true,concurrent_dir_pools:true,workflow_bound_pools:[pool.id],preparation_eligible_pools:[pool.id]};
+ assert.equal(validateBrokerView(view),view);
+ for (const invalid of [{concurrent_dir_pools:false},{workflow_bound_pools:[]},{preparation_eligible_pools:'bad'}])
+  assert.throws(()=>validateBrokerView({...view,...invalid}),/eligibility/);
+ for(const invalid of [null,'',-1,0.5,2]){
+  pool.min_prepared=invalid;
+  assert.throws(()=>validateBrokerPolicy(p),/prepared minimum/);
+ }
+ pool.min_prepared=1;
+ pool.max_runners=0;
+ assert.throws(()=>validateBrokerPolicy(p),/prepared minimum/);
+});

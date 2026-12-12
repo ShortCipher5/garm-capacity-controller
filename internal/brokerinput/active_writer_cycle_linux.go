@@ -5,6 +5,7 @@ package brokerinput
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -52,11 +53,11 @@ func activeGrantCycleCore(
 	veto ActivePlacementVeto,
 	expectedOwnerEpochs ...map[string]string,
 ) (GrantCycleResult, int64, error) {
-	return activeGrantCycleWithIssuer(ctx, writer, source, opt, ttl, veto, nil, expectedOwnerEpochs...)
+	return activeGrantCycleWithIssuer(ctx, writer, source, opt, ttl, veto, nil, nil, expectedOwnerEpochs...)
 }
 
 func activeGrantCycleWithIssuer(ctx context.Context, writer *tier1writer.Client, source *garmapi.DemandClient, opt capacitybroker.Options,
-	ttl time.Duration, veto ActivePlacementVeto, issuer ActiveGrantIssuer, expectedOwnerEpochs ...map[string]string) (GrantCycleResult, int64, error) {
+	ttl time.Duration, veto ActivePlacementVeto, issuer ActiveGrantIssuer, guard PreparationGuard, expectedOwnerEpochs ...map[string]string) (GrantCycleResult, int64, error) {
 	if ctx == nil || ctx.Err() != nil || writer == nil || source == nil || ttl < time.Minute || ttl > time.Hour || len(expectedOwnerEpochs) > 1 {
 		return GrantCycleResult{}, 0, capacitybroker.ErrSnapshot
 	}
@@ -73,7 +74,13 @@ func activeGrantCycleWithIssuer(ctx context.Context, writer *tier1writer.Client,
 	if err != nil {
 		return GrantCycleResult{}, 0, err
 	}
-	if _, _, err = enrolledCycle(planState.State, planState.Charges, observation, sourceIdentity, opt, ttl); err != nil {
+	if !planState.State.Ready {
+		if err := withdrawStoppedPreparation(ctx, writer, planState, observation, opt, guard); err != nil {
+			return GrantCycleResult{}, 0, err
+		}
+		return GrantCycleResult{}, 0, capacitybroker.ErrSnapshot
+	}
+	if _, _, err = enrolledCycle(activeIdleTargets(planState, observation), planState.Charges, activeGrantDemand(planState, observation), sourceIdentity, opt, ttl); err != nil {
 		return GrantCycleResult{}, 0, err
 	}
 
@@ -101,11 +108,17 @@ func activeGrantCycleWithIssuer(ctx context.Context, writer *tier1writer.Client,
 		return GrantCycleResult{}, 0, err
 	}
 	opt.Now = time.Now().UTC()
-	plan, batch, err := enrolledCycle(planState.State, planState.Charges, observation, sourceIdentity, opt, ttl)
+	plan, batch, err := enrolledCycle(activeIdleTargets(planState, observation), planState.Charges, activeGrantDemand(planState, observation), sourceIdentity, opt, ttl)
 	if err != nil {
 		return GrantCycleResult{}, 0, err
 	}
-	if len(batch.Grants) == 0 {
+	changed, err := planDirPreparation(ctx, writer, planState, observation, opt, veto, guard, len(batch.Grants) > 0)
+	if err != nil {
+		return GrantCycleResult{}, 0, err
+	}
+	if changed || len(batch.Grants) == 0 {
+		// A withdrawal changes the audit revision. Replan the real grant on
+		// the next cycle, after the host confirms withdrawal.
 		return GrantCycleResult{Plan: plan}, planState.State.Sequence, nil
 	}
 	if veto != nil {
@@ -190,7 +203,7 @@ func activeGrantCycleWithSharedCapEvidence(
 			continue
 		}
 		host := poolCfg.Hosts[0]
-		hostBinding, hOK := planState.State.HostBindings[host]
+		hostBinding, hOK := planState.State.PoolBinding(poolID, host)
 		if !hOK {
 			continue
 		}
@@ -238,6 +251,7 @@ func activeGrantCycleWithSharedCapEvidence(
 // ActiveService runs one sequential fixed-pool allocator loop against the
 // separately operated Tier 1 writer RPC (no local writable ledger handle).
 type ActiveService struct {
+	fleet    func() (*garmapi.DemandClient, ActiveGrantIssuer, PreparationGuard, error)
 	writer   *tier1writer.Client
 	source   *garmapi.DemandClient
 	opt      capacitybroker.Options
@@ -278,11 +292,40 @@ func (s *ActiveService) AttachGrantIssuer(issuer ActiveGrantIssuer) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.running || s.issuer != nil {
+	if s.running || s.issuer != nil || s.fleet != nil {
 		return ErrServiceRunning
 	}
 	s.issuer = issuer
 	return nil
+}
+
+// AttachFleetResolver pins the demand reader and the matching dispatcher
+// together for a complete cycle. Invalid configuration never falls back to
+// ordinary issuance for a guarded pool.
+func (s *ActiveService) AttachFleetResolver(resolve func() (*garmapi.DemandClient, ActiveGrantIssuer, PreparationGuard, error)) error {
+	if s == nil || resolve == nil {
+		return capacitybroker.ErrSnapshot
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running || s.issuer != nil || s.fleet != nil {
+		return ErrServiceRunning
+	}
+	s.fleet = resolve
+	return nil
+}
+
+func (s *ActiveService) runCycle(ctx context.Context) (GrantCycleResult, int64, error) {
+	source, issuer := s.source, s.issuer
+	var guard PreparationGuard
+	if s.fleet != nil {
+		var err error
+		source, issuer, guard, err = s.fleet()
+		if err != nil || source == nil || issuer == nil || guard == nil {
+			return GrantCycleResult{}, 0, ErrRuntimeAuthority
+		}
+	}
+	return activeGrantCycleWithIssuer(ctx, s.writer, source, s.opt, s.ttl, s.veto, issuer, guard)
 }
 
 // Snapshot returns the current process-local allocator loop status.
@@ -346,7 +389,7 @@ func (s *ActiveService) Run(ctx context.Context) error {
 		child, cancel := context.WithTimeout(ctx, 90*time.Second)
 		// The writer derives fresh owner evidence from its attached custody.
 		// The allocator sends intent and demand, not expected owner authority.
-		result, _, err := activeGrantCycleWithIssuer(child, s.writer, s.source, s.opt, s.ttl, s.veto, s.issuer)
+		result, _, err := s.runCycle(child)
 		cancel()
 
 		s.mu.Lock()
@@ -392,4 +435,50 @@ func (s *ActiveService) Run(ctx context.Context) error {
 		case <-timer.C:
 		}
 	}
+}
+
+// Stock minimum idle is production demand only on commissioned routes that
+// can create an ordinary spare runner. A workflow-bound route cannot attach
+// guarded storage to that spare before it has a real approved queued job.
+func activeIdleTargets(view tier1writer.PlanningStateResponse, observed garmapi.DemandObservation) admission.BrokerGrantState {
+	state := view.State
+	minimum := map[string]uint64{}
+	for _, p := range observed.Pools {
+		minimum[p.ID] = p.MinIdleRunners
+	}
+	state.Policy.Repositories = slices.Clone(state.Policy.Repositories)
+	for i, r := range state.Policy.Repositories {
+		r.Pools = slices.Clone(r.Pools)
+		for j, p := range r.Pools {
+			bound, known := view.WorkflowBoundPools[p.ID]
+			if !known {
+				continue
+			}
+			if bound {
+				p.WarmIdle = 0
+			} else {
+				p.WarmIdle = max(p.WarmIdle, int64(min(uint64(p.MaxRunners), minimum[p.ID])))
+			}
+			r.Pools[j] = p
+		}
+		state.Policy.Repositories[i] = r
+	}
+	return state
+}
+
+// The stock queue can list several eligible pools for one job. Concurrent
+// grant planning must follow the pool that actually holds that job, even
+// when another eligible pool would rank first. Do not mutate the observation
+// used by the next revision or by the independent reservation planner.
+func activeGrantDemand(view tier1writer.PlanningStateResponse, obs garmapi.DemandObservation) garmapi.DemandObservation {
+	if !view.ConcurrentDirPools {
+		return obs
+	}
+	obs.Jobs = slices.Clone(obs.Jobs)
+	for i, job := range obs.Jobs {
+		obs.Jobs[i].CandidatePoolIDs = slices.DeleteFunc(slices.Clone(job.CandidatePoolIDs), func(pool string) bool {
+			return job.Locked || view.ReadyDirJobs[pool] != job.WorkflowJobID
+		})
+	}
+	return obs
 }

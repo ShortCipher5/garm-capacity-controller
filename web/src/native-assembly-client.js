@@ -46,7 +46,7 @@ async function matchPreparation(view,target) {
 }
 export const isPending=v=>v?.state==='registered_configuration_without_preparation_plan';
 function matchPending(v,target){if(!isPending(v)||v.target_id!==target.target_id||!hash(v.registration_digest)||JSON.stringify(v.binding)!==JSON.stringify(target.binding))throw Error('Pending registration does not match the exact saved server.');return {target_id:v.target_id,registration_digest:v.registration_digest,binding:v.binding,state:v.state};}
-export async function nativeAssemblyRequest(token,action,target,selection,current,assembly,{fetcher=fetch,signal}={}) {
+export async function nativeAssemblyRequest(token,action,target,selection,current,assembly,/** @type {import("./client.js").FetchOptions} */ {fetcher=fetch,signal}={}) {
   if(!hash(token))throw Error('Enter the separate native preparation token.');
   if(!target||selection?.state!=='saved_configuration_not_applied'||selection?.selection?.physical_capacity_qualified!==false||JSON.stringify(selection?.selection?.binding)!==JSON.stringify(target.binding)||!hash(selection?.selection_digest))throw Error('Select an actual saved configuration for this target.');
   const selectionDigest=selection.selection_digest;
@@ -57,7 +57,7 @@ export async function nativeAssemblyRequest(token,action,target,selection,curren
     if(action==='build'){
       if(!current||(!isPending(current)&&current.state?.status!=='not_started')||!Number.isFinite(Date.parse(selection.selection.expires_at))||Date.parse(selection.selection.expires_at)<=Date.now()||!Number.isFinite(Date.parse(selection.selection.saved_at))||Date.parse(selection.selection.saved_at)>Date.now())throw Error('A fresh saved selection and unconsumed registered preparation are required.');
       if(isPending(current))matchPending(current,target);else await matchPreparation(validatePreparationView({targets:[current]}).targets[0],target);
-      body.confirm_build=true;
+      body={...body,confirm_build:true};
     }
     if(action==='initial_plan'){
       const reviewed=validateNativeAssemblyReport(assembly,target,selectionDigest);matchPending(current,target);body={...body,assembly_digest:reviewed.assembly_digest,registration_digest:current.registration_digest,confirm_initial_plan:true};

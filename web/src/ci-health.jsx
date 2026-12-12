@@ -5,6 +5,9 @@ import {observedActiveJobs} from "./ci-health-active-jobs.js";
 import {longestObservedSteps} from "./ci-health-longest-steps.js";
 import {focusCIJob, focusCIStep} from "./ci-health-step-navigation.js";
 import {CIHealthHistory} from "./ci-health-history.jsx";
+import {emptyWorkflowFilter, filterAttempts, matchesWorkflow, retainedAttempts, withRecordedPlacements} from "./ci-health-filters.js";
+import {RecordedJobs} from "./ci-health-recorded-jobs.jsx";
+import {WorkflowFilters} from "./ci-health-filters.jsx";
 import {ResourceUsage} from "./ci-health-resource-usage.jsx";
 
 const statuses = {queued: "Queued", running: "Running", completed: "Completed", skipped: "Skipped", unknown: "Unknown"};
@@ -73,7 +76,7 @@ function StepRows({attempt, job, stepId}) {
     </div>
   );
 }
-function JobRow({attempt, job, jobId, stepId, openJob, showUsage}) {
+function JobRow({attempt, job, jobId, stepId, openJob, showUsage, retained}) {
   const skip = job.status === "skipped";
   return (
     <li id={jobId(ciJobKey(attempt, job.id))} data-ci-job-row="" tabIndex={-1}>
@@ -92,19 +95,27 @@ function JobRow({attempt, job, jobId, stepId, openJob, showUsage}) {
         {job.status === "running"
           ? <div><dt>Execution elapsed when observed</dt><dd><Timing span={job.elapsed} /></dd></div>
           : <div><dt>Execution</dt><dd><Timing span={job.execution} skipped={skip} /></dd></div>}
+        {job.executionPlacement && <>
+          <div><dt>Execution server</dt><dd>{job.executionPlacement.server}</dd></div>
+          <div><dt>Runner profile</dt><dd>{job.executionPlacement.profile ? job.executionPlacement.profile + " · revision " + job.executionPlacement.revision : "Unavailable"}</dd></div>
+          <div><dt>Runner registration</dt><dd>{job.executionPlacement.runner_id}</dd></div>
+        </>}
         {showUsage && job.resource_usage && <ResourceUsage usage={job.resource_usage} />}
       </dl>
       {job.steps.length > 0
         ? <details data-ci-job-steps=""><summary>Numbered steps ({job.steps.length} observed)</summary><StepRows attempt={attempt} job={job} stepId={stepId} /></details>
-        : <p className="muted">No step observations in this snapshot.</p>}
+        : retained ? null : <p className="muted">No step observations in this snapshot.</p>}
     </li>
   );
 }
-function AttemptRow({attempt: a, jobId, stepId, openJob, openRun, showUsage}) {
+function AttemptRow({attempt: a, jobId, stepId, openJob, openRun, showUsage, retained = false}) {
   return (
     <details className="ci-health-attempt" data-ci-attempt="" open={activeAttempt(a) || undefined}>
       <summary><strong>Run <code>{a.run_id}</code>, attempt <code>{a.attempt}</code></strong> <Phase status={a.status} />
-        {a.run_link_handle && openRun && <button type="button" onClick={() => openRun(a)}>Open exact run on GitHub</button>}</summary>
+        {a.run_link_handle && openRun && <>
+          <button type="button" onClick={() => openRun(a)}>Open exact run on GitHub</button>
+          <button type="button" onClick={() => openRun(a, true)}>Open attempt {a.attempt} on GitHub</button>
+        </>}</summary>
       <dl className="ci-health-facts">
         <div><dt>Repository ID</dt><dd><code>{a.repository_id}</code></dd></div>
         <div><dt>Workflow ID</dt><dd><code>{a.workflow_id}</code></dd></div>
@@ -117,7 +128,7 @@ function AttemptRow({attempt: a, jobId, stepId, openJob, openRun, showUsage}) {
           : <div><dt>Attempt wall time</dt><dd><Timing span={a.wall} skipped={a.status === "skipped"} /></dd></div>}
       </dl>
       {a.jobs.length > 0
-        ? <ul className="ci-health-jobs" aria-label="Observed jobs">{a.jobs.map((job) => <JobRow key={job.id} attempt={a} job={job} jobId={jobId} stepId={stepId} openJob={openJob} showUsage={showUsage} />)}</ul>
+        ? <ul className="ci-health-jobs" aria-label="Observed jobs">{a.jobs.map((job) => <JobRow key={job.id} attempt={a} job={job} retained={retained} jobId={jobId} stepId={stepId} openJob={openJob} showUsage={showUsage} />)}</ul>
         : <p className="muted">No job observations in this snapshot.</p>}
     </details>
   );
@@ -268,9 +279,10 @@ function RetainedWorkflowCoverage({groups, history}) {
 export function CIHealthTiming({snapshot, now = Date.now(), canNavigate, showHistory = false, showUsage = false, showRetainedUsage = false, openJob, openRun}) {
   const prefix = useId();
   const root = useRef(null);
+  const [filter, setFilter] = useState(emptyWorkflowFilter);
   const groups = ciHealthWorkflowCounts(snapshot, now);
   if (groups === null) return null;
-  const attempts = snapshot.timing.attempts;
+  const live = snapshot.timing.attempts;
   const historyDeadline = snapshot.history ? Date.parse(snapshot.history.expires_at) : null;
   // The owner panel supplies the monotonic lease gate. Recheck the wall
   // cutoff here too, so a formerly true render flag cannot show late rows.
@@ -279,6 +291,15 @@ export function CIHealthTiming({snapshot, now = Date.now(), canNavigate, showHis
   const usageVisible = showUsage && usageDeadline !== null && now < usageDeadline;
   const retainedUsage = historyVisible && showRetainedUsage && Date.parse(snapshot.retained_usage?.expires_at) > now
     ? validateCIHealthSnapshot(snapshot).retained_usage : null;
+  const safeLive = withRecordedPlacements(usageVisible ? live : live.map(a => ({...a, jobs: a.jobs.map(({resource_usage, ...job}) => job)})), snapshot.recorded_jobs?.jobs);
+  const archived = retainedAttempts(historyVisible ? snapshot.history : null, retainedUsage);
+  const attempts = filterAttempts(safeLive, filter);
+  const saved = filterAttempts(archived, filter);
+  const wholeWorkflow = !filter.from && !filter.to && !filter.server && !filter.profile &&
+    !filter.run && !filter.attempt && !filter.job && !filter.runner;
+  const showTrends = historyVisible && wholeWorkflow;
+  const scopedGroups = groups.filter(g => matchesWorkflow(g, filter));
+  const history = showTrends ? {...snapshot.history, workflows: snapshot.history.workflows.filter(w => matchesWorkflow(w, filter))} : null;
   const active = attempts.filter(activeAttempt);
   const other = attempts.filter((a) => !activeAttempt(a));
   const jobId = (key) => prefix + "-ci-job-" + key;
@@ -306,22 +327,36 @@ export function CIHealthTiming({snapshot, now = Date.now(), canNavigate, showHis
         (usageVisible && attempts.some((a) => a.jobs.some((job) => job.resource_usage))
           ? <p className="muted">Per-job resource usage below is exact attempt/job attribution with explicit unavailable, stale and partial states. It is read-only advisory evidence, never a sizing or scaling input. Missing coverage is unknown, not zero.</p>
           : usageDeadline !== null ? <p role="status" className="muted">The resource usage display period has ended. Job timing remains available.</p>
+          : snapshot.recorded_jobs ? <p className="muted">Recorded runner assignments include CPU, memory and bound disk measurements where the writer measured the original runner during the completed job.</p>
           : retainedUsage ? <p className="muted">Current timing has no resource attachments. Retained job readings appear within each workflow’s history.</p>
           : <p className="muted">Per-job CPU, memory, and disk usage are unavailable: no documented source proves the runner's original provider allocation. Timing alone cannot show resource use.</p>)}
-      {attempts.length === 0 && <p>No attempts were included in this snapshot.</p>}
+      {(live.length > 0 || archived.length > 0) && <WorkflowFilters recorded={snapshot.recorded_jobs?.jobs} attempts={[...safeLive, ...archived]} filter={filter} setFilter={setFilter} />}
+      {live.length === 0 && <p>No attempts were included in this snapshot.</p>}
+      {live.length > 0 && attempts.length === 0 && <p role="status">No current attempts match these filters.</p>}
       {attempts.length > 0 && <>
         <ActiveJobs attempts={attempts} jobId={jobId} viewJob={viewJob} />
-        <WorkflowCounts groups={groups} />
-        {historyVisible && <>
-          <RetainedWorkflowCoverage groups={groups} history={snapshot.history} />
-          <CIHealthHistory history={snapshot.history} durationText={displayDuration} retainedUsage={retainedUsage} />
-        </>}
         <LongestSteps attempts={attempts} stepId={stepId} viewStep={viewStep} />
         <h3>Active attempts at observation</h3>
         {active.length ? active.map((a) => <AttemptRow key={ciAttemptKey(a)} attempt={a} jobId={jobId} stepId={stepId} openJob={openJob} openRun={openRun} showUsage={usageVisible} />) : <p>No active attempts in this snapshot.</p>}
         <h3>Other observed attempts</h3>
         {other.length ? other.map((a) => <AttemptRow key={ciAttemptKey(a)} attempt={a} jobId={jobId} stepId={stepId} openJob={openJob} openRun={openRun} showUsage={usageVisible} />) : <p>No other attempts in this snapshot.</p>}
       </>}
+      {snapshot.recorded_jobs && <RecordedJobs results={results} asOf={snapshot.observed_at} view={snapshot.recorded_jobs} filter={filter} durationText={displayDuration} openJob={openJob} openRun={openRun} />}
+      {scopedGroups.length > 0 && wholeWorkflow && <WorkflowCounts groups={scopedGroups} />}
+      {history && <>
+        <RetainedWorkflowCoverage groups={scopedGroups} history={history} />
+        <CIHealthHistory history={history} durationText={displayDuration} retainedUsage={retainedUsage} />
+      </>}
+      {historyVisible && !showTrends && <p className="muted">Weekly trends cover whole workflows. Clear date, ID, attempt, server and size filters to see them.</p>}
+      {historyVisible && archived.length > 0 && <section aria-label="Retained completed attempts">
+        <h3>Retained completed attempts</h3>
+        <p className="muted">Each attempt shows the most recent retained job observations.</p>
+        {snapshot.history.workflows.some(w => matchesWorkflow(w, filter) && w.detail_limited) &&
+          <p className="muted">Detail is limited to 12 completed attempts and 64 jobs per workflow. The timing summary includes the full retained selection.</p>}
+        {saved.length ? saved.map(a => <AttemptRow key={ciAttemptKey(a)} attempt={a}
+          retained openJob={openJob} openRun={openRun} jobId={key => jobId("retained-" + key)} stepId={key => stepId("retained-" + key)} showUsage={!!retainedUsage} />) :
+          <p role="status">No retained completed attempts match these filters.</p>}
+      </section>}
     </div>
   );
 }
@@ -351,7 +386,7 @@ function useCIEnrichmentExpiry(snapshot, field, lease, setView) {
 // Only an explicit user click during the authorized dashboard session invokes
 // the optional route. Timer and tab visibility handlers clear expired content;
 // neither automatically fetches or updates observations.
-export function CIHealthPanel({enabled, read}) {
+export function CIHealthPanel({enabled, read, onActivity = undefined}) {
   const [view, setView] = useState(null);
   const request = useRef(null);
   const jobRequest = useRef(null);
@@ -368,6 +403,17 @@ export function CIHealthPanel({enabled, read}) {
   const usageLease = current?.usageLease;
   const retainedUsageLease = current?.retainedUsageLease;
   const state = current?.state ?? "idle";
+
+  useEffect(() => {
+    if (!onActivity) return;
+    if (available && snapshot && ciHealthLeaseRemaining(snapshot, lease) > 0) {
+      const counts = observedActiveJobs(snapshot.timing.attempts);
+      onActivity({read, observed_at:snapshot.observed_at, queued: counts.queued.observed, running: counts.running.observed});
+    } else {
+      onActivity(null);
+    }
+    return () => onActivity(null);
+  }, [available, snapshot, lease, read, onActivity]);
 
   useEffect(() => () => {
     request.current?.abort();
@@ -433,7 +479,7 @@ export function CIHealthPanel({enabled, read}) {
     }
   }
 
-  async function openRun(a) {
+  async function openRun(a, exactAttempt = false) {
     if (!currentView() || !a.run_link_handle) return;
     runRequest.current?.abort();
     const controller = new AbortController();
@@ -448,7 +494,7 @@ export function CIHealthPanel({enabled, read}) {
       const raw = await read({signal: controller.signal, runLink});
       if (!active()) return;
       const href = qualifiedCIRunURL(raw, runLink.run_id);
-      if (href) window.location.assign(href);
+      if (href) window.location.assign(exactAttempt ? href + "/attempts/" + runLink.attempt : href);
       else setJobStatus("GitHub run destination unavailable. Load a fresh timing snapshot.");
     } catch {
       if (active()) setJobStatus("GitHub run destination unavailable. Load a fresh timing snapshot.");

@@ -89,7 +89,13 @@ func (s *SQLiteStore) RecordTier2MonitorAdoption(ctx context.Context, rec Tier2M
 		if err != nil {
 			return err
 		}
-		if enrolled.ID != rec.ConnectedEnrollmentID {
+		// The host can leave disabled mode after the gateway's final
+		// observation. Check mode under the same lock as the adoption write.
+		config, _, _, _, err := sqliteMetadata(tx)
+		if err != nil {
+			return err
+		}
+		if enrolled.ID != rec.ConnectedEnrollmentID || config.Hosts[rec.HostID].Mode != "disabled" {
 			return ErrConflict
 		}
 		existing, found, err := readActiveMonitorAdoptionTx(ctx, tx, rec.HostID)

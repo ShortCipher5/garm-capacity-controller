@@ -56,7 +56,7 @@ func dirWriteSpend(attempt DirWriteAttempt, head writeranchor.Head) (writerancho
 	return writeranchor.RetirementSpend{
 		ExpectedHead: head, Generation: a.OwnerIncarnation,
 		Allocation:  retirementCommitment("native-dir-write-allocation/v1", a.RequestKey, attempt.Phase),
-		Incarnation: retirementCommitment("native-dir-write-attempt/v1", original, attempt.Claim, attempt.DispatchHash),
+		Incarnation: writeranchor.GuardedDirWriteCommitment(original, attempt.Claim, attempt.DispatchHash),
 	}, original, nil
 }
 

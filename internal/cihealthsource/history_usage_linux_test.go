@@ -105,3 +105,28 @@ func TestRetainedWorkflowUsageReadsOriginalAttemptFromQualifiedFixture(t *testin
 		t.Fatal("revocation did not withdraw usage independently of timing history")
 	}
 }
+
+func TestCompletedHistoryDetailsKeepLatestExactAttemptWithinBounds(t *testing.T) {
+	at := time.Now().UTC()
+	from := at.Add(-14 * 24 * time.Hour)
+	k := cihealth.AttemptKey{Source: "local", RepositoryID: 1, WorkflowID: 2, RunID: 9007199254740993, Attempt: 2}
+	fact := func(key cihealth.AttemptKey, phase cihealth.Phase, seen time.Time, jobs int) cihealth.AttemptFacts {
+		out := cihealth.AttemptFacts{Key: key, AsOf: seen, Clock: cihealth.Clock{Phase: phase}}
+		for i := range jobs {
+			out.Jobs = append(out.Jobs, cihealth.JobFacts{Key: cihealth.JobKey{Attempt: key, JobID: int64(i + 1)}, CreatedAt: seen,
+				Steps: []cihealth.StepFacts{{}}})
+		}
+		return out
+	}
+	initial := k
+	initial.Attempt = 1
+	rows := []cihealth.AttemptFacts{fact(k, cihealth.Running, at, 3), fact(initial, cihealth.Completed, from, 65), fact(k, cihealth.Completed, from, 2)}
+	got, limited := selectCompletedDetails(rows, from)
+	if len(got) != 1 || got[0].Key != initial || !limited || len(got[0].Jobs) != 64 || len(got[0].Jobs[0].Steps) != 0 ||
+		!got[0].Jobs[0].CreatedAt.IsZero() || len(rows[1].Jobs[0].Steps) != 1 {
+		t.Fatalf("unexpected retained history membership: %d attempts limited=%v", len(got), limited)
+	}
+	if old, _ := selectCompletedDetails(rows, from.Add(time.Nanosecond)); len(old) != 0 {
+		t.Fatal("displayed out-of-window row")
+	}
+}

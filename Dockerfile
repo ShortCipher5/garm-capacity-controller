@@ -34,6 +34,8 @@ RUN mkdir -p /native-out && for name in \
     capacity-native-domain capacity-native-prepare capacity-capsule-launch capacity-native-stage \
     capacity-native-image capacity-native-zfs-exec capacity-native-egress \
     capacity-native-preflight capacity-native-memory-plan \
+    capacity-dir-lane-provisioner capacity-dir-lane-birth capacity-dir-onboard capacity-dir-custodian capacity-dir-fence \
+    capacity-dir-egress-authority capacity-dir-exclusion-authority capacity-dir-intake-broker capacity-tier1-writer \
     capacity-quota-read capacity-protected-boot capacity-runner-init \
     capacity-stock-ingress capacity-managed-garm capacity-managed-writer; do \
       CGO_ENABLED=1 go build -trimpath -buildvcs=false -o /native-out/$name ./cmd/$name || exit 1; \

@@ -5,6 +5,8 @@ package offlinestack
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -97,6 +99,24 @@ func testTier1PhysicalReleaseAuthority(t *testing.T, f tier1ReleaseAuthorityFixt
 	if releaseFirst && (tombstone.RequestKey != committed.RequestKey || tombstone.Release.Request != committed.Release.Request ||
 		tombstone.Release.AbsenceDigest != committed.Release.AbsenceDigest || !tombstone.Release.ReleasedAt.Equal(committed.Release.ReleasedAt)) {
 		t.Fatalf("existing exact tombstone changed: got %+v want %+v", tombstone, committed)
+	}
+	// Both an unresolved original and the verified ZFS release history must
+	// survive export. Neither artifact can acquire the writer's authority.
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	archive, restored := filepath.Join(dir, "archive.db"), filepath.Join(dir, "restored.db")
+	if err := f.store.BackupSQLite(f.ctx, archive); err != nil {
+		t.Fatal("ZFS backup", err)
+	}
+	if err := admission.RestoreSQLite(f.ctx, archive, restored); err != nil {
+		t.Fatal("ZFS restore", err)
+	}
+	for _, path := range []string{archive, restored} {
+		if active, err := admission.OpenActiveTier1UnactivatedSQLite(f.ctx, path, f.identity); active != nil || !errors.Is(err, admission.ErrRuntimeLineage) {
+			t.Fatal("ZFS archive enabled", err)
+		}
 	}
 	after, err := f.store.InspectActiveTier1Status(f.ctx)
 	if err != nil || after.AuditSequence != before.AuditSequence || after.HeldChargeCount != before.HeldChargeCount ||

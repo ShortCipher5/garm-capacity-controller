@@ -4,8 +4,8 @@ function changes(before,after,fields){
  return fields.filter(([key])=>before?.[key]!==after?.[key])
   .map(([key,label])=>({label,before:before?.[key],after:after?.[key]}));
 }
-const repoFields=[['weight','Fairness weight'],['max_runners','Repository runner cap']];
-const poolFields=[['max_runners','Pool runner cap'],['warm_idle','Warm idle target']];
+const repoFields=[['priority','Scheduling priority'],['weight','Fairness weight'],['max_runners','Repository runner cap']];
+const poolFields=[['max_runners','Pool runner cap'],['warm_idle','Warm idle target'],['min_prepared','Prepared minimum']];
 
 function byID(before,after){
  const previous=new Map(before.map(row=>[row.id,row])),next=new Map(after.map(row=>[row.id,row]));
@@ -20,12 +20,13 @@ export function brokerPolicyDraftReview(saved,draft,stale){
   const repoChanges=changes(before,after,repoFields);
   if(repoChanges.length)rows.push({repository,fields:repoChanges});
   for(const [pool,oldPool,newPool] of byID(before?.pools||[],after?.pools||[])){
-   const poolChanges=changes(oldPool,newPool,poolFields);
+   const targets = p => p && ({min_prepared:0,...p});
+   const poolChanges=changes(targets(oldPool),targets(newPool),poolFields);
    if(poolChanges.length)rows.push({repository,pool,fields:poolChanges});
   }
  }
  for(const [id,before,after] of byID(saved.groups||[],draft.groups||[])){
-  const summary=g=>g?JSON.stringify({name:g.name,hosts:[...g.hosts].sort(),repositories:[...g.repositories].sort(),pools:[...g.pools].sort(),cpu:g.limit.cpu_millis,ram:g.limit.ram_mib,slots:g.limit.runners}):undefined;
+  const summary=g=>g?JSON.stringify({parent:g.parent_id,name:g.name,priority:g.priority??0,weight:g.weight??0,hosts:[...g.hosts].sort(),repositories:[...g.repositories].sort(),pools:[...g.pools].sort(),cpu:g.limit.cpu_millis,ram:g.limit.ram_mib,disk:g.limit.disk_mib??0,profiles:Object.entries(g.profile_limits||{}).sort(),slots:g.limit.runners}):undefined;
   const a=summary(before),b=summary(after);
   if(a!==b)rows.push({repository:'Server group '+id,fields:[{label:'Group policy',before:a,after:b}]});
  }

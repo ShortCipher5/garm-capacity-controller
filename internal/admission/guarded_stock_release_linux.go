@@ -213,14 +213,14 @@ func (s *SQLiteStore) ReleaseGuardedOriginalStockRunner(ctx context.Context, aut
 			return ErrStockRelease
 		}
 		groupID := groups.byPool[plan.Request.Pool]
-		if len(policy.Groups) > 0 && (groupID == "" || groups.byHost[plan.Request.Host] != groupID) {
+		if len(policy.Groups) > 0 && (groupID == "" || !groups.hasHost(groupID, plan.Request.Host)) {
 			return ErrStockRelease
 		}
 		if wantGroup != "" && groupID != wantGroup {
 			return ErrStockRelease
 		}
 		if s.ActiveTier1WriterBound() {
-			shared, err := readSharedAdmission(tx, policy, Allocations{})
+			shared, err := s.readSharedAdmission(tx, policy, Allocations{})
 			if err != nil {
 				return ErrStockRelease
 			}

@@ -15,10 +15,10 @@ import (
 // from memory only; nothing here collects resources, computes the model or
 // writes settings. A zero-value instance is not a configured source, and
 // until a verified producer publishes, the route serves the unavailable
-// state. No live producer is wired: recommendations stay disabled until
-// verified job resources and durable exact history exist.
+// state. The active writer's fleet dashboard publishes bounded comparable
+// cohorts from retained guarded-dir history; recommendations stay advisory.
 type CISizingSnapshot struct {
-	scopes     []ciViewScope
+	scopes     func() []ciViewScope
 	clock      func() time.Time
 	mu         sync.Mutex
 	latest     time.Time
@@ -31,29 +31,27 @@ type CISizingSnapshot struct {
 type ciSizingGeneration struct{ reserved byte }
 
 func NewCISizingSnapshot(approved []CIHealthRepository) (*CISizingSnapshot, error) {
-	if len(approved) == 0 || len(approved) > maxCIScopes {
-		return nil, ErrConfiguration
+	scopes, err := approvedCIScopes(approved)
+	if err != nil {
+		return nil, err
 	}
-	scopes := make([]ciViewScope, 0, len(approved))
-	seen := make(map[ciViewScope]bool, len(approved))
-	for _, repo := range approved {
-		scope := ciViewScope{repo.Source, repo.RepositoryID}
-		if !ciHealthSourceLabel(scope.source) || scope.repository <= 0 || seen[scope] {
-			return nil, ErrConfiguration
-		}
-		scopes = append(scopes, scope)
-		seen[scope] = true
-	}
-	return &CISizingSnapshot{scopes: scopes, clock: time.Now, generation: &ciSizingGeneration{}}, nil
+	return &CISizingSnapshot{scopes: func() []ciViewScope { return scopes }, clock: time.Now, generation: &ciSizingGeneration{}}, nil
 }
 
 // Publish replaces the visible advisory computed and reviewed by a trusted
 // producer. The publication time must equal the advisory review time and the
-// advisory must belong to an approved startup scope; versions must match the
+// advisory must belong to an approved repository scope; versions must match the
 // pinned policy and advisory derivations. On a failed publication the caller
 // must Withdraw.
 func (s *CISizingSnapshot) Publish(observedAt time.Time, advisory cihealth.JobSizingAdvisory) error {
-	if s == nil || len(s.scopes) == 0 {
+	return s.PublishCohorts(observedAt, []cihealth.JobSizingAdvisory{advisory})
+}
+
+// PublishCohorts atomically replaces the visible comparable-workload sizing
+// cohorts for the approved repository scopes. The first cohort is also projected
+// into "sizing" for single-cohort readers. Nothing here resizes a profile.
+func (s *CISizingSnapshot) PublishCohorts(observedAt time.Time, advisories []cihealth.JobSizingAdvisory) error {
+	if s == nil || s.scopes == nil || len(advisories) == 0 || len(advisories) > 16 {
 		return ErrConfiguration
 	}
 	at := observedAt.UTC()
@@ -61,15 +59,21 @@ func (s *CISizingSnapshot) Publish(observedAt time.Time, advisory cihealth.JobSi
 	if lease == nil {
 		return errCIProjection
 	}
-	if advisory.Version != cihealth.JobSizingAdvisoryVersion || advisory.PolicyVersion != cihealth.JobSizingCohortPolicyVersion ||
-		!advisory.Window.AsOf.Equal(at) || !s.withinScopes(advisory.Scope) || !validCISizingAdvisory(advisory) {
-		return errCIProjection
+	scopes := s.scopes()
+	views := make([]ciSizingView, 0, len(advisories))
+	for _, advisory := range advisories {
+		if advisory.Version != cihealth.JobSizingAdvisoryVersion || advisory.PolicyVersion != cihealth.JobSizingCohortPolicyVersion ||
+			!advisory.Window.AsOf.Equal(at) || !withinSizingScopes(scopes, advisory.Scope) || !validCISizingAdvisory(advisory) {
+			return errCIProjection
+		}
+		views = append(views, ciSizingViewFor(advisory))
 	}
 	wire, err := json.Marshal(struct {
-		State  string       `json:"state"`
-		At     time.Time    `json:"observed_at"`
-		Sizing ciSizingView `json:"sizing"`
-	}{State: "observed", At: at, Sizing: ciSizingViewFor(advisory)})
+		State   string         `json:"state"`
+		At      time.Time      `json:"observed_at"`
+		Sizing  ciSizingView   `json:"sizing"`
+		Cohorts []ciSizingView `json:"cohorts"`
+	}{State: "observed", At: at, Sizing: views[0], Cohorts: views})
 	if err != nil || len(wire) > maxCIResponseBytes {
 		return errCIProjection
 	}
@@ -82,8 +86,8 @@ func (s *CISizingSnapshot) Publish(observedAt time.Time, advisory cihealth.JobSi
 	return nil
 }
 
-func (s *CISizingSnapshot) withinScopes(scope cihealth.TrendScope) bool {
-	for _, approved := range s.scopes {
+func withinSizingScopes(scopes []ciViewScope, scope cihealth.TrendScope) bool {
+	for _, approved := range scopes {
 		if approved.source == scope.Source && approved.repository == scope.RepositoryID {
 			return true
 		}
@@ -110,6 +114,26 @@ func validCISizingAdvisory(a cihealth.JobSizingAdvisory) bool {
 	}
 	disk := map[string]bool{cihealth.JobSizingDiskUnavailable: true, cihealth.JobSizingDiskObserved: true}
 	if !disk[a.Disk.State] {
+		return false
+	}
+	confidence := map[string]bool{
+		"": true, cihealth.JobSizingConfidenceInsufficient: true, cihealth.JobSizingConfidenceLow: true,
+		cihealth.JobSizingConfidenceModerate: true, cihealth.JobSizingConfidenceHigh: true,
+	}
+	if !confidence[a.Confidence] {
+		return false
+	}
+	tier := map[string]bool{
+		"": true, cihealth.JobSizingTierUnavailable: true, cihealth.JobSizingTierCurrentSufficient: true,
+		cihealth.JobSizingTierAdvised: true, cihealth.JobSizingTierNoMatchingTier: true,
+	}
+	if !tier[a.RunnerSize.State] || a.RunnerSize.State == cihealth.JobSizingTierAdvised && a.RunnerSize.Recommended == "" {
+		return false
+	}
+	rightSizing := map[string]bool{
+		"": true, cihealth.JobSizingRightSizingNotCandidate: true, cihealth.JobSizingRightSizingReviewCandidate: true,
+	}
+	if !rightSizing[a.RightSizingReview.State] {
 		return false
 	}
 	if a.Uncertainty != "" && a.Uncertainty != cihealth.JobSizingUncertaintySampledPeakBound {
@@ -195,7 +219,7 @@ func (s *CISizingSnapshot) read() []byte {
 // route without a configured source and does not initiate I/O or enable
 // recommendations.
 func (h *Handler) SetCISizingSnapshot(s *CISizingSnapshot) error {
-	if s == nil || len(s.scopes) == 0 || !h.ciSizing.CompareAndSwap(nil, s) {
+	if s == nil || s.scopes == nil || !h.ciSizing.CompareAndSwap(nil, s) {
 		return ErrConfiguration
 	}
 	return nil
@@ -291,10 +315,34 @@ type ciSizingHostView struct {
 }
 
 type ciSizingDiskView struct {
-	State     string  `json:"state"`
-	PeakBytes *string `json:"peak_bytes"`
-	Samples   int     `json:"samples"`
-	Qualified int     `json:"qualified"`
+	State          string  `json:"state"`
+	PeakBytes      *string `json:"peak_bytes"`
+	SuggestedBytes *string `json:"suggested_bytes"`
+	Samples        int     `json:"samples"`
+	Qualified      int     `json:"qualified"`
+}
+
+type ciSizingPercentilesView struct {
+	CPUP50Milli  *string `json:"cpu_p50_milli"`
+	CPUP95Milli  *string `json:"cpu_p95_milli"`
+	RAMP50Bytes  *string `json:"ram_p50_bytes"`
+	RAMP95Bytes  *string `json:"ram_p95_bytes"`
+	DiskP95Bytes *string `json:"disk_p95_bytes"`
+}
+
+type ciSizingRunnerSizeView struct {
+	State       string  `json:"state"`
+	Current     string  `json:"current"`
+	Recommended string  `json:"recommended"`
+	CPUMilli    *string `json:"cpu_milli"`
+	RAMBytes    *string `json:"ram_bytes"`
+	DiskBytes   *string `json:"disk_bytes"`
+	Reason      string  `json:"reason"`
+}
+
+type ciSizingRightSizingView struct {
+	State  string `json:"state"`
+	Reason string `json:"reason"`
 }
 
 type ciSizingRejectionView struct {
@@ -312,27 +360,32 @@ type ciSizingRejectionView struct {
 // zero. Rejection records only ever carry in-scope identifiers; omitted
 // candidates appear as aggregate counts.
 type ciSizingView struct {
-	PolicyVersion   string                  `json:"policy_version"`
-	AdvisoryVersion string                  `json:"advisory_version"`
-	Outcome         string                  `json:"outcome"`
-	Scope           ciSizingScopeView       `json:"scope"`
-	Identity        ciSizingIdentityView    `json:"identity"`
-	Window          ciSizingWindowView      `json:"window"`
-	Freshness       ciSizingFreshnessView   `json:"freshness"`
-	Coverage        string                  `json:"coverage"`
-	Samples         ciSizingSamplesView     `json:"samples"`
-	Observed        ciSizingObservedView    `json:"observed"`
-	Installed       ciSizingShapeView       `json:"installed"`
-	CPU             ciSizingDimensionView   `json:"cpu"`
-	RAM             ciSizingDimensionView   `json:"ram"`
-	Uncertainty     string                  `json:"uncertainty"`
-	Host            ciSizingHostView        `json:"host"`
-	Warnings        []string                `json:"warnings"`
-	Disk            ciSizingDiskView        `json:"disk"`
-	Rejected        []ciSizingRejectionView `json:"rejected"`
-	Incomparable    int                     `json:"incomparable"`
-	Unverifiable    int                     `json:"unverifiable"`
-	Foreign         int                     `json:"foreign"`
+	PolicyVersion     string                  `json:"policy_version"`
+	AdvisoryVersion   string                  `json:"advisory_version"`
+	Outcome           string                  `json:"outcome"`
+	Scope             ciSizingScopeView       `json:"scope"`
+	Identity          ciSizingIdentityView    `json:"identity"`
+	Window            ciSizingWindowView      `json:"window"`
+	Freshness         ciSizingFreshnessView   `json:"freshness"`
+	Coverage          string                  `json:"coverage"`
+	Samples           ciSizingSamplesView     `json:"samples"`
+	Observed          ciSizingObservedView    `json:"observed"`
+	Installed         ciSizingShapeView       `json:"installed"`
+	CPU               ciSizingDimensionView   `json:"cpu"`
+	RAM               ciSizingDimensionView   `json:"ram"`
+	Uncertainty       string                  `json:"uncertainty"`
+	Host              ciSizingHostView        `json:"host"`
+	Warnings          []string                `json:"warnings"`
+	Disk              ciSizingDiskView        `json:"disk"`
+	Confidence        string                  `json:"confidence"`
+	ConfidenceReason  string                  `json:"confidence_reason"`
+	Percentiles       ciSizingPercentilesView `json:"percentiles"`
+	RunnerSize        ciSizingRunnerSizeView  `json:"runner_size"`
+	RightSizingReview ciSizingRightSizingView `json:"right_sizing_review"`
+	Rejected          []ciSizingRejectionView `json:"rejected"`
+	Incomparable      int                     `json:"incomparable"`
+	Unverifiable      int                     `json:"unverifiable"`
+	Foreign           int                     `json:"foreign"`
 }
 
 func ciSizingViewFor(a cihealth.JobSizingAdvisory) ciSizingView {
@@ -367,11 +420,24 @@ func ciSizingViewFor(a cihealth.JobSizingAdvisory) ciSizingView {
 		Host:        ciSizingHostViewFor(a.Host),
 		Warnings:    append([]string{}, a.Warnings...),
 		Disk: ciSizingDiskView{State: a.Disk.State, PeakBytes: ciUintKnown(a.Disk.Peak, a.Disk.State == cihealth.JobSizingDiskObserved),
-			Samples: a.Disk.Samples, Qualified: a.Disk.Qualified},
-		Rejected:     make([]ciSizingRejectionView, 0, len(a.Rejected)),
-		Incomparable: a.Incomparable,
-		Unverifiable: a.Unverifiable,
-		Foreign:      a.Foreign,
+			SuggestedBytes: ciUintPtr(a.Disk.Suggested), Samples: a.Disk.Samples, Qualified: a.Disk.Qualified},
+		Confidence:       a.Confidence,
+		ConfidenceReason: a.ConfidenceReason,
+		Percentiles: ciSizingPercentilesView{
+			CPUP50Milli: ciUintPtr(a.Percentiles.CPUP50Milli), CPUP95Milli: ciUintPtr(a.Percentiles.CPUP95Milli),
+			RAMP50Bytes: ciUintPtr(a.Percentiles.RAMP50Bytes), RAMP95Bytes: ciUintPtr(a.Percentiles.RAMP95Bytes),
+			DiskP95Bytes: ciUintPtr(a.Percentiles.DiskP95Bytes),
+		},
+		RunnerSize: ciSizingRunnerSizeView{
+			State: a.RunnerSize.State, Current: a.RunnerSize.Current, Recommended: a.RunnerSize.Recommended,
+			CPUMilli: ciUintPtr(a.RunnerSize.CPUMilli), RAMBytes: ciUintPtr(a.RunnerSize.RAMBytes), DiskBytes: ciUintPtr(a.RunnerSize.DiskBytes),
+			Reason: a.RunnerSize.Reason,
+		},
+		RightSizingReview: ciSizingRightSizingView{State: a.RightSizingReview.State, Reason: a.RightSizingReview.Reason},
+		Rejected:          make([]ciSizingRejectionView, 0, len(a.Rejected)),
+		Incomparable:      a.Incomparable,
+		Unverifiable:      a.Unverifiable,
+		Foreign:           a.Foreign,
 	}
 	if !a.Freshness.LatestPrimaryCompletion.IsZero() {
 		latest := a.Freshness.LatestPrimaryCompletion
@@ -384,6 +450,15 @@ func ciSizingViewFor(a cihealth.JobSizingAdvisory) ciSizingView {
 		out.Observed.RAMPeakBytes = ciUintPtrValue(a.Observed.RAMPeakBytes)
 	}
 	out.Observed.CPUSaturated, out.Observed.RAMSaturated = a.Observed.CPUSaturated, a.Observed.RAMSaturated
+	if out.Confidence == "" {
+		out.Confidence, out.ConfidenceReason = cihealth.JobSizingConfidenceInsufficient, cihealth.JobSizingConfidenceReasonBlocked
+	}
+	if out.RunnerSize.State == "" {
+		out.RunnerSize.State, out.RunnerSize.Reason = cihealth.JobSizingTierUnavailable, cihealth.JobSizingTierReasonBlocked
+	}
+	if out.RightSizingReview.State == "" {
+		out.RightSizingReview.State, out.RightSizingReview.Reason = cihealth.JobSizingRightSizingNotCandidate, cihealth.JobSizingRightSizingReasonConfidence
+	}
 	for _, rejection := range a.Rejected {
 		job := rejection.Job
 		out.Rejected = append(out.Rejected, ciSizingRejectionView{

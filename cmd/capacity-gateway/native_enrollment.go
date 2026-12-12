@@ -24,11 +24,14 @@ func loadNativeEnrollmentRecipes(path string) ([]adminview.NativeEnrollmentRecip
 		ID     string `json:"id"`
 		Mode   string `json:"mode"`
 		Owners []struct {
-			Endpoint        string               `json:"endpoint"`
-			TLS             securefiles.TLSFiles `json:"tls"`
-			OwnerClientLeaf string               `json:"owner_client_leaf"`
-			OwnerServerLeaf string               `json:"owner_server_leaf"`
-			Policy          nativeapi.PolicySpec `json:"policy"`
+			ExpectedOwnerEpoch string               `json:"expected_owner_epoch,omitempty"`
+			ExpectedOwnerScope string               `json:"expected_owner_scope,omitempty"`
+			ExpectedNativeKey  string               `json:"expected_native_server_key,omitempty"`
+			Endpoint           string               `json:"endpoint"`
+			TLS                securefiles.TLSFiles `json:"tls"`
+			OwnerClientLeaf    string               `json:"owner_client_leaf"`
+			OwnerServerLeaf    string               `json:"owner_server_leaf"`
+			Policy             nativeapi.PolicySpec `json:"policy"`
 		} `json:"owners"`
 	}
 	if gatewayrpc.Decode(bytes.NewReader(raw), &input) != nil || len(input) == 0 || len(input) > 1000 {
@@ -41,7 +44,7 @@ func loadNativeEnrollmentRecipes(path string) ([]adminview.NativeEnrollmentRecip
 		}
 		r := adminview.NativeEnrollmentRecipe{ID: v.ID, Initial: v.Mode == "initial"}
 		for _, o := range v.Owners {
-			p, e := nativeapi.NewPolicy(o.Policy)
+			p, e := nativeapi.EnrollmentPolicy(o.Policy)
 			if e != nil {
 				return nil, adminview.ErrConfiguration
 			}
@@ -59,7 +62,11 @@ func loadNativeEnrollmentRecipes(path string) ([]adminview.NativeEnrollmentRecip
 			}
 			trust.RootCAs = roots
 			hash := sha256.Sum256(ca)
-			r.Owners = append(r.Owners, adminview.NativeEnrollmentOwner{TrustIdentity: hex.EncodeToString(hash[:]), Policy: p, Transport: nativeidentity.Configuration{Endpoint: o.Endpoint, TLS: trust, OwnerClientLeaf: o.OwnerClientLeaf, OwnerServerLeaf: o.OwnerServerLeaf, DomainID: p.DomainID(), PolicyDigest: p.Digest()}})
+			c := nativeidentity.Configuration{Endpoint: o.Endpoint, TLS: trust, OwnerClientLeaf: o.OwnerClientLeaf, OwnerServerLeaf: o.OwnerServerLeaf, DomainID: p.DomainID(), PolicyDigest: p.Digest(), ExpectedOwnerEpoch: o.ExpectedOwnerEpoch, ExpectedOwnerScope: o.ExpectedOwnerScope}
+			if p.GuardedDir() {
+				c.StorageBackend = nativeidentity.DirStorageBackend
+			}
+			r.Owners = append(r.Owners, adminview.NativeEnrollmentOwner{ExpectedNativeKey: o.ExpectedNativeKey, TrustIdentity: hex.EncodeToString(hash[:]), Policy: p, Transport: c})
 		}
 		result = append(result, r)
 	}

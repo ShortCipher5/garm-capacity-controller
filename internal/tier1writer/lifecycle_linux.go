@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"sync"
@@ -36,9 +37,14 @@ const (
 	RouteGatewayDelete  = "/v1/tier1/gateway/delete"
 
 	gatewayCreateRecoveryRequired = "original_create_recovery_required"
+	guardedDirPreAdmissionRetry   = "dir_pre_admission_retry"
 )
 
-var errGatewayCreateRecoveryRequired = errors.New("exact original CREATE requires readback")
+var (
+	errGatewayCreateRecoveryRequired = errors.New("exact original CREATE requires readback")
+	errGuardedDirPreAdmissionRetry   = fmt.Errorf("%w: original dir registration is pending admission", ErrConflict)
+	errGatewayCreateTransport        = fmt.Errorf("%w: guarded CREATE transport interrupted", ErrUnavailable)
+)
 
 type GatewayCreateRequest struct {
 	MutationHeader
@@ -243,7 +249,7 @@ func (s *Server) serveOwnerClaim(w http.ResponseWriter, r *http.Request, role ad
 
 func scopeAuthorized(act admission.Tier1ActivationRecord, auth admission.StockProviderAuthority) bool {
 	for _, sc := range act.Spec.Scopes {
-		if sc.Authority == auth && sc.PoolID == auth.PoolID {
+		if sc.Authority == auth && sc.PoolID == auth.PoolID && !act.Spec.IsPoolDetached(sc.PoolID) {
 			return true
 		}
 	}

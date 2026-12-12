@@ -112,7 +112,7 @@ func (p *planReader) read(ctx context.Context) (_ ReadPlan, resultErr error) {
 			return ReadPlan{}, unavailable("pool_mapping_missing", capacitybroker.ErrSnapshot)
 		}
 		for _, host := range pool.Hosts {
-			binding, exists := state.HostBindings[host]
+			binding, exists := state.PoolBinding(id, host)
 			matched := false
 			for _, domain := range profile.Domains {
 				if domain.Host == host && exists && domain.HostBindingSequence == binding.Sequence {

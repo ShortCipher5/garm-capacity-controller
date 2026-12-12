@@ -64,8 +64,8 @@ type GuardedDirStockOrigin struct {
 	BootstrapSHA  string                 `json:"bootstrap_sha256,omitempty"`
 }
 
-func dirStockCreateOrigin(request PlacementRequest, provenance stockProviderOrigin, pin GuardedDirRoute,
-	source stockjit.ProtectedBootstrap, policy nativeapi.Policy) (GuardedDirStockOrigin, error) {
+func dirStockRegistrationOrigin(request PlacementRequest, provenance stockProviderOrigin, pin GuardedDirRoute,
+	source stockjit.ProtectedBootstrap) (GuardedDirStockOrigin, error) {
 	a := pin.Allocation
 	if !a.Staged() || !source.Valid() || !source.Instance().Valid() || request.Key == a.RequestKey {
 		return GuardedDirStockOrigin{}, ErrGuardedDirLifecycle
@@ -78,6 +78,28 @@ func dirStockCreateOrigin(request PlacementRequest, provenance stockProviderOrig
 		!nonZeroDigest(source.Instance().SourceIdentity()) || !nonZeroDigest(provenance.CommandDigest) {
 		return GuardedDirStockOrigin{}, ErrGuardedDirLifecycle
 	}
+	return GuardedDirStockOrigin{
+		RequestKey: request.Key, AllocationSHA: a.Digest(), Authority: provenance.Authority,
+		CommandDigest: provenance.CommandDigest, StockSource: source.Instance().SourceIdentity(),
+		StockInstance: instance.ID, Runner: runner,
+	}, nil
+}
+
+func (stock GuardedDirStockOrigin) registrationIdentity() GuardedDirStockOrigin {
+	stock.Runner.ObservedAt = time.Time{}
+	stock.CreateSHA = ""
+	stock.CreateBodySHA = ""
+	stock.BootstrapSHA = ""
+	return stock
+}
+
+func dirStockCreateOrigin(request PlacementRequest, provenance stockProviderOrigin, pin GuardedDirRoute,
+	source stockjit.ProtectedBootstrap, policy nativeapi.Policy) (GuardedDirStockOrigin, error) {
+	stock, err := dirStockRegistrationOrigin(request, provenance, pin, source)
+	if err != nil {
+		return GuardedDirStockOrigin{}, err
+	}
+	a := pin.Allocation
 	e, r := request.Execution, request.Resources
 	prepared, err := nativeapi.PrepareGuardedDir(policy, a, nativeapi.Allocation{
 		Controller: e.Controller, Host: a.Host, Pool: request.Pool, Name: e.Name, RequestKey: request.Key,
@@ -91,12 +113,9 @@ func dirStockCreateOrigin(request PlacementRequest, provenance stockProviderOrig
 	if err != nil {
 		return GuardedDirStockOrigin{}, ErrGuardedDirLifecycle
 	}
-	return GuardedDirStockOrigin{
-		RequestKey: request.Key, AllocationSHA: a.Digest(), Authority: provenance.Authority,
-		CommandDigest: provenance.CommandDigest, StockSource: source.Instance().SourceIdentity(),
-		StockInstance: instance.ID, Runner: runner, CreateSHA: create.Digest(), CreateBodySHA: prepared.Digest(),
-		BootstrapSHA: evidenceDigest([]byte(source.Payload())),
-	}, nil
+	stock.CreateSHA, stock.CreateBodySHA = create.Digest(), prepared.Digest()
+	stock.BootstrapSHA = evidenceDigest([]byte(source.Payload()))
+	return stock, nil
 }
 
 func validateDirStockOriginTx(tx *sql.Tx, stock GuardedDirStockOrigin, pin GuardedDirRoute, now time.Time) error {

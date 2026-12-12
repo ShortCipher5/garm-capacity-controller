@@ -10,7 +10,7 @@ import {createServer} from "vite";
 const at = "2026-01-01T00:00:00Z";
 function sizingSnapshot(overrides = {}) {
   const sizing = {
-    policy_version: "job-sizing-cohort-policy/v1", advisory_version: "job-sizing-advisory/v2",
+    policy_version: "job-sizing-cohort-policy/v2", advisory_version: "job-sizing-advisory/v2",
     outcome: "increase_advised",
     scope: {source: "registry_1", repository_id: "9007199254740993", workflow_id: "17"},
     identity: {matrix: "ubuntu-24.04", profile: "small", revision: "rev-1"},
@@ -25,7 +25,12 @@ function sizingSnapshot(overrides = {}) {
     uncertainty: "sampled_peak_bound",
     host: {known: true, host: "host-a", cpu_budget_milli: "64000", cpu_allocated_milli: "4000", cpu_headroom_milli: "60000", ram_budget_bytes: "68719476736", ram_allocated_bytes: "4294967296", ram_headroom_bytes: "64424509440", fit: "fits"},
     warnings: ["sustained_cpu_pressure"],
-    disk: {state: "unavailable", peak_bytes: null, samples: 0, qualified: 20},
+    disk: {state: "unavailable", peak_bytes: null, suggested_bytes: null, samples: 0, qualified: 20},
+    confidence: "low",
+    confidence_reason: "minimum_samples_span_and_coverage",
+    percentiles: {cpu_p50_milli: "880", cpu_p95_milli: "900", ram_p50_bytes: "90", ram_p95_bytes: "96", disk_p95_bytes: null},
+    runner_size: {state: "tier_advised", current: "small", recommended: "medium", cpu_milli: "2000", ram_bytes: "2048", disk_bytes: "4096", reason: "smallest_configured_tier_meets_observed_target"},
+    right_sizing_review: {state: "not_candidate", reason: "increase_advised_or_blocked"},
     rejected: [{source: "registry_1", repository_id: "9007199254740993", workflow_id: "17", run_id: "7", attempt: "1", job_id: "100", reason: "stale"}],
     incomparable: 2,
     unverifiable: 0,
@@ -39,7 +44,7 @@ test("advisory runner sizing renders only qualified advice and never an apply ac
   const cacheDir = await mkdtemp(join(tmpdir(), "garm-ci-sizing-render-"));
   let server;
   try {
-    server = await createServer({cacheDir, server: {middlewareMode: true, hmr: false}, appType: "custom"});
+    server = await createServer({cacheDir, optimizeDeps: {noDiscovery: true, include: []}, server: {middlewareMode: true, hmr: false, ws: false}, appType: "custom"});
     const {CISizingPanel, CISizingAdvisory} = await server.ssrLoadModule("/src/ci-health-sizing.jsx");
     const {Dashboard} = await server.ssrLoadModule("/src/main.jsx");
     const read = () => { assert.fail("render must not probe the optional route"); };
@@ -62,11 +67,20 @@ test("advisory runner sizing renders only qualified advice and never an apply ac
     assert.match(html, /Reviewed through:<\/strong> <time/);
     assert.match(html, /matrix <code>ubuntu-24\.04<\/code>/);
     assert.match(html, /Distinct matrix cohorts and changed runner profiles are never combined\./);
+    const aggregate = render(sizingSnapshot({
+      identity: {matrix: "", profile: "small", revision: "rev-1"},
+      rejected: [{...sizingSnapshot().sizing.rejected[0], reason: "ambiguous_workload"}],
+    }));
+    assert.match(aggregate, /Workflow-wide aggregate for this profile revision/);
+    assert.match(aggregate, /jobs in the same attempt without distinct workload identities/);
+    assert.doesNotMatch(aggregate, /Distinct matrix cohorts/);
     assert.match(html, /Eligible samples.*20 \(20 successful primary, 0 retried\)/s);
     assert.match(html, /<code>900<\/code> millicores \(20 near-saturated samples\)/);
     assert.match(html, /a sampled peak is not a complete upper bound/);
     assert.match(html, /CPU<\/dt>\s*<dd>\s*<strong>Increase advised<\/strong> — suggested <code>1125<\/code> millicores/);
     assert.match(html, /Memory<\/dt>\s*<dd>\s*<strong>No change advised<\/strong>/);
+    assert.match(html, /Profile at execution/);
+    assert.match(html, /Check disk capacity separately/);
     assert.match(html, /Caller-supplied display context for host <code>host-a<\/code>/);
     assert.match(html, /One additional runner.*fits the supplied host headroom\. No existing runner is assumed to be freed\./);
     assert.match(html, /Sustained CPU pressure/);
@@ -109,14 +123,31 @@ test("advisory runner sizing renders only qualified advice and never an apply ac
     assert.match(neutral, /Unknown \(no qualifying measurement\)/);
     assert.match(neutral, /Host budget and headroom context unavailable; fit cannot be assessed\./);
 
+    const risky = render(sizingSnapshot({
+      outcome: "needs_risk_or_outcome_review",
+      samples: {eligible: 3, primary: 3, retried: 0, successful: 0, at_risk: 2, unknown: 1, unsuccessful: 0,
+        throttled: 1, oom: 1, disk_full: 1, external_builder: 0, qualifying_cpu: 0, qualifying_ram: 0},
+    }));
+    assert.match(risky, /2 at risk, 1 with unknown outcome or risk/);
+    assert.match(risky, /1 throttled, 1 out of memory, 1 disk full/);
+    assert.match(risky, /No successful primary attempts with verified risk checks/);
+    assert.doesNotMatch(risky, /CPU 0\/0/);
+
     const lowUsage = render(sizingSnapshot({
       outcome: "unchanged",
       observed: {cpu_peak_milli: "100", ram_peak_bytes: "10", cpu_saturated: 0, ram_saturated: 0},
       cpu: {state: "unchanged", suggested: null, reason: ""},
       warnings: [],
+      confidence: "high",
+      confidence_reason: "forty_samples_fourteen_days_full_coverage",
+      runner_size: {state: "current_sufficient", current: "small", recommended: "small", cpu_milli: null, ram_bytes: null, disk_bytes: null, reason: "installed_tier_meets_observed_target"},
+      right_sizing_review: {state: "review_candidate", reason: "sustained_low_p95_requires_manual_multi_window_review"},
     }));
     assert.match(lowUsage, /<code>100<\/code> millicores/);
-    assert.match(lowUsage, /upward-only: reductions are never advised automatically, and smaller-profile advice is deferred until a verified current-workload source is wired\./);
+    assert.match(lowUsage, /reductions are never applied or suggested as targets automatically, and sustained low usage only flags a cohort for manual multi-window review\./);
+    assert.match(lowUsage, /High confidence/);
+    assert.match(lowUsage, /Candidate for manual smaller-size review/);
+    assert.match(lowUsage, /Keep <code>small<\/code>/);
 
     const omitted = render(sizingSnapshot({unverifiable: 1, foreign: 2}));
     assert.match(omitted, /1 candidate had an unverifiable identity and was omitted; its identifiers are not retained\./);
@@ -125,9 +156,16 @@ test("advisory runner sizing renders only qualified advice and never an apply ac
     const disk = render(sizingSnapshot({
       outcome: "unchanged",
       cpu: {state: "unchanged", suggested: null, reason: ""},
-      disk: {state: "observed", peak_bytes: "1119", samples: 18, qualified: 20},
+      disk: {state: "observed", peak_bytes: "1119", suggested_bytes: "1399", samples: 18, qualified: 20},
     }));
     assert.match(disk, /Observed disk usage peak <code>1119<\/code> bytes across 18 of 20 qualifying samples/);
+    assert.match(disk, /Suggested volume floor with 25% headroom: <code>1399<\/code> bytes \(advisory only\)\./);
+
+    const tiered = render(sizingSnapshot());
+    assert.match(tiered, /Low confidence \(minimum gate met\)/);
+    assert.match(tiered, /CPU p50 \/ p95.*<code>880<\/code> \/ <code>900<\/code> millicores/s);
+    assert.match(tiered, /<code>small<\/code> → <strong><code>medium<\/code><\/strong> \(2000 mCPU, 2048 bytes RAM, 4096 bytes disk\)/);
+    assert.match(tiered, /Not a smaller-size review candidate/);
   } finally {
     if (server) await server.close();
     await rm(cacheDir, {recursive: true, force: true});

@@ -48,7 +48,7 @@ func Provision(directory string, e Enrollment) error {
 		return err
 	}
 	defer dir.Close()
-	for _, name := range []string{"enrollment.json", "intent.json", "terminal.json"} {
+	for _, name := range []string{"enrollment.json", "intent.json", "withdrawn.json", "withdraw-hold.json", "terminal.json"} {
 		if _, err := readRecord(dir, name); !errors.Is(err, errRecordAbsent) {
 			return ErrHeld
 		}
@@ -82,6 +82,11 @@ func writeRecord(directory *os.File, name string, raw []byte) error {
 	if len(raw) == 0 || len(raw) > 16384 {
 		return ErrHeld
 	}
+	if journalWriteGate != nil {
+		if err := journalWriteGate(name); err != nil {
+			return err
+		}
+	}
 	dfd, temp := int(directory.Fd()), ".writing-"+rand.Text()
 	fd, err := unix.Openat(dfd, temp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 	if err != nil {
@@ -95,6 +100,40 @@ func writeRecord(directory *os.File, name string, raw []byte) error {
 		return ErrHeld
 	}
 	if f.Close() != nil || unix.Renameat2(dfd, temp, dfd, name, unix.RENAME_NOREPLACE) != nil || directory.Sync() != nil {
+		return ErrHeld
+	}
+	return nil
+}
+
+// journalWriteGate is nil in production. Tests use it to inject durable-journal
+// write failures without changing production ownership or modes.
+var journalWriteGate func(name string) error
+
+// replaceRecord atomically updates diagnostic status metadata (such as hold.json
+// and the classified withdraw hold). Immutable lifecycle records (enrollment.json,
+// intent.json, terminal.json) must always use writeRecord with RENAME_NOREPLACE.
+func replaceRecord(directory *os.File, name string, raw []byte) error {
+	if len(raw) == 0 || len(raw) > 16384 {
+		return ErrHeld
+	}
+	if journalWriteGate != nil {
+		if err := journalWriteGate(name); err != nil {
+			return err
+		}
+	}
+	dfd, temp := int(directory.Fd()), ".status-"+rand.Text()
+	fd, err := unix.Openat(dfd, temp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+	if err != nil {
+		return ErrHeld
+	}
+	defer unix.Unlinkat(dfd, temp, 0)
+	f := os.NewFile(uintptr(fd), temp)
+	n, err := f.Write(raw)
+	if err != nil || n != len(raw) || f.Sync() != nil {
+		f.Close()
+		return ErrHeld
+	}
+	if f.Close() != nil || unix.Renameat(dfd, temp, dfd, name) != nil || directory.Sync() != nil {
 		return ErrHeld
 	}
 	return nil

@@ -291,12 +291,16 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 		}
 		if entry.MonitorCommissioning != nil {
 			mcfg := *entry.MonitorCommissioning
-			if clean == nil || anchor == nil || store == nil || entry.Profile == "" || a.IncusOnboarding == nil ||
+			if (!mcfg.AllowExistingHost && clean == nil) || anchor == nil || store == nil || entry.Profile == "" || a.IncusOnboarding == nil ||
 				len(a.IncusOnboarding.Targets) == 0 ||
 				!admission.ValidOnboardingProfileID(mcfg.ProbeCredentialAlias) ||
 				mcfg.ProbeCredentialAlias == entry.Alias ||
 				(entry.PreparedConfiguredCommissioning != nil && mcfg.ProbeCredentialAlias == entry.PreparedConfiguredCommissioning.RestrictedCredentialAlias) {
 				return nil, "", adminview.ErrConfiguration
+			}
+			var cleanSource incusSetupCleanBaselineSource
+			if clean != nil {
+				cleanSource = *clean
 			}
 			probeKey, err := resolve(context.Background(), mcfg.ProbeCredentialAlias)
 			if err != nil || probeKey == nil || probeKey.PublicKey().Type() != ssh.KeyAlgoED25519 {
@@ -306,7 +310,7 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 			if forbidden[probeFP] || probeFP == t.AdminFingerprint || probeFP == hostFP {
 				return nil, "", adminview.ErrConfiguration
 			}
-			monObserver, err := newIncusSetupMonitorObserver(mcfg, *clean, id, entry.Profile, t, anchor, store, a.IncusOnboarding.Targets, probeKey, func(ctx context.Context) (ssh.Signer, error) {
+			monObserver, err := newIncusSetupMonitorObserver(mcfg, cleanSource, id, entry.Profile, t, anchor, store, a.IncusOnboarding.Targets, probeKey, func(ctx context.Context) (ssh.Signer, error) {
 				return resolve(ctx, mcfg.ProbeCredentialAlias)
 			})
 			if err != nil {

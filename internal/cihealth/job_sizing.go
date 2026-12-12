@@ -209,6 +209,9 @@ func SummarizeJobSizing(in JobSizingCohort) (JobSizingSummary, error) {
 	if ambiguousJobSizingWindows(windows) {
 		return fail()
 	}
+	// Peak observations remain meaningful when evidence is too sparse for
+	// a target. Keep them paired with their qualifying sample counts.
+	out.CPUPeakMilliCPU, out.RAMPeakBytes = highestCPU, highestRAM
 	if out.AtRisk != 0 || out.Unknown != 0 || out.Unsuccessful != 0 {
 		out.CPU.State, out.RAM.State = JobSizingNeedsRiskOrOutcomeReview, JobSizingNeedsRiskOrOutcomeReview
 		return out, nil
@@ -223,7 +226,6 @@ func SummarizeJobSizing(in JobSizingCohort) (JobSizingSummary, error) {
 	}
 	finalizeJobSizingMetric(&out.CPU, out.Successful, highestCPU, in.Shape.CPUMilli)
 	finalizeJobSizingMetric(&out.RAM, out.Successful, highestRAM, in.Shape.RAMBytes)
-	out.CPUPeakMilliCPU, out.RAMPeakBytes = highestCPU, highestRAM
 	return out, nil
 }
 

@@ -268,12 +268,12 @@ test("repository lifecycle requires the exact repository and current read sessio
     return {ok: true, status: 200, json: () => new Promise(resolve => { finishBody = resolve; })};
   });
   await session.connect(token);
-  const details = {repository_id: repo, policy_revision: 0, unlink_blockers: []};
+  const details = {repository_id: repo, policy_revision: 0, pools: [], groups: [], unlink_blockers: []};
 
   const wrong = session.repositoryLifecycle(repo);
   await Promise.resolve();
   finishBody({...details, repository_id: "22222222-2222-4333-8444-555555555555"});
-  await assert.rejects(wrong, /Unexpected repository lifecycle response/);
+  await assert.rejects(wrong, /Repository lifecycle identity or policy details could not be verified/);
 
   const correct = session.repositoryLifecycle(repo);
   await Promise.resolve();
@@ -285,4 +285,35 @@ test("repository lifecycle requires the exact repository and current read sessio
   await session.connect("b".repeat(64));
   finishBody(details);
   await assert.rejects(old, SessionEnded);
+});
+
+test("sibling pool lifecycle reads and verifies only the selected recipe", async () => {
+  const repo="11111111-2222-4333-8444-555555555555", poolRecipeID="22222222-2222-4333-8444-555555555555";
+  const details={repository_id:repo,policy_revision:2,pools:[],groups:[],unlink_blockers:[],pool_recipes:[{id:"",host:"a"},{id:poolRecipeID,host:"b"}]};
+  let selected="";
+  const session=new ReadSession(url=>{
+    if(url===endpoint) return response();
+    assert.equal(url,`/admin/api/v1/garm/repository-lifecycle/${repo}?pool_recipe_id=${poolRecipeID}`);
+    return {ok:true,status:200,json:async()=>({...details,stock_handoff:{pool_recipe_id:selected}})};
+  });
+  await session.connect(token);
+  await assert.rejects(session.repositoryLifecycle(repo,{poolRecipeID}), /identity or policy/);
+  selected=poolRecipeID;
+  assert.equal((await session.repositoryLifecycle(repo,{poolRecipeID})).stock_handoff.pool_recipe_id,poolRecipeID);
+});
+
+test("cancelling an automatic read ignores even late results and keeps the manual session usable", async () => {
+  let called = 0, release;
+  const session = new ReadSession(async () => {
+    if (++called === 2) await new Promise(resolve => {release = resolve;});
+    return response();
+  });
+  await session.connect(token);
+  const controller = new AbortController();
+  const pending = session.refresh(controller.signal);
+  controller.abort();
+  release();
+  await assert.rejects(pending,SessionEnded);
+  assert.deepEqual(await session.refresh(), view);
+  session.disconnect();
 });

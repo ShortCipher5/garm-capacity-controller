@@ -22,7 +22,7 @@ func (c *GuardedDirClient) ObserveGuardedDirPreStart(ctx context.Context, p Prep
 	paths remotedisktelemetry.GuardedDirPaths) (nativeidentity.DirPreStart, error) {
 	var zero nativeidentity.DirPreStart
 	if c == nil || !c.exactPrepared(p) || create.phase != "create" || create.operation.Name() != p.Name() ||
-		c.daemon.PoolSource != paths.SourceDirectory {
+		c.daemon.StorageSource != paths.SourceDirectory {
 		return zero, ErrNative
 	}
 	current, err := c.ObserveGuardedDirOperation(ctx, create)
@@ -41,7 +41,7 @@ func (c *GuardedDirClient) ObserveGuardedDirPreStart(ctx context.Context, p Prep
 		return zero, ErrNative
 	}
 	a := c.daemon.Allocation
-	root, err := remotedisktelemetry.ObserveGuardedDirRoot(ctx, paths, "containers/"+p.name+"/rootfs", a)
+	root, err := remotedisktelemetry.ObserveGuardedDirRoot(ctx, paths, a.RunnerRoot(p.name), a)
 	if err != nil {
 		return zero, ErrNative
 	}
@@ -98,7 +98,7 @@ func (c *GuardedDirClient) ObserveGuardedDirStart(ctx context.Context, p Prepare
 		return zero, ErrNative
 	}
 	held, err := nativecapsule.ObserveGuardedDirGuestPID(ctx, c.daemon.PID, pid, pre.Allocation.DomainID, p.name,
-		nativeboundary.Limits{MemoryBytes: p.allocation.RAM * (1 << 20), CPUMilli: p.allocation.CPU, Tasks: 4096}, c.scope)
+		nativeboundary.Limits{MemoryBytes: p.allocation.RAM * (1 << 20), CPUMilli: p.allocation.CPU, Tasks: 4096}, c.scope, c.daemon.CgroupRoot)
 	if err != nil {
 		return zero, ErrNative
 	}

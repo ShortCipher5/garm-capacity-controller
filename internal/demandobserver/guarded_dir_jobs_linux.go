@@ -87,3 +87,56 @@ func (s *CIHealthSource) ObserveGuardedDirJobs(caller context.Context, store *ad
 	}
 	return 0, ctx.Err()
 }
+
+// VerifyExactGuardedDirCompletion performs a direct authenticated GitHub read
+// for target's exact (RepositoryID, WorkflowID, RunID, Attempt, JobID) and
+// numeric RunnerID, confirming completion and matching CompletedAt. It never
+// relies on webhooks, runner status reads, or name-only matches.
+func (s *CIHealthSource) VerifyExactGuardedDirCompletion(caller context.Context, target admission.GuardedDirDrainTarget) error {
+	if s == nil || s.source == nil || !target.Original.Valid() || target.RunnerID <= 0 || target.CompletedAt.IsZero() {
+		return ErrObserver
+	}
+	ctx, cancel, err := s.BindLocalLifetime(caller)
+	if err != nil {
+		if cancel != nil {
+			cancel()
+		}
+		return ErrObserver
+	}
+	defer cancel()
+	repoID := target.Original.PreStart.Allocation.RepositoryID
+	exact, err := s.source.ReadExactJobCompletion(ctx, repoID, demandrepair.ExactJobCompletionQuery{
+		Job:        target.Job,
+		RunnerID:   target.RunnerID,
+		RunnerName: target.Original.PreStart.NativeName,
+	})
+	if err != nil {
+		return ErrObserver
+	}
+	facts, ok := exact.Facts(s.source)
+	if !ok || facts.Job != target.Job || facts.RunnerID != target.RunnerID ||
+		facts.CompletedAt.IsZero() || !facts.CompletedAt.Equal(target.CompletedAt) {
+		return ErrObserver
+	}
+	return nil
+}
+
+// VerifyGuardedDirRunnerEligibility performs a strictly read-only preflight
+// check against GitHub verifying both registration eligibility (GitHub serves
+// the exact pinned Linux runner release and archive SHA-256) and runtime
+// eligibility (all pinned controlled-test workflows are active and no
+// conflicting runner registration exists).
+func (s *CIHealthSource) VerifyGuardedDirRunnerEligibility(caller context.Context, garmRepoID string, query demandrepair.RunnerEligibilityQuery) (demandrepair.RunnerEligibilityReport, error) {
+	if s == nil || s.source == nil || garmRepoID == "" {
+		return demandrepair.RunnerEligibilityReport{HoldReasons: []string{"github_eligibility_source_unavailable"}}, ErrObserver
+	}
+	ctx, cancel, err := s.BindLocalLifetime(caller)
+	if err != nil {
+		if cancel != nil {
+			cancel()
+		}
+		return demandrepair.RunnerEligibilityReport{HoldReasons: []string{"github_eligibility_source_unavailable"}}, ErrObserver
+	}
+	defer cancel()
+	return s.source.ObserveRunnerEligibility(ctx, garmRepoID, query)
+}

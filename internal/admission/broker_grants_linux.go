@@ -27,14 +27,17 @@ type BrokerGrantSpec struct {
 	ExpiresAt           time.Time              `json:"expires_at"`
 }
 type BrokerGrant struct {
-	ID             string          `json:"id"`
-	Spec           BrokerGrantSpec `json:"spec"`
-	State          string          `json:"state"`
-	RequestKey     string          `json:"request_key,omitempty"`
-	issuedSequence int64
-	IssuedAt       time.Time `json:"-"`
-	EvidenceBound  bool      `json:"-"`
-	superseded     bool
+	ID                   string          `json:"id"`
+	Spec                 BrokerGrantSpec `json:"spec"`
+	State                string          `json:"state"`
+	RequestKey           string          `json:"request_key,omitempty"`
+	StagedDirStorage     bool            `json:"staged_dir_storage,omitempty"`
+	PendingDirCreate     bool            `json:"pending_dir_create,omitempty"`
+	PendingDirRequestKey string          `json:"-"`
+	issuedSequence       int64
+	IssuedAt             time.Time `json:"-"`
+	EvidenceBound        bool      `json:"-"`
+	superseded           bool
 }
 
 // Superseded reports that a coherent ledger read found a newer reconciliation,
@@ -44,8 +47,12 @@ func (g BrokerGrant) Superseded() bool { return g.superseded }
 // RedeemableAt checks only the grant's state and clock window. A caller
 // still needs the current scope, binding and full capacity checks.
 func (g BrokerGrant) RedeemableAt(now time.Time) bool {
+	return g.redeemableAt(now, false)
+}
+
+func (g BrokerGrant) redeemableAt(now time.Time, exactDirRegistration bool) bool {
 	return g.State == "unused" && !g.Superseded() && !g.IssuedAt.IsZero() &&
-		!now.Before(g.IssuedAt) && g.Spec.ExpiresAt.After(now)
+		!now.Before(g.IssuedAt) && (exactDirRegistration || g.Spec.ExpiresAt.After(now))
 }
 
 // EvidenceNotBefore is the time at which the broker validated its evidence.
@@ -57,7 +64,24 @@ type BrokerGrantBatch struct {
 	Grants            []BrokerGrantSpec `json:"grants"`
 	EvidenceNotBefore *time.Time        `json:"evidence_not_before,omitempty"`
 }
+
+// PoolBinding resolves the exact native identity behind a physical placement.
+func (v BrokerGrantState) PoolBinding(pool, host string) (HostBinding, bool) {
+	if b, ok := v.PoolHostBindings[pool]; ok {
+		return b, b.Host == host
+	}
+	b, ok := v.HostBindings[host]
+	return b, ok
+}
+
 type BrokerGrantState struct {
+	// ReadyDirCharges are frozen reservations discounted only in the
+	// concurrent grant plan so each lane can redeem its existing slot.
+	ReadyDirCharges    []BrokerPlanningCharge         `json:"ready_dir_charges,omitempty"`
+	DirPreparations    []DirPreparation               `json:"dir_preparations,omitempty"`
+	PoolHostBindings   map[string]HostBinding         `json:",omitempty"`
+	PoolNativeDomains  map[string]NativeDomainBinding `json:",omitempty"`
+	PendingBirthPools  map[string]PendingBirthPool    `json:",omitempty"`
 	ArtifactOverheads  []NativeArtifactOverhead
 	DomainOverheads    []NativeDomainOverhead
 	NativeDomains      map[int64]NativeDomainBinding
@@ -197,6 +221,12 @@ func sqliteBrokerGrants(tx *sql.Tx) ([]BrokerGrant, error) {
 // grants remain charged until a durable terminal transition. Clock movement
 // alone cannot release capacity.
 func sqliteAllocationsWithGrants(tx *sql.Tx, c Config, r map[string]Reservation, i []InventoryResource, released map[string]bool) (Allocations, error) {
+	return sqliteAllocationsForPurpose(tx, c, r, i, released, false)
+}
+
+// The grant planner may propose redeeming a staged runner's own reserved slot.
+// Every mutation still includes that slot until the exact transfer commits.
+func sqliteAllocationsForPurpose(tx *sql.Tx, c Config, r map[string]Reservation, i []InventoryResource, released map[string]bool, planning bool) (Allocations, error) {
 	out, e := sqliteAllocations(c, r, i, released)
 	if e != nil {
 		return out, e
@@ -245,11 +275,9 @@ func sqliteAllocationsWithGrants(tx *sql.Tx, c Config, r map[string]Reservation,
 		if _, ok := c.Pools[g.Spec.Authority.PoolID]; !ok {
 			return Allocations{}, ErrBrokerGrant
 		}
-		h, p := out.Hosts[g.Spec.Host], out.Pools[g.Spec.Authority.PoolID]
-		if !accumulate(&out.Global, g.Spec.Resources) || !accumulate(&h, g.Spec.Resources) || !accumulate(&p, g.Spec.Resources) {
+		if !out.addPoolCharge(g.Spec.Host, g.Spec.Authority.PoolID, g.Spec.Resources) {
 			return Allocations{}, ErrBrokerGrant
 		}
-		out.Hosts[g.Spec.Host], out.Pools[g.Spec.Authority.PoolID] = h, p
 	}
 	records, e := sqliteNativeDomainOverheads(tx)
 	if e != nil {
@@ -264,6 +292,21 @@ func sqliteAllocationsWithGrants(tx *sql.Tx, c Config, r map[string]Reservation,
 	}
 	if e = addArtifactOverheads(&out, c, artifacts); e != nil {
 		return Allocations{}, e
+	}
+	if planning {
+		exists, err := dirLaneTableExists(tx)
+		if err != nil {
+			return Allocations{}, err
+		}
+		if exists {
+			if err := verifyDirLaneUpgrade(tx); err != nil {
+				return Allocations{}, err
+			}
+		}
+	} else {
+		if err := addReservedDirLaneCharges(tx, &out); err != nil {
+			return Allocations{}, err
+		}
 	}
 	return out, nil
 }
@@ -287,24 +330,27 @@ func sqliteBrokerPolicy(tx *sql.Tx) (BrokerPolicy, error) {
 	return p, nil
 }
 func (s *SQLiteStore) ReadBrokerGrantState(ctx context.Context) (BrokerGrantState, error) {
-	return s.readBrokerGrantState(ctx, nil)
+	return s.readBrokerGrantState(ctx, nil, false, nil)
 }
 
 // ReadScalingAccounting captures the runner-size catalog and accounting at the
 // same ledger revision. The catalog includes current retirements and references.
 func (s *SQLiteStore) ReadScalingAccounting(ctx context.Context) (BrokerGrantState, []Profile, error) {
 	var profiles []Profile
-	state, err := s.readBrokerGrantState(ctx, &profiles)
+	state, err := s.readBrokerGrantState(ctx, &profiles, false, nil)
 	if err != nil {
 		return BrokerGrantState{}, nil, err
 	}
 	return state, profiles, nil
 }
 
-func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Profile) (BrokerGrantState, error) {
+func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Profile, planning bool, laneWork *[]LanePlanningWork) (BrokerGrantState, error) {
 	var v BrokerGrantState
 	e := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		var e error
+		if v.DirPreparations, e = readDirPreparations(tx); e != nil {
+			return e
+		}
 		v.Config, v.Ready, v.Epoch, _, e = sqliteMetadata(tx)
 		if e != nil {
 			return e
@@ -335,6 +381,14 @@ func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Prof
 				v.NativeDomains[ref.Sequence] = domain
 			}
 		}
+		if v.PendingBirthPools, e = s.birthPoolsForState(tx, &v); e != nil {
+			return e
+		}
+		if laneWork != nil {
+			if *laneWork, e = readLanePlanningWork(tx); e != nil {
+				return e
+			}
+		}
 		if v.Policy, e = sqliteBrokerPolicy(tx); e != nil {
 			return e
 		}
@@ -350,6 +404,16 @@ func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Prof
 		if v.Grants, e = sqliteBrokerGrants(tx); e != nil {
 			return e
 		}
+		staged, err := stagedDirGrants(tx)
+		if err != nil {
+			return err
+		}
+		for i := range v.Grants {
+			v.Grants[i].StagedDirStorage = staged[v.Grants[i].ID]
+		}
+		if e = markPendingDirGrants(tx, v.Grants); e != nil {
+			return e
+		}
 		var enrolled map[string]BrokerPoolProfile
 		if v.Policy.Revision > 0 {
 			enrolled = v.PoolProfiles
@@ -363,7 +427,7 @@ func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Prof
 		if v.DomainOverheads, e = sqliteNativeDomainOverheads(tx); e != nil {
 			return e
 		}
-		if v.Allocated, e = sqliteAllocationsWithGrants(tx, v.Config, v.Reservations, v.Inventory, v.Released); e != nil {
+		if v.Allocated, e = sqliteAllocationsForPurpose(tx, v.Config, v.Reservations, v.Inventory, v.Released, planning); e != nil {
 			return e
 		}
 		v.ExecutionPlans = map[string]ExecutionPlan{}
@@ -661,16 +725,25 @@ func (s *SQLiteStore) issueBrokerGrantsObservedTx(tx *sql.Tx, b BrokerGrantBatch
 	if e != nil {
 		return nil, e
 	}
-	shared, e := readSharedAdmission(tx, policy, allocated)
+	shared, e := s.readSharedAdmission(tx, policy, allocated)
 	if e != nil {
 		return nil, e
 	}
+	perPoolBindings := map[string]map[string]HostBinding{}
 	expires := b.Grants[0].ExpiresAt
 	for _, g := range b.Grants {
 		if g.ExpiresAt.Before(expires) {
 			expires = g.ExpiresAt
 		}
 		id := g.Authority.PoolID
+		scoped, loaded := perPoolBindings[id]
+		if !loaded {
+			scoped, e = poolNativeBindings(tx, id, bindings)
+			if e != nil {
+				return nil, e
+			}
+			perPoolBindings[id] = scoped
+		}
 		if s.ActiveTier1WriterBound() {
 			evidence := activePools[id]
 			at := evidence.ownership.ObservedAt()
@@ -688,7 +761,7 @@ func (s *SQLiteStore) issueBrokerGrantsObservedTx(tx *sql.Tx, b BrokerGrantBatch
 		}
 		if !shared.permitsGroup(id, g.Host, allocated, g.Resources) {
 			if observation != nil && len(b.Grants) == 1 && shared.permitsHost(id, g.Host, g.HostBindingSequence, config) &&
-				brokerGrantPlacementFits(g, config, bindings, allocated, now) {
+				brokerGrantPlacementFits(g, config, scoped, allocated, now) {
 				groupID, used, limit, countOnly := namedGroupRunnerLimitOnly(shared, g, allocated)
 				if !countOnly {
 					return nil, ErrBrokerGrant
@@ -718,16 +791,14 @@ func (s *SQLiteStore) issueBrokerGrantsObservedTx(tx *sql.Tx, b BrokerGrantBatch
 		if !shared.permitsHost(id, g.Host, g.HostBindingSequence, config) {
 			return nil, ErrBrokerGrant
 		}
-		if !brokerGrantPlacementFits(g, config, bindings, allocated, now) {
+		if !brokerGrantPlacementFits(g, config, scoped, allocated, now) {
 			return nil, ErrDenied
 		}
-		h, p := allocated.Hosts[g.Host], allocated.Pools[g.Authority.PoolID]
-		if !accumulate(&allocated.Global, g.Resources) || !accumulate(&h, g.Resources) || !accumulate(&p, g.Resources) {
+		if !allocated.addPoolCharge(g.Host, g.Authority.PoolID, g.Resources) {
 			return nil, ErrBrokerGrant
 		}
-		allocated.Hosts[g.Host], allocated.Pools[g.Authority.PoolID] = h, p
 		if shared != nil {
-			shared.runners[shared.profiles[id].Repository] += g.Resources.Runners
+			shared.recordRunners(id, g.Resources.Runners)
 		}
 	}
 	issuedAt := s.now()
@@ -862,12 +933,16 @@ func (s *SQLiteStore) ObserveOfflineRunnerCap(ctx context.Context, candidate Off
 		if err != nil {
 			return err
 		}
-		shared, err := readSharedAdmission(tx, policy, allocation)
+		shared, err := s.readSharedAdmission(tx, policy, allocation)
 		if err != nil {
 			return err
 		}
 		g := owned.Spec
 		id := g.Authority.PoolID
+		bindings, err = poolNativeBindings(tx, id, bindings)
+		if err != nil {
+			return err
+		}
 		if !shared.permitsCharge(id, g.Resources, g.Resources.Runners, allocation.Pools[id].Runners) ||
 			!shared.permitsExecution(id, g.Execution, &g.Authority) ||
 			!shared.permitsHost(id, g.Host, g.HostBindingSequence, config) ||
@@ -878,18 +953,18 @@ func (s *SQLiteStore) ObserveOfflineRunnerCap(ctx context.Context, candidate Off
 		if _, _, _, countOnly := namedGroupRunnerLimitOnly(shared, g, allocation); !countOnly {
 			return ErrBrokerGrant
 		}
-		groupID := shared.groups.byHost[g.Host]
+		groupID := shared.groups.byPool[id]
 		group := shared.groups.groups[groupID]
 		a, ok := reservations[owned.HeldRequestKey]
 		if !ok || released[owned.HeldRequestKey] || a.Request.Resources.Runners != 1 ||
-			shared.groups.byHost[a.Request.Host] != groupID || shared.groups.byPool[a.Request.Pool] != groupID {
+			!shared.groups.hasHost(groupID, a.Request.Host) || shared.groups.byPool[a.Request.Pool] != groupID {
 			return ErrBrokerGrant
 		}
 		// Canonical arithmetic charges every unreleased reservation at its
 		// host including A, and all other runner contributions are
 		// nonnegative. A accounts for the whole group count exactly when it
 		// contributes one and that count is one, including pending grants.
-		used, ok := group.Charged(allocation)
+		used, ok := shared.groups.charged(groupID, allocation)
 		if !ok || used.Runners != 1 {
 			return ErrBrokerGrant
 		}
@@ -921,12 +996,12 @@ func namedGroupRunnerLimitOnly(shared *sharedAdmission, g BrokerGrantSpec, alloc
 	if shared == nil || shared.groups == nil {
 		return "", 0, 0, false
 	}
-	id := shared.groups.byHost[g.Host]
+	id := shared.groups.byPool[g.Authority.PoolID]
 	group, ok := shared.groups.groups[id]
-	if id == "" || !ok || shared.groups.byPool[g.Authority.PoolID] != id {
+	if id == "" || !ok || !shared.groups.hasHost(id, g.Host) || !shared.groups.allowsSubdivision(g.Host, g.Authority.PoolID, allocated, g.Resources) {
 		return "", 0, 0, false
 	}
-	used, ok := group.Charged(allocated)
+	used, ok := shared.groups.charged(id, allocated)
 	if !ok || fitsBounded(used.Runners, g.Resources.Runners, group.Limit.Runners) {
 		return "", 0, 0, false
 	}
@@ -958,7 +1033,7 @@ func boundChargedGroupRunner(shared *sharedAdmission, groupID, expected string, 
 	if shared == nil || shared.groups == nil || groupID == "" || expected == "" || len(expected) > 256 {
 		return empty, false
 	}
-	group, ok := shared.groups.groups[groupID]
+	_, ok := shared.groups.groups[groupID]
 	if !ok {
 		return empty, false
 	}
@@ -966,22 +1041,18 @@ func boundChargedGroupRunner(shared *sharedAdmission, groupID, expected string, 
 	if !ok || released[expected] || holder.Request.Resources.Runners != 1 {
 		return empty, false
 	}
-	if shared.groups.byHost[holder.Request.Host] != groupID || shared.groups.byPool[holder.Request.Pool] != groupID {
+	if !shared.groups.hasHost(groupID, holder.Request.Host) || shared.groups.byPool[holder.Request.Pool] != groupID {
 		return empty, false
-	}
-	members := make(map[string]bool, len(group.Hosts))
-	for _, host := range group.Hosts {
-		members[host] = true
 	}
 	var occupied int64
 	for _, r := range reservations {
-		if !members[r.Request.Host] || released[r.Request.Key] {
+		if shared.groups.chargeOwner(r.Request.Host, r.Request.Pool) != groupID || released[r.Request.Key] {
 			continue
 		}
 		occupied += r.Request.Resources.Runners
 	}
 	for _, resource := range inventory {
-		if !members[resource.Host] {
+		if shared.groups.chargeOwner(resource.Host, resource.Pool) != groupID {
 			continue
 		}
 		if resource.ReservationKey != "" {
@@ -994,7 +1065,7 @@ func boundChargedGroupRunner(shared *sharedAdmission, groupID, expected string, 
 		}
 		occupied += resource.Resources.Runners
 	}
-	used, ok := group.Charged(allocated)
+	used, ok := shared.groups.charged(groupID, allocated)
 	if !ok || used.Runners != occupied || occupied != holder.Request.Resources.Runners {
 		return empty, false
 	}
@@ -1048,6 +1119,20 @@ func (s *SQLiteStore) retireUnusedBrokerGrantTx(tx *sql.Tx, id, target string, r
 		return err
 	}
 	if g.State != "unused" || (target == "expired" && s.now().Before(g.Spec.ExpiresAt)) {
+		return ErrBrokerGrant
+	}
+	staged, err := stagedDirGrants(tx)
+	if err != nil {
+		return err
+	}
+	if staged[id] {
+		return ErrBrokerGrant
+	}
+	pending, err := guardedDirGrantPending(tx, id)
+	if err != nil {
+		return err
+	}
+	if pending {
 		return ErrBrokerGrant
 	}
 	if requireSuperseded {
@@ -1106,15 +1191,35 @@ func markSupersededGrants(tx *sql.Tx, grants []BrokerGrant, profiles map[string]
 	if err := tx.QueryRow("SELECT COALESCE(max(sequence),0) FROM audit WHERE kind IN ('reconciliation_completed','advisory_broker_policy_replaced')").Scan(&barrier); err != nil {
 		return err
 	}
+	// An authenticated revalidation dedicates one staged grant to its exact
+	// pending stock CREATE. A later barrier invalidates that evidence again.
+	renewals := map[string]int64{}
+	rows, err := tx.Query(`SELECT request_key,MAX(sequence) FROM audit
+ WHERE kind='dir_staged_grant_revalidated' AND sequence>? GROUP BY request_key`, barrier)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var seq int64
+		if err := rows.Scan(&id, &seq); err != nil {
+			return err
+		}
+		renewals[id] = seq
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
 	for i, g := range grants {
 		if g.State == "unused" {
-			grants[i].superseded = g.issuedSequence <= max(barrier, profiles[g.Spec.Authority.PoolID].Sequence)
+			grants[i].superseded = max(g.issuedSequence, renewals[g.ID]) <= max(barrier, profiles[g.Spec.Authority.PoolID].Sequence)
 		}
 	}
 	return nil
 }
 
-func selectStockGrant(tx *sql.Tx, r PlacementRequest, a StockProviderAuthority, now time.Time, config Config, allocated Allocations, shared *sharedAdmission, dirAllocationKey string) (BrokerGrant, error) {
+func selectStockGrant(tx *sql.Tx, r PlacementRequest, a StockProviderAuthority, now time.Time, config Config, allocated Allocations, shared *sharedAdmission, dirAllocationKey, pendingDirGrantID string) (BrokerGrant, error) {
 	all, e := sqliteBrokerGrants(tx)
 	if e != nil {
 		return BrokerGrant{}, e
@@ -1133,7 +1238,8 @@ func selectStockGrant(tx *sql.Tx, r PlacementRequest, a StockProviderAuthority, 
 		return BrokerGrant{}, e
 	}
 	for _, g := range all {
-		if (shared != nil && !g.EvidenceBound) || !g.RedeemableAt(now) || !grantProfileMatches(g.Spec, r, a) {
+		if (pendingDirGrantID != "" && g.ID != pendingDirGrantID) ||
+			(shared != nil && !g.EvidenceBound) || !g.redeemableAt(now, g.ID == pendingDirGrantID) || !grantProfileMatches(g.Spec, r, a) {
 			continue
 		}
 		if dirAllocationKey != "" {
@@ -1151,8 +1257,8 @@ func selectStockGrant(tx *sql.Tx, r PlacementRequest, a StockProviderAuthority, 
 		if !hostOK || !poolOK || host.Mode != "enabled" || !host.Healthy || !contains(pool.Hosts, g.Spec.Host) || !fits(allocated.Global, Resources{}, config.Global) || !fits(allocated.Pools[r.Pool], Resources{}, pool.Budget) || !fits(allocated.Hosts[g.Spec.Host], Resources{}, host.Budget) {
 			continue
 		}
-		var sequence int64
-		err := tx.QueryRow("SELECT bound_sequence FROM host_bindings WHERE host=?", g.Spec.Host).Scan(&sequence)
+		binding, err := birthRouteHostBindingTx(tx, r.Pool, g.Spec.Host)
+		sequence := binding.Sequence
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}

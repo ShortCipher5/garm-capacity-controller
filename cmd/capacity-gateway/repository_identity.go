@@ -9,6 +9,9 @@ func validateRepositoryIdentityReviewConfig(c configuration) error {
 	if !validRepositoryPreactivationConfiguration(c.Admin) || !validOriginalRegistrationRecoveryConfiguration(c.Admin) {
 		return adminview.ErrConfiguration
 	}
+	if c.Admin != nil && len(c.Admin.NativeRepositoryScopes) > 0 && (c.DemandObserverConfigFile == "" || !validNativeRepositoryScopes(c.Admin)) {
+		return adminview.ErrConfiguration
+	}
 	if c.Admin == nil || c.Admin.RepositoryIdentityReview == nil {
 		return nil
 	}

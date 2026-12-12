@@ -42,6 +42,7 @@ type incusSetupMonitorCommissioningFiles struct {
 type incusSetupMonitorCommissioning struct {
 	files                                       incusSetupMonitorCommissioningFiles
 	clean                                       incusSetupCleanBaselineSource
+	allowExistingHost                           bool
 	targetID, profile, targetScope, sshHostSPKI string
 	target                                      incussetup.Target
 	anchor                                      *setupAnchorSource
@@ -51,10 +52,55 @@ type incusSetupMonitorCommissioning struct {
 
 type incusSetupMonitorPrepared struct {
 	evidence     enrolledmonitoring.Tier2CommissioningEvidence
+	existing     enrolledmonitoring.ExistingHostCommissioningEvidence
 	clean        incussetup.CleanBaseline
 	connection   admission.Connection
 	credential   onboardingProfileConfiguration
 	timestampTLS *tls.Config
+}
+
+func (p incusSetupMonitorPrepared) binding() (enrolledmonitoring.Enrollment, enrolledmonitoring.Observer, string, time.Time) {
+	if p.existing.Scope.SetupTargetID != "" {
+		s := p.existing.Scope
+		return s.Enrollment, s.Observer, s.MachineIDSHA256, p.existing.Expires
+	}
+	s := p.evidence.Scope
+	return s.Enrollment, s.Observer, s.MachineIDSHA256, minMonitorExpiry(p.evidence.Expires, p.clean.ExpiresAt)
+}
+
+func minMonitorExpiry(a, b time.Time) time.Time {
+	if !b.IsZero() && b.Before(a) {
+		return b
+	}
+	return a
+}
+
+func (p incusSetupMonitorPrepared) connectedID() string {
+	if p.existing.Scope.SetupTargetID != "" {
+		return p.existing.Scope.ConnectedEnrollmentID
+	}
+	return p.evidence.Scope.ConnectedEnrollmentID
+}
+
+func (p incusSetupMonitorPrepared) timestampPins() (client, server string) {
+	if p.existing.Scope.SetupTargetID != "" {
+		return p.existing.Scope.TimestampClientSPKISHA256, p.existing.Scope.TimestampServerSPKISHA256
+	}
+	return p.evidence.Scope.TimestampClientSPKISHA256, p.evidence.Scope.TimestampServerSPKISHA256
+}
+
+func (p incusSetupMonitorPrepared) siteEpoch() uint64 {
+	if p.existing.Scope.SetupTargetID != "" {
+		return p.existing.Scope.SiteEpoch
+	}
+	return p.evidence.Scope.SiteEpoch
+}
+
+func (p incusSetupMonitorPrepared) matches(other incusSetupMonitorPrepared) bool {
+	if p.existing.Scope.SetupTargetID != "" || other.existing.Scope.SetupTargetID != "" {
+		return p.existing == other.existing
+	}
+	return p.evidence == other.evidence
 }
 
 // incusSetupMonitorTargetScope is a local canonical pin, not a substitute
@@ -98,14 +144,19 @@ func validMonitorCommissioningPath(path string) bool {
 
 func newIncusSetupMonitorCommissioning(files incusSetupMonitorCommissioningFiles, clean incusSetupCleanBaselineSource,
 	id, profile string, target incussetup.Target, anchor *setupAnchorSource, db *admission.SQLiteStore,
-	dynamic map[string]onboardingProfileConfiguration) (*incusSetupMonitorCommissioning, error) {
+	dynamic map[string]onboardingProfileConfiguration, allowExistingHost bool) (*incusSetupMonitorCommissioning, error) {
 	scope, sshPin, err := incusSetupMonitorTargetScope(id, profile, target)
-	if err != nil || !clean.configuredFor(id) || db == nil || anchor == nil || anchor.store != db || anchor.id != id ||
+	if err != nil || (!allowExistingHost && !clean.configuredFor(id)) || db == nil || anchor == nil || anchor.store != db || anchor.id != id ||
 		len(dynamic) == 0 || target.Bootstrap == nil || anchor.profile.Project != target.Bootstrap.Project ||
 		anchor.profile.Endpoint != "https://"+target.Bootstrap.Listen || files.SiteEpoch == 0 {
 		return nil, adminview.ErrConfiguration
 	}
-	seen := map[string]bool{clean.File: true, clean.HostReceiptFile: true, anchor.profile.TLS.Certificate: true, anchor.profile.TLS.Key: true}
+	seen := map[string]bool{anchor.profile.TLS.Certificate: true, anchor.profile.TLS.Key: true}
+	for _, path := range []string{clean.File, clean.HostReceiptFile} {
+		if path != "" {
+			seen[path] = true
+		}
+	}
 	for _, path := range []string{files.ReceiptFile, files.PublisherFile, files.TimestampClientCAFile, files.TimestampTLS.CA, files.TimestampTLS.Certificate, files.TimestampTLS.Key} {
 		if !validMonitorCommissioningPath(path) || seen[path] {
 			return nil, adminview.ErrConfiguration
@@ -121,11 +172,11 @@ func newIncusSetupMonitorCommissioning(files incusSetupMonitorCommissioningFiles
 	for alias, route := range dynamic {
 		targets[alias] = route
 	}
-	// The original configuration pointer cannot retarget this prepared guard.
+	// The original configuration pointer cannot retarget this guard.
 	frozen := *target.Bootstrap
 	target.Bootstrap = &frozen
 	frozenAnchor := *anchor
-	return &incusSetupMonitorCommissioning{files: files, clean: clean, targetID: id, profile: profile,
+	return &incusSetupMonitorCommissioning{files: files, clean: clean, allowExistingHost: allowExistingHost, targetID: id, profile: profile,
 		targetScope: scope, sshHostSPKI: sshPin, target: target, anchor: &frozenAnchor, store: db, dynamic: targets}, nil
 }
 
@@ -150,6 +201,33 @@ func (f incusSetupMonitorCommissioningFiles) readCurrent(now time.Time) (enrolle
 	}, now)
 }
 
+func (f incusSetupMonitorCommissioningFiles) readExistingHostCurrent(now time.Time) (enrolledmonitoring.ExistingHostCommissioningEvidence, error) {
+	pub, err := securefiles.ReadRootPublicRecord(f.PublisherFile)
+	if err != nil {
+		return enrolledmonitoring.ExistingHostCommissioningEvidence{}, adminview.ErrConfiguration
+	}
+	text := strings.TrimSuffix(string(pub), "\n")
+	key, err := hex.DecodeString(text)
+	if err != nil || len(key) != ed25519.PublicKeySize || hex.EncodeToString(key) != text {
+		return enrolledmonitoring.ExistingHostCommissioningEvidence{}, adminview.ErrConfiguration
+	}
+	raw, err := securefiles.ReadRootPublicRecord(f.ReceiptFile)
+	if err != nil {
+		return enrolledmonitoring.ExistingHostCommissioningEvidence{}, adminview.ErrConfiguration
+	}
+	return enrolledmonitoring.VerifyExistingHostCommissioning(raw, enrolledmonitoring.Tier2CommissioningTrust{
+		ReceiptSHA256: f.ReceiptSHA256, PressureEnvelopeSHA256: f.PressureEnvelopeSHA256,
+		RosterSHA256: f.RosterSHA256, ObserverConfigSHA256: f.ObserverConfigSHA256,
+		SiteEpoch: f.SiteEpoch, Publisher: ed25519.PublicKey(key),
+	}, now)
+}
+
+func matchesIncusSetupMonitorExistingHost(s enrolledmonitoring.ExistingHostCommissioningScope,
+	id, profile, project, targetScope, sshHost string) bool {
+	return id == s.SetupTargetID && profile == s.ConnectorProfile && project == s.ConnectorProject &&
+		targetScope == s.SetupTargetSHA256 && sshHost == s.SetupSSHHostSPKISHA256 && s.Observer.BootID == s.BootID
+}
+
 func matchesIncusSetupMonitorPrepared(s enrolledmonitoring.Tier2CommissioningScope, baseline incussetup.CleanBaseline,
 	instance, id, profile, project, targetScope, sshHost string) bool {
 	return id == s.SetupTargetID && profile == s.ConnectorProfile && project == s.ConnectorProject &&
@@ -160,15 +238,19 @@ func matchesIncusSetupMonitorPrepared(s enrolledmonitoring.Tier2CommissioningSco
 
 func matchesIncusSetupMonitorEnrollment(s enrolledmonitoring.Tier2CommissioningScope, enrolled admission.ConnectedHostEnrollment,
 	connection admission.Connection, route onboardingProfileConfiguration, mode, endpoint string) bool {
-	want := s.Enrollment
-	return mode == "disabled" && enrolled.ID == s.ConnectedEnrollmentID && enrolled.HostID == want.HostID &&
+	return matchesIncusMonitorEnrollment(s.Enrollment, s.ConnectedEnrollmentID, s.ConnectorProject, enrolled, connection, route, mode, endpoint)
+}
+
+func matchesIncusMonitorEnrollment(want enrolledmonitoring.Enrollment, connectedID, project string, enrolled admission.ConnectedHostEnrollment,
+	connection admission.Connection, route onboardingProfileConfiguration, mode, endpoint string) bool {
+	return mode == "disabled" && enrolled.ID == connectedID && enrolled.HostID == want.HostID &&
 		enrolled.ReviewID == want.ReviewID && enrolled.ReviewRevision == want.ReviewRevision &&
 		enrolled.ConnectionID == want.ConnectionID && enrolled.ConnectionRevision == want.ConnectionRevision &&
 		enrolled.OriginSHA256 == want.OriginSHA256 && enrolled.ScopeSHA256 == want.ScopeSHA256 &&
 		enrolled.DaemonSPKISHA256 == want.DaemonSPKISHA256 && connection.State == "approved" &&
 		connection.ID == want.ConnectionID && connection.Revision == want.ConnectionRevision &&
 		connection.ServerKeySHA256 == want.DaemonSPKISHA256 && connection.Endpoint == endpoint &&
-		connection.Project == s.ConnectorProject && route.Endpoint == endpoint && route.Project == s.ConnectorProject &&
+		connection.Project == project && route.Endpoint == endpoint && route.Project == project &&
 		route.StoragePool != "" && route.StoragePool == enrolled.StoragePool && route.TrustFromSetup == "" &&
 		route.VerifiedServerName == "" && (route.ServerKeySHA256 == "" || route.ServerKeySHA256 == want.DaemonSPKISHA256)
 }
@@ -216,7 +298,7 @@ func strictMonitorServerCAPEM(raw []byte, dedicatedClientCA string) bool {
 	return roots != 0
 }
 
-func (f incusSetupMonitorCommissioningFiles) loadTimestampTLS(s enrolledmonitoring.Tier2CommissioningScope, now time.Time) (*tls.Config, error) {
+func (f incusSetupMonitorCommissioningFiles) loadTimestampTLS(clientCA, clientSPKI string, now time.Time) (*tls.Config, error) {
 	raw, err := securefiles.Read(f.TimestampClientCAFile, 64<<10)
 	if err != nil {
 		return nil, adminview.ErrConfiguration
@@ -226,12 +308,12 @@ func (f incusSetupMonitorCommissioningFiles) loadTimestampTLS(s enrolledmonitori
 		return nil, adminview.ErrConfiguration
 	}
 	ca, err := x509.ParseCertificate(block.Bytes)
-	if err != nil || !ca.IsCA || fmtMonitorDigest(ca.RawSubjectPublicKeyInfo) != s.TimestampClientCASPKISHA256 {
+	if err != nil || !ca.IsCA || fmtMonitorDigest(ca.RawSubjectPublicKeyInfo) != clientCA {
 		return nil, adminview.ErrConfiguration
 	}
 	// The client-issuing CA is not the listener's server trust root.
 	serverPEM, err := securefiles.Read(f.TimestampTLS.CA, 64<<10)
-	if err != nil || !strictMonitorServerCAPEM(serverPEM, s.TimestampClientCASPKISHA256) {
+	if err != nil || !strictMonitorServerCAPEM(serverPEM, clientCA) {
 		return nil, adminview.ErrConfiguration
 	}
 	cfg, err := securefiles.LoadTLSWithRootPEM(f.TimestampTLS, serverPEM)
@@ -239,7 +321,7 @@ func (f incusSetupMonitorCommissioningFiles) loadTimestampTLS(s enrolledmonitori
 		return nil, adminview.ErrConfiguration
 	}
 	pin, ok := observerDashboardTLSLocalPin(cfg)
-	if !ok || hex.EncodeToString(pin[:]) != s.TimestampClientSPKISHA256 {
+	if !ok || hex.EncodeToString(pin[:]) != clientSPKI {
 		return nil, adminview.ErrConfiguration
 	}
 	leaf, err := x509.ParseCertificate(cfg.Certificates[0].Certificate[0])
@@ -269,6 +351,9 @@ func (g *incusSetupMonitorCommissioning) current(ctx context.Context, now time.T
 	var empty incusSetupMonitorPrepared
 	if ctx == nil || ctx.Err() != nil {
 		return empty, adminview.ErrConfiguration
+	}
+	if g.allowExistingHost {
+		return g.currentExistingHost(ctx, now)
 	}
 	evidence, err := g.files.readCurrent(now)
 	if err != nil {
@@ -301,12 +386,46 @@ func (g *incusSetupMonitorCommissioning) current(ctx context.Context, now time.T
 	if err != nil || !known || !ok || !matchesIncusSetupMonitorEnrollment(s, enrolled, connection, configured, host.Mode, g.anchor.profile.Endpoint) {
 		return empty, adminview.ErrConfiguration
 	}
-	tlsCredentials, err := g.files.loadTimestampTLS(s, now)
+	tlsCredentials, err := g.files.loadTimestampTLS(s.TimestampClientCASPKISHA256, s.TimestampClientSPKISHA256, now)
 	if err != nil || ctx.Err() != nil {
 		return empty, adminview.ErrConfiguration
 	}
 	configured.ServerKeySHA256 = s.Enrollment.DaemonSPKISHA256
 	return incusSetupMonitorPrepared{evidence: evidence, clean: baseline, connection: connection,
+		credential: configured, timestampTLS: tlsCredentials}, nil
+}
+
+func (g *incusSetupMonitorCommissioning) currentExistingHost(ctx context.Context, now time.Time) (incusSetupMonitorPrepared, error) {
+	var empty incusSetupMonitorPrepared
+	evidence, err := g.files.readExistingHostCurrent(now)
+	if err != nil {
+		return empty, adminview.ErrConfiguration
+	}
+	s := evidence.Scope
+	if !matchesIncusSetupMonitorExistingHost(s, g.targetID, g.profile, g.target.Bootstrap.Project, g.targetScope, g.sshHostSPKI) {
+		return empty, adminview.ErrConfiguration
+	}
+	enrolled, err := g.store.ActiveConnectedHostEnrollment(ctx, s.Enrollment.HostID)
+	if err != nil {
+		return empty, adminview.ErrConfiguration
+	}
+	connection, err := g.store.Connection(ctx, s.Enrollment.ConnectionID)
+	if err != nil {
+		return empty, adminview.ErrConfiguration
+	}
+	snapshot, err := g.store.ReadSnapshot(ctx)
+	host, known := snapshot.Config.Hosts[s.Enrollment.HostID]
+	configured, ok := g.dynamic[connection.CredentialRef]
+	if err != nil || !known || !ok ||
+		!matchesIncusMonitorEnrollment(s.Enrollment, s.ConnectedEnrollmentID, s.ConnectorProject, enrolled, connection, configured, host.Mode, g.anchor.profile.Endpoint) {
+		return empty, adminview.ErrConfiguration
+	}
+	tlsCredentials, err := g.files.loadTimestampTLS(s.TimestampClientCASPKISHA256, s.TimestampClientSPKISHA256, now)
+	if err != nil || ctx.Err() != nil {
+		return empty, adminview.ErrConfiguration
+	}
+	configured.ServerKeySHA256 = s.Enrollment.DaemonSPKISHA256
+	return incusSetupMonitorPrepared{existing: evidence, connection: connection,
 		credential: configured, timestampTLS: tlsCredentials}, nil
 }
 
@@ -331,32 +450,45 @@ func (g *incusSetupMonitorCommissioning) checkIncus(ctx context.Context, before 
 	if ctx == nil || ctx.Err() != nil {
 		return adminview.ErrConfiguration
 	}
-	s := before.evidence.Scope
-	der, err := g.store.IncusSetupAnchor(ctx, g.anchor.id, g.anchor.binding)
-	if err != nil || len(der) == 0 || len(der) > 8192 {
-		return adminview.ErrConfiguration
-	}
-	anchor, err := x509.ParseCertificate(der)
-	if err != nil || fmtMonitorDigest(anchor.RawSubjectPublicKeyInfo) != s.Enrollment.DaemonSPKISHA256 {
-		return adminview.ErrConfiguration
+	enrollment, _, _, _ := before.binding()
+	var der []byte
+	if !g.allowExistingHost {
+		var err error
+		der, err = g.store.IncusSetupAnchor(ctx, g.anchor.id, g.anchor.binding)
+		if err != nil || len(der) == 0 || len(der) > 8192 {
+			return adminview.ErrConfiguration
+		}
+		anchor, err := x509.ParseCertificate(der)
+		if err != nil || fmtMonitorDigest(anchor.RawSubjectPublicKeyInfo) != enrollment.DaemonSPKISHA256 {
+			return adminview.ErrConfiguration
+		}
 	}
 	tlsCredentials, err := onboardingTLS(before.credential)
 	if err != nil {
 		return adminview.ErrConfiguration
 	}
 	pin, ok := observerDashboardTLSLocalPin(tlsCredentials)
-	if !ok || hex.EncodeToString(pin[:]) != s.Enrollment.IncusClientSPKISHA256 ||
+	if !ok || hex.EncodeToString(pin[:]) != enrollment.IncusClientSPKISHA256 ||
 		tlsCredentials.GetClientCertificate != nil || tlsCredentials.ClientSessionCache != nil {
 		return adminview.ErrConfiguration
 	}
 	prior := tlsCredentials.VerifyConnection
+	var liveLeaf []byte
 	tlsCredentials.VerifyConnection = func(state tls.ConnectionState) error {
-		if ctx.Err() != nil || !exactMonitorIncusTLSAnchor(state, der) {
+		if ctx.Err() != nil || len(state.VerifiedChains) == 0 || len(state.VerifiedChains[0]) == 0 ||
+			state.VerifiedChains[0][0] == nil || len(state.PeerCertificates) == 0 || state.PeerCertificates[0] == nil ||
+			!bytes.Equal(state.VerifiedChains[0][0].Raw, state.PeerCertificates[0].Raw) {
+			return adminview.ErrConfiguration
+		}
+		if len(der) > 0 && !exactMonitorIncusTLSAnchor(state, der) {
 			return adminview.ErrConfiguration
 		}
 		if prior != nil {
-			return prior(state)
+			if err := prior(state); err != nil {
+				return err
+			}
 		}
+		liveLeaf = bytes.Clone(state.PeerCertificates[0].Raw)
 		return nil
 	}
 	var selected atomic.Bool
@@ -368,21 +500,23 @@ func (g *incusSetupMonitorCommissioning) checkIncus(ctx context.Context, before 
 		selected.Store(true)
 		return cert, nil
 	}
-	client, err := incusapi.NewObserver(before.connection.Endpoint, before.connection.Project, s.Enrollment.DaemonSPKISHA256, tlsCredentials)
+	client, err := incusapi.NewObserver(before.connection.Endpoint, before.connection.Project, enrollment.DaemonSPKISHA256, tlsCredentials)
 	if err != nil {
 		return adminview.ErrConfiguration
 	}
 	defer client.Close()
 	identity, err := client.PhysicalIdentity(ctx)
-	if err != nil || ctx.Err() != nil || !selected.Load() || !identity.Valid() ||
-		identity.CertificateFingerprint() != fmtMonitorDigest(der) ||
-		identity.ServerKeyFingerprint() != s.Enrollment.DaemonSPKISHA256 ||
-		identity.OriginFingerprint() != s.Enrollment.OriginSHA256 || identity.ScopeFingerprint() != s.Enrollment.ScopeSHA256 {
+	if err != nil || ctx.Err() != nil || !selected.Load() || len(liveLeaf) == 0 || !identity.Valid() ||
+		identity.CertificateFingerprint() != fmtMonitorDigest(liveLeaf) ||
+		identity.ServerKeyFingerprint() != enrollment.DaemonSPKISHA256 ||
+		identity.OriginFingerprint() != enrollment.OriginSHA256 || identity.ScopeFingerprint() != enrollment.ScopeSHA256 {
 		return adminview.ErrConfiguration
 	}
-	after, err := g.store.IncusSetupAnchor(ctx, g.anchor.id, g.anchor.binding)
-	if err != nil || ctx.Err() != nil || !bytes.Equal(der, after) {
-		return adminview.ErrConfiguration
+	if !g.allowExistingHost {
+		after, err := g.store.IncusSetupAnchor(ctx, g.anchor.id, g.anchor.binding)
+		if err != nil || ctx.Err() != nil || !bytes.Equal(der, after) {
+			return adminview.ErrConfiguration
+		}
 	}
 	return nil
 }
@@ -402,17 +536,14 @@ func (g *incusSetupMonitorCommissioning) prepare(ctx context.Context) (incusSetu
 	if err != nil {
 		return incusSetupMonitorPrepared{}, err
 	}
-	deadline := before.evidence.Expires
-	if before.clean.ExpiresAt.Before(deadline) {
-		deadline = before.clean.ExpiresAt
-	}
+	_, _, _, deadline := before.binding()
 	scope, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	if err := g.checkIncus(scope, before); err != nil {
 		return incusSetupMonitorPrepared{}, err
 	}
 	after, err := g.current(scope, time.Now())
-	if err != nil || scope.Err() != nil || before.evidence != after.evidence ||
+	if err != nil || scope.Err() != nil || before.evidence != after.evidence || before.existing != after.existing ||
 		before.clean != after.clean || before.connection != after.connection || before.credential != after.credential {
 		return incusSetupMonitorPrepared{}, adminview.ErrConfiguration
 	}
@@ -423,9 +554,12 @@ func (g *incusSetupMonitorCommissioning) prepare(ctx context.Context) (incusSetu
 // binding Add Server monitor inspection and adoption to the existing observer
 // TLS listener (/internal/v1/tier2/held-monitor-timestamp) and the fixed
 // restricted monitor inventory probe. It never reuses dashboard, writer, or
-// setup/admin credentials, and never starts a second sampler.
+// setup/admin credentials, and never starts a second sampler. When
+// AllowExistingHost is set, the signed receipt uses the existing-host
+// commissioning domain and requires no prepared-image lineage.
 type incusSetupMonitorConfig struct {
 	Commissioning               incusSetupMonitorCommissioningFiles `json:"commissioning"`
+	AllowExistingHost           bool                                `json:"allow_existing_host,omitempty"`
 	TimestampListenerAddress    string                              `json:"timestamp_listener_address"`
 	TimestampListenerServerName string                              `json:"timestamp_listener_server_name"`
 	CollectorArtifactSHA256     string                              `json:"collector_artifact_sha256"`
@@ -462,7 +596,7 @@ func newIncusSetupMonitorObserver(cfg incusSetupMonitorConfig, clean incusSetupC
 	if !ok {
 		return nil, adminview.ErrConfiguration
 	}
-	commissioning, err := newIncusSetupMonitorCommissioning(cfg.Commissioning, clean, id, profile, target, anchor, db, dynamic)
+	commissioning, err := newIncusSetupMonitorCommissioning(cfg.Commissioning, clean, id, profile, target, anchor, db, dynamic, cfg.AllowExistingHost)
 	if err != nil {
 		return nil, err
 	}
@@ -524,34 +658,36 @@ func (o *incusSetupMonitorObserver) probeRemoteInventory(ctx context.Context, mo
 
 type incusSetupMonitorAuthority struct {
 	prepare  func(context.Context) (incusSetupMonitorPrepared, error)
-	expected enrolledmonitoring.Tier2CommissioningScope
+	expected incusSetupMonitorPrepared
 }
 
 func (a incusSetupMonitorAuthority) Current(ctx context.Context, host string) (enrolledmonitoring.Review, error) {
 	p, err := a.prepare(ctx)
-	if err != nil || p.evidence.Scope != a.expected || p.evidence.Scope.Enrollment.HostID != host {
+	enrollment, observer, _, _ := p.binding()
+	wantEnrollment, _, _, _ := a.expected.binding()
+	if err != nil || !p.matches(a.expected) || enrollment.HostID != host || enrollment != wantEnrollment {
 		return enrolledmonitoring.Review{}, enrolledmonitoring.ErrUnavailable
 	}
 	now := time.Now()
 	return enrolledmonitoring.Review{
 		Allowed:    true,
-		Generation: p.evidence.Scope.SiteEpoch,
-		Enrollment: p.evidence.Scope.Enrollment,
-		Observer:   p.evidence.Scope.Observer,
+		Generation: p.siteEpoch(),
+		Enrollment: enrollment,
+		Observer:   observer,
 		IncusAt:    now,
 		ObserverAt: now,
 	}, nil
 }
 
 func (o *incusSetupMonitorObserver) queryHeldTimestamp(ctx context.Context, prepared incusSetupMonitorPrepared, opt enrolledmonitoring.OptIn) (enrolledmonitoring.Observer, time.Time, error) {
-	s := prepared.evidence.Scope
+	clientPin, serverPin := prepared.timestampPins()
 	client, err := newIncusMonitorTLSClient(incusMonitorTLSRoute{
 		address:    o.cfg.TimestampListenerAddress,
 		serverName: o.cfg.TimestampListenerServerName,
-		clientPin:  s.TimestampClientSPKISHA256,
-		serverPin:  s.TimestampServerSPKISHA256,
+		clientPin:  clientPin,
+		serverPin:  serverPin,
 		approved:   opt,
-		authority:  incusSetupMonitorAuthority{prepare: o.prepareFn, expected: s},
+		authority:  incusSetupMonitorAuthority{prepare: o.prepareFn, expected: prepared},
 	}, prepared.timestampTLS)
 	if err != nil {
 		return enrolledmonitoring.Observer{}, time.Time{}, err
@@ -569,29 +705,40 @@ func (o *incusSetupMonitorObserver) observe(ctx context.Context, id string, _ in
 
 	var monTarget incussetup.Tier2MonitorTarget
 	if prepErr == nil {
-		s := prepared.evidence.Scope
+		enrollment, observer, machineID, _ := prepared.binding()
 		monTarget = incussetup.Tier2MonitorTarget{
-			HostID:          s.Enrollment.HostID,
-			MachineIDSHA256: s.MachineIDSHA256,
-			BootID:          s.Observer.BootID,
+			HostID:          enrollment.HostID,
+			MachineIDSHA256: machineID,
+			BootID:          observer.BootID,
 			Collector:       incussetup.Tier2PressureCollector,
 			ArtifactSHA256:  o.cfg.CollectorArtifactSHA256,
 			Activation:      incussetup.Tier2MonitorFixedSSH,
-			Enrollment:      s.Enrollment,
+			Enrollment:      enrollment,
 		}
 	} else {
 		// When the host is not yet enrolled in the active Tier 3 pressure
 		// roster (or roster is explicitly absent), still allow confirmed
 		// absence / installed_inactive / installed_not_enrolled / mismatch
-		// classification bound to the current clean baseline identity.
-		baseline, err := o.commissioning.clean.loadFor(now, o.commissioning.targetID, o.commissioning.target)
-		if err != nil {
-			return unknown
+		// classification bound to the commissioned host identity.
+		var machineID, bootID string
+		if o.commissioning.allowExistingHost {
+			existing, err := o.commissioning.files.readExistingHostCurrent(now)
+			if err != nil || !matchesIncusSetupMonitorExistingHost(existing.Scope, o.commissioning.targetID,
+				o.commissioning.profile, o.commissioning.target.Bootstrap.Project, o.commissioning.targetScope, o.commissioning.sshHostSPKI) {
+				return unknown
+			}
+			machineID, bootID = existing.Scope.MachineIDSHA256, existing.Scope.BootID
+		} else {
+			baseline, err := o.commissioning.clean.loadFor(now, o.commissioning.targetID, o.commissioning.target)
+			if err != nil {
+				return unknown
+			}
+			machineID, bootID = baseline.MachineIDSHA256, baseline.BootID
 		}
 		monTarget = incussetup.Tier2MonitorTarget{
 			HostID:          id,
-			MachineIDSHA256: baseline.MachineIDSHA256,
-			BootID:          baseline.BootID,
+			MachineIDSHA256: machineID,
+			BootID:          bootID,
 			Collector:       incussetup.Tier2PressureCollector,
 			ArtifactSHA256:  o.cfg.CollectorArtifactSHA256,
 			Activation:      incussetup.Tier2MonitorFixedSSH,
@@ -608,20 +755,20 @@ func (o *incusSetupMonitorObserver) observe(ctx context.Context, id string, _ in
 			if err != nil {
 				return incussetup.Tier2MonitorRoster{}, err
 			}
+			curEnrollment, curObserver, curMachine, _ := cur.binding()
 			// If an active adoption exists for this host, ensure the current
 			// commissioning/enrollment matches it; a replaced host cannot
 			// answer for an already-adopted original identity.
 			if o.commissioning.store != nil {
-				if adopted, found, err := o.commissioning.store.ActiveTier2MonitorAdoption(scope, cur.evidence.Scope.Enrollment.HostID); err != nil {
+				if adopted, found, err := o.commissioning.store.ActiveTier2MonitorAdoption(scope, curEnrollment.HostID); err != nil {
 					return incussetup.Tier2MonitorRoster{}, err
 				} else if found {
-					s := cur.evidence.Scope
-					if adopted.ConnectedEnrollmentID != s.ConnectedEnrollmentID ||
-						adopted.MachineIDSHA256 != s.MachineIDSHA256 ||
-						adopted.BootID != s.Observer.BootID ||
+					if adopted.ConnectedEnrollmentID != cur.connectedID() ||
+						adopted.MachineIDSHA256 != curMachine ||
+						adopted.BootID != curObserver.BootID ||
 						adopted.ArtifactSHA256 != o.cfg.CollectorArtifactSHA256 ||
-						adopted.ObserverServerSPKISHA != s.Observer.ServerSPKISHA256 ||
-						adopted.ObserverClientSPKISHA != s.Observer.ClientSPKISHA256 {
+						adopted.ObserverServerSPKISHA != curObserver.ServerSPKISHA256 ||
+						adopted.ObserverClientSPKISHA != curObserver.ClientSPKISHA256 {
 						return incussetup.Tier2MonitorRoster{
 							CheckedAt: time.Now(),
 							OptIn: enrolledmonitoring.OptIn{
@@ -637,8 +784,8 @@ func (o *incusSetupMonitorObserver) observe(ctx context.Context, id string, _ in
 				CheckedAt: time.Now(),
 				OptIn: enrolledmonitoring.OptIn{
 					Enabled:    true,
-					Enrollment: cur.evidence.Scope.Enrollment,
-					Observer:   cur.evidence.Scope.Observer,
+					Enrollment: curEnrollment,
+					Observer:   curObserver,
 				},
 			}, nil
 		},
@@ -652,17 +799,22 @@ func (o *incusSetupMonitorObserver) observe(ctx context.Context, id string, _ in
 	}
 
 	review := incussetup.InspectTier2Monitor(ctx, monTarget, sources)
+	lineage := "prepared_image"
+	if o.commissioning.allowExistingHost {
+		lineage = "existing_host"
+	}
+	review.Lineage = lineage
 	if review.State == incussetup.Tier2MonitorReady && prepErr == nil && o.commissioning.store != nil {
-		s := prepared.evidence.Scope
+		enrollment, observer, machineID, _ := prepared.binding()
 		_, err := o.commissioning.store.RecordTier2MonitorAdoption(ctx, admission.Tier2MonitorAdoption{
-			HostID:                s.Enrollment.HostID,
-			ConnectedEnrollmentID: s.ConnectedEnrollmentID,
-			MachineIDSHA256:       s.MachineIDSHA256,
-			BootID:                s.Observer.BootID,
+			HostID:                enrollment.HostID,
+			ConnectedEnrollmentID: prepared.connectedID(),
+			MachineIDSHA256:       machineID,
+			BootID:                observer.BootID,
 			Collector:             incussetup.Tier2PressureCollector,
 			ArtifactSHA256:        o.cfg.CollectorArtifactSHA256,
-			ObserverServerSPKISHA: s.Observer.ServerSPKISHA256,
-			ObserverClientSPKISHA: s.Observer.ClientSPKISHA256,
+			ObserverServerSPKISHA: observer.ServerSPKISHA256,
+			ObserverClientSPKISHA: observer.ClientSPKISHA256,
 		})
 		if err != nil {
 			// Identity conflict or revoked enrollment during adoption downgrades to mismatch.
@@ -670,6 +822,7 @@ func (o *incusSetupMonitorObserver) observe(ctx context.Context, id string, _ in
 				State:      incussetup.Tier2MonitorMismatch,
 				NextAction: "review_ownership",
 				Activation: incussetup.Tier2MonitorFixedSSH,
+				Lineage:    lineage,
 			}
 		}
 		review.Adopted = true

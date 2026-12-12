@@ -31,6 +31,7 @@ const bridgeGeneration = "44444444-4444-4444-8444-444444444444"
 type nativeBridgeOwner struct {
 	payload          protectedboot.Payload
 	retirementClaims map[string]admission.NativeRetirementClaim
+	retirementIntent admission.NativeRetirementIntent
 	retirementCalls  map[string]int
 	retirementCancel context.CancelFunc
 

@@ -153,3 +153,25 @@ func BenchmarkStockChargeJoin(b *testing.B) {
 		})
 	}
 }
+
+func TestStockPoolPriorityBreaksTiesForSameJob(t *testing.T) {
+	s, policy, d, opt := fixture()
+	const second = "33333333-3333-4333-8333-333333333333"
+	s.Pools[second] = s.Pools[pool]
+	policy.Repositories[0].Pools = append(policy.Repositories[0].Pools, admission.BrokerPoolPolicy{ID: second, MaxRunners: 2})
+	higher := d.Pools[0]
+	higher.ID = second
+	higher.Priority = 7
+	d.Pools = append(d.Pools, higher)
+	d.Supply = append(d.Supply, garmapi.RunnerSupply{PoolID: second})
+	d.Jobs[0].CandidatePoolIDs = append(d.Jobs[0].CandidatePoolIDs, second)
+	plan, err := Stock(s, policy, d, opt)
+	if err != nil || len(plan.Assignments) != 1 || plan.Assignments[0].Pool != second {
+		t.Fatalf("expected higher-priority fitting pool, got %+v, %v", plan.Assignments, err)
+	}
+	policy.Repositories[0].Pools[1].MaxRunners = 0
+	plan, err = Stock(s, policy, d, opt)
+	if err != nil || len(plan.Assignments) != 1 || plan.Assignments[0].Pool != pool {
+		t.Fatalf("expected spillover to fitting pool, got %+v, %v", plan.Assignments, err)
+	}
+}

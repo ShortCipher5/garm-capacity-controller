@@ -4,11 +4,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/hex"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircapsule"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirfence"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
@@ -18,178 +24,382 @@ import (
 )
 
 type writerGuardedDirProviderConfig struct {
-	Policy      nativeapi.PolicySpec `json:"policy"`
-	MetadataURL string               `json:"metadata_url"`
-	GitHubURL   string               `json:"github_url"`
+	Policy                  nativeapi.PolicySpec `json:"policy"`
+	MetadataURL             string               `json:"metadata_url"`
+	GitHubURL               string               `json:"github_url"`
+	RunnerArch              string               `json:"runner_arch,omitempty"`
+	RepositoryNumericID     int64                `json:"repository_numeric_id,omitempty"`
+	AllowedWorkflowIDs      []int64              `json:"allowed_workflow_ids,omitempty"`
+	RequireBrokerCommission bool                 `json:"require_broker_commission,omitempty"`
+}
+
+type writerGuardedDirFenceConfig struct {
+	Endpoint   string               `json:"endpoint"`
+	ServerSPKI string               `json:"server_spki_sha256"`
+	TLS        securefiles.TLSFiles `json:"tls"`
+}
+
+type writerGuardedDirIntakeConfig struct {
+	Endpoint      string                        `json:"endpoint"`
+	ServerSPKI    string                        `json:"server_spki_sha256"`
+	PublicKeyHex  string                        `json:"public_key_hex"`
+	TLS           securefiles.TLSFiles          `json:"tls"`
+	CommissionTLS *securefiles.TLSFiles         `json:"commission_tls,omitempty"`
+	Continuity    *dirintake.ContinuityEndpoint `json:"continuity_authority,omitempty"`
 }
 
 type writerGuardedDirConfig struct {
-	Provider      *writerGuardedDirProviderConfig `json:"provider,omitempty"`
-	RetainedOnly  bool                            `json:"retained_only,omitempty"`
-	Route         admission.GuardedDirRoute       `json:"route"`
-	Endpoint      string                          `json:"custodian_endpoint"`
-	ServerSPKI    string                          `json:"custodian_spki_sha256"`
-	LeaseTLS      securefiles.TLSFiles            `json:"lease_tls"`
-	ReaderTLS     securefiles.TLSFiles            `json:"reader_tls"`
-	OwnerEndpoint string                          `json:"owner_endpoint"`
-	OwnerTLS      securefiles.TLSFiles            `json:"owner_tls"`
-	CreateSeed    string                          `json:"create_seed_file,omitempty"`
+	InitialCommissioning *dircommission.ReaderConfig      `json:"initial_commissioning,omitempty"`
+	GenerationContinuity *dircapsule.GenerationContinuity `json:"generation_continuity,omitempty"`
+	Provider             *writerGuardedDirProviderConfig  `json:"provider,omitempty"`
+	Fence                *writerGuardedDirFenceConfig     `json:"generation_fence,omitempty"`
+	Intake               *writerGuardedDirIntakeConfig    `json:"intake_authority,omitempty"`
+	RepositoryNumericID  int64                            `json:"repository_numeric_id,omitempty"`
+	LaneTemplateOnly     bool                             `json:"lane_template_only,omitempty"`
+	RetainedOnly         bool                             `json:"retained_only,omitempty"`
+	Route                admission.GuardedDirRoute        `json:"route"`
+	Endpoint             string                           `json:"custodian_endpoint"`
+	ServerSPKI           string                           `json:"custodian_spki_sha256"`
+	LeaseTLS             securefiles.TLSFiles             `json:"lease_tls"`
+	ReaderTLS            securefiles.TLSFiles             `json:"reader_tls"`
+	OwnerEndpoint        string                           `json:"owner_endpoint"`
+	OwnerTLS             securefiles.TLSFiles             `json:"owner_tls"`
+	CreateSeed           string                           `json:"create_seed_file,omitempty"`
 }
 
-func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, configs []writerGuardedDirConfig, garm writerGarmConfig, controller string) error {
+func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, configs []writerGuardedDirConfig, rollout *tier1writer.GuardedDirRolloutPolicy, garm writerGarmConfig, controller string, registerLanes bool, jobs *demandobserver.FleetJobSources) error {
 	trust, err := securefiles.LoadTLS(garm.TLS)
 	if err != nil {
 		return err
 	}
-	var active admission.Tier1ActivationRecord
-	active, _, err = server.Store().LookupTier1Activation(ctx)
+	var templates []tier1writer.GuardedDirWriterEnrollment
+	entries := make([]tier1writer.GuardedDirWriterEnrollment, 0, len(configs))
+	active, _, err := server.Store().LookupTier1Activation(ctx)
 	if err != nil {
 		return err
 	}
-	entries := make([]tier1writer.GuardedDirWriterEnrollment, 0, len(configs))
 	for _, config := range configs {
-		leaseTrust, err := securefiles.LoadTLS(config.LeaseTLS)
+		a := config.Route.Allocation
+		if active.Spec.IsPoolDetached(a.GARMPoolID) {
+			continue
+		}
+		reader := jobs.Reader(a.RepositoryID)
+		if jobs != nil && !config.RetainedOnly && (config.LaneTemplateOnly || a.Staged()) && !exactJobReader(reader, config) {
+			return errWriterJobLifecycle
+		}
+		entry, err := buildGuardedDirWriterEnrollment(ctx, server.Store(), trust, config, rollout, garm, controller, reader)
 		if err != nil {
 			return err
 		}
-		readerTrust, err := securefiles.LoadTLS(config.ReaderTLS)
-		if err != nil {
-			return err
-		}
-		leaseKey := writeranchor.CheckpointKey(leaseTrust.Certificates[0].Leaf)
-		readerKey := writeranchor.CheckpointKey(readerTrust.Certificates[0].Leaf)
-		if leaseKey == "" || readerKey == "" || leaseKey == readerKey {
-			return errConfig
-		}
-		ownerTrust, err := securefiles.LoadTLS(config.OwnerTLS)
-		if err != nil {
-			return err
-		}
-		lease, err := dircustody.NewClient(config.Endpoint, config.ServerSPKI, leaseTrust)
-		if err != nil {
-			return err
-		}
-		reader, err := dircustody.NewClient(config.Endpoint, config.ServerSPKI, readerTrust)
-		if err != nil {
-			return err
-		}
-		var signer ed25519.PrivateKey
-		if config.CreateSeed != "" {
-			raw, err := securefiles.Read(config.CreateSeed, 65)
-			if err != nil {
-				return err
-			}
-			seed, err := hex.DecodeString(string(bytes.TrimSuffix(raw, []byte("\n"))))
-			clear(raw)
-			if err != nil || len(seed) != ed25519.SeedSize {
-				clear(seed)
+		if config.LaneTemplateOnly {
+			if !registerLanes {
 				return errConfig
 			}
-			signer = ed25519.NewKeyFromSeed(seed)
-			clear(seed)
+			templates = append(templates, entry)
+		} else {
+			entries = append(entries, entry)
 		}
-		var provider *tier1writer.GuardedDirProviderEnrollment
-		var originalOwner tier1writer.GuardedDirProviderOwner
-		if config.RetainedOnly && config.OwnerEndpoint != "" {
-			owner, ok := config.Route.ActivatedOwner(active)
-			if !ok {
-				return errConfig
-			}
-			originalOwner, err = tier1writer.NewGuardedDirOwnerClient(config.OwnerEndpoint, owner.OwnerServerLeaf, ownerTrust)
-			if err != nil {
-				return err
-			}
-		}
-		if config.Provider != nil {
-			a := config.Route.Allocation
-			owner, ok := config.Route.ActivatedOwner(active)
-			if !ok {
-				return errConfig
-			}
-			var authority admission.StockProviderAuthority
-			for _, scope := range active.Spec.Scopes {
-				if scope.PoolID == a.GARMPoolID {
-					authority = scope.Authority
-					break
-				}
-			}
-			policy, err := nativeapi.NewGuardedDirPolicy(config.Provider.Policy)
-			if err != nil {
-				return err
-			}
-			source := stockidentity.Configuration{Endpoint: garm.Endpoint, TLS: trust,
-				Provider: authority.ProviderName, Pool: authority.PoolID, ManagedServerKeyPin: garm.ProxyServerKeyPin, ManagedControllerID: controller}
-			dispatch, err := tier1writer.NewGuardedDirOwnerClient(config.OwnerEndpoint, owner.OwnerServerLeaf, ownerTrust)
-			if err != nil {
-				return err
-			}
-			metadata, err := stockjit.NewManaged(ctx, stockjit.Policy{ControllerID: controller, PoolID: a.GARMPoolID,
-				MetadataURL: config.Provider.MetadataURL, GitHubURL: config.Provider.GitHubURL}, source)
-			if err != nil {
-				return err
-			}
-			provider = &tier1writer.GuardedDirProviderEnrollment{Policy: policy, Metadata: metadata, Stock: source, Owner: dispatch}
-		}
-
-		entries = append(entries, tier1writer.GuardedDirWriterEnrollment{Route: config.Route, Lease: lease, Reader: reader, Provider: provider, RetainedOnly: config.RetainedOnly, OriginalOwner: originalOwner,
-			OwnerEndpoint: config.OwnerEndpoint, OwnerTLS: ownerTrust, CreateSigner: signer,
-			ObservePool: func(ctx context.Context, scope admission.StockProviderAuthority) (stockidentity.Observation, error) {
-				return stockidentity.Observe(ctx, stockidentity.Configuration{Endpoint: garm.Endpoint, TLS: trust,
-					Provider: scope.ProviderName, Pool: scope.PoolID, ManagedServerKeyPin: garm.ProxyServerKeyPin, ManagedControllerID: controller})
-			},
-		})
 	}
-	return server.AttachGuardedDirWriter(ctx, entries)
+	if len(entries) != 0 {
+		if err := server.AttachGuardedDirWriter(ctx, entries); err != nil {
+			return err
+		}
+	}
+	for _, tpl := range templates {
+		if err := server.RegisterDirLaneTemplate(tpl.Route.Allocation.Host, tpl); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func startWriterGuardedDirJobs(parent context.Context, store *admission.SQLiteStore, configs []writerGuardedDirConfig, config writerJobLifecycleConfig) (func(), error) {
+func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLiteStore, trust *tls.Config, config writerGuardedDirConfig, rollout *tier1writer.GuardedDirRolloutPolicy, garm writerGarmConfig, controller string, jobs *demandobserver.CIHealthSource) (tier1writer.GuardedDirWriterEnrollment, error) {
+	var entry tier1writer.GuardedDirWriterEnrollment
+	active, _, err := store.LookupTier1Activation(ctx)
+	if err != nil {
+		return entry, err
+	}
+	if !config.Route.PolicyPinned() {
+		return entry, errGuardedDirPolicyPins
+	}
+	if !config.LaneTemplateOnly && !config.Route.ValidDeployed() {
+		return entry, errConfig
+	}
+	leaseTrust, err := securefiles.LoadTLS(config.LeaseTLS)
+	if err != nil {
+		return entry, err
+	}
+	readerTrust, err := securefiles.LoadTLS(config.ReaderTLS)
+	if err != nil {
+		return entry, err
+	}
+	leaseKey := writeranchor.CheckpointKey(leaseTrust.Certificates[0].Leaf)
+	readerKey := writeranchor.CheckpointKey(readerTrust.Certificates[0].Leaf)
+	if leaseKey == "" || readerKey == "" || leaseKey == readerKey {
+		return entry, errConfig
+	}
+	ownerTrust, err := securefiles.LoadTLS(config.OwnerTLS)
+	if err != nil {
+		return entry, err
+	}
+	lease, err := dircustody.NewClient(config.Endpoint, config.ServerSPKI, leaseTrust)
+	if err != nil {
+		return entry, err
+	}
+	reader, err := dircustody.NewClient(config.Endpoint, config.ServerSPKI, readerTrust)
+	if err != nil {
+		return entry, err
+	}
+	var fence tier1writer.GuardedDirGenerationFence
+	if config.Fence != nil {
+		fenceTrust, err := securefiles.LoadTLS(config.Fence.TLS)
+		if err != nil {
+			return entry, err
+		}
+		fenceClient, err := dirfence.NewClient(config.Fence.Endpoint, config.Fence.ServerSPKI, fenceTrust)
+		if err != nil {
+			return entry, err
+		}
+		fence = fenceClient
+	}
+	var intake tier1writer.GuardedDirIntakeReader
+	var brokerComm dirintake.BrokerCommissioner
+	var brokerPub ed25519.PublicKey
+	var generationIntake *dirintake.AuthorityClient
+	var continuity *dirintake.ContinuityClient
+	var continuityPin dirintake.ContinuityPin
+	if config.Intake != nil {
+		if config.Intake.Continuity == nil {
+			return entry, dirintake.ErrContinuityBroken
+		}
+		continuityPin = config.Intake.Continuity.Pin
+		if !config.RetainedOnly {
+			continuity, err = config.Intake.Continuity.Open(config.Intake.ServerSPKI)
+			if err != nil {
+				return entry, err
+			}
+		}
+		intakeTrust, err := securefiles.LoadTLS(config.Intake.TLS)
+		if err != nil {
+			return entry, err
+		}
+		pubRaw, err := hex.DecodeString(config.Intake.PublicKeyHex)
+		if err != nil || len(pubRaw) != ed25519.PublicKeySize {
+			return entry, errConfig
+		}
+		brokerPub = ed25519.PublicKey(pubRaw)
+		intakeClient, err := dirintake.NewAuthorityClient(config.Intake.Endpoint, config.Intake.ServerSPKI, intakeTrust, brokerPub, continuityPin)
+		if err != nil {
+			return entry, err
+		}
+		generationIntake = intakeClient
+		intake = dirintake.NewCoordinator(dirintake.CoordinatorConfig{Authority: intakeClient})
+		brokerComm = intakeClient
+		if config.Intake.CommissionTLS != nil {
+			commTrust, err := securefiles.LoadTLS(*config.Intake.CommissionTLS)
+			if err != nil {
+				return entry, err
+			}
+			commClient, err := dirintake.NewAuthorityClient(config.Intake.Endpoint, config.Intake.ServerSPKI, commTrust, brokerPub, continuityPin)
+			if err != nil {
+				return entry, err
+			}
+			brokerComm = commClient
+		}
+	}
+	var signer ed25519.PrivateKey
+	if config.CreateSeed != "" {
+		raw, err := securefiles.Read(config.CreateSeed, 65)
+		if err != nil {
+			return entry, err
+		}
+		seed, err := hex.DecodeString(string(bytes.TrimSuffix(raw, []byte("\n"))))
+		clear(raw)
+		if err != nil || len(seed) != ed25519.SeedSize {
+			clear(seed)
+			return entry, errConfig
+		}
+		signer = ed25519.NewKeyFromSeed(seed)
+		clear(seed)
+	}
+	var provider *tier1writer.GuardedDirProviderEnrollment
+	var originalOwner tier1writer.GuardedDirProviderOwner
+	if config.RetainedOnly && config.OwnerEndpoint != "" {
+		owner, ok := config.Route.ActivatedOwner(active)
+		if !ok {
+			return entry, errConfig
+		}
+		originalOwner, err = tier1writer.NewGuardedDirOwnerClient(config.OwnerEndpoint, owner.OwnerServerLeaf, ownerTrust)
+		if err != nil {
+			return entry, err
+		}
+	}
+	if config.Provider != nil {
+		a := config.Route.Allocation
+		owner, ok := config.Route.ActivatedOwner(active)
+		if config.LaneTemplateOnly {
+			ok = false
+			for _, scope := range active.Spec.Scopes {
+				if scope.Host != a.Host || scope.GroupID != a.GroupID || scope.RepositoryID != a.RepositoryID || scope.PoolID != a.GARMPoolID ||
+					!active.Spec.GuardsDirPool(a.GARMPoolID) || active.Spec.ControllerID != a.Controller {
+					continue
+				}
+				owner, ok = active.Spec.OwnerForPool(scope.Host, scope.PoolID)
+				break
+			}
+		}
+		var authority admission.StockProviderAuthority
+		if b, pending := active.Spec.PendingBirthScope(a.GARMPoolID); pending {
+			c := config.InitialCommissioning
+			if !config.LaneTemplateOnly || c == nil || c.Scope != b.Scope || c.ServerSPKI != b.CommissionerSPKI {
+				return entry, errConfig
+			}
+			owner = admission.Tier1OwnerIdentityPin{Host: b.Scope.Host, DomainID: b.Scope.DomainID, PolicyDigest: b.Scope.PolicyDigest, OwnerClientLeaf: b.Scope.OwnerClientLeaf, OwnerServerLeaf: b.Scope.OwnerServerLeaf}
+			ok = true
+			authority = b.Authority
+		}
+		if !ok {
+			return entry, errConfig
+		}
+		for _, scope := range active.Spec.Scopes {
+			if scope.PoolID == a.GARMPoolID && !active.Spec.IsPoolDetached(scope.PoolID) {
+				authority = scope.Authority
+				break
+			}
+		}
+		policy, err := nativeapi.NewGuardedDirPolicy(config.Provider.Policy)
+		if err != nil {
+			return entry, err
+		}
+		source := stockidentity.Configuration{Endpoint: garm.Endpoint, TLS: trust,
+			Provider: authority.ProviderName, Pool: authority.PoolID, ManagedServerKeyPin: garm.ProxyServerKeyPin, ManagedControllerID: controller}
+		dispatch, err := tier1writer.NewGuardedDirOwnerClient(config.OwnerEndpoint, owner.OwnerServerLeaf, ownerTrust)
+		if err != nil {
+			return entry, err
+		}
+		metadata, err := stockjit.NewManaged(ctx, stockjit.Policy{ControllerID: controller, PoolID: a.GARMPoolID,
+			MetadataURL: config.Provider.MetadataURL, GitHubURL: config.Provider.GitHubURL}, source)
+		if err != nil {
+			return entry, err
+		}
+
+		provider = &tier1writer.GuardedDirProviderEnrollment{
+			Policy:                  policy,
+			Metadata:                metadata,
+			Stock:                   source,
+			Owner:                   dispatch,
+			BrokerCommission:        brokerComm,
+			BrokerPublicKey:         brokerPub,
+			RequireBrokerCommission: true,
+			RunnerArch:              config.Provider.RunnerArch,
+			RepositoryNumericID:     config.Provider.RepositoryNumericID,
+			AllowedWorkflowIDs:      config.Provider.AllowedWorkflowIDs,
+		}
+	}
+
+	repoNumID := config.RepositoryNumericID
+	if repoNumID == 0 && config.Provider != nil {
+		repoNumID = config.Provider.RepositoryNumericID
+	}
+	entry = tier1writer.GuardedDirWriterEnrollment{
+		GenerationIntake: generationIntake, GenerationContinuity: config.GenerationContinuity, LaneTLS: leaseTrust, LaneLeaseEndpoint: config.Endpoint, LaneReaderEndpoint: config.Endpoint, LaneLeaseServerKeySHA256: config.ServerSPKI,
+		Route: config.Route, Rollout: rollout, RepositoryNumericID: repoNumID,
+		Lease: lease, Reader: reader, Fence: fence, Intake: intake,
+		RequireContinuity: true, RequirePolicyPins: true, ContinuityPin: continuityPin, Continuity: continuity,
+		Provider: provider, RetainedOnly: config.RetainedOnly, OriginalOwner: originalOwner,
+		OwnerEndpoint: config.OwnerEndpoint, OwnerTLS: ownerTrust, CreateSigner: signer,
+		ObservePool: func(ctx context.Context, scope admission.StockProviderAuthority) (stockidentity.Observation, error) {
+			return stockidentity.Observe(ctx, stockidentity.Configuration{Endpoint: garm.Endpoint, TLS: trust,
+				Provider: scope.ProviderName, Pool: scope.PoolID, ManagedServerKeyPin: garm.ProxyServerKeyPin, ManagedControllerID: controller})
+		},
+	}
+	if config.InitialCommissioning != nil {
+		if !config.LaneTemplateOnly {
+			return entry, errConfig
+		}
+		entry.ObserveInitialCommission = config.InitialCommissioning.Observe
+	}
+	if jobs != nil {
+		entry.QueuedWorkflowDefinitionID = jobs.QueuedWorkflowDefinitionID
+	}
+	if config.Provider != nil {
+		entry.AllowedWorkflowIDs = config.Provider.AllowedWorkflowIDs
+	}
+	return entry, nil
+}
+
+func startWriterGuardedDirJobs(parent context.Context, server *tier1writer.Server, cfg writerServeConfig, sources *demandobserver.FleetJobSources) (func(), error) {
+	store := server.Store()
 	active, authority, err := store.LookupTier1Activation(parent)
 	if err != nil || authority.Status != "active" {
 		return nil, errWriterJobLifecycle
 	}
-	var routes []admission.GuardedDirRoute
-	covered := map[string]bool{}
-	for _, entry := range configs {
-		a := entry.Route.Allocation
-		if !a.Staged() {
-			continue
-		}
-		if _, ok := entry.Route.ActivatedOwner(active); !ok {
-			return nil, errWriterJobLifecycle
-		}
-		covered[a.RepositoryID] = true
-		routes = append(routes, entry.Route)
-	}
-	if len(routes) == 0 || len(covered) != len(config.Repositories) {
+	if cfg.GuardedDirJobs == nil || sources == nil {
 		return nil, errWriterJobLifecycle
 	}
-	for _, repo := range config.Repositories {
-		if !covered[repo.GarmID] {
-			return nil, errWriterJobLifecycle
+	covered := map[string]bool{}
+	for _, entry := range cfg.GuardedDir {
+		a := entry.Route.Allocation
+		if !entry.LaneTemplateOnly && !a.Staged() {
+			continue
+		}
+		if !active.Spec.IsPoolDetached(a.GARMPoolID) && !entry.LaneTemplateOnly {
+			if _, ok := entry.Route.ActivatedOwner(active); !ok {
+				return nil, errWriterJobLifecycle
+			}
+		}
+		covered[a.RepositoryID] = true
+	}
+	// A pre-approved repository can be staged in a protected bundle instead
+	// of the startup template list. It still needs an exact locator and pin.
+	if len(covered) < len(cfg.GuardedDirJobs.Repositories) {
+		bundles, err := loadFleetEnrollmentBundles(cfg.FleetDashboard)
+		if err != nil {
+			return nil, err
+		}
+		for _, b := range bundles {
+			if entry := b.LaneTemplate; entry != nil && entry.LaneTemplateOnly && entry.Provider != nil && entry.Route.Allocation.Controller == cfg.Controller && exactJobReader(sources.Reader(entry.Route.Allocation.RepositoryID), *entry) {
+				covered[entry.Route.Allocation.RepositoryID] = true
+			}
 		}
 	}
-	source, err := openWriterLifecycleSource(config)
-	if err != nil {
-		return nil, err
+	if len(covered) == 0 || len(covered) != len(cfg.GuardedDirJobs.Repositories) {
+		return nil, errWriterJobLifecycle
+	}
+	for _, pin := range cfg.GuardedDirJobs.Repositories {
+		if !covered[pin.GarmID] {
+			return nil, errWriterJobLifecycle
+		}
 	}
 	life, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		defer source.Close()
-		cursors := make([]int64, len(routes))
+		cursors := map[string]int64{}
 		timer := time.NewTimer(0)
 		defer timer.Stop()
-		for i := 0; ; i = (i + 1) % len(routes) {
+		for i := 0; ; i++ {
 			select {
 			case <-life.Done():
 				return
 			case <-timer.C:
 			}
+			routes := server.GuardedDirRoutes()
+			if len(routes) == 0 {
+				timer.Reset(writerJobLifecycleInterval)
+				continue
+			}
+			route := routes[i%len(routes)]
+			key := route.Allocation.RequestKey
+			source := sources.Reader(route.Allocation.RepositoryID)
+			if source == nil {
+				timer.Reset(writerJobLifecycleInterval)
+				continue
+			}
 			cycle, stop := context.WithTimeout(life, 45*time.Second)
-			cursor, _ := source.ObserveGuardedDirJobs(cycle, store, authority.Generation, routes[i], cursors[i], writerJobLifecycleLookback)
+			cursor, _ := source.ObserveGuardedDirJobs(cycle, store, authority.Generation, route, cursors[key], writerJobLifecycleLookback)
 			stop()
-			cursors[i] = cursor
+			cursors[key] = cursor
 			timer.Reset(writerJobLifecycleInterval)
 		}
 	}()

@@ -52,8 +52,12 @@ func readGuardedDirPath(path string, flags uint64) (*os.File, error) {
 }
 
 func openGuardedDir(parent int, path string, flags, resolve uint64) (*os.File, error) {
+	flags |= unix.O_CLOEXEC | unix.O_NOFOLLOW
+	if flags&unix.O_PATH == 0 {
+		flags |= unix.O_NONBLOCK
+	}
 	fd, err := unix.Openat2(parent, path, &unix.OpenHow{
-		Flags:   flags | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK,
+		Flags:   flags,
 		Resolve: resolve | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
 	})
 	if err != nil {
@@ -114,7 +118,7 @@ func guardedLoopMatches(a nativeidentity.DirAllocation, info *unix.LoopInfo64, d
 func readGuardedLoop(fd int, a nativeidentity.DirAllocation) bool {
 	var st unix.Stat_t
 	if unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFBLK || st.Uid != 0 || st.Mode&0o077 != 0 ||
-		unix.Major(uint64(st.Rdev)) != a.SourceDirectory.DeviceMajor || unix.Minor(uint64(st.Rdev)) != a.SourceDirectory.DeviceMinor {
+		unix.Major(uint64(st.Rdev)) != 7 || unix.Minor(uint64(st.Rdev)) != a.LoopIndex {
 		return false
 	}
 	var sequence uint64
@@ -143,6 +147,93 @@ func readGuardedBacking(fd int, a nativeidentity.DirAllocation) bool {
 
 func compactDirUUID(uuid string) string {
 	return uuid[:8] + uuid[9:13] + uuid[14:18] + uuid[19:23] + uuid[24:]
+}
+
+// GuardedDirUsage is an attributable observation of one enrolled runner's own
+// ext4 filesystem and the exact block device backing it. UsedBytes and
+// TotalBytes describe only the runner's mounted filesystem, never host free
+// space. Device is the canonical "major:minor" cgroup io.stat key.
+type GuardedDirUsage struct {
+	AllocationSHA256 string    `json:"allocation_sha256"`
+	Device           string    `json:"device"`
+	UsedBytes        uint64    `json:"used_bytes"`
+	TotalBytes       uint64    `json:"total_bytes"`
+	ObservedAt       time.Time `json:"observed_at"`
+}
+
+// ProbeGuardedDirUsage rechecks the enrolled backing file, loop device,
+// optional dm-linear target and private SourceDirectory mount, then reads the
+// occupied byte gauge from that exact mounted filesystem. It performs no Incus
+// or kernel mutation and grants no custody, sizing or retirement authority.
+func ProbeGuardedDirUsage(ctx context.Context, a nativeidentity.DirAllocation, paths GuardedDirPaths) (GuardedDirUsage, error) {
+	var empty GuardedDirUsage
+	if ctx == nil || ctx.Err() != nil || !a.Valid() || !a.Staged() || filepath.Dir(paths.BackingFile) != paths.BackingDirectory {
+		return empty, ErrGuardedDirObservation
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var uts unix.Utsname
+	if unix.Uname(&uts) != nil || unix.ByteSliceToString(uts.Release[:]) != a.KernelRelease {
+		return empty, ErrGuardedDirObservation
+	}
+	outer, err := readGuardedDirPath(paths.BackingDirectory, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return empty, err
+	}
+	defer outer.Close()
+	var backingDirectory unix.Stat_t
+	if unix.Fstat(int(outer.Fd()), &backingDirectory) != nil || backingDirectory.Uid != 0 || backingDirectory.Gid != 0 || backingDirectory.Mode&0o077 != 0 {
+		return empty, ErrGuardedDirObservation
+	}
+	inner, err := readGuardedDirPath(paths.SourceDirectory, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return empty, err
+	}
+	defer inner.Close()
+	backing, err := openGuardedDir(int(outer.Fd()), filepath.Base(paths.BackingFile), unix.O_RDONLY, unix.RESOLVE_BENEATH|unix.RESOLVE_NO_XDEV)
+	if err != nil {
+		return empty, err
+	}
+	defer backing.Close()
+	loop, err := readGuardedDirPath(fmt.Sprintf("/dev/loop%d", a.LoopIndex), unix.O_RDONLY)
+	if err != nil {
+		return empty, err
+	}
+	defer loop.Close()
+	device := fmt.Sprintf("7:%d", a.LoopIndex)
+	extra := func() bool {
+		if a.DeviceMapper.Present() {
+			if VerifyGuardedDirDM(a.DeviceMapper, a.LoopIndex) != nil {
+				return false
+			}
+			device = fmt.Sprintf("%d:%d", a.DeviceMapper.DeviceMajor, a.DeviceMapper.DeviceMinor)
+		}
+		return currentLocalDirectoryMount(ctx, outer, guardedDirMountReview(a, a.BackingDirectory, false)) &&
+			currentLocalDirectoryMount(ctx, inner, guardedDirMountReview(a, a.SourceDirectory, true)) &&
+			readGuardedBacking(int(backing.Fd()), a) && readGuardedLoop(int(loop.Fd()), a)
+	}
+	if !extra() {
+		return empty, ErrGuardedDirObservation
+	}
+	var innerFS unix.Statfs_t
+	at := time.Now().UTC()
+	if unix.Fstatfs(int(inner.Fd()), &innerFS) != nil {
+		return empty, ErrGuardedDirObservation
+	}
+	if _, ok := guardedDirAvailable(innerFS); !ok || innerFS.Blocks < innerFS.Bfree ||
+		innerFS.Blocks > math.MaxUint64/uint64(innerFS.Frsize) || !extra() || !currentGuardedDirNames(outer, paths, a) || ctx.Err() != nil {
+		return empty, ErrGuardedDirObservation
+	}
+	frsize := uint64(innerFS.Frsize)
+	return GuardedDirUsage{
+		AllocationSHA256: a.Digest(),
+		Device:           device,
+		UsedBytes:        (innerFS.Blocks - innerFS.Bfree) * frsize,
+		TotalBytes:       innerFS.Blocks * frsize,
+		ObservedAt:       at,
+	}, nil
 }
 
 // ProbeGuardedDirAllocation rechecks the already enrolled loop relationship
@@ -186,6 +277,9 @@ func ProbeGuardedDirAllocation(ctx context.Context, a nativeidentity.DirAllocati
 	}
 	defer loop.Close()
 	extra := func() bool {
+		if a.DeviceMapper.Present() && VerifyGuardedDirDM(a.DeviceMapper, a.LoopIndex) != nil {
+			return false
+		}
 		return currentLocalDirectoryMount(ctx, outer, guardedDirMountReview(a, a.BackingDirectory, false)) &&
 			currentLocalDirectoryMount(ctx, inner, guardedDirMountReview(a, a.SourceDirectory, true)) &&
 			readGuardedBacking(int(backing.Fd()), a) && readGuardedLoop(int(loop.Fd()), a)

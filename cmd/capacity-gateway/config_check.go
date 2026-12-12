@@ -26,6 +26,9 @@ var errStaticConfig = errors.New("static configuration check failed")
 // It cannot establish persisted policy, reachability, fencing or readiness.
 func checkStaticConfig(c configuration, provision bool) error {
 	fail := func() error { return errStaticConfig }
+	if validateCommissioningMode(c, provision, false) != nil {
+		return fail()
+	}
 	if c.EnableActiveTier1Writer {
 		if checkActiveTier1WriterStaticConfig(c, provision) != nil {
 			return fail()
@@ -89,7 +92,7 @@ func checkStaticConfig(c configuration, provision bool) error {
 		n, pe := strconv.Atoi(port)
 		return e == nil && ip != nil && ip.IsLoopback() && pe == nil && n >= 0 && n <= 65535
 	}
-	if !loopback(c.Listen) || c.Controller == "" || strings.ContainsRune(c.Controller, 0) || c.Database == "" || c.IdentityFile == "" || len(c.Pools) == 0 || len(c.Hosts) == 0 {
+	if !loopback(c.Listen) || c.Controller == "" || strings.ContainsRune(c.Controller, 0) || c.Database == "" || c.IdentityFile == "" || (!c.CommissioningOnly && (len(c.Pools) == 0 || len(c.Hosts) == 0)) {
 		return fail()
 	}
 	if validateIncusObservationMode(c, provision) != nil {
@@ -114,7 +117,7 @@ func checkStaticConfig(c configuration, provision bool) error {
 	if _, err := nativeStockScopes(c); err != nil {
 		return fail()
 	}
-	if len(c.ProviderFingerprints) == 0 {
+	if !c.CommissioningOnly && len(c.ProviderFingerprints) == 0 {
 		return fail()
 	}
 	if len(c.PreparationPools) > 0 {
@@ -437,7 +440,7 @@ func checkStaticConfig(c configuration, provision bool) error {
 	if a.EnableExperimentalOnboardingProbes && a.IncusOnboarding == nil {
 		return fail()
 	}
-	if _, ok := tier2StockStagePin(a); !ok {
+	if _, ok := tier2StockStagePin(a); !ok || !validNativeRepositoryScopes(a) {
 		return fail()
 	}
 	if !validTier2RepoOriginConfig(a) {

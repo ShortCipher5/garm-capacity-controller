@@ -21,7 +21,7 @@ export function validatePreparationView(v) {
   if (!Array.isArray(v?.targets) || v.targets.length > 8 || new Set(v.targets.map(t => t?.target_id)).size !== v.targets.length || !v.targets.every(t => text(t.target_id, 64) && text(t.address, 45) && text(t.admin_user, 32) && fingerprint(t.host_key_fingerprint) && fingerprint(t.admin_key_fingerprint) && hash(t.manifest_digest) && hash(t.script_sha256) && Number.isInteger(t.port) && t.port > 0 && t.port <= 65535 && hash(t.preparation_id) && hash(t.review_digest) && Number.isSafeInteger(t.bundle_bytes) && t.bundle_bytes > 0 && t.bundle_bytes <= 512 * 1024 * 1024 && t.activation_authorized === false && validPreparationState(t.state, t) && (t.diagnostic===undefined||validPreparedDiagnostic(t)))) throw new Error('Unsupported native preparation status. Clear the review and reload.');
   return v;
 }
-export async function nativePreparationRequest(token, target = null, inspectOnly = false, {fetcher = fetch, signal} = {}) {
+export async function nativePreparationRequest(token, target = null, inspectOnly = false, /** @type {import("./client.js").FetchOptions} */ {fetcher = fetch, signal} = {}) {
   if (!hash(token)) throw new Error('Enter the separate native preparation token.');
   if (target && (!validatePreparationView({targets:[target]}) || typeof inspectOnly !== 'boolean' || (!inspectOnly && (target.state.status !== 'not_started' || target.state.attempt)) || (inspectOnly && target.state.status === 'not_started') || target.state.attempt?.sequence === 1024)) throw new Error('Reload and review the exact preparation action. Unknown outcomes permit inspection only, never another upload.');
   const body = target ? {target_id:target.target_id, review_digest:target.review_digest, confirm_prepare:true, inspect_only:inspectOnly} : null;
@@ -38,7 +38,7 @@ export async function nativePreparationRequest(token, target = null, inspectOnly
   return value;
 }
 
-export async function preparedDiagnosticRequest(token,target,{fetcher=fetch,signal}={}){
+export async function preparedDiagnosticRequest(token,target,/** @type {import("./client.js").FetchOptions} */ {fetcher=fetch,signal}={}){
  if(!hash(token)||!validPreparedDiagnostic(target))throw Error('Load the exact prepared diagnostic recipe and enter the separate preparation token.');
  validatePreparationView({targets:[target]});
  const unavailable='Prepared diagnostic unavailable or cancelled. No report is confirmed. Reload the reviewed target before another explicit read; no automatic retry was made.';

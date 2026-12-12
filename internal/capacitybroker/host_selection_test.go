@@ -228,3 +228,21 @@ func TestNamedGroupPlannerUsesRemainingCapacityOnce(t *testing.T) {
 		}
 	}
 }
+
+func TestPriorityAgingServesOldestFittingQueueBeforeNewUrgentWork(t *testing.T) {
+	now := time.Now().UTC()
+	size := Resources{1000, 1024, 4096, 1}
+	s := Snapshot{Complete: true, Revision: "mixed-priorities", ObservedAt: now, Global: size, Hosts: map[string]Host{"host": {Budget: size, AcceptNew: true}},
+		Repositories: map[string]Repository{"build": {MaxRunners: 4, Weight: 2}, "release": {MaxRunners: 4, Priority: 5, Weight: 1}},
+		Pools:        map[string]Pool{"build": {Repository: "build", Size: size, Hosts: []string{"host"}, MaxRunners: 4}, "release": {Repository: "release", Size: size, Hosts: []string{"host"}, MaxRunners: 4}}}
+	for _, tc := range []struct {
+		age  time.Duration
+		want string
+	}{{time.Minute, "release"}, {priorityAgingWindow, "build"}} {
+		jobs := []QueuedDemand{{ID: "build-job", Candidates: []string{"build"}, CreatedAt: now.Add(-tc.age)}, {ID: "release-job", Candidates: []string{"release"}, CreatedAt: now}}
+		plan, err := BuildForJobs(s, Options{Now: now, MaxAge: time.Minute, MaxAssignments: 4}, jobs)
+		if err != nil || len(plan.Assignments) != 1 || plan.Assignments[0].Pool != tc.want {
+			t.Fatalf("age %s assignments=%+v error=%v", tc.age, plan.Assignments, err)
+		}
+	}
+}

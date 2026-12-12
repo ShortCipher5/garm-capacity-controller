@@ -19,6 +19,7 @@ import (
 // DemandClient is a read-only, repository-scoped stock-GARM observation adapter.
 // It has no settings writer, grant API or provider admission capability.
 type DemandClient struct {
+	fleetPools        map[string]FleetPoolPin
 	discovery         *PoolDiscoveryClient
 	repositories      map[string]bool
 	registrationOwner *runningRegistrationOwner // managed-report lifetime only
@@ -29,7 +30,8 @@ type QueuedJob struct {
 	Labels        []string  `json:"labels"`
 	CreatedAt     time.Time `json:"created_at"`
 	// Locked means GARM has already attempted placement; it is not completion.
-	Locked bool `json:"locked"`
+	Locked             bool `json:"locked"`
+	lockedByRepository bool
 	// Each job appears once even when several pools match. Do not count each
 	// candidate as an independent job or infer an authoritative assignment.
 	CandidatePoolIDs []string `json:"candidate_pool_ids"`
@@ -37,6 +39,11 @@ type QueuedJob struct {
 	// Advisory-only: never grant, inflight or new-runner eligibility.
 	IdleOnlyPoolIDs []string `json:"idle_only_pool_ids,omitempty"`
 }
+
+// LockedByRepository reports an exact source-observed stock repository lock.
+// The lock records an attempted placement, not a runner assignment.
+func (j QueuedJob) LockedByRepository() bool { return j.Locked && j.lockedByRepository }
+
 type RunnerSupply struct {
 	PoolID   string `json:"pool_id"`
 	Idle     int64  `json:"idle"`
@@ -201,6 +208,7 @@ func (c *DemandClient) jobs(ctx context.Context, idleBlocked map[string]bool) ([
 				return nil, ErrManagement
 			}
 			j.Locked = true
+			j.lockedByRepository = locked == repo
 		}
 		out = append(out, j)
 	}
@@ -271,6 +279,13 @@ func (c *DemandClient) observeScoped(ctx context.Context, assessIdle bool, regis
 	last, e := c.discovery.DiscoverPools(ctx)
 	if e != nil || ctx.Err() != nil {
 		return DemandObservation{}, ErrManagement
+	}
+	for _, pools := range [][]DiscoveredPool{first.Pools, last.Pools} {
+		for _, pool := range pools {
+			if pin, ok := c.fleetPools[pool.ID]; ok && (pool.OwnerKind != "repository" || pool.OwnerID != pin.Repository || pool.ProviderName != pin.Provider) {
+				return DemandObservation{}, ErrManagement
+			}
+		}
 	}
 	before := scopedPools(first, c.repositories)
 	after := scopedPools(last, c.repositories)

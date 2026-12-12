@@ -9,7 +9,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/mattn/go-sqlite3"
 	"golang.org/x/sys/unix"
 	"net/url"
 	"os"
@@ -109,14 +109,17 @@ func private(path string, dir bool) (os.FileInfo, bool) {
 	if e != nil {
 		return nil, false
 	}
+	return info, privateInfo(info, dir)
+}
+func privateInfo(info os.FileInfo, dir bool) bool {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || st.Uid != uint32(os.Geteuid()) {
-		return nil, false
+		return false
 	}
 	if dir {
-		return info, info.Mode() == os.ModeDir|0700
+		return info.Mode() == os.ModeDir|0700
 	}
-	return info, info.Mode() == 0600 && st.Nlink == 1
+	return info.Mode() == 0600 && st.Nlink == 1
 }
 func localFS(path string) bool {
 	var s unix.Statfs_t
@@ -131,13 +134,16 @@ func localFS(path string) bool {
 }
 func sidecars(path string, allowRollback bool) bool {
 	for _, x := range []string{"-wal", "-shm", "-journal"} {
-		if _, e := os.Lstat(path + x); errors.Is(e, os.ErrNotExist) {
+		// A rollback journal can disappear between two stats during commit.
+		// Validate the exact entry we observed, including ownership and links.
+		info, e := os.Lstat(path + x)
+		if errors.Is(e, os.ErrNotExist) {
 			continue
 		}
 		if x != "-journal" || !allowRollback {
 			return false
 		}
-		if _, ok := private(path+x, false); !ok {
+		if e != nil || !privateInfo(info, false) {
 			return false
 		}
 	}
@@ -376,12 +382,23 @@ func (s *Store) tx(ctx context.Context, write bool, op func(context.Context, *sq
 	if !alive() {
 		return ErrUnavailable
 	}
-	tx, e := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: !write})
-	if e != nil {
-		return ErrUnavailable
+	// A competing BEGIN IMMEDIATE can hold the lock longer than a single
+	// SQLite busy interval. Wait only for acquisition, inside the original
+	// request deadline. Never retry a mutation or an uncertain commit.
+	var tx *sql.Tx
+	for {
+		var err error
+		tx, err = s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: !write})
+		if err == nil {
+			break
+		}
+		var sqliteErr sqlite3.Error
+		if !write || !errors.As(err, &sqliteErr) || sqliteErr.Code != sqlite3.ErrBusy || !alive() || !s.current() {
+			return ErrUnavailable
+		}
 	}
 	defer tx.Rollback()
-	if !s.check(ctx, tx, write) {
+	if !alive() || !s.current() || !s.check(ctx, tx, write) {
 		return ErrUnavailable
 	}
 	status, e := readStatus(ctx, tx)

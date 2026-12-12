@@ -4,9 +4,11 @@ package tier1writer
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 )
 
@@ -21,6 +23,37 @@ const (
 // provider response cannot implement this contract by itself.
 type GuardedDirIntakeReader interface {
 	VerifyClosed(context.Context, admission.GuardedDirDrainTarget) (string, error)
+}
+
+func (s *Server) guardedDirOpening(ctx context.Context, lane GuardedDirWriterEnrollment, generation uint64, name string) (dirintake.ContinuityBinding, *dirintake.ContinuityEnvelope, error) {
+	raw, err := s.store.ReadGuardedDirBrokerCommission(ctx, lane.Route, generation)
+	var receipt dirintake.CommissionReceipt
+	if err != nil || json.Unmarshal(raw, &receipt) != nil || receipt.Statement.RunnerName != name {
+		return dirintake.ContinuityBinding{}, nil, dirintake.ErrContinuityBroken
+	}
+	stmt := receipt.Statement
+	binding := dirintake.BindContinuity(lane.Route.Allocation, stmt.RunnerID, name)
+	if err := lane.ContinuityPin.VerifyOpening(stmt.Continuity, binding, stmt.CommissionedAt); err != nil {
+		return dirintake.ContinuityBinding{}, nil, err
+	}
+	return binding, stmt.Continuity, nil
+}
+
+func (s *Server) verifyGuardedDirIntake(ctx context.Context, lane GuardedDirWriterEnrollment, generation uint64, target admission.GuardedDirDrainTarget) (string, error) {
+	if !lane.RequireContinuity {
+		return lane.Intake.VerifyClosed(ctx, target)
+	}
+	reader, ok := lane.Intake.(interface {
+		VerifyClosedForOpening(context.Context, admission.GuardedDirDrainTarget, dirintake.ContinuityEnvelope) (string, error)
+	})
+	if !ok {
+		return "", dirintake.ErrContinuityBroken
+	}
+	binding, opening, err := s.guardedDirOpening(ctx, lane, generation, target.Original.PreStart.NativeName)
+	if err != nil || binding.RunnerID != target.RunnerID {
+		return "", dirintake.ErrContinuityBroken
+	}
+	return reader.VerifyClosedForOpening(ctx, target, *opening)
 }
 
 type guardedDirRetirementClaimRequest struct {
@@ -57,7 +90,7 @@ func (s *Server) serveDirRetirementClaim(w http.ResponseWriter, r *http.Request,
 		writeJSON(w, http.StatusOK, target)
 		return
 	}
-	fence, err := lane.Intake.VerifyClosed(ctx, target)
+	fence, err := s.verifyGuardedDirIntake(ctx, lane, in.Generation, target)
 	if err != nil || !isHexLen(fence, 32) {
 		failed()
 		return

@@ -25,6 +25,7 @@ type provisionalKernelKey struct {
 	initPID              int
 	startTicks           uint64
 	cgroupDev, cgroupIno uint64
+	device               string
 }
 
 type provisionalRingPoint struct {
@@ -47,6 +48,10 @@ type provisionalPointRing struct {
 	truncated, refused bool
 	lastCPU            uint64
 	hasCPU             bool
+	lastDiskRead       uint64
+	hasDiskRead        bool
+	lastDiskWrite      uint64
+	hasDiskWrite       bool
 }
 
 func (r *provisionalPointRing) refuse() error {
@@ -61,14 +66,7 @@ func monotonicProvisionalTime(t time.Time) bool {
 }
 
 func cloneProvisionalPoint(p provisionalRingPoint) provisionalRingPoint {
-	if p.point.CPUNanos != nil {
-		v := *p.point.CPUNanos
-		p.point.CPUNanos = &v
-	}
-	if p.point.MemoryBytes != nil {
-		v := *p.point.MemoryBytes
-		p.point.MemoryBytes = &v
-	}
+	p.point = clonePoint(p.point)
 	return p
 }
 
@@ -80,7 +78,10 @@ func (r *provisionalPointRing) append(key provisionalKernelKey, p provisionalRin
 	if key.bootID == ([16]byte{}) || key.initPID <= 0 || key.startTicks == 0 || key.cgroupIno == 0 ||
 		o.CgroupDev != key.cgroupDev || o.CgroupIno != key.cgroupIno ||
 		o.Before.IsZero() || o.After.Before(o.Before) || o.After.Sub(o.Before) > cihealth.MaxJobResourceGap ||
-		(o.CPUNanos == nil && o.MemoryBytes == nil) || o.Device != "" || o.DiskReadBytes != nil || o.DiskWriteBytes != nil ||
+		(o.CPUNanos == nil && o.MemoryBytes == nil && o.DiskReadBytes == nil && o.DiskWriteBytes == nil && o.DiskUsedBytes == nil) ||
+		o.Device != key.device ||
+		key.device == "" && (o.DiskReadBytes != nil || o.DiskWriteBytes != nil || o.DiskUsedBytes != nil) ||
+		key.device != "" && o.DiskUsedBytes == nil ||
 		!monotonicProvisionalTime(p.localBefore) || !monotonicProvisionalTime(p.localAfter) ||
 		p.localAfter.Before(p.localBefore) || p.localAfter.Sub(p.localBefore) > cihealth.MaxJobResourceGap {
 		return r.refuse()
@@ -95,7 +96,9 @@ func (r *provisionalPointRing) append(key provisionalKernelKey, p provisionalRin
 		if r.key != key || p.localBefore.Before(prev.localAfter) || !p.localAfter.After(prev.localAfter) ||
 			p.localAfter.Sub(prev.localBefore) > cihealth.MaxJobResourceGap ||
 			o.Before.Before(prev.point.After) || !o.After.After(prev.point.After) ||
-			(o.CPUNanos != nil && r.hasCPU && *o.CPUNanos < r.lastCPU) {
+			(o.CPUNanos != nil && r.hasCPU && *o.CPUNanos < r.lastCPU) ||
+			(o.DiskReadBytes != nil && r.hasDiskRead && *o.DiskReadBytes < r.lastDiskRead) ||
+			(o.DiskWriteBytes != nil && r.hasDiskWrite && *o.DiskWriteBytes < r.lastDiskWrite) {
 			return r.refuse()
 		}
 	} else {
@@ -103,6 +106,12 @@ func (r *provisionalPointRing) append(key provisionalKernelKey, p provisionalRin
 	}
 	if o.CPUNanos != nil {
 		r.lastCPU, r.hasCPU = *o.CPUNanos, true
+	}
+	if o.DiskReadBytes != nil {
+		r.lastDiskRead, r.hasDiskRead = *o.DiskReadBytes, true
+	}
+	if o.DiskWriteBytes != nil {
+		r.lastDiskWrite, r.hasDiskWrite = *o.DiskWriteBytes, true
 	}
 	p = cloneProvisionalPoint(p)
 	if n < limit {

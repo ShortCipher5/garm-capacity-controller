@@ -1,42 +1,58 @@
 # Private dir storage custodian
 
 This command is absent from existing service units and disabled by default. Its
-two subcommands take the same owner-only configuration file.
+subcommands take the same owner-only configuration file:
 
 ```
 capacity-dir-custodian provision PRIVATE_CONFIG
+capacity-dir-custodian preflight PRIVATE_CONFIG
 capacity-dir-custodian serve PRIVATE_CONFIG
+capacity-dir-custodian serve --allow-experimental-dir-platform-custody PRIVATE_CONFIG
 ```
 
-Provision writes an immutable enrollment into a new, already-created private
-0700 ext4 journal directory outside the allocation mount. It does not create,
+`provision` writes an immutable enrollment into a new, already-created private
+`0700` ext4 journal directory outside the allocation mount. It does not create,
 attach, mount or reformat storage. Keep the journal across process restarts.
-Serve binds a literal loopback HTTPS address with separate pinned owner,
-reader and storage-anchor TLS roles. The installed command currently serves
-retained evidence only. New leases and physical retirement stay held until
-the platform exclusion mechanism is wired and commissioned. Use the existing
-retirement anchor protocol with its own binding
-and dedicated journal/head stores for this allocation. The configured initial
-head must come from independent commissioning. Never use the owner write
-journal as the storage anchor.
 
-The enrollment contains the original `allocation`, `paths`, a relative root
-path beneath the enrolled mount, an `exclusion_policy_sha256` and the
-`initial_head` (the anchor's epoch and checkpoint). Keep the native owner's
-receipt key, host enforcer key, and storage signing key separate. The key and
-TLS fields pin separately supplied material; provision generates no keys.
+`preflight` performs read-only checks of the allocation, outer/inner mounts,
+loop identity, and optional `platform_enforcement` kernel controls (AppArmor
+LSM enforcement, pinned BPF cgroup device filter, mount namespace and
+capability bounding-set checks) and prints clear hold reasons without mutating
+host state or starting a listener.
 
-The owner role's lease and retirement operations require the commissioned
-exclusion mechanism in addition to the signed original evidence. The reader
-can read or recover publication of an existing positive terminal
-record. Recovery never retries physical retirement. A missing original
-record, incomplete kernel result, noncurrent anchor or replaced identity
-holds the charge. Preserve all records after any unsuccessful response.
+`serve` binds a literal loopback HTTPS address with separate pinned owner,
+reader and storage-anchor TLS roles:
 
-The signed exclusion permit is an installed authority contract. Its issuer must
-enforce exclusive access to the original loop index, mount and backing inode
-for the lifetime of the allocation, including from other privileged actors,
-and keep that exclusion while a syscall is in flight. Private directory mode,
-a lockfile, a mount namespace and a signed configuration alone cannot enforce
-this against host root. Root outside the enforcing boundary is trusted.
-Hosts that cannot commission that boundary must leave custody disabled.
+- **Default (without `--allow-experimental-dir-platform-custody`)**: serves
+  retained evidence only (`/v1/receipt`, `/v1/recover`, `/v1/checkpoint`). New
+  leases and physical retirement stay held.
+- **Explicit opt-in (`--allow-experimental-dir-platform-custody`)**: requires
+  a configured `platform_enforcement` block matching the `debian13-linux612-apparmor-bpf-cgroup-mntns/v1`
+  boundary (`ComputePlatformPolicySHA256` must equal `enrollment.exclusion_policy_sha256`).
+  Verifies the live kernel controls before serving, before/after every lease,
+  and before every destructive syscall in `WithdrawGuardedDirAllocationWithFence`.
+
+## Privilege boundary
+
+- **Trusted platform**: Linux 6.12 kernel, host PID 1 (`systemd`), and
+  root-administered platform commissioning (`capacity-dir-custodian`, AppArmor
+  profile loading, `bpffs` device-filter pinning, and the separate retirement
+  anchor). Unconfined host root outside this declared platform boundary is
+  trusted and out of scope.
+- **Excluded non-platform actors**: private `incusd` daemon, container guests,
+  native owner, writer, gateway, GARM, writer restore tooling, and confined host
+  services.
+- **Prevented vectors through retirement**:
+  - Competing backing-inode access (including `O_PATH` traversal and
+    `open_by_handle_at`) via mode-`0700` custodian backing directory,
+    `InaccessiblePaths` tmpfs mask in daemon mount namespace, AppArmor `deny`
+    rules on `<backing_directory>/` and `<backing_directory>/**`, and dropped
+    `CAP_DAC_READ_SEARCH`.
+  - Loop device opens and rebinds via deny-all-block / no-loop-control pinned
+    `BPF_PROG_TYPE_CGROUP_DEVICE` filter on the private daemon cgroup, AppArmor
+    `deny /dev/loop*` & `deny /dev/loop-control`, and exclusive host-side
+    `loop-<index>.lock` reservation bound to boot, allocation, and diskseq.
+  - Mount/export changes via non-shared private mount namespace, private
+    propagation verification on `source_directory`, and non-detached
+    `UMOUNT_NOFOLLOW` + positive `LOOP_CTL_REMOVE` + `F_SETLEASE(F_WRLCK)` +
+    `unlinkat` with `nlink == 0`.

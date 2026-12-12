@@ -151,14 +151,8 @@ func checkTier1PlacementPressureTx(tx *sql.Tx, act Tier1ActivationRecord, auth T
 	if scope.Host == "" || scope.Host != p.Host || scope.PoolID != authority.PoolID {
 		return ErrTier1PlacementPressureUnavailable
 	}
-	var owner Tier1OwnerIdentityPin
-	for _, c := range act.Spec.Owners {
-		if c.Host == scope.Host {
-			owner = c
-			break
-		}
-	}
-	if owner.DomainBindingSequence != p.DomainBinding {
+	owner, validOwner := act.Spec.OwnerForPool(scope.Host, scope.PoolID)
+	if !validOwner || owner.DomainBindingSequence != p.DomainBinding {
 		return ErrTier1PlacementPressureUnavailable
 	}
 	profiles, err := sqliteBrokerPoolProfiles(tx)
@@ -177,8 +171,7 @@ func checkTier1PlacementPressureTx(tx *sql.Tx, act Tier1ActivationRecord, auth T
 		live.OwnerClientLeaf != owner.OwnerClientLeaf || live.OwnerServerLeaf != owner.OwnerServerLeaf {
 		return ErrTier1PlacementPressureUnavailable
 	}
-	host, err := scanHostBinding(tx.QueryRow(`SELECT host,server_key,origin,scope,server_name,server_version,bound_sequence,bound_at
- FROM host_bindings WHERE host=?`, p.Host).Scan)
+	host, err := exactNativeHostTx(tx, p.Host, domain.HostBindingSequence)
 	if err != nil || host.Sequence != domain.HostBindingSequence {
 		return ErrTier1PlacementPressureUnavailable
 	}

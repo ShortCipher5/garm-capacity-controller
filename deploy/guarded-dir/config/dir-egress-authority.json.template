@@ -1,0 +1,59 @@
+{
+  "enable_disposable_authority": false,
+  "native_owner": null,
+  "enrollment": {
+    "capsule": {
+      "nspawn": "/usr/bin/systemd-nspawn",
+      "nspawn_sha256": "<approved-systemd-nspawn-sha256>",
+      "runtime_root": "/var/lib/garm-dir-egress-authority/runtime",
+      "stage_sha256": "<approved-dir-egress-stage-sha256>",
+      "native_sha256": "<approved-incusd-sha256>",
+      "broker_prefix": "10.202.0.1/30",
+      "broker_port": 9448
+    },
+    "runtime_manifest": "/etc/garm-dir-egress-authority/runtime-manifest.json",
+    "runtime_manifest_sha256": "<canonical-runtime-manifest-sha256>",
+    "allocation": {},
+    "paths": {
+      "backing_directory": "/var/lib/garm-dir-custody/backing",
+      "backing_file": "/var/lib/garm-dir-custody/backing/disposable.img",
+      "source_directory": "/var/lib/garm-dir-custody/mounts/disposable"
+    },
+    "lxc_version": "<exact-installed-LXC-version>",
+    "runner_id": 0,
+    "runner_name": "",
+    "lease_id": "<one-use-64-hex-lease-id>",
+    "generation_fence_endpoint": "https://<private-fence-address>:9446",
+    "generation_fence_spki_sha256": "<fence-server-SPKI-sha256>",
+    "relay_address": "<private-broker-address>:9451",
+    "relay_spki_sha256": "<broker-relay-server-SPKI-sha256>",
+    "storage_platform": null
+  },
+  "signer_seed_file": "/etc/garm-dir-egress-authority/continuity.seed",
+  "proof_tls": {
+    "ca": "/etc/garm-dir-egress-authority/reader-ca.pem",
+    "certificate": "/etc/garm-dir-egress-authority/proof-server.pem",
+    "key": "/etc/garm-dir-egress-authority/proof-server.key"
+  },
+  "proof_listen": "127.0.0.1:9449",
+  "broker_reader_spki_sha256": "<broker-continuity-reader-SPKI-sha256>",
+  "writer_reader_spki_sha256": "<writer-continuity-reader-SPKI-sha256>",
+  "relay_client_tls": {
+    "ca": "/etc/garm-dir-egress-authority/relay-ca.pem",
+    "certificate": "/etc/garm-dir-egress-authority/relay-client.pem",
+    "key": "/etc/garm-dir-egress-authority/relay-client.key"
+  },
+  "generation_fence_tls": {
+    "ca": "/etc/garm-dir-egress-authority/fence-reader-ca.pem",
+    "certificate": "/etc/garm-dir-egress-authority/fence-reader.pem",
+    "key": "/etc/garm-dir-egress-authority/fence-reader.key"
+  },
+  "stock_tls": {
+    "ca": "/etc/garm-dir-egress-authority/stock-reader-ca.pem",
+    "certificate": "/etc/garm-dir-egress-authority/stock-reader.pem",
+    "key": "/etc/garm-dir-egress-authority/stock-reader.key"
+  },
+  "stock_endpoint": "https://<managed-stock-reader-address>:9430",
+  "stock_spki_sha256": "<managed-stock-server-SPKI-sha256>",
+  "stock_provider": "<exact-stock-provider>"
+}

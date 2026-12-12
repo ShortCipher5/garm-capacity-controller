@@ -201,6 +201,7 @@ const sqliteTier1ActiveOnlySchema = sqliteTier1ActiveReleasesTableSQL + ";\n" +
 // Tier1OwnerIdentityPin binds one enrolled native domain on one host inside
 // the active Tier 1 activation record.
 type Tier1OwnerIdentityPin struct {
+	PoolID                string `json:"pool_id,omitempty"`
 	Host                  string `json:"host"`
 	DomainBindingSequence int64  `json:"domain_binding_sequence"`
 	DomainID              string `json:"domain_id"`
@@ -223,6 +224,12 @@ type Tier1ScopePin struct {
 
 // GuardsDirPool reports the backend sealed in the canonical activation.
 func (a Tier1ActivationSpec) GuardsDirPool(pool string) bool {
+	if a.IsPoolDetached(pool) {
+		return false
+	}
+	if slices.ContainsFunc(a.BirthScopes, func(b Tier1BirthScope) bool { return b.Scope.PoolID == pool }) {
+		return true
+	}
 	return slices.ContainsFunc(a.Scopes, func(scope Tier1ScopePin) bool {
 		return scope.PoolID == pool && scope.StorageBackend == nativeidentity.DirStorageBackend
 	})
@@ -233,16 +240,34 @@ func (a Tier1ActivationSpec) GuardsDirPool(pool string) bool {
 // identities, native owners, ledger lineage, host/pool/repo scopes, and
 // installed qualification ID. Missing or mismatched inputs remain blocked.
 type Tier1ActivationSpec struct {
-	Version             string                  `json:"version"`
-	LineageID           string                  `json:"lineage_id"`
-	WriterAuthorityID   string                  `json:"writer_authority_id"`
-	ControllerID        string                  `json:"controller_id"`
-	GatewayClientLeaf   string                  `json:"gateway_client_leaf"`
-	AllocatorClientLeaf string                  `json:"allocator_client_leaf"`
-	OperatorClientLeaf  string                  `json:"operator_client_leaf"`
-	Owners              []Tier1OwnerIdentityPin `json:"owners"`
-	Scopes              []Tier1ScopePin         `json:"scopes"`
-	QualificationID     string                  `json:"qualification_id"`
+	// DirPreparationKeys pins the Ed25519 host receipt key by commissioned pool.
+	DirPreparationKeys map[string]string `json:"dir_preparation_keys,omitempty"`
+	// ConcurrentDirPools opts a new, independently commissioned fleet into
+	// one live allocation per pool. Legacy owner domains are host-wide.
+	ConcurrentDirPools  bool                      `json:"concurrent_dir_pools,omitempty"`
+	PreparedStockRoutes []StockRouteActivationPin `json:"prepared_stock_routes,omitempty"`
+	Version             string                    `json:"version"`
+	LineageID           string                    `json:"lineage_id"`
+	WriterAuthorityID   string                    `json:"writer_authority_id"`
+	ControllerID        string                    `json:"controller_id"`
+	GatewayClientLeaf   string                    `json:"gateway_client_leaf"`
+	AllocatorClientLeaf string                    `json:"allocator_client_leaf"`
+	OperatorClientLeaf  string                    `json:"operator_client_leaf"`
+	Owners              []Tier1OwnerIdentityPin   `json:"owners"`
+	Scopes              []Tier1ScopePin           `json:"scopes"`
+	BirthScopes         []Tier1BirthScope         `json:"birth_scopes,omitempty"`
+	QualificationID     string                    `json:"qualification_id"`
+	// Detached records post-activation scope withdrawals. It is derived from
+	// the append-only expansion log and never serialized into the immutable
+	// initial activation document.
+	Detached      []FleetScopeIdentity `json:"-"`
+	detachedPools map[string]bool      `json:"-"`
+}
+
+// IsPoolDetached reports whether an enrolled scope was safely withdrawn by a
+// later operator detachment. Historical rows and charges remain readable.
+func (a Tier1ActivationSpec) IsPoolDetached(pool string) bool {
+	return a.detachedPools[pool]
 }
 
 // Tier1ActivationRecord is the persisted immutable activation record.
@@ -277,6 +302,13 @@ func canonicalTier1ActivationPayload(spec Tier1ActivationSpec) (string, string, 
 // ValidateTier1ActivationSpec enforces strict role separation, non-zero
 // cryptographic bindings, and non-empty owner/scope sets.
 func ValidateTier1ActivationSpec(spec Tier1ActivationSpec) error {
+	keys := map[string]bool{}
+	for pool, key := range spec.DirPreparationKeys {
+		if !spec.CanPrepareDirPool(pool) || keys[key] {
+			return ErrTier1NotActivated
+		}
+		keys[key] = true
+	}
 	if spec.Version != Tier1ActiveActivationVersion ||
 		!nonZeroDigest(spec.LineageID) ||
 		!nonZeroDigest(spec.WriterAuthorityID) ||
@@ -285,8 +317,8 @@ func ValidateTier1ActivationSpec(spec Tier1ActivationSpec) error {
 		!nonZeroDigest(spec.AllocatorClientLeaf) ||
 		!nonZeroDigest(spec.OperatorClientLeaf) ||
 		!nonZeroDigest(spec.QualificationID) ||
-		len(spec.Owners) == 0 || len(spec.Owners) > 64 ||
-		len(spec.Scopes) == 0 || len(spec.Scopes) > 128 {
+		len(spec.Owners)+len(spec.BirthScopes) == 0 || len(spec.Owners) > 64 ||
+		len(spec.Scopes)+len(spec.BirthScopes) == 0 || len(spec.Scopes)+len(spec.BirthScopes) > 128 {
 		return ErrTier1NotActivated
 	}
 	roleKeys := map[string]string{
@@ -300,7 +332,7 @@ func ValidateTier1ActivationSpec(spec Tier1ActivationSpec) error {
 	}
 	ownersByHost := make(map[string]Tier1OwnerIdentityPin, len(spec.Owners))
 	for _, owner := range spec.Owners {
-		if !bindingName(owner.Host) || owner.DomainBindingSequence <= 0 ||
+		if owner.PoolID != "" || !bindingName(owner.Host) || owner.DomainBindingSequence <= 0 ||
 			!nonZeroDigest(owner.DomainID) || !nonZeroDigest(owner.PolicyDigest) ||
 			!nonZeroDigest(owner.OwnerClientLeaf) || !nonZeroDigest(owner.OwnerServerLeaf) ||
 			owner.OwnerClientLeaf == owner.OwnerServerLeaf {
@@ -338,7 +370,10 @@ func ValidateTier1ActivationSpec(spec Tier1ActivationSpec) error {
 		seenPools[sc.PoolID] = true
 		seenStockClients[sc.Authority.ClientFingerprint] = true
 	}
-	return nil
+	if spec.ConcurrentDirPools && (len(spec.BirthScopes) == 0 || len(spec.Owners) != 0 || len(spec.Scopes) != 0) {
+		return ErrTier1NotActivated
+	}
+	return validateBirthRoles(spec, roleKeys, seenPools, seenStockClients)
 }
 
 func preparedActiveTier1Schema(tx *sql.Tx) bool {
@@ -451,8 +486,24 @@ var tier1PreservedTables = []string{
 }
 
 func snapshotPreservedTables(tx *sql.Tx) (map[string]tier1PreservedTableDigest, error) {
-	out := make(map[string]tier1PreservedTableDigest, len(tier1PreservedTables))
-	for _, table := range tier1PreservedTables {
+	tables := slices.Clone(tier1PreservedTables)
+	if exists, err := stockRouteCatalog(tx, false); err != nil {
+		return nil, err
+	} else if exists {
+		tables = append(tables, "stock_prepared_routes", "stock_prepared_activations", "stock_repository_dormant_links", "stock_repository_policy_links")
+	}
+	if exists, err := stockRouteCatalogFor(tx, false, true); err != nil {
+		return nil, err
+	} else if exists {
+		tables = append(tables, "stock_scoped_prepared_routes", "stock_scoped_prepared_activations")
+	}
+	if exists, err := stockPoolHolds(tx, false); err != nil {
+		return nil, err
+	} else if exists {
+		tables = append(tables, "stock_pool_holds", "stock_pool_hold_outcomes")
+	}
+	out := make(map[string]tier1PreservedTableDigest, len(tables))
+	for _, table := range tables {
 		rows, err := tx.Query("SELECT * FROM " + table + " ORDER BY rowid")
 		if err != nil {
 			return nil, fmt.Errorf("%w: preserved table %s unavailable", ErrTier1ActiveMigration, table)
@@ -896,11 +947,25 @@ func ActivateTier1ActiveLedger(ctx context.Context, path, identityPath string, s
 				return ErrTier1NotActivated
 			}
 			grp, ok := groupsByID[sc.GroupID]
-			if !ok || !slices.Contains(grp.Hosts, sc.Host) || !slices.Contains(grp.Repositories, sc.RepositoryID) {
+			if !ok || grp.ParentID != "" || !slices.Contains(grp.Hosts, sc.Host) || !grp.includesPool(sc.RepositoryID, sc.PoolID) {
 				return ErrTier1NotActivated
 			}
 		}
 
+		for _, birth := range spec.BirthScopes {
+			sc := birth.Scope
+			grp, ok := groupsByID[sc.GroupID]
+			if !ok || grp.ParentID != "" || !slices.Contains(grp.Hosts, sc.Host) || !grp.includesPool(sc.RepositoryID, sc.PoolID) ||
+				!repoPools[sc.RepositoryID][sc.PoolID] || !slices.Contains(config.Pools[sc.PoolID].Hosts, sc.Host) ||
+				hostBindings[sc.Host].Sequence != 0 || profiles[sc.PoolID].Sequence != 0 || verifyPreparedBirth(tx, spec.LineageID, birth) != nil {
+				return ErrTier1NotActivated
+			}
+		}
+		if len(spec.DirPreparationKeys) > 0 {
+			if _, err := prepCatalog.check(tx, true); err != nil {
+				return err
+			}
+		}
 		now := store.now().UTC()
 		if err := sqliteAudit(tx, tier1ActiveActivationAudit, spec.QualificationID, now); err != nil {
 			return err
@@ -921,6 +986,9 @@ func ActivateTier1ActiveLedger(ctx context.Context, path, identityPath string, s
  VALUES(1,1,?,'active',0,?,?)`,
 			spec.WriterAuthorityID, seq, now.Format(time.RFC3339Nano),
 		); err != nil {
+			return err
+		}
+		if err := releasePreparedStockRoutes(tx, spec, seq); err != nil {
 			return err
 		}
 		out = Tier1ActivationRecord{Spec: spec, PayloadHash: payloadHash, RecordSequence: seq}
@@ -946,6 +1014,11 @@ func (s *SQLiteStore) loadActiveTier1ActivationAndAuthorityTx(tx *sql.Tx, requir
 	if json.Unmarshal([]byte(rawPayload), &spec) != nil || ValidateTier1ActivationSpec(spec) != nil {
 		return Tier1ActivationRecord{}, Tier1WriterAuthorityState{}, ErrTier1NotActivated
 	}
+	if len(spec.DirPreparationKeys) > 0 {
+		if ok, e := prepCatalog.check(tx, false); e != nil || !ok {
+			return Tier1ActivationRecord{}, Tier1WriterAuthorityState{}, ErrTier1NotActivated
+		}
+	}
 	canonicalRaw, canonicalHash, err := canonicalTier1ActivationPayload(spec)
 	if err != nil || canonicalRaw != rawPayload || canonicalHash != payloadHash ||
 		lineageID != s.runtimeID || spec.LineageID != s.runtimeID ||
@@ -970,6 +1043,12 @@ func (s *SQLiteStore) loadActiveTier1ActivationAndAuthorityTx(tx *sql.Tx, requir
 	}
 	if requireActiveStatus && auth.Status != "active" {
 		return Tier1ActivationRecord{}, Tier1WriterAuthorityState{}, ErrTier1NotActivated
+	}
+	if err := applyActiveScopeExpansions(tx, &spec); err != nil {
+		return Tier1ActivationRecord{}, Tier1WriterAuthorityState{}, err
+	}
+	if err := applyBirthPromotions(tx, &spec); err != nil {
+		return Tier1ActivationRecord{}, Tier1WriterAuthorityState{}, err
 	}
 	return Tier1ActivationRecord{Spec: spec, PayloadHash: payloadHash, RecordSequence: seq}, auth, nil
 }

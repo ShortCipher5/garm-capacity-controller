@@ -10,7 +10,7 @@ export function validateMixProposal(value,target,saved,disk,now=Date.now()){
  if(!Number.isSafeInteger(cpu)||!Number.isSafeInteger(ram)||cpu>p.configured_guest_cpu_millis||ram>p.configured_guest_ram_mib)throw Error('Proposed counts exceed the saved guest CPU/RAM configuration.');
  return{host:p.host,selection_digest:p.selection_digest,selection_expires_at:p.selection_expires_at,entries:mix.entries,configured_guest_cpu_millis:p.configured_guest_cpu_millis,configured_guest_ram_mib:p.configured_guest_ram_mib,disk_fit_verified:false,state:p.state};
 }
-export async function readMixProposal(token,target,saved,disk,{fetcher=globalThis.fetch,signal}={}){
+export async function readMixProposal(token,target,saved,disk,/** @type {import("./client.js").FetchOptions} */ {fetcher=globalThis.fetch,signal}={}){
  if(!hash(token)||!hash(saved?.selection_digest)||!target?.target_id||!positive(disk)||disk>1000000000)throw Error('Enter the separate planning token and explicit per-runner disk MiB (1–1,000,000,000).');
  let r,v;try{r=await fetcher('/admin/api/v1/native-planning',{method:'POST',headers:{Authorization:`Bearer ${token}`,Accept:'application/json','Content-Type':'application/json'},body:JSON.stringify({action:'mix-proposal',target_id:target.target_id,selection_digest:saved.selection_digest,disk_mib:disk}),credentials:'omit',redirect:'error',cache:'no-store',signal});if(r.status!==200)throw Error();v=await r.json();if(signal?.aborted)throw Error();}catch{throw Error('Saved-selection sizing proposal unavailable. Reload or rediscover before explicitly requesting another proposal. No profiles or counts were saved.');}
  return validateMixProposal(v,target,saved,disk);

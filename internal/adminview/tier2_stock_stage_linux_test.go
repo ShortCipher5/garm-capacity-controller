@@ -98,6 +98,17 @@ func TestReviewedTier2StageRequiresExactEnrollmentAndNeverRetriesUncertainStage(
 	if w := send(tier2StockStageStatusPath, targetOnly); w.Code != 409 || lookups != 1 || stages != 1 {
 		t.Fatalf("status dispatched stage or overclaimed: %d", w.Code)
 	}
+	h.tier2StockStage.observeUnconfirmed = func(context.Context) (garmmanagement.StockStageHeldObservation, error) {
+		return garmmanagement.StockStageHeldObservation{RequestID: request, PoolID: pool, RepositoryID: linkTestRepo, ProviderName: "provider", ObservedAt: now}, nil
+	}
+	w := send(tier2StockStageStatusPath, targetOnly)
+	var held map[string]any
+	if w.Code != 409 || json.Unmarshal(w.Body.Bytes(), &held) != nil || held["status"] != "unconfirmed_disabled_pool_observed" || held["pool"] != pool || held["stage_id"] != request || stages != 1 {
+		t.Fatalf("unconfirmed readback lost or enabled stage: %d %s", w.Code, w.Body)
+	}
+	if w := send(tier2StockStageReviewPath, targetOnly); w.Code != 409 || reviews != 2 {
+		t.Fatal("readback permitted a fresh stage")
+	}
 	// Lost response may be reconciled while enrollment has since been withdrawn.
 	enrollment = admission.Tier2LinkEnrollmentRef{}
 	result = garmmanagement.StagedPool{
@@ -105,7 +116,7 @@ func TestReviewedTier2StageRequiresExactEnrollmentAndNeverRetriesUncertainStage(
 		DisabledReadback: true, RouteRequired: true, PoolFingerprint: d, SpecFingerprint: d,
 		JournalLineage: "must-not-publish", ManagementIdentity: "must-not-publish",
 	}
-	w := send(tier2StockStageStatusPath, targetOnly)
+	w = send(tier2StockStageStatusPath, targetOnly)
 	var receipt map[string]any
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &receipt) != nil || receipt["pool"] != pool ||
 		receipt["status"] != "historical_disabled_stage" || strings.Contains(w.Body.String(), "must-not-publish") || stages != 1 {

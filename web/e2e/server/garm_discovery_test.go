@@ -15,7 +15,7 @@ func TestBrowserGarmRealCollectionDiscovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.PoolInventory == nil || len(first.PoolInventory.Pools) != 1 {
+	if first.PoolInventory == nil || len(first.PoolInventory.Pools) != 2 {
 		t.Fatalf("expected complete pool observation")
 	}
 	pool := first.PoolInventory.Pools[0]
@@ -26,7 +26,7 @@ func TestBrowserGarmRealCollectionDiscovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(second.History) != 0 || second.WriteBlocked || len(second.Settings.Pools) != 1 || second.Settings.Pools[0].Fingerprint != first.Settings.Pools[0].Fingerprint {
+	if len(second.History) != 0 || second.WriteBlocked || len(second.Settings.Pools) != 2 || second.Settings.Pools[0].Fingerprint != first.Settings.Pools[0].Fingerprint {
 		t.Fatal("read changed managed state or journal")
 	}
 }

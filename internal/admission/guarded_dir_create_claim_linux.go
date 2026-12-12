@@ -129,7 +129,7 @@ func (s *SQLiteStore) authorizeGuardedDirStoppedPhase(ctx context.Context, pin G
 			if err != nil {
 				return err
 			}
-			if err := guardedDirCanAllocate(tx, request, plan, stock.Authority, pin, headroom, checkedAt, true); err != nil {
+			if err := s.guardedDirCanAllocate(tx, request, plan, stock.Authority, pin, headroom, checkedAt, true); err != nil {
 				return err
 			}
 		} else {
@@ -150,7 +150,7 @@ func (s *SQLiteStore) authorizeGuardedDirStoppedPhase(ctx context.Context, pin G
 				if err != nil {
 					return err
 				}
-				if err := guardedDirCanAllocate(tx, request, plan, stock.Authority, pin, headroom, checkedAt, false); err != nil {
+				if err := s.guardedDirCanAllocate(tx, request, plan, stock.Authority, pin, headroom, checkedAt, false); err != nil {
 					return err
 				}
 			} else {
@@ -226,7 +226,7 @@ func guardedDirBootstrapClosed(tx *sql.Tx, key string) bool {
 	return err != nil || closed
 }
 
-func guardedDirCanAllocate(tx *sql.Tx, req Request, plan ExecutionPlan, authority StockProviderAuthority,
+func (s *SQLiteStore) guardedDirCanAllocate(tx *sql.Tx, req Request, plan ExecutionPlan, authority StockProviderAuthority,
 	pin GuardedDirRoute, headroom nativeidentity.DirHeadroomEvidence, now time.Time, create bool) error {
 	cfg, ready, _, _, err := sqliteMetadata(tx)
 	host, pool := cfg.Hosts[req.Host], cfg.Pools[req.Pool]
@@ -261,7 +261,7 @@ func guardedDirCanAllocate(tx *sql.Tx, req Request, plan ExecutionPlan, authorit
 	if err != nil {
 		return err
 	}
-	shared, err := readSharedAdmission(tx, policy, allocated)
+	shared, err := s.readSharedAdmission(tx, policy, allocated)
 	if err != nil || shared == nil || !shared.permitsCharge(req.Pool, req.Resources, 0, allocated.Pools[req.Pool].Runners) ||
 		!shared.permitsGroup(req.Pool, req.Host, allocated, Resources{}) ||
 		!shared.permitsExecution(req.Pool, plan.Execution, &authority) ||

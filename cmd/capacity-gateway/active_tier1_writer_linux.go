@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/brokerinput"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/capacitybroker"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
@@ -30,6 +29,8 @@ var errInstalledTier1Custody = errors.New("installed Tier 1 scaling disabled: in
 // capacity-tier1-writer service. It is strictly default-off and requires
 // --allow-experimental-active-tier1-writer.
 type activeTier1WriterConfiguration struct {
+	AdditionalLanesFile     string                           `json:"additional_lanes_file,omitempty"`
+	GuardedDirLanePools     []string                         `json:"guarded_dir_lane_pools,omitempty"`
 	GuardedDirIntents       map[string]string                `json:"guarded_dir_intents,omitempty"`
 	PressureAdvisory        *allocatorPressureAdvisoryConfig `json:"tier3_pressure,omitempty"`
 	Endpoint                string                           `json:"endpoint"`
@@ -105,6 +106,9 @@ func validateActiveTier1WriterConfig(c configuration, provision bool) error {
 	if !isLowerHex32(w.ExpectedLineageID) || !isLowerHex32(w.ExpectedQualificationID) || w.ExpectedGeneration == 0 {
 		return gatewayrpc.ErrConfiguration
 	}
+	if w.AdditionalLanesFile != "" && (!validDirIntentPath(w.AdditionalLanesFile) || len(w.GuardedDirLanePools) != len(c.StockProviderScopes)) {
+		return gatewayrpc.ErrConfiguration
+	}
 	if validateStockProviderScopes(c) != nil {
 		return gatewayrpc.ErrConfiguration
 	}
@@ -114,6 +118,13 @@ func validateActiveTier1WriterConfig(c configuration, provision bool) error {
 			return gatewayrpc.ErrConfiguration
 		}
 		seenPools[s.PoolID] = true
+	}
+	dynamic := map[string]bool{}
+	for _, pool := range w.GuardedDirLanePools {
+		if !seenPools[pool] || dynamic[pool] || w.GuardedDirIntents[pool] != "" {
+			return gatewayrpc.ErrConfiguration
+		}
+		dynamic[pool] = true
 	}
 	for pool, path := range w.GuardedDirIntents {
 		if !seenPools[pool] || !validDirIntentPath(path) {
@@ -199,7 +210,7 @@ func checkActiveTier1WriterStaticConfig(c configuration, provision bool) error {
 	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
 		return gatewayrpc.ErrConfiguration
 	}
-	serverTLS, gatewayTLS, allocatorTLS, _, err := loadAndVerifyActiveTier1WriterTLS(c)
+	serverTLS, gatewayTLS, allocatorTLS, reserved, err := loadAndVerifyActiveTier1WriterTLS(c)
 	if err != nil {
 		return err
 	}
@@ -211,18 +222,22 @@ func checkActiveTier1WriterStaticConfig(c configuration, provision bool) error {
 	if err != nil {
 		return err
 	}
-	gwClient.Close()
+	defer gwClient.Close()
 	allocClient, err := tier1writer.NewClient(clientCfg, allocatorTLS)
 	if err != nil {
 		return err
 	}
-	allocClient.Close()
+	defer allocClient.Close()
 	demandSource, err := managedAllocatorSource(c)
 	if err != nil {
 		return err
 	}
-	if demandSource != nil {
-		demandSource.Close()
+	if demandSource == nil {
+		return gatewayrpc.ErrConfiguration
+	}
+	defer demandSource.Close()
+	if _, err = (gatewayFleet{c, reserved, gwClient, allocClient, demandSource}).load(); err != nil {
+		return err
 	}
 	if c.ActiveTier1Writer.PressureAdvisory != nil {
 		_, closeClient, err := buildActivePressureVeto(*c.ActiveTier1Writer.PressureAdvisory, clientCfg.ExpectedLineageID)
@@ -290,27 +305,13 @@ func serveActiveTier1Writer(ctx context.Context, config configuration, provision
 		if status.ControllerID != config.Controller || status.QualificationID != wCfg.ExpectedQualificationID {
 			return tier1writer.ErrConflict
 		}
-		if !status.RetirementCustodyReady {
+		ready := status.RetirementCustodyReady
+		if len(wCfg.GuardedDirLanePools) > 0 && len(wCfg.GuardedDirLanePools) == len(config.StockProviderScopes) {
+			ready = status.LaneReplenishmentReady
+		}
+		if !ready {
 			return errInstalledTier1Custody
 		}
-	}
-
-	authorities := make([]admission.StockProviderAuthority, 0, len(config.StockProviderScopes))
-	for _, s := range config.StockProviderScopes {
-		authorities = append(authorities, admission.StockProviderAuthority{
-			Controller:        s.Controller,
-			PoolID:            s.PoolID,
-			ProviderName:      s.ProviderName,
-			ClientFingerprint: s.ClientFingerprint,
-		})
-	}
-	bridge, err := tier1writer.NewGatewayStockBridge(gwClient, config.Controller, authorities)
-	if err != nil {
-		return err
-	}
-	stockHandler, err := gatewayrpc.NewStandaloneActiveNativeStockHandler(bridge, config.StockProviderScopes, reserved)
-	if err != nil {
-		return err
 	}
 
 	demandSource, err := managedAllocatorSource(config)
@@ -321,6 +322,19 @@ func serveActiveTier1Writer(ctx context.Context, config configuration, provision
 		return brokerinput.ErrRuntimeAuthority
 	}
 	defer demandSource.Close()
+	fleet := gatewayFleet{config, reserved, gwClient, allocClient, demandSource}
+	if _, err := fleet.load(); err != nil {
+		return err
+	}
+	base := fleet
+	startup := *wCfg
+	startup.AdditionalLanesFile = ""
+	base.config.ActiveTier1Writer = &startup
+	initial, err := base.load()
+	if err != nil {
+		return err
+	}
+	stockHandler := fleet.handler(initial.handler)
 
 	var veto brokerinput.ActivePlacementVeto
 	if wCfg.PressureAdvisory != nil {
@@ -343,8 +357,12 @@ func serveActiveTier1Writer(ctx context.Context, config configuration, provision
 		return err
 	}
 
-	if len(wCfg.GuardedDirIntents) != 0 {
-		if err := allocatorSvc.AttachGrantIssuer(guardedDirAllocator(allocClient, wCfg.GuardedDirIntents)); err != nil {
+	if wCfg.AdditionalLanesFile != "" {
+		if err := allocatorSvc.AttachFleetResolver(fleet.resolve); err != nil {
+			return err
+		}
+	} else if len(wCfg.GuardedDirIntents) != 0 || len(wCfg.GuardedDirLanePools) != 0 {
+		if err := allocatorSvc.AttachGrantIssuer(guardedDirAllocator(allocClient, wCfg.GuardedDirIntents, wCfg.GuardedDirLanePools)); err != nil {
 			return err
 		}
 	}

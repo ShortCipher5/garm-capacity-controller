@@ -1,0 +1,7 @@
+[Unit]
+Description=Watch for the independently authorized first staged host generation
+ConditionPathExists=/etc/garm-dir-fence/commissioned
+
+[Path]
+PathExists=/var/lib/garm-dir-generation-handoff/1.json
+Unit=garm-dir-fence-genesis.service

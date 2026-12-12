@@ -47,10 +47,11 @@ async function serverError(response, fallback) {
   } catch {}
   return fallback;
 }
-export async function fetchUsageHistory(token, host, { since, limit, signal, fetcher = globalThis.fetch } = {}) {
+export async function fetchUsageHistory(token, host, /** @type {import("./client.js").FetchOptions & {since?: Date|string, until?: Date|string, limit?: number}} */ { since, until, limit, signal, fetcher = globalThis.fetch } = {}) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new UsageResponseError("Enter the 64-character lowercase hexadecimal read token.");
   const query = new URLSearchParams();
   if (since !== undefined) query.set("since", since instanceof Date ? since.toISOString() : String(since));
+  if (until !== undefined) query.set("until", until instanceof Date ? until.toISOString() : String(until));
   if (limit !== undefined) query.set("limit", String(limit));
   const suffix = query.size ? `?${query}` : "";
   let response;

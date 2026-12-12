@@ -58,7 +58,7 @@ func (o *executionOwner) servePhysicalProof(w http.ResponseWriter, r *http.Reque
 		return true
 	}
 	step := x.retirement.deleted
-	datasetAbsence, err := o.api.ObserveDatasetIdentityAbsence(ctx, x.prepared, x.datasetLife)
+	datasetAbsence, err := o.api.ConfirmReclaimedDatasetAbsence(ctx, x.prepared, x.datasetLife, x.reclamation)
 	if err != nil || !datasetAbsence.Identity().Valid() ||
 		datasetAbsence.ResourceID() != x.physicalIdentity.ResourceID ||
 		datasetAbsence.Identity().Dataset() != x.physicalIdentity.Dataset ||
@@ -86,6 +86,7 @@ func (o *executionOwner) servePhysicalProof(w http.ResponseWriter, r *http.Reque
 	root, pool := storage.Accounting().RootAccounting(), storage.Accounting().PoolAccounting()
 	if joined.proof.CgroupInode() != x.physicalIdentity.CgroupInode ||
 		ns.NamespaceInode() != x.physicalIdentity.PIDNamespaceInode ||
+		datasetAbsence.Identity().Root() != root.Dataset() || datasetAbsence.Identity().RootGUID() != root.GUID() ||
 		pool.Freeing() != 0 {
 		http.Error(w, "physical kernel or pool freeing state incomplete; retain charges", http.StatusConflict)
 		return true

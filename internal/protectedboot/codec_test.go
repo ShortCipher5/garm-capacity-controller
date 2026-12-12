@@ -13,7 +13,7 @@ func fixture(t *testing.T) Payload {
 	b, _ := json.Marshal(files)
 	cfg := map[string]string{".runner": base64.StdEncoding.EncodeToString([]byte(`{"agentName":"runner-1","workFolder":"_work","ephemeral":true,"disableUpdate":true}`)), ".credentials": base64.StdEncoding.EncodeToString([]byte(`{"scheme":"OAuth"}`)), ".credentials_rsaparams": base64.StdEncoding.EncodeToString([]byte(`{"d":"fixture"}`))}
 	j, _ := json.Marshal(cfg)
-	return Payload{Version, "runner-1", ImageDescriptor{strings.Repeat("c", 64), strings.Repeat("d", 64), Hash(b), "2.321.0", 1001, 1001, files}, base64.StdEncoding.EncodeToString(j)}
+	return Payload{Version: Version, RunnerName: "runner-1", Image: ImageDescriptor{strings.Repeat("c", 64), strings.Repeat("d", 64), Hash(b), "2.321.0", 1001, 1001, files}, JIT: base64.StdEncoding.EncodeToString(j)}
 }
 func TestCanonicalPayloadAndDerivedIncarnation(t *testing.T) {
 	p := fixture(t)
@@ -22,7 +22,7 @@ func TestCanonicalPayloadAndDerivedIncarnation(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	binding := Binding{strings.Repeat("a", 64), strings.Repeat("b", 64), "11111111-1111-4111-8111-111111111111", strings.Repeat("e", 64)}
+	binding := Binding{strings.Repeat("a", 64), strings.Repeat("b", 64), "11111111-1111-4111-8111-111111111111", strings.Repeat("e", 64), false}
 	f, e := Materialize(got, binding)
 	if e != nil || f[0].Path != ManifestPath || f[1].Path != JITPath || f[0].SHA256 != Hash(f[0].Data) || f[1].SHA256 != Hash(f[1].Data) {
 		t.Fatal(e)

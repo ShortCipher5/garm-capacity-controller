@@ -61,6 +61,7 @@ type VerifiedJobUsageRecord struct {
 // before job start, the closing binding at the cutoff or independently
 // verified stop, separate execution evidence, and the in-window samples.
 type VerifiedUsageSampleSet struct {
+	Placement *ExecutionPlacement `json:"placement,omitempty"`
 	Scope     JobResourceScope
 	Initial   *StockJobResourceBinding
 	Closing   *StockJobResourceBinding
@@ -421,12 +422,34 @@ type Wire struct {
 	Measured *MeasuredWire       `json:"measured,omitempty"`
 }
 
+// ExecutionPlacement identifies the enrolled server and immutable broker profile
+// revision used by the original runner. It is display evidence only.
+type ExecutionPlacement struct {
+	Server   string `json:"server"`
+	Profile  string `json:"profile"`
+	Revision int64  `json:"revision,string"`
+	RunnerID int64  `json:"runner_id,string"`
+}
+
+func (p ExecutionPlacement) Valid() bool {
+	if !stockJobLocator(p.Server) || len(p.Profile) == 0 || len(p.Profile) > 64 || p.Revision <= 0 || p.RunnerID <= 0 {
+		return false
+	}
+	for _, c := range p.Profile {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 type MeasuredWire struct {
-	Samples int         `json:"samples"`
-	Window  string      `json:"window_ns"`
-	CPU     *MetricWire `json:"cpu,omitempty"`
-	RAM     *MetricWire `json:"ram,omitempty"`
-	Disk    DiskWire    `json:"disk"`
+	Placement *ExecutionPlacement `json:"placement,omitempty"`
+	Samples   int                 `json:"samples"`
+	Window    string              `json:"window_ns"`
+	CPU       *MetricWire         `json:"cpu,omitempty"`
+	RAM       *MetricWire         `json:"ram,omitempty"`
+	Disk      DiskWire            `json:"disk"`
 }
 
 type MetricWire struct {
@@ -517,6 +540,65 @@ func (r VerifiedJobUsageRecord) Wire(matrix AttributionCapabilityMatrix) Wire {
 	if !matrix.Supports(FactRAMCounters) {
 		summary.RAM, summary.RAMMean = nil, nil
 	}
+	measured := wireMeasuredCPURAM(&summary)
+	measured.Disk = wireDiskSummary(&summary, r.AsOf, matrix.Supports(FactDiskCounters), r.diskUnsupported)
+	if measured.CPU == nil && measured.RAM == nil && measured.Disk.State != VerifiedUsageVerified {
+		out.State, out.Reason = VerifiedUsageUnavailable, UsageOmissionCollectionUnavailable
+		if measured.Disk.Reason == UsageOmissionDiskUnsupported {
+			out.Reason = UsageOmissionDiskUnsupported
+		}
+		return out
+	}
+	if out.State == VerifiedUsageVerified && (measured.CPU == nil || measured.RAM == nil) {
+		out.State = VerifiedUsagePartial
+	}
+	out.Measured = measured
+	return out
+}
+
+// wireDiskSummary projects independently bound disk counters and the occupied
+// volume gauge with independent coverage. Unsupported capability is reported
+// separately from a supported source whose samples did not cover the window;
+// neither case is ever projected as a zero measurement.
+func wireDiskSummary(summary *JobResourceSummary, asOf time.Time, supported, unsupported bool) DiskWire {
+	hasDisk := summary.DiskRead != nil || summary.DiskWrite != nil || summary.DiskUsed != nil
+	if unsupported || !supported && hasDisk {
+		return DiskWire{State: VerifiedUsageUnavailable, Reason: UsageOmissionDiskUnsupported}
+	}
+	unmeasured := DiskWire{State: VerifiedUsageUnavailable, Reason: UsageOmissionDiskUnmeasured}
+	if !hasDisk {
+		return unmeasured
+	}
+	// Read and write are projected with independent coverage: the read
+	// counter's window never stands in for the write counter's, and a
+	// missing counter stays absent instead of becoming a zero. The
+	// used-space gauge is a separate sampled peak, not an interval.
+	disk := DiskWire{
+		State:   VerifiedUsageVerified,
+		Version: DiskWireVersion,
+		Read:    diskCounterWire(summary.DiskRead, summary.Window, summary.Samples),
+		Write:   diskCounterWire(summary.DiskWrite, summary.Window, summary.Samples),
+	}
+	if used := summary.DiskUsed; used != nil {
+		peak, latest := used.PeakAt.UTC(), used.LatestAt.UTC()
+		if used.Samples > 0 && used.Samples <= summary.Samples && validTime(peak) && validTime(latest) &&
+			!peak.Before(summary.Scope.StartedAt) && !peak.After(latest) && !latest.After(summary.Scope.EndAt) &&
+			!latest.After(asOf) && (used.Samples != 1 || peak.Equal(latest)) {
+			disk.Used = &DiskGaugeWire{
+				SamplePeakBytes: strconv.FormatUint(used.SampleMax, 10),
+				GaugeSamples:    used.Samples,
+				PeakAt:          peak,
+				LatestSampleAt:  latest,
+			}
+		}
+	}
+	if disk.Read == nil && disk.Write == nil && disk.Used == nil {
+		return unmeasured
+	}
+	return disk
+}
+
+func wireMeasuredCPURAM(summary *JobResourceSummary) *MeasuredWire {
 	measured := &MeasuredWire{Samples: summary.Samples, Window: strconv.FormatUint(uint64(summary.Window), 10)}
 	if summary.CPU != nil {
 		measured.CPU = &MetricWire{
@@ -539,57 +621,7 @@ func (r VerifiedJobUsageRecord) Wire(matrix AttributionCapabilityMatrix) Wire {
 		}
 		measured.RAM = ram
 	}
-	measured.Disk = DiskWire{State: VerifiedUsageUnavailable, Reason: UsageOmissionDiskUnmeasured}
-	if summary.DiskRead != nil || summary.DiskWrite != nil || summary.DiskUsed != nil {
-		if !matrix.Supports(FactDiskCounters) {
-			// Disk counters arrived without any documented source that can
-			// supply them: keep them hidden with an explicit reason instead
-			// of showing numbers no source supports.
-			measured.Disk = DiskWire{State: VerifiedUsageUnavailable, Reason: UsageOmissionDiskUnsupported}
-		} else {
-			// Read and write are projected with independent coverage: the read
-			// counter's window never stands in for the write counter's, and a
-			// missing counter stays absent instead of becoming a zero. The
-			// used-space gauge is a separate sampled peak, not an interval.
-			disk := DiskWire{
-				State:   VerifiedUsageVerified,
-				Version: DiskWireVersion,
-				Read:    diskCounterWire(summary.DiskRead, summary.Window, summary.Samples),
-				Write:   diskCounterWire(summary.DiskWrite, summary.Window, summary.Samples),
-			}
-			if used := summary.DiskUsed; used != nil {
-				peak, latest := used.PeakAt.UTC(), used.LatestAt.UTC()
-				if used.Samples > 0 && used.Samples <= summary.Samples && validTime(peak) && validTime(latest) &&
-					!peak.Before(summary.Scope.StartedAt) && !peak.After(latest) && !latest.After(summary.Scope.EndAt) &&
-					!latest.After(r.AsOf) && (used.Samples != 1 || peak.Equal(latest)) {
-					disk.Used = &DiskGaugeWire{
-						SamplePeakBytes: strconv.FormatUint(used.SampleMax, 10),
-						GaugeSamples:    used.Samples,
-						PeakAt:          peak,
-						LatestSampleAt:  latest,
-					}
-				}
-			}
-			if disk.Read != nil || disk.Write != nil || disk.Used != nil {
-				measured.Disk = disk
-			}
-		}
-	}
-	if r.diskUnsupported {
-		measured.Disk = DiskWire{State: VerifiedUsageUnavailable, Reason: UsageOmissionDiskUnsupported}
-	}
-	if measured.CPU == nil && measured.RAM == nil && measured.Disk.State != VerifiedUsageVerified {
-		out.State, out.Reason = VerifiedUsageUnavailable, UsageOmissionCollectionUnavailable
-		if measured.Disk.Reason == UsageOmissionDiskUnsupported {
-			out.Reason = UsageOmissionDiskUnsupported
-		}
-		return out
-	}
-	if out.State == VerifiedUsageVerified && (measured.CPU == nil || measured.RAM == nil) {
-		out.State = VerifiedUsagePartial
-	}
-	out.Measured = measured
-	return out
+	return measured
 }
 
 func diskCounterWire(counter *JobResourceCounterDelta, window time.Duration, samples int) *DiskCounterWire {

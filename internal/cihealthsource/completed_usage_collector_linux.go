@@ -35,7 +35,23 @@ type exclusiveJobCounterSource interface {
 	openExclusive(context.Context, cihealth.StockJobExecutionObservation, cihealth.StockRowEvidence) (exclusiveCounterWindow, cihealth.UsageOmissionReason)
 }
 
+// diskQualifiedCounterSource is implemented by a provider custody source that
+// positively bound the exact workload incarnation to its own block device and
+// occupied-filesystem reader. Without it, disk facts stay outside the matrix.
+type diskQualifiedCounterSource interface {
+	diskQualified() bool
+}
+
+func qualifiedMatrixFor(matrix cihealth.AttributionCapabilityMatrix, source exclusiveJobCounterSource) cihealth.AttributionCapabilityMatrix {
+	if dq, ok := source.(diskQualifiedCounterSource); ok && dq.diskQualified() &&
+		!matrix.Supports(cihealth.FactDiskCounters) && matrix.ClassProves(cihealth.EvidenceProviderJobCustody, cihealth.FactProviderOriginJoin) {
+		return cihealth.ProviderDiskCustodyMatrix()
+	}
+	return matrix
+}
+
 type exclusiveCounterWindow struct {
+	placement        *cihealth.ExecutionPlacement
 	origin           cihealth.VerifiedProviderOrigin
 	initial, closing cihealth.StockJobResourceBinding
 	// Independently confirmed exclusive job and interval on this runtime.
@@ -104,6 +120,7 @@ func (c *completedJobCollector) collect(ctx context.Context, cursor cihealth.His
 	if c == nil || c.garm == nil {
 		return cihealth.UsageOmissionCollectionUnavailable
 	}
+	matrix = qualifiedMatrixFor(matrix, c.counters)
 	if _, qualified := qualifiedMetrics(matrix, c.counters); !qualified || !c.busy.CompareAndSwap(false, true) {
 		return cihealth.UsageOmissionCollectionUnavailable
 	}
@@ -264,6 +281,7 @@ func collectCounterWindow(ctx context.Context, matrix cihealth.AttributionCapabi
 	if !matrix.Supports(cihealth.FactProviderOriginJoin) || !matrix.Supports(cihealth.FactProcessEpoch) {
 		return cihealth.UsageOmissionJoinUnsupported
 	}
+	matrix = qualifiedMatrixFor(matrix, counters)
 	metrics, qualified := qualifiedMetrics(matrix, counters)
 	if !qualified || !active() {
 		return cihealth.UsageOmissionCollectionUnavailable
@@ -297,7 +315,7 @@ func collectCounterWindow(ctx context.Context, matrix cihealth.AttributionCapabi
 	window := cihealth.VerifiedUsageSampleSet{
 		Scope: cihealth.JobResourceScope{Job: job, RunnerIncarnation: w.initial.RunnerIncarnation, StartedAt: x.StartedAt,
 			EndAt: x.EndedAt, AsOf: asOf, MaxGap: w.maxGap},
-		Initial: &w.initial, Closing: &w.closing, Execution: &w.execution,
+		Placement: w.placement, Initial: &w.initial, Closing: &w.closing, Execution: &w.execution,
 	}
 	// Check origin, epoch, job brackets and expiry before fetching points.
 	if reason := cihealth.CheckJobUsageWindow(matrix, claim, window, now()); reason != cihealth.UsageOmissionNone {

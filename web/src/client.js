@@ -1,3 +1,7 @@
+/** @typedef {{ signal?: AbortSignal }} ReadOptions */
+/** @typedef {ReadOptions & { fetcher?: typeof globalThis.fetch }} FetchOptions */
+
+import {validateFleetScopes} from "./fleet-scopes.js";
 import {validateOverhead} from "./overhead.js";
 import {validateDemandObserverStatus} from "./demand-observer-status.js";
 import { mixHost, validateMixView } from "./runner-mix-client.js";
@@ -13,6 +17,7 @@ import { validateGarm, validateDisabledPoolStageReview, validateRepositoryPreact
 import { repositoryCatalogEndpoint, repositoryCatalogID, readRepositoryCatalogBody } from "./repository-catalog-client.js";
 import { validateProfilesList } from "./profiles-client.js";
 import { validateUsageHistory } from "./usage-client.js";
+import { validateFleetHistory } from "./fleet-observation-client.js";
 import { ciHealthEndpoint, ciHealthFresh, readCIHealthBody, ciJobHandleHeader, ciRunHandleHeader, readCIJobDestinationBody, readCIRunDestinationBody, validCIJobHandle, validCIRunHandle, readCIHealthJSON } from "./ci-health-client.js";
 import { ciSizingEndpoint, readCISizingBody, validateCISizingSnapshot } from "./ci-health-sizing-client.js";
 
@@ -50,6 +55,9 @@ export function validateOverview(value) {
     !object(value) ||
     value.mode !== "experimental-ledger" ||
     !bool(value.management_enabled) ||
+    (Object.hasOwn(value, "fleet_console") && (!object(value.fleet_console) ||
+      (Object.hasOwn(value.fleet_console, "commissioning_origin") && !string(value.fleet_console.commissioning_origin)))) ||
+    (Object.hasOwn(value, "fleet_policy_generation") && (!integer(value.fleet_policy_generation) || value.fleet_policy_generation < 1)) ||
     (Object.hasOwn(value, "ci_health_available") && !bool(value.ci_health_available)) ||
     (Object.hasOwn(value, "repository_catalog_available") && !bool(value.repository_catalog_available)) ||
     (Object.hasOwn(value, "ci_health_sizing_available") && !bool(value.ci_health_sizing_available)) ||
@@ -57,6 +65,7 @@ export function validateOverview(value) {
     !/^[0-9a-f]{64}$/.test(value.policy_revision) ||
     !bool(value.experimental_provisioning_enabled) ||
     !bool(value.admission_ready) ||
+    (Object.hasOwn(value, "guarded_inventory_hold") && !["guarded_inventory_source_missing", "guarded_inventory_stock_incomplete", "guarded_inventory_physical_incomplete", "guarded_inventory_identity_mismatch"].includes(value.guarded_inventory_hold)) ||
     !integer(value.epoch) ||
     !integer(value.immutable_execution_plans) ||
     !integer(value.legacy_unplanned_reservations) ||
@@ -235,7 +244,7 @@ export class ReadSession {
       throw new OnboardingResponseError("Onboarding preflight discovery failed. No server was enrolled.");
     } finally { clearTimeout(timeout); }
   }
-  async entityInventorySnapshot({signal} = {}) {
+  async entityInventorySnapshot(/** @type {ReadOptions} */ {signal} = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     this.#entityRequest?.abort();
     const generation = ++this.#entityGeneration;
@@ -255,7 +264,7 @@ export class ReadSession {
       throw new Error("Existing Garm scope observation unavailable.");
     } finally {clearTimeout(timeout);signal?.removeEventListener("abort",abort);}
   }
-  async allocatorPlanSnapshot({signal}={}) {
+  async allocatorPlanSnapshot(/** @type {ReadOptions} */ {signal}={}) {
     if(!this.#token) throw new SessionEnded();
     this.#planRequest?.abort(); const generation=++this.#planGeneration;
     const controller=new AbortController();this.#planRequest=controller;
@@ -278,7 +287,7 @@ export class ReadSession {
       return result;
     } finally {clearTimeout(timeout);signal?.removeEventListener('abort',abort);}
   }
-  async nativeEnrollmentSnapshot({signal}={}) {
+  async nativeEnrollmentSnapshot(/** @type {ReadOptions} */ {signal}={}) {
     if(!this.#token) throw new SessionEnded();
     this.#enrollmentRequest?.abort(); const generation=++this.#enrollmentGeneration;
     const controller=new AbortController();this.#enrollmentRequest=controller;
@@ -294,7 +303,7 @@ export class ReadSession {
       return result;
     } finally {clearTimeout(timeout);signal?.removeEventListener('abort',abort);}
   }
-  async overheadRefreshSnapshot({signal}={}) {
+  async overheadRefreshSnapshot(/** @type {ReadOptions} */ {signal}={}) {
     if(!this.#token) throw new SessionEnded();
     this.#collectionRequest?.abort(); const generation=++this.#collectionGeneration;
     const controller=new AbortController();this.#collectionRequest=controller;
@@ -310,7 +319,7 @@ export class ReadSession {
       return result;
     } finally {clearTimeout(timeout);signal?.removeEventListener('abort',abort);}
   }
-  async demandObserverStatusSnapshot({signal}={}) {
+  async demandObserverStatusSnapshot(/** @type {ReadOptions} */ {signal}={}) {
     if(!this.#token) throw new SessionEnded();
     this.#demandObserverRequest?.abort(); const generation=++this.#demandObserverGeneration;
     const controller=new AbortController();this.#demandObserverRequest=controller;
@@ -326,7 +335,7 @@ export class ReadSession {
       return result;
     } finally {clearTimeout(timeout);signal?.removeEventListener('abort',abort);}
   }
-  async ciHealthSnapshot({signal} = {}) {
+  async ciHealthSnapshot(/** @type {ReadOptions} */ {signal} = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     this.#ciHealthRequest?.abort();
     this.#ciJobLinkRequest?.abort();
@@ -341,7 +350,7 @@ export class ReadSession {
     try {
       const response = await this.fetcher(ciHealthEndpoint, {
         method: "GET",
-        headers: {Authorization: `Bearer ${this.#token}`, Accept: "application/json", "X-GARM-CI-Usage": "leased-v1", "X-GARM-CI-Retained-Usage": "leased-v1"},
+        headers: {Authorization: `Bearer ${this.#token}`, Accept: "application/json", "X-GARM-CI-Usage": "leased-v1", "X-GARM-CI-Retained-Usage": "leased-v1", "X-GARM-CI-Recorded-Results": "leased-v1"},
         credentials: "omit", cache: "no-store", redirect: "error", signal: controller.signal,
       });
       active();
@@ -364,7 +373,7 @@ export class ReadSession {
       if (this.#ciHealthRequest === controller) this.#ciHealthRequest = undefined;
     }
   }
-  async ciHealthSizingSnapshot({signal} = {}) {
+  async ciHealthSizingSnapshot(/** @type {ReadOptions} */ {signal} = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     this.#ciSizingRequest?.abort();
     const controller = new AbortController();
@@ -401,7 +410,7 @@ export class ReadSession {
       if (this.#ciSizingRequest === controller) this.#ciSizingRequest = undefined;
     }
   }
-  async ciHealthJobDestination(selection, {signal} = {}) {
+  async ciHealthJobDestination(selection, /** @type {ReadOptions} */ {signal} = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     if (!validCIJobHandle(selection?.handle)) return null;
     this.#ciJobLinkRequest?.abort();
@@ -438,7 +447,7 @@ export class ReadSession {
       if (this.#ciJobLinkRequest === controller) this.#ciJobLinkRequest = undefined;
     }
   }
-  async ciHealthRunDestination(selection, {signal} = {}) {
+  async ciHealthRunDestination(selection, /** @type {ReadOptions} */ {signal} = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     if (!validCIRunHandle(selection?.handle)) return null;
     this.#ciRunLinkRequest?.abort();
@@ -475,7 +484,7 @@ export class ReadSession {
       if (this.#ciRunLinkRequest === controller) this.#ciRunLinkRequest = undefined;
     }
   }
-  async allocatorStatusSnapshot({signal}={}) {
+  async allocatorStatusSnapshot(/** @type {ReadOptions} */ {signal}={}) {
     if(!this.#token) throw new SessionEnded();
     this.#allocatorRequest?.abort(); const generation=++this.#allocatorGeneration;
     const controller=new AbortController();this.#allocatorRequest=controller;
@@ -491,7 +500,7 @@ export class ReadSession {
       return result;
     } finally {clearTimeout(timeout);signal?.removeEventListener('abort',abort);}
   }
-  async nativeRetirementStatusSnapshot({signal}={}) {
+  async nativeRetirementStatusSnapshot(/** @type {ReadOptions} */ {signal}={}) {
     if(!this.#token) throw new SessionEnded();
     this.#retirementRequest?.abort(); const generation=++this.#retirementGeneration;
     const controller=new AbortController();this.#retirementRequest=controller;
@@ -507,7 +516,7 @@ export class ReadSession {
       return result;
     } finally {clearTimeout(timeout);signal?.removeEventListener('abort',abort);}
   }
-  async repositoryPreactivationSnapshot({signal} = {}) {
+  async repositoryPreactivationSnapshot(/** @type {ReadOptions} */ {signal} = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     this.#repositoryPreactivationRequest?.abort();
     const controller = new AbortController();
@@ -541,7 +550,19 @@ export class ReadSession {
       if (this.#repositoryPreactivationRequest === controller) this.#repositoryPreactivationRequest = undefined;
     }
   }
-  async hostLifecycle(hostID, { signal } = {}) {
+  async fleetScopes(/** @type {ReadOptions} */ {signal}={}) {
+    if (!this.#token || signal?.aborted) throw new SessionEnded();
+    const generation=this.#generation;
+    const response=await this.fetcher("/admin/api/v1/fleet-scopes", {method:"GET",mode:"same-origin",credentials:"omit",
+      headers:{Authorization:`Bearer ${this.#token}`,Accept:"application/json"},cache:"no-store",redirect:"error",signal});
+    if (generation!==this.#generation || signal?.aborted) throw new SessionEnded();
+    if (response.status===401) {this.disconnect();throw new SessionEnded("Read authorization ended. Reconnect to the admin service.");}
+    if (!response.ok) throw new Error("Commissioned pools unavailable. Refresh the writer scope review.");
+    const result=validateFleetScopes(await response.json());
+    if (generation!==this.#generation || signal?.aborted) throw new SessionEnded();
+    return result;
+  }
+  async hostLifecycle(hostID, /** @type {ReadOptions} */ { signal } = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     const generation = this.#generation;
     try {
@@ -558,11 +579,11 @@ export class ReadSession {
       throw error;
     }
   }
-  async repositoryLifecycle(repositoryID, { signal } = {}) {
+  async repositoryLifecycle(repositoryID, /** @type {ReadOptions & {poolRecipeID?: string}} */ { signal, poolRecipeID } = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     const generation = this.#generation;
     try {
-      const view = await fetchRepositoryLifecycle(this.#token, repositoryID, { signal, fetcher: this.fetcher });
+      const view = await fetchRepositoryLifecycle(this.#token, repositoryID, { signal, poolRecipeID, fetcher: this.fetcher });
       if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
       if (view?.repository_id !== repositoryID || !Number.isSafeInteger(view.policy_revision) ||
           !Array.isArray(view.unlink_blockers)) {
@@ -574,7 +595,7 @@ export class ReadSession {
       throw error;
     }
   }
-  async scalingSummary({ signal } = {}) {
+  async scalingSummary(/** @type {ReadOptions} */ { signal } = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     const generation = this.#generation;
     try {
@@ -598,7 +619,7 @@ export class ReadSession {
       throw error;
     }
   }
-  async disabledPoolStageSnapshot({signal} = {}) {
+  async disabledPoolStageSnapshot(/** @type {ReadOptions} */ {signal} = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     this.#disabledPoolStageRequest?.abort();
     const controller = new AbortController();
@@ -638,7 +659,7 @@ export class ReadSession {
     this.#repositoryCatalogRequest = undefined;
   }
 
-  async repositoryCatalogSnapshot({id, signal} = {}) {
+  async repositoryCatalogSnapshot(/** @type {ReadOptions & {id?: string}} */ {id, signal} = {}) {
     if (!this.#token || !this.#repositoryCatalogAvailable) throw new SessionEnded();
     if ((id !== undefined && !repositoryCatalogID(id)) || signal?.aborted) throw new Error("Repository catalog unavailable.");
     this.#repositoryCatalogRequest?.abort();
@@ -812,7 +833,13 @@ export class ReadSession {
       throw new Error("Charged capacity could not be read. Refresh to retry.");
     } finally { clearTimeout(timeout); }
   }
-  async usageHistory(host, { since, limit, order, signal } = {}) {
+  usageHistory(host, options) {
+    return this.#hostHistory("usage", validateUsageHistory, host, options);
+  }
+  fleetHistory(host, options) {
+    return this.#hostHistory("server-observations", validateFleetHistory, host, options);
+  }
+  async #hostHistory(route, validate, host, /** @type {ReadOptions & {since?: Date|string, until?: Date|string, limit?: number, order?: string}} */ { since, until, limit, order, signal } = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     // Concurrent calls are independent: every host card owns its request.
     // A shared single-flight abort here would strand every card but the last
@@ -829,17 +856,18 @@ export class ReadSession {
     }, 15000);
     const query = new URLSearchParams();
     if (since !== undefined) query.set("since", since instanceof Date ? since.toISOString() : String(since));
+    if (until !== undefined) query.set("until", until instanceof Date ? until.toISOString() : String(until));
     if (limit !== undefined) query.set("limit", String(limit));
     if (order !== undefined) query.set("order", order);
     const suffix = query.size ? `?${query}` : "";
     try {
-      const response = await this.fetcher(`/admin/api/v1/usage/${encodeURIComponent(host)}${suffix}`, { method: "GET", headers: { Authorization: `Bearer ${this.#token}`, Accept: "application/json" }, credentials: "omit", cache: "no-store", redirect: "error", signal: controller.signal });
+      const response = await this.fetcher(`/admin/api/v1/${route}/${encodeURIComponent(host)}${suffix}`, { method: "GET", headers: { Authorization: `Bearer ${this.#token}`, Accept: "application/json" }, credentials: "omit", cache: "no-store", redirect: "error", signal: controller.signal });
       if (controller.signal.aborted) throw new SessionEnded();
       if (response.status === 401) { this.disconnect(); throw new SessionEnded("Read authorization ended. Reconnect to the admin service."); }
       if (!response.ok) throw new Error("Usage history is unavailable. No automatic retry was made.");
       const body = await response.json();
       if (controller.signal.aborted) throw new SessionEnded();
-      return validateUsageHistory(body, host);
+      return validate(body, host);
     } catch (error) {
       // A local deadline is visible to this card, not a lost session. An
       // intervening disconnect or caller cancellation still fences late work.
@@ -851,13 +879,17 @@ export class ReadSession {
       throw new Error("Usage history could not be read. Refresh before reviewing measured utilization.");
     } finally { clearTimeout(timeout); signal?.removeEventListener("abort", abort); this.#usageInFlight.delete(controller); }
   }
-  async refresh() {
-    if (!this.#token) throw new SessionEnded();
-    this.#resetRepositoryCatalog();
+  async refresh(signal = undefined) {
+    if (!this.#token || signal?.aborted) throw new SessionEnded();
+    // Background reads must leave independent panels and pending reads
+    // intact. A manual refresh still supersedes earlier reads.
+    if (!signal) this.#resetRepositoryCatalog();
     this.#request?.abort();
-    const generation = ++this.#generation;
+    const generation = signal ? this.#generation : ++this.#generation;
     const controller = new AbortController();
     this.#request = controller;
+    const cancel = () => controller.abort();
+    signal?.addEventListener("abort", cancel, {once:true});
     const timeout = setTimeout(() => controller.abort(), 15000);
     try {
       const response = await this.fetcher(endpoint, {
@@ -871,7 +903,7 @@ export class ReadSession {
         redirect: "error",
         signal: controller.signal,
       });
-      if (generation !== this.#generation) throw new SessionEnded();
+      if (generation !== this.#generation || this.#request !== controller) throw new SessionEnded();
       if (controller.signal.aborted) throw new Error("Read observation expired.");
       if (response.status === 401)
         throw new Error(
@@ -882,12 +914,14 @@ export class ReadSession {
           "The admin overview is unavailable. Disconnected; try reconnecting.",
         );
       const data = validateOverview(await response.json());
-      if (generation !== this.#generation) throw new SessionEnded();
+      if (generation !== this.#generation || this.#request !== controller) throw new SessionEnded();
       if (controller.signal.aborted) throw new Error("Read observation expired.");
+      if (signal && data.repository_catalog_available !== true) this.#resetRepositoryCatalog();
       this.#repositoryCatalogAvailable = data.repository_catalog_available === true;
       return data;
     } catch (error) {
-      if (generation !== this.#generation) throw new SessionEnded();
+      if (generation !== this.#generation || this.#request !== controller) throw new SessionEnded();
+      if (signal?.aborted) throw new SessionEnded();
       this.disconnect();
       if (error instanceof SessionEnded) throw error;
       if (
@@ -899,6 +933,7 @@ export class ReadSession {
         "The admin connection failed. Disconnected; check the service and reconnect.",
       );
     } finally {
+      signal?.removeEventListener("abort", cancel);
       clearTimeout(timeout);
     }
   }
@@ -906,7 +941,7 @@ export class ReadSession {
 
 // One reviewed action only: no credential persistence, automatic retries,
 // cookies, redirects, query tokens or configurable remote endpoint.
-export async function applyPolicyChange(token, change, { signal, fetcher = globalThis.fetch } = {}) {
+export async function applyPolicyChange(token, change, /** @type {FetchOptions} */ { signal, fetcher = globalThis.fetch } = {}) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the 64-character lowercase hexadecimal management token.");
   let response;
   try {
@@ -933,13 +968,15 @@ export async function applyPolicyChange(token, change, { signal, fetcher = globa
   if (response.status === 404) throw new Error("Management is disabled on this server.");
   if (!response.ok) throw new Error("Change outcome unavailable. Refresh policy and audit before attempting another change. No automatic retry was made.");
   try {
-    if ((await response.json()).applied !== true) throw new Error();
+    const ack = await response.json();
+    if (ack.applied !== true || (change.request_id && (ack.request_id !== change.request_id || ack.action !== change.action ||
+      ack.target !== change.target || ack.revision !== change.revision))) throw new Error();
   } catch {
     throw new Error("Change confirmation unavailable. Refresh policy and audit before attempting another change. No automatic retry was made.");
   }
 }
 
-export async function fetchHostLifecycle(token, hostID, { signal, fetcher = globalThis.fetch } = {}) {
+export async function fetchHostLifecycle(token, hostID, /** @type {FetchOptions} */ { signal, fetcher = globalThis.fetch } = {}) {
   if (typeof hostID !== "string" || !hostID.trim() || hostID.includes("/")) {
     throw new Error("Invalid server identifier.");
   }

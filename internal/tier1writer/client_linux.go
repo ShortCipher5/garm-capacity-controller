@@ -42,7 +42,7 @@ func NewClient(cfg ClientConfig, tlsCfg *tls.Config) (*Client, error) {
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.RawQuery != "" ||
 		len(cfg.ServerLeafFingerprint) != 64 || tlsCfg == nil || tlsCfg.InsecureSkipVerify ||
 		tlsCfg.RootCAs == nil || len(tlsCfg.Certificates) != 1 ||
-		(cfg.ExpectedGeneration != 0 && !isHexLen(cfg.ExpectedLineageID, 32)) {
+		((cfg.ExpectedGeneration != 0 || cfg.ExpectedLineageID != "") && !isHexLen(cfg.ExpectedLineageID, 32)) {
 		return nil, ErrUnavailable
 	}
 	pinnedFP := cfg.ServerLeafFingerprint
@@ -88,7 +88,7 @@ func (c *Client) matchesGeneration(generation uint64) bool {
 }
 
 func (c *Client) addLineagePin(req *http.Request) {
-	if c.generation != 0 {
+	if c.lineage != "" {
 		req.Header.Set(expectedWriterLineageHeader, c.lineage)
 	}
 }
@@ -126,6 +126,9 @@ func (c *Client) doJSON(ctx context.Context, method, route string, in, out any) 
 	c.addLineagePin(req)
 	resp, err := c.http.Do(req)
 	if err != nil {
+		if route == RouteGatewayCreate {
+			return errGatewayCreateTransport
+		}
 		return ErrUnavailable
 	}
 	defer resp.Body.Close()
@@ -134,6 +137,9 @@ func (c *Client) doJSON(ctx context.Context, method, route string, in, out any) 
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
+		if route == RouteGatewayCreate {
+			return errGatewayCreateTransport
+		}
 		return ErrUnavailable
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -142,6 +148,9 @@ func (c *Client) doJSON(ctx context.Context, method, route string, in, out any) 
 		if route == RouteGatewayCreate && errEnv.Code == gatewayCreateRecoveryRequired &&
 			(resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusServiceUnavailable) {
 			return errGatewayCreateRecoveryRequired
+		}
+		if route == RouteGatewayCreate && resp.StatusCode == http.StatusConflict && errEnv.Code == guardedDirPreAdmissionRetry {
+			return errGuardedDirPreAdmissionRetry
 		}
 		switch resp.StatusCode {
 		case http.StatusUnauthorized:
@@ -154,6 +163,12 @@ func (c *Client) doJSON(ctx context.Context, method, route string, in, out any) 
 			return ErrDenied
 		case http.StatusConflict:
 			switch errEnv.Code {
+			case "legacy_lane_reconciliation_required":
+				return admission.ErrDirLaneUpgradeRequired
+			case "lane_plan_changed":
+				return admission.ErrBrokerConflict
+			case "capacity_held":
+				return admission.ErrDirLaneCapacityHeld
 			case "grants_paused":
 				return ErrGrantsPaused
 			case "unresolved_handover":
@@ -180,6 +195,7 @@ func (c *Client) doJSON(ctx context.Context, method, route string, in, out any) 
 type StatusReport struct {
 	admission.Tier1ActiveStatusReport
 	RetirementCustodyReady bool `json:"retirement_custody_ready,omitempty"`
+	LaneReplenishmentReady bool `json:"lane_replenishment_ready,omitempty"`
 }
 
 func (c *Client) Status(ctx context.Context) (admission.Tier1ActiveStatusReport, error) {

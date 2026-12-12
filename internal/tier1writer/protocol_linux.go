@@ -61,10 +61,23 @@ type MutationReceipt struct {
 	AuditSequence int64  `json:"audit_sequence"`
 }
 
+type LanePlanningRoute struct {
+	Host      string  `json:"host"`
+	Group     string  `json:"group"`
+	Workflows []int64 `json:"workflow_ids"`
+}
+
 type PlanningStateResponse struct {
-	Generation uint64                           `json:"generation"`
-	State      admission.BrokerGrantState       `json:"state"`
-	Charges    []admission.BrokerPlanningCharge `json:"charges"`
+	SuspendedDirPools  map[string]bool                  `json:"suspended_dir_pools,omitempty"`
+	PreparationPools   map[string]string                `json:"preparation_pools,omitempty"`
+	ReadyDirJobs       map[string]int64                 `json:"ready_dir_jobs,omitempty"`
+	ConcurrentDirPools bool                             `json:"concurrent_dir_pools,omitempty"`
+	WorkflowBoundPools map[string]bool                  `json:"workflow_bound_pools,omitempty"`
+	LaneRoutes         map[string]LanePlanningRoute     `json:"lane_routes,omitempty"`
+	LaneWork           []admission.LanePlanningWork     `json:"lane_work,omitempty"`
+	Generation         uint64                           `json:"generation"`
+	State              admission.BrokerGrantState       `json:"state"`
+	Charges            []admission.BrokerPlanningCharge `json:"charges"`
 }
 
 type GrantStateResponse struct {

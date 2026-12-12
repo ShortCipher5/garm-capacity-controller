@@ -7,12 +7,15 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/managedfleet"
 )
 
 func (h *Handler) serveMetadata(w http.ResponseWriter, r *http.Request) {
 	fail := func() { http.Error(w, "managed metadata unavailable", http.StatusServiceUnavailable) }
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/v1/managed/metadata/"), "/")
-	if len(parts) != 3 || !h.pools[parts[0]] {
+	view, err := managedfleet.Open(h.additionalScopesFile, parts[0], h.pools)
+	if err != nil || len(parts) != 3 || !view.Allows(parts[0], h.pools) {
 		fail()
 		return
 	}
@@ -35,8 +38,9 @@ func (h *Handler) serveMetadata(w http.ResponseWriter, r *http.Request) {
 		fail()
 		return
 	}
-	value, e := h.session.ReadScopedMetadata(r.Context(), parts[0], parts[1], parts[2], input.Token, h.providers, h.repositories)
-	if e != nil {
+	providers, repositories := view.Metadata(parts[0], h.providers, h.repositories)
+	value, e := h.session.ReadScopedMetadata(r.Context(), parts[0], parts[1], parts[2], input.Token, providers, repositories)
+	if e != nil || !view.Current() {
 		fail()
 		return
 	}

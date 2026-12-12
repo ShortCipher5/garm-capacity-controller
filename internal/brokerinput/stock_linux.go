@@ -28,6 +28,10 @@ func stock(capacity capacitybroker.Snapshot, policy admission.BrokerPolicy, obse
 }
 
 func stockPlan(capacity capacitybroker.Snapshot, policy admission.BrokerPolicy, observation garmapi.DemandObservation, opt capacitybroker.Options, includeDisabledIdle, chronological bool) (capacitybroker.JobPlan, error) {
+	return stockPlanWithClaims(capacity, policy, observation, opt, includeDisabledIdle, chronological, nil)
+}
+
+func stockPlanWithClaims(capacity capacitybroker.Snapshot, policy admission.BrokerPolicy, observation garmapi.DemandObservation, opt capacitybroker.Options, includeDisabledIdle, chronological bool, claimed map[string]bool) (capacitybroker.JobPlan, error) {
 	fail := func() (capacitybroker.JobPlan, error) { return capacitybroker.JobPlan{}, capacitybroker.ErrSnapshot }
 	if capacity.ObservedAt.IsZero() || capacity.ObservedAt.After(opt.Now) || capacity.Revision == "" || len(capacity.Charges) > 100000 || admission.ValidateBrokerPolicy(policy) != nil || observation.Digest == "" || observation.StartedAt.IsZero() || observation.FinishedAt.Before(observation.StartedAt) || observation.FinishedAt.After(opt.Now) || len(observation.Pools) > 1000 || len(observation.Jobs) > 1000 || len(observation.Supply) > 1000 {
 		return fail()
@@ -84,7 +88,7 @@ func stockPlan(capacity capacitybroker.Snapshot, policy admission.BrokerPolicy, 
 		if _, ok := cr[r.ID]; !ok {
 			return fail()
 		}
-		cr[r.ID] = capacitybroker.Repository{Weight: r.Weight, MaxRunners: r.MaxRunners}
+		cr[r.ID] = capacitybroker.Repository{Weight: r.Weight, Priority: r.Priority, MaxRunners: r.MaxRunners}
 		for _, desired := range r.Pools {
 			p, ok := cp[desired.ID]
 			if !ok || p.Repository != r.ID {
@@ -102,13 +106,19 @@ func stockPlan(capacity capacitybroker.Snapshot, policy admission.BrokerPolicy, 
 				return fail()
 			}
 			if observed.Enabled {
+				p.StockPriority = observed.Priority
 				p.MaxRunners = desired.MaxRunners
 				p.WarmIdle = desired.WarmIdle
 				enrolled[desired.ID] = r.ID
 			} else {
 				stopped[desired.ID] = r.ID
 			}
-			p.AvailableIdle = current.Idle
+			// A workflow-bound runner may register as idle before its original
+			// job starts. Keep the charge and exclude it from spare supply for
+			// the new-lane planner. The original observation stays intact.
+			if !claimed[desired.ID] {
+				p.AvailableIdle = current.Idle
+			}
 			cp[desired.ID] = p
 		}
 	}

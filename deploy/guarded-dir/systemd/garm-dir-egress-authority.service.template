@@ -1,0 +1,19 @@
+# Disposable paused dir capsule only. This unit has no install target and
+# enable_disposable_authority defaults to false in the operator config.
+# The guardian is the trusted host launcher. Its credentials and state must
+# remain outside the broker unit's mounts. The trusted guardian must see
+# the enrolled host mount namespace and must not get a remapped copy of it.
+[Unit]
+Description=GARM disposable dir capsule egress guardian and continuity authority
+
+[Service]
+Type=exec
+User=root
+Group=root
+UMask=0077
+Delegate=yes
+ExecStart=/usr/libexec/garm-capacity/capacity-dir-egress-authority serve --allow-disposable-dir-egress /etc/garm-dir-egress-authority/authority.json
+Restart=no
+KillMode=process
+StandardOutput=journal
+StandardError=journal

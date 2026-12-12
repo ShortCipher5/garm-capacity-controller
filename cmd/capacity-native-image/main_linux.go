@@ -22,8 +22,10 @@ func main() {
 	var c nativeimage.Configuration
 	var manifest string
 	var checkSource bool
+	var dirCapsule bool
 	var inspectDirectory, expectedManifest, expectedImage string
 	flag.BoolVar(&checkSource, "check-source", false, "Read-only candidate source inventory check; never build, mount or execute")
+	flag.BoolVar(&dirCapsule, "dir-capsule", false, "Build the separately reviewed disposable Incus dir capsule runtime")
 	flag.StringVar(&inspectDirectory, "inspect-completed", "", "Read-only local completed image directory; never mount or execute")
 	flag.StringVar(&expectedManifest, "expected-manifest-sha256", "", "Independently approved canonical manifest digest for source check or completed inspection")
 	flag.StringVar(&expectedImage, "expected-image-sha256", "", "Independently approved image digest for inspection")
@@ -39,7 +41,7 @@ func main() {
 		os.Exit(2)
 	}
 	if checkSource {
-		if inspectDirectory != "" || expectedImage != "" || c != (nativeimage.Configuration{Source: c.Source}) {
+		if dirCapsule || inspectDirectory != "" || expectedImage != "" || c != (nativeimage.Configuration{Source: c.Source}) {
 			os.Exit(2)
 		}
 		result, e := nativeimage.CheckSource(context.Background(), c.Source, manifest, expectedManifest)
@@ -51,7 +53,7 @@ func main() {
 		return
 	}
 	if inspectDirectory != "" {
-		if manifest != "" || c != (nativeimage.Configuration{}) {
+		if dirCapsule || manifest != "" || c != (nativeimage.Configuration{}) {
 			os.Exit(2)
 		}
 		result, e := nativeimage.InspectCompleted(context.Background(), inspectDirectory, expectedManifest, expectedImage)
@@ -79,7 +81,11 @@ func main() {
 		os.Exit(1)
 	}
 	f.Close()
-	result, e := nativeimage.Build(context.Background(), c, m)
+	build := nativeimage.Build
+	if dirCapsule {
+		build = nativeimage.BuildDirCapsule
+	}
+	result, e := build(context.Background(), c, m)
 	if e != nil {
 		fmt.Fprintln(os.Stderr, e)
 		os.Exit(1)

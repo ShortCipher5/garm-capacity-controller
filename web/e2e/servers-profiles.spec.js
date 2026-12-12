@@ -62,8 +62,29 @@ test("read-only discovery, reviewed enrollment and honest duplicate error", asyn
   await discovery.getByLabel("New host name", { exact: true }).fill("host-b");
   await runnerLimit.fill("2");
   await discovery.getByLabel("Enrollment management token", { exact: true }).fill(write);
+  // Dispatch once to the real handler and durable ledger, then drop its
+  // response. Recovery must use the read-only consumed discovery record.
+  const enrollmentWrites = [];
+  page.on("request", req => {
+    if (req.method() === "POST" && new URL(req.url()).pathname === "/admin/api/v1/hosts") enrollmentWrites.push(req);
+  });
+  await page.evaluate(() => {
+    const realFetch = window.fetch.bind(window);
+    window.fetch = async (...args) => {
+      const response = await realFetch(...args);
+      if (String(args[0]) === "/admin/api/v1/hosts" && args[1]?.method === "POST" && response.status === 201) {
+        window.fetch = realFetch;
+        throw new TypeError("Fixture response lost after enrollment commit");
+      }
+      return response;
+    };
+  });
   await discovery.getByRole("button", { name: "Enroll host", exact: true }).click();
-  await expect(discovery.getByText(/Host host-b enrolled using the reviewed discovery snapshot/)).toBeVisible();
+  await expect(discovery.getByText(/Enrollment outcome unknown/)).toBeVisible();
+  await expect(discovery.getByLabel("Enrollment management token", {exact:true})).toHaveValue("");
+  await discovery.getByRole("button", {name:"Check original enrollment receipt"}).click();
+  await expect(discovery.getByText(/Verified the original enrollment of host-b using discovery review/)).toBeVisible();
+  expect(enrollmentWrites).toHaveLength(1);
   const enrolled = page.locator('#servers [data-host="host-b"]');
   await expect(enrolled.getByRole("heading", { name: "host-b", exact: true })).toBeVisible();
   await expect(enrolled.getByText(/CPU 8,000 millicores · Memory 32,768 MiB · Disk 524,288 MiB · Runners not measured by discovery/)).toBeVisible();
@@ -110,6 +131,34 @@ test("usage chart renders observations without inventing interval coverage", asy
   const quiet = page.locator('#servers [data-host="host-b"]');
   await expect(quiet.getByText(/Usage history unavailable: no measured samples exist for this host/)).toBeVisible();
   await expect(quiet.locator("polyline.history-line")).toHaveCount(0);
+});
+
+test("server history filters by UTC day and hour and shows held runner slots", async ({ page }) => {
+  await connect(page);
+  await page.getByRole("link", { name: "Servers", exact: true }).click();
+  const measured = page.locator('#servers [data-host="host-a"]');
+  await expect(measured.getByRole("region", { name: "Recorded runner states" }).getByText("Held", { exact: true }).locator("xpath=..").locator("dd")).toHaveText("1");
+  await expect(measured.locator(".usage-panel svg circle")).toHaveCount(5);
+  const emptyDay = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const dated = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.pathname === "/admin/api/v1/usage/host-a" && url.searchParams.get("since") === `${emptyDay}T00:00:00Z` &&
+      url.searchParams.get("until") === `${emptyDay}T23:59:59.999999999Z`;
+  });
+  await measured.getByLabel("History date (UTC)").fill(emptyDay);
+  expect((await dated).status()).toBe(200);
+  await expect(measured.getByText("No observations were recorded in this time range.")).toBeVisible();
+  await expect(measured.locator(".usage-panel svg circle")).toHaveCount(0);
+  const hourly = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.pathname === "/admin/api/v1/usage/host-a" && url.searchParams.get("since") === `${emptyDay}T08:00:00Z` &&
+      url.searchParams.get("until") === `${emptyDay}T08:59:59.999999999Z`;
+  });
+  await measured.getByLabel("History hour (UTC)").selectOption("08");
+  expect((await hourly).status()).toBe(200);
+  await expect(measured.getByText("No observations were recorded in this time range.")).toBeVisible();
+  await measured.getByRole("button", { name: "Show latest" }).click();
+  await expect(measured.locator(".usage-panel svg circle")).toHaveCount(5);
 });
 
 test("Servers follows only the selected visible host and keeps validated history on read failure", async ({ page }) => {

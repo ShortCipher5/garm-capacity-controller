@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealthsource"
 )
 
 const (
@@ -15,9 +16,10 @@ const (
 )
 
 type ciUsageResponse struct {
-	expires time.Time
-	body    []byte
-	current func() bool
+	withResults []byte
+	expires     time.Time
+	body        []byte
+	current     func() bool
 }
 
 type ciTimingResponse struct {
@@ -28,8 +30,8 @@ type ciTimingResponse struct {
 	View           ciTimingView `json:"timing"`
 }
 
-// CIHealthRepository is an exact identity from already-authorized startup
-// configuration. Authenticated dashboard readers have the existing owner-wide
+// CIHealthRepository is an exact identity from an independently authorized
+// repository mapping. Authenticated dashboard readers have the existing owner-wide
 // read role, not individual per-repository permissions.
 type CIHealthRepository struct {
 	Source       string
@@ -40,7 +42,8 @@ type CIHealthRepository struct {
 // Request handling serves bounded, pre-encoded data from memory only.
 // A zero-value instance is not a configured source.
 type CIHealthSnapshot struct {
-	scopes     []ciViewScope
+	scopes     func() []ciViewScope
+	dirCycle   func(cihealthsource.Cycle) bool
 	clock      func() time.Time
 	mu         sync.Mutex
 	latest     time.Time
@@ -48,6 +51,7 @@ type CIHealthSnapshot struct {
 	generation *ciHealthGeneration
 	body       []byte
 	history    ciHistoryResponse
+	recorded   ciUsageResponse
 	usage      ciUsageResponse
 	jobLinks   map[string]ciJobLinkTarget
 	runLinks   map[string]ciRunLinkTarget
@@ -57,7 +61,7 @@ type CIHealthSnapshot struct {
 
 type ciHealthGeneration struct{ reserved byte }
 
-func NewCIHealthSnapshot(approved []CIHealthRepository) (*CIHealthSnapshot, error) {
+func approvedCIScopes(approved []CIHealthRepository) ([]ciViewScope, error) {
 	if len(approved) == 0 || len(approved) > maxCIScopes {
 		return nil, ErrConfiguration
 	}
@@ -71,7 +75,15 @@ func NewCIHealthSnapshot(approved []CIHealthRepository) (*CIHealthSnapshot, erro
 		scopes = append(scopes, scope)
 		seen[scope] = true
 	}
-	return &CIHealthSnapshot{scopes: scopes, clock: time.Now, generation: &ciHealthGeneration{}}, nil
+	return scopes, nil
+}
+
+func NewCIHealthSnapshot(approved []CIHealthRepository) (*CIHealthSnapshot, error) {
+	scopes, err := approvedCIScopes(approved)
+	if err != nil {
+		return nil, err
+	}
+	return &CIHealthSnapshot{scopes: func() []ciViewScope { return scopes }, clock: time.Now, generation: &ciHealthGeneration{}}, nil
 }
 
 func ciHealthSourceLabel(label string) bool {
@@ -101,7 +113,7 @@ func (s *CIHealthSnapshot) PublishTiming(observedAt time.Time, facts []cihealth.
 }
 
 func (s *CIHealthSnapshot) publishTiming(observedAt time.Time, facts []cihealth.AttemptFacts, boundedPartial bool, selectJob ciJobLinkSelector, selectRun ciRunLinkSelector) error {
-	if s == nil || len(s.scopes) == 0 {
+	if s == nil || s.scopes == nil {
 		return ErrConfiguration
 	}
 	at := observedAt.UTC()
@@ -109,7 +121,11 @@ func (s *CIHealthSnapshot) publishTiming(observedAt time.Time, facts []cihealth.
 	if lease == nil {
 		return errCIProjection
 	}
-	view, err := projectCIHealthTiming(s.scopes, facts)
+	scopes := s.scopes()
+	if len(scopes) == 0 {
+		return ErrConfiguration
+	}
+	view, err := projectCIHealthTiming(scopes, facts)
 	if err != nil {
 		return err
 	}
@@ -167,6 +183,7 @@ func (s *CIHealthSnapshot) commitTiming(at time.Time, lease *ciHealthGeneration,
 	}
 	s.latest, s.body, s.generation = at, wire, &ciHealthGeneration{}
 	s.history = ciHistoryResponse{}
+	s.recorded = ciUsageResponse{}
 	s.usage = ciUsageResponse{}
 	s.workflows, s.jobLinks, s.runLinks = workflows, jobLinks, runLinks
 	return nil
@@ -216,16 +233,17 @@ func (s *CIHealthSnapshot) Stop() {
 func (s *CIHealthSnapshot) fenceLocked() {
 	s.body, s.generation = nil, &ciHealthGeneration{}
 	s.history = ciHistoryResponse{}
+	s.recorded = ciUsageResponse{}
 	s.usage = ciUsageResponse{}
-	s.workflows, s.jobLinks = nil, nil
+	s.workflows, s.jobLinks, s.runLinks = nil, nil, nil
 	if s.checked.After(s.latest) {
 		s.latest = s.checked
 	}
 }
 
-func (s *CIHealthSnapshot) read() []byte { return s.timingResponse(false, false) }
+func (s *CIHealthSnapshot) read() []byte { return s.timingResponse(false, false, false) }
 
-func (s *CIHealthSnapshot) timingResponse(leasedUsage, leasedRetainedUsage bool) []byte {
+func (s *CIHealthSnapshot) timingResponse(leasedUsage, leasedRetainedUsage, recordedResults bool) []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now, stable := s.wallLocked()
@@ -233,7 +251,16 @@ func (s *CIHealthSnapshot) timingResponse(leasedUsage, leasedRetainedUsage bool)
 		s.body = nil
 		s.history = ciHistoryResponse{}
 		s.usage = ciUsageResponse{}
-		s.workflows, s.jobLinks = nil, nil
+		s.workflows, s.jobLinks, s.runLinks = nil, nil, nil
+	}
+	if s.recorded.body != nil {
+		if len(s.body) > 0 && now.Before(s.recorded.expires) && s.recorded.current() {
+			if recordedResults && s.recorded.withResults != nil {
+				return s.recorded.withResults
+			}
+			return s.recorded.body
+		}
+		s.recorded = ciUsageResponse{}
 	}
 	if leasedUsage && s.usage.current != nil && (!now.Before(s.usage.expires) || !s.usage.current()) {
 		s.usage = ciUsageResponse{}
@@ -268,7 +295,7 @@ func (s *CIHealthSnapshot) timingResponse(leasedUsage, leasedRetainedUsage bool)
 // SetCIHealthSnapshot is a one-time explicit startup attachment. This adds no
 // route without a configured source and does not initiate I/O or poll GitHub.
 func (h *Handler) SetCIHealthSnapshot(s *CIHealthSnapshot) error {
-	if s == nil || len(s.scopes) == 0 || !h.ciHealth.CompareAndSwap(nil, s) {
+	if s == nil || s.scopes == nil || !h.ciHealth.CompareAndSwap(nil, s) {
 		return ErrConfiguration
 	}
 	return nil
@@ -300,7 +327,7 @@ func (h *Handler) serveCIHealth(w http.ResponseWriter, r *http.Request, source *
 		versions := r.Header.Values(header)
 		return local && len(versions) == 1 && versions[0] == "leased-v1"
 	}
-	body := source.timingResponse(requested("X-GARM-CI-Usage"), requested("X-GARM-CI-Retained-Usage"))
+	body := source.timingResponse(requested("X-GARM-CI-Usage"), requested("X-GARM-CI-Retained-Usage"), requested("X-GARM-CI-Recorded-Results"))
 	if body == nil {
 		_, _ = w.Write([]byte("{\"state\":\"unavailable\",\"timing\":{\"attempts\":[]}}\n"))
 		return

@@ -644,7 +644,16 @@ func TestTier1ActiveProductionWriterEndToEndSharedCapTurnoverAndRecovery(t *test
 	exerciseTier1ActiveWriterTurnover(t, nil)
 }
 
+func TestTier1ActiveStockWarmIdleAndQueuedPriority(t *testing.T) {
+	exerciseTier1Demand(t, nil, true)
+}
+
 func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1ReleaseAuthorityFixture)) {
+	t.Helper()
+	exerciseTier1Demand(t, atRelease, false)
+}
+
+func exerciseTier1Demand(t *testing.T, atRelease func(tier1ReleaseAuthorityFixture), warm bool) {
 	t.Helper()
 	ctx := context.Background()
 	pki := newActiveStackPKI(t)
@@ -693,8 +702,12 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 		"tags": []map[string]any{{"name": "self-hosted"}, {"name": "linux"}, {"name": "x64"}, {"name": "repo-b-isolated"}},
 	}
 	var garmMu sync.Mutex
-	jobAQueued := true
-	jobBQueued := true
+	jobAQueued := !warm
+	jobBQueued := !warm
+	idleA := false
+	if warm {
+		poolAJSON["min_idle_runners"] = 1
+	}
 	runnerACreated := false
 	runnerBCreated := false
 
@@ -759,9 +772,13 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 		case "/api/v1/instances":
 			instances := []any{}
 			if runnerACreated {
+				status, runner := "creating", "pending"
+				if idleA {
+					status, runner = "running", "idle"
+				}
 				instances = append(instances, map[string]any{
 					"id": "99999999-9999-4999-8999-111111111111", "name": "runner-a", "pool_id": tier1PoolA,
-					"provider_name": "stock", "agent_id": 777, "status": "creating", "runner_status": "pending",
+					"provider_name": "stock", "agent_id": 777, "status": status, "runner_status": runner,
 				})
 			}
 			if runnerBCreated {
@@ -1154,6 +1171,16 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 	if len(cycle1.Cycle.Grants) != 1 || cycle1.Cycle.Grants[0].Spec.Authority.PoolID != tier1PoolA {
 		t.Fatalf("expected 1 grant for Pool A under shared cap=1, got %+v", cycle1.Cycle.Grants)
 	}
+	if warm {
+		plan := cycle1.Cycle.Plan
+		if len(plan.Assignments) != 1 || !plan.Assignments[0].Warm || plan.Assignments[0].JobID != "" {
+			t.Fatalf("spare was not a job-free award: %+v", plan)
+		}
+		replay, err := brokerinput.ActiveGrantCycle(ctx, allocClient, demandClient, brokerOpts, time.Minute)
+		if err != nil || len(replay.Grants) != 0 {
+			t.Fatalf("outstanding spare charged twice: %+v %v", replay, err)
+		}
+	}
 	// An empty batch fails input validation, even for an existing operation.
 	// Use its real admitted spec and current sequence to exercise the replay fence.
 	replayOp := tier1writer.DeterministicOperationID("active-grant-cycle", cycle1.Cycle.BatchID)
@@ -1341,6 +1368,21 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 		t.Fatalf("GetStockProvider after recovery failed: got=%+v err=%v", gotA, err)
 	}
 
+	if warm {
+		// A real stock runner can only supply compatible queued demand. GitHub
+		// still chooses the job and its independent lifecycle is verified below.
+		garmMu.Lock()
+		idleA, jobAQueued, jobBQueued = true, true, true
+		garmMu.Unlock()
+		used, err := brokerinput.ActiveGrantCycle(ctx, allocClient, demandClient, brokerOpts, time.Minute)
+		if err != nil || len(used.Grants) != 0 || len(used.Plan.CoveredByIdle) != 1 || used.Plan.CoveredByIdle[tier1RepoA+":1001"] != tier1PoolA || len(used.Plan.RemainingJobs) != 1 || used.Plan.RemainingJobs[0].ID != tier1RepoB+":2002" {
+			t.Fatalf("warm match crossed repository or cap: %+v %v", used, err)
+		}
+		garmMu.Lock()
+		idleA = false
+		garmMu.Unlock()
+	}
+
 	// === STEP 4: Repo B denied strictly on shared cap=1 with read-only observation (zero second write) ===
 	garmMu.Lock()
 	jobAQueued = false
@@ -1495,9 +1537,9 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 			t.Fatalf("unexpected release tombstone without physical proof: found=%v err=%v", found, err)
 		}
 	}
-	if _, reason, err := bridge.DeleteStockProviderWithReason(ctx, handleA.String(), authA); !errors.Is(err, gateway.ErrUnavailable) || reason != gateway.NativeStockBlockedPhysicalProof {
-		t.Fatalf("expected the lost-ACK request to fail closed, got reason=%q err=%v", reason, err)
-	}
+	startedDelete := time.Now()
+	_, reason, lostErr := bridge.DeleteStockProviderWithReason(ctx, handleA.String(), authA)
+	elapsedDelete := time.Since(startedDelete)
 	owner.mu.Lock()
 	stops, deletes, ackDrops, proofBlocksBefore := owner.stopCalls, owner.deleteCalls, owner.deleteACKDrops, owner.blockedProofReads
 	var ownerDeleteClaim, ownerDeleteOperation string
@@ -1505,6 +1547,9 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 		ownerDeleteClaim, ownerDeleteOperation = st.deleteClaim.ID, st.deleteOpID
 	}
 	owner.mu.Unlock()
+	if !errors.Is(lostErr, gateway.ErrUnavailable) || reason != gateway.NativeStockBlockedPhysicalProof {
+		t.Fatalf("expected the lost-ACK request to fail closed, got reason=%q err=%v elapsed=%s stop=%d delete=%d drops=%d first_proof_reads=%d", reason, lostErr, elapsedDelete, stops, deletes, ackDrops, proofBlocksBefore)
+	}
 	if stops != 1 || deletes != 1 || ackDrops != 1 || proofBlocksBefore > 1 || ownerDeleteClaim == "" || ownerDeleteOperation == "" {
 		t.Fatalf("expected one STOP and DELETE with ACK genuinely dropped after the original claim: stop=%d delete=%d drops=%d first_proof_reads=%d", stops, deletes, ackDrops, proofBlocksBefore)
 	}

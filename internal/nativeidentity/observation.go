@@ -169,3 +169,24 @@ func Observe(ctx context.Context, c Configuration) (Observation, error) {
 	}
 	return Observation{record: d, at: at, valid: true}, nil
 }
+
+// ObserveEnrollment checks both views of the original guarded native owner
+// using the independently configured native server key, owner epoch and scope.
+func ObserveEnrollment(ctx context.Context, cfg Configuration, nativeKey string) (Observation, error) {
+	if cfg.StorageBackend == DirStorageBackend && (!validHash(nativeKey) || nativeKey == strings.Repeat("0", 64)) || cfg.StorageBackend == "" && nativeKey != "" {
+		return Observation{}, ErrObservation
+	}
+	observation, err := Observe(ctx, cfg)
+	if err != nil || cfg.StorageBackend == "" {
+		return observation, err
+	}
+	d := observation.Record()
+	epoch, err := ObserveOwnerEpoch(ctx, cfg)
+	e := epoch.Record()
+	if err != nil || d.NativeServerKey != nativeKey || e.NativeServerKey != d.NativeServerKey ||
+		e.NativeOrigin != d.NativeOrigin || e.NativeScope != d.NativeScope || e.NativeServerName != d.NativeServerName ||
+		e.NativeServerVersion != d.NativeServerVersion {
+		return Observation{}, ErrObservation
+	}
+	return observation, nil
+}

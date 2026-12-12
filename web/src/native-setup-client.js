@@ -32,7 +32,7 @@ export function validateCollectionView(v){
 export function newCollectionRequestID(){
  const bytes=new Uint8Array(16);globalThis.crypto.getRandomValues(bytes);return [...bytes].map(v=>v.toString(16).padStart(2,'0')).join('');
 }
-export async function startCollection(token,choice,id,{signal,fetcher=globalThis.fetch}={}){
+export async function startCollection(token,choice,id,/** @type {import("./client.js").FetchOptions} */ {signal,fetcher=globalThis.fetch}={}){
  if(!digest(token)||!choice||!name(choice.id)||!digest(choice.revision)||!requestID(id))throw new Error('Review an approved collection recipe and enter the separate management token.');
  const body={recipe:choice.id,recipe_revision:choice.revision,request_id:id};
  let response;try{response=await fetcher('/admin/api/v1/overhead-refresh',{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify(body),credentials:'omit',cache:'no-store',redirect:'error',signal});}
@@ -50,7 +50,7 @@ export function validateEnrollmentView(v){
  for(const e of v.enrolled)if(!hostName(e.host)||!digest(e.domain_id)||!sequence(e.sequence)||e.sequence>v.ledger_sequence)fail();
  return v;
 }
-export async function enrollNativeDomains(token,choice,expected,{signal,fetcher=globalThis.fetch}={}){
+export async function enrollNativeDomains(token,choice,expected,/** @type {import("./client.js").FetchOptions} */ {signal,fetcher=globalThis.fetch}={}){
  if(!digest(token)||!choice||!name(choice.id)||!digest(choice.revision)||!sequence(expected))throw new Error('Load a current enrollment review and enter the separate management token.');
  const body={recipe:choice.id,recipe_revision:choice.revision,expected_sequence:expected};
  let response;try{response=await fetcher('/admin/api/v1/native-enrollment',{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify(body),credentials:'omit',cache:'no-store',redirect:'error',signal});}

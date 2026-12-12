@@ -344,7 +344,9 @@ func (s *Session) ReadCollection(ctx context.Context, path string) ([]byte, erro
 		return nil, ErrBoundary
 	}
 	switch path {
-	case "/api/v1/instances", "/api/v1/pools", "/api/v1/jobs":
+	case "/api/v1/jobs":
+		return ReadStockJobs(func(page string) ([]byte, error) { return s.exchange(ctx, http.MethodGet, page, s.token, nil) })
+	case "/api/v1/instances", "/api/v1/pools":
 	default:
 		if !strings.HasPrefix(path, "/api/v1/pools/") || !stockUUID(strings.TrimPrefix(path, "/api/v1/pools/")) {
 			return nil, ErrBoundary

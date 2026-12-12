@@ -10,6 +10,21 @@ export function readBudget(form) {
   }
   return result;
 }
+// A zero disk ceiling means unlimited in the ledger. Refuse a reserve
+// that would translate to that value when the operator intends no free disk.
+export function budgetFromHeadroom(form, detected) {
+  const values = readBudget(form);
+  for (const key of ['cpu_millis','ram_mib','disk_mib']) {
+    const total = detected?.[key];
+    if (!Number.isSafeInteger(total) || total <= 0) throw new Error('A complete server discovery is required to calculate reserved headroom.');
+    if (values[key] > total || (key === 'disk_mib' && values[key] === total)) {
+      throw new Error('Reserved headroom must fit inside each detected total and leave a positive disk ceiling. Pause placements to stop new work.');
+    }
+    values[key] = total - values[key];
+  }
+  return values;
+}
+
 export function budgetWarnings(selected, budget, host = false) {
   if (!budget) return [];
   const warnings = [];

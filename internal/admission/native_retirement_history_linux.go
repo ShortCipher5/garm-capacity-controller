@@ -17,29 +17,64 @@ func (s *SQLiteStore) LookupNativeRetirementHistory(ctx context.Context, permit,
 	}
 	var deleted NativeRetirementReceipt
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		intent, _, err := nativeRetirementIntent(tx, permit)
+		intent, intentDigest, err := nativeRetirementIntent(tx, permit)
 		if err != nil || intent.RequestKey != requestKey {
 			return ErrRetirementAuthority
 		}
-		if _, err := nativeJobRecord(tx, permit, "completed"); err != nil {
-			return err
+		deleted, err = validatedRetirementHistory(ctx, tx, intent, intentDigest)
+		return err
+	})
+	if err != nil {
+		return NativeRetirementReceipt{}, err
+	}
+	return deleted, nil
+}
+
+// validatedRetirementHistory verifies the entire ordered STOP/DELETE chain for
+// an intent already validated in this transaction. Both the read-only
+// diagnostics and atomic release use this same canonical evidence.
+func validatedRetirementHistory(ctx context.Context, tx *sql.Tx, intent NativeRetirementIntent, intentDigest string) (NativeRetirementReceipt, error) {
+	if _, err := nativeJobRecord(tx, intent.PermitID, "completed"); err != nil {
+		return NativeRetirementReceipt{}, err
+	}
+	// The intent recursively verifies the original allocation and job. All
+	// four receipts share it and its domain within this read transaction.
+	// Validate each phase once in order, including the STOP predecessor
+	// of DELETE, so repeated provenance reads do not consume the live
+	// owner's evidence window.
+	env, _, err := nativeEnvelopeRecord(tx, intent.PermitID)
+	if err != nil {
+		return NativeRetirementReceipt{}, err
+	}
+	binding, err := nativeDomainRecord(tx, env.DomainBindingSequence)
+	if err != nil {
+		return NativeRetirementReceipt{}, err
+	}
+	var prior NativeRetirementReceipt
+	for _, step := range []string{NativeRetireStop, NativeRetireDelete} {
+		var id string
+		if err := tx.QueryRowContext(ctx, "SELECT claim_id FROM native_retirement_claims WHERE permit_id=? AND step=?", intent.PermitID, step).Scan(&id); err != nil {
+			return NativeRetirementReceipt{}, err
 		}
-		for _, name := range []string{NativeRetireStop, NativeRetireDelete} {
-			claim, err := nativeRetirementClaimByStep(tx, permit, name)
-			if err != nil {
-				return err
-			}
-			receipt, err := nativeRetirementReceipt(tx, claim.ID, "succeeded")
-			if err != nil {
-				return err
-			}
-			if name == NativeRetireDelete {
-				deleted = receipt
-			}
+		claim, err := nativeRetirementClaimRow(tx, id)
+		if err != nil {
+			return NativeRetirementReceipt{}, err
 		}
-		// Commit sequence establishes order even when observed timestamps tie.
-		var ordered int
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM native_job_observations j
+		if claim.Step != step || validateRetirementClaimIntent(claim, intent, intentDigest) != nil || step == NativeRetireDelete && claim.ClaimedAt.Before(prior.ObservedAt) {
+			return NativeRetirementReceipt{}, ErrRetirementAuthority
+		}
+		row, err := nativeRetirementReceiptRow(tx, claim.ID, "succeeded")
+		if err != nil {
+			return NativeRetirementReceipt{}, err
+		}
+		prior, err = validateNativeRetirementReceipt(tx, row, claim, intent, binding, "succeeded")
+		if err != nil {
+			return NativeRetirementReceipt{}, err
+		}
+	}
+	// Commit sequence establishes order even when observed timestamps tie.
+	var ordered int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM native_job_observations j
 		JOIN native_retirement_intents i ON i.permit_id=j.permit_id
 		JOIN native_retirement_claims s ON s.permit_id=i.permit_id AND s.step='stop'
 		JOIN native_retirement_receipts sa ON sa.claim_id=s.claim_id AND sa.kind='accepted'
@@ -50,16 +85,11 @@ func (s *SQLiteStore) LookupNativeRetirementHistory(ctx context.Context, permit,
 		WHERE j.permit_id=? AND j.state='completed' AND j.record_sequence<i.record_sequence
 		AND i.record_sequence<s.record_sequence AND s.record_sequence<sa.record_sequence
 		AND sa.record_sequence<st.record_sequence AND st.record_sequence<d.record_sequence
-		AND d.record_sequence<da.record_sequence AND da.record_sequence<dt.record_sequence`, permit).Scan(&ordered); err != nil {
-			return err
-		}
-		if ordered != 1 {
-			return ErrRetirementAuthority
-		}
-		return nil
-	})
-	if err != nil {
+		AND d.record_sequence<da.record_sequence AND da.record_sequence<dt.record_sequence`, intent.PermitID).Scan(&ordered); err != nil {
 		return NativeRetirementReceipt{}, err
 	}
-	return deleted, nil
+	if ordered != 1 {
+		return NativeRetirementReceipt{}, ErrRetirementAuthority
+	}
+	return prior, nil
 }

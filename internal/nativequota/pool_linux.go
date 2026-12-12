@@ -4,7 +4,6 @@ package nativequota
 
 import (
 	"context"
-	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -46,7 +45,7 @@ func parsePool(raw []byte, pool string) (PoolAccounting, error) {
 	values := map[string]string{}
 	for _, line := range strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n") {
 		f := strings.Split(line, "\t")
-		if len(f) != 3 || f[0] != pool || values[f[1]] != "" {
+		if len(f) != 3 || f[0] != pool || f[2] == "" || values[f[1]] != "" {
 			return PoolAccounting{}, ErrQuota
 		}
 		values[f[1]] = f[2]
@@ -92,16 +91,11 @@ func (r *PoolReader) run(ctx context.Context, pool string, wait bool) ([]byte, e
 	cmd := exec.CommandContext(ctx, "/proc/self/fd/4", mode, pool)
 	cmd.ExtraFiles = []*os.File{binary, helper}
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
-	var out limitedBuffer
-	cmd.Stdout = &out
-	cmd.Stderr = io.Discard
-	if cmd.Run() != nil || ctx.Err() != nil {
+	out, err := readCommand(ctx, cmd, 4096)
+	if err != nil || wait && len(out) != 0 {
 		return nil, ErrQuota
 	}
-	if wait && out.Len() != 0 {
-		return nil, ErrQuota
-	}
-	return out.Bytes(), nil
+	return out, nil
 }
 func (r *PoolReader) Read(ctx context.Context, pool string) (PoolAccounting, error) {
 	raw, e := r.run(ctx, pool, false)
@@ -163,7 +157,7 @@ func (l DatasetLifetime) CaptureReclamation(ctx context.Context, p *PoolReader) 
 	if e != nil {
 		return ReclamationTracker{}, ErrQuota
 	}
-	items, e := parseIdentityInventory(raw, FilesystemIdentity{dataset: poolName})
+	items, e := parseLifetimeInventory(raw, l.root, poolName)
 	if e != nil {
 		return ReclamationTracker{}, ErrQuota
 	}
@@ -175,7 +169,7 @@ func (l DatasetLifetime) CaptureReclamation(ctx context.Context, p *PoolReader) 
 			root = FilesystemIdentity{dataset: poolName, guid: v.guid}
 		}
 		if v.name == l.original.dataset {
-			if v.guid != l.original.guid {
+			if v.kind != "filesystem" || v.guid != l.original.guid {
 				return ReclamationTracker{}, ErrQuota
 			}
 			originalFound = true
@@ -227,6 +221,32 @@ func (t ReclamationTracker) matchesReclamationInventory(items []inventoryIdentit
 	return false
 }
 
+// ConfirmIdentityAbsence repeats the inventory read after the kernel checks.
+// Bare name and GUID absence would miss moved descendants, changed references,
+// or an export and reimport since the initial reclamation sample.
+func (t ReclamationTracker) ConfirmIdentityAbsence(ctx context.Context, life DatasetLifetime) (DatasetIdentityAbsence, error) {
+	if ctx == nil || ctx.Err() != nil || !t.matchesLifetime(life) || t.poolReader == nil {
+		return DatasetIdentityAbsence{}, ErrQuota
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	absence, err := life.observeIdentityAbsence(ctx, t.matchesReclamationInventory)
+	if err != nil {
+		return DatasetIdentityAbsence{}, ErrQuota
+	}
+	final, err := t.poolReader.Read(ctx, t.pool.pool)
+	if err != nil || !samePool(t.pool, final) || final.freeing != 0 || ctx.Err() != nil {
+		return DatasetIdentityAbsence{}, ErrQuota
+	}
+	return absence, nil
+}
+
+func (t ReclamationTracker) matchesLifetime(life DatasetLifetime) bool {
+	a, b := t.life.original, life.original
+	return life.reader != nil && t.life.reader == life.reader && t.life.root == life.root &&
+		a.Valid() && b.Valid() && a.dataset == b.dataset && a.guid == b.guid && a.bytes == b.bytes && t.targets[a.guid]
+}
+
 // ObserveReclamation waits only for actual pool background freeing, then requires
 // same loaded pool identity, zero pending/leaked bytes and no retained original
 // GUIDs or new/changed reference graph. It reports accounting, NOT a release bool.
@@ -251,8 +271,8 @@ func (t ReclamationTracker) ObserveReclamation(ctx context.Context) (Reclamation
 	if e != nil {
 		return ReclamationObservation{}, ErrQuota
 	}
-	items, e := parseIdentityInventory(raw, t.root)
-	if e != nil || !t.referencesGone(items) {
+	items, e := parseLifetimeInventory(raw, t.life.root, t.pool.pool)
+	if e != nil || !t.matchesReclamationInventory(items) {
 		return ReclamationObservation{}, ErrQuota
 	}
 	// The newer inventory must also satisfy the same reclamation graph

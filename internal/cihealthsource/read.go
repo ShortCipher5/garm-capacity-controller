@@ -158,7 +158,7 @@ func readAttempt(ctx context.Context, source AttemptSource, owner cycleSourceIns
 }
 
 func sourceClock(status, conclusion string, started, completed *time.Time, at time.Time) cihealth.Clock {
-	clock := cihealth.Clock{ObservedAt: at, Conclusion: sourceConclusion(conclusion)}
+	clock := cihealth.Clock{ObservedAt: at, Conclusion: SourceConclusion(conclusion)}
 	switch {
 	case status == "skipped" || status == "completed" && conclusion == "skipped":
 		clock.Phase = cihealth.Skipped
@@ -182,7 +182,8 @@ func sourceClock(status, conclusion string, started, completed *time.Time, at ti
 // sourceConclusion only projects the conclusions admitted by the existing
 // authenticated CI source. An absent result remains unknown even on a record
 // with a terminal phase or duration.
-func sourceConclusion(conclusion string) cihealth.Conclusion {
+// SourceConclusion maps verified GitHub results to the bounded display vocabulary.
+func SourceConclusion(conclusion string) cihealth.Conclusion {
 	switch conclusion {
 	case "success":
 		return cihealth.ConclusionSuccess

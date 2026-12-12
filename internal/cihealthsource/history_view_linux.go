@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 )
 
 const maxObservedHistoryRows = 64
@@ -126,4 +127,17 @@ func (s *OwnedCycleHistory) ReadObservedWorkflowHistory(ctx context.Context, pro
 		views = append(views, view)
 	}
 	return ObservedWorkflowHistory{scope, expected, proof.observedAt, proof.wallDeadline, rows, views}, nil
+}
+
+// WorkflowLease is a positive exact-attempt observation by this reader,
+// restricted to the selected workflow. It never authorizes another source.
+func (c Cycle) WorkflowLease(reader *demandobserver.CIHealthSource, key cihealth.AttemptKey) (time.Time, func() bool, bool) {
+	if reader == nil || c.source.observer != reader || reader.SourceID() != key.Source {
+		return time.Time{}, nil, false
+	}
+	proof, ok := c.HistoryProof(key)
+	if !ok {
+		return time.Time{}, nil, false
+	}
+	return proof.wallDeadline, func() bool { return proof.current(time.Now()) }, true
 }

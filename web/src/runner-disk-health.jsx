@@ -1,11 +1,11 @@
 import React, { useEffect, useState } from "react";
 import { runnerDiskHealthRows } from "./runner-disk-health.js";
 
-export function RunnerDiskHealth({ readings }) {
+export function RunnerDiskHealth({ readings, projected = undefined }) {
   const [, setClock] = useState(0);
   const now = Date.now();
-  const rows = runnerDiskHealthRows(readings, now);
-  const nextExpiry = Math.min(Infinity, ...rows.filter(row => row.state === "current").map(row => row.expires));
+  const rows = projected ?? runnerDiskHealthRows(readings, now);
+  const nextExpiry = projected ? Infinity : Math.min(Infinity, ...rows.filter(row => row.state === "current").map(row => row.expires));
   useEffect(() => {
     if (!Number.isFinite(nextExpiry)) return;
     let timer;

@@ -12,10 +12,10 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
 )
 
-func tier2MembershipFixture(t *testing.T) (*SQLiteStore, Tier2DormantGroupMembershipRequest, Connection) {
+func tier2MembershipFixture(t *testing.T, runtime ...bool) (*SQLiteStore, Tier2DormantGroupMembershipRequest, Connection) {
 	t.Helper()
 	ctx := t.Context()
-	s, link, _ := tier2LinkTestFixture(t)
+	s, link, _ := tier2LinkTestFixture(t, runtime...)
 	for _, ddl := range []string{ConnectedEnrollmentMigrationSQL(), Tier2DormantGroupMembershipSchema} {
 		if _, err := s.db.Exec(ddl); err != nil {
 			t.Fatal(err)

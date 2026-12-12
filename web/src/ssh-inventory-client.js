@@ -3,7 +3,7 @@ const id=v=>typeof v==='string'&&/^[A-Za-z0-9_-]{1,64}$/.test(v);
 const digest=v=>typeof v==='string'&&/^[0-9a-f]{64}$/.test(v);
 export const validSSHTarget=v=>object(v)&&id(v.id)&&id(v.credential_ref)&&typeof v.address==='string'&&v.address.length<=45&&Number.isInteger(v.port)&&v.port>0&&v.port<=65535&&typeof v.user==='string'&&/^[a-z_][a-z0-9_-]{0,31}$/.test(v.user)&&/^SHA256:[A-Za-z0-9+/]{43}$/.test(v.host_key_fingerprint)&&digest(v.review_digest);
 export function validateSSHToken(token){if(!/^[0-9a-f]{64}$/.test(token))throw new Error('Enter the separate 64-character SSH inventory token.');}
-export async function sshInventoryRequest(token,body,{fetcher=globalThis.fetch,signal}={}){
+export async function sshInventoryRequest(token,body,/** @type {import("./client.js").FetchOptions} */ {fetcher=globalThis.fetch,signal}={}){
  validateSSHToken(token);
  if(body&&(!id(body.target_id)||!digest(body.review_digest)||body.verified_host_key!==true||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(body.request_id)))throw new Error('Review the configured target and independently verify its SSH host key first.');
  let response;try{response=await fetcher('/admin/api/v1/ssh-inventory',{method:body?'POST':'GET',headers:{Authorization:`Bearer ${token}`,Accept:'application/json',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{}),credentials:'omit',redirect:'error',cache:'no-store',signal});}catch{throw new Error('SSH inventory unavailable or cancelled. No automatic retry was made.');}

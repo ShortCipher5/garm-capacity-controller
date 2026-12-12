@@ -25,6 +25,7 @@ type incusSetupPreflightStep struct {
 	ImportedPoolCount int                                   `json:"imported_pool_count,omitempty"`
 	Activation        string                                `json:"activation,omitempty"`
 	Adopted           bool                                  `json:"adopted,omitempty"`
+	Lineage           string                                `json:"lineage,omitempty"`
 	ConfiguredZFS     *incussetup.Tier2ConfiguredZFSSource  `json:"configured_zfs,omitempty"`
 	PassiveStorage    *incussetup.Tier2StorageProbeEvidence `json:"passive_storage,omitempty"`
 	ArtifactHint      *incussetup.ResourceMonitorHint       `json:"artifact_hint,omitempty"`
@@ -221,9 +222,12 @@ func projectIncusSetupMonitor(r incussetup.Tier2MonitorReview) (incusSetupPrefli
 	if next == "" || string(r.NextAction) != next {
 		return out, false
 	}
+	if r.Lineage != "" && r.Lineage != "prepared_image" && r.Lineage != "existing_host" {
+		return out, false
+	}
 	return incusSetupPreflightStep{
 		State: string(r.State), ReasonCode: string(r.State), NextAction: next, Activation: string(r.Activation),
-		Adopted: r.State == incussetup.Tier2MonitorReady && r.Adopted,
+		Adopted: r.State == incussetup.Tier2MonitorReady && r.Adopted, Lineage: r.Lineage,
 	}, true
 }
 

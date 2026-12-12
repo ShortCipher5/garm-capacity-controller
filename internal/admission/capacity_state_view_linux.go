@@ -24,6 +24,73 @@ type CapacityStateRow struct {
 	Resources Resources `json:"resources"`
 }
 
+// HostRunnerStates describes charged runner slots in the ledger. A hold groups
+// failed and unknown charges, including disagreement with recorded inventory.
+// These counts do not establish the present activity of a runner.
+type HostRunnerStates struct {
+	Active       int64 `json:"active"`
+	Idle         int64 `json:"idle"`
+	Provisioning int64 `json:"provisioning"`
+	Retiring     int64 `json:"retiring"`
+	Held         int64 `json:"held"`
+	Reserved     int64 `json:"reserved"`
+	Other        int64 `json:"other"`
+}
+
+func hostRunnerStates(snapshot SQLiteSnapshot, released map[string]bool, guardedStates map[string]string) map[string]HostRunnerStates {
+	type hostRecords struct {
+		reservations map[string]Reservation
+		inventory    []InventoryResource
+	}
+	byHost := make(map[string]*hostRecords, len(snapshot.Config.Hosts))
+	for host := range snapshot.Config.Hosts {
+		byHost[host] = &hostRecords{reservations: make(map[string]Reservation)}
+	}
+	for key, reservation := range snapshot.Reservations {
+		if records := byHost[reservation.Request.Host]; records != nil {
+			if state, ok := guardedStates[key]; ok && reservation.State == "creating" {
+				reservation.State = state
+			}
+			records.reservations[key] = reservation
+		}
+	}
+	for _, resource := range snapshot.Inventory {
+		if records := byHost[resource.Host]; records != nil {
+			records.inventory = append(records.inventory, resource)
+		}
+	}
+	result := make(map[string]HostRunnerStates, len(byHost))
+	for host, records := range byHost {
+		rows, total, _, err := capacityStates(records.reservations, records.inventory, released)
+		allocated := snapshot.Allocated.Hosts[host].Runners
+		if err != nil || total.Runners > allocated {
+			continue
+		}
+		// Domain and artifact overhead have zero runner slots. The remaining
+		// allocated slots are the unused grants in the same read transaction.
+		counts := HostRunnerStates{Reserved: allocated - total.Runners}
+		for _, row := range rows {
+			n := row.Resources.Runners
+			switch row.State {
+			case "running":
+				counts.Active += n
+			case "idle":
+				counts.Idle += n
+			case "creating":
+				counts.Provisioning += n
+			case "deleting":
+				counts.Retiring += n
+			case "failed", "unknown", "orphan":
+				counts.Held += n
+			default:
+				counts.Other += n
+			}
+		}
+		result[host] = counts
+	}
+	return result
+}
+
 // CapacityUnknownBreakdown classifies only already charged unknown resources.
 // A linked state disagreement takes precedence over an explicit unknown state;
 // neither category says whether a runner is physically present.
@@ -137,35 +204,44 @@ func (s BrokerGrantState) GroupChargeDetails() map[string]GroupChargeDetails {
 		unused       Resources
 		overflow     bool
 	}
-	byHost := make(map[string]*members)
+	index, err := indexGroups(s.Policy)
+	if err != nil {
+		return nil
+	}
 	byGroup := make(map[string]*members, len(s.Policy.Groups))
 	for _, g := range s.Policy.Groups {
 		m := &members{reservations: make(map[string]Reservation)}
 		byGroup[g.ID] = m
-		for _, h := range g.Hosts {
-			byHost[h] = m
-		}
+	}
+	owners := func(host, pool string) [2]string {
+		return [2]string{index.chargeOwner(host, pool), index.subdivision[pool]}
 	}
 	for key, r := range s.Reservations {
-		if m := byHost[r.Request.Host]; m != nil {
-			m.reservations[key] = r
+		for _, id := range owners(r.Request.Host, r.Request.Pool) {
+			if m := byGroup[id]; m != nil {
+				m.reservations[key] = r
+			}
 		}
 	}
 	for _, r := range s.Inventory {
-		if m := byHost[r.Host]; m != nil {
-			m.inventory = append(m.inventory, r)
+		for _, id := range owners(r.Host, r.Pool) {
+			if m := byGroup[id]; m != nil {
+				m.inventory = append(m.inventory, r)
+			}
 		}
 	}
 	for _, g := range s.Grants {
-		if m := byHost[g.Spec.Host]; m != nil && g.State == "unused" {
-			m.overflow = !accumulate(&m.unused, g.Spec.Resources) || m.overflow
+		for _, id := range owners(g.Spec.Host, g.Spec.Authority.PoolID) {
+			if m := byGroup[id]; m != nil && g.State == "unused" {
+				m.overflow = !accumulate(&m.unused, g.Spec.Resources) || m.overflow
+			}
 		}
 	}
 	out := make(map[string]GroupChargeDetails, len(byGroup))
 	for _, g := range s.Policy.Groups {
 		m := byGroup[g.ID]
 		_, total, unknown, err := capacityStates(m.reservations, m.inventory, s.Released)
-		want, ok := g.Charged(s.Allocated)
+		want, ok := index.charged(g.ID, s.Allocated)
 		if err != nil || !ok || m.overflow || !accumulate(&total, m.unused) || total != want {
 			continue
 		}

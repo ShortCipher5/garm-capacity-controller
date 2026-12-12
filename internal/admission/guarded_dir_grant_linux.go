@@ -48,11 +48,10 @@ func (s *SQLiteStore) ActiveIssueGuardedDirGrant(ctx context.Context, env Tier1W
 		if err != nil {
 			return nil, err
 		}
-		bindings, err := sqliteHostBindings(tx, cfg)
+		b, err := birthRouteHostBindingTx(tx, a.GARMPoolID, a.Host)
 		if err != nil {
 			return nil, err
 		}
-		b := bindings[a.Host]
 		if b.Sequence != grant.HostBindingSequence || !guardedDirHostMatches(pin, b) {
 			return nil, ErrGuardedDirLifecycle
 		}
@@ -66,6 +65,13 @@ func (s *SQLiteStore) ActiveIssueGuardedDirGrant(ctx context.Context, env Tier1W
 		}
 		released, err := sqliteReleasedKeys(tx)
 		if err != nil {
+			return nil, err
+		}
+		var requiredGeneration uint64
+		if act.Spec.ConcurrentDirPools {
+			requiredGeneration = auth.Generation
+		}
+		if err := consumeDirLaneReservation(tx, a, grant.Resources, requiredGeneration); err != nil {
 			return nil, err
 		}
 		charges, err := sqliteAllocationsWithGrants(tx, cfg, reservations, inventory, released)

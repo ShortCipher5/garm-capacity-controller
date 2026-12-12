@@ -59,10 +59,19 @@ func sharedCapacityStoreFixture(t *testing.T, stock *httptest.Server, trust *tls
 
 func enrolledSharedCapacityStore(t *testing.T, stock *httptest.Server, trust *tls.Config, identities []scPool, held []string) (*admission.SQLiteStore, string) {
 	t.Helper()
+	return sizedSharedCapacityStore(t, stock, trust, identities, held, map[string]admission.Resources{"host": {CPU: 4000, RAM: 4000, Disk: 4000, Runners: 4}}, nil)
+}
+
+type fixtureProfile struct {
+	name string
+	size admission.Resources
+}
+
+func sizedSharedCapacityStore(t *testing.T, stock *httptest.Server, trust *tls.Config, identities []scPool, held []string, hostBudgets map[string]admission.Resources, sizes map[string]fixtureProfile) (*admission.SQLiteStore, string) {
+	t.Helper()
 	ctx := t.Context()
 	now := time.Now().UTC()
 	controllerID := "controller"
-	domain := strings.Repeat("a", 64)
 	var pools []string
 	for _, p := range identities {
 		pools = append(pools, p.id)
@@ -71,33 +80,16 @@ func enrolledSharedCapacityStore(t *testing.T, stock *httptest.Server, trust *tl
 	for _, pool := range pools {
 		policyPools[pool] = nativeapi.Pool{Flavor: "small", Image: "image", Fingerprint: strings.Repeat("b", 64), Type: "container", Arch: "amd64", ExpectedProfiles: []string{"runner"}, StoragePool: "storage", Bridge: "bridge"}
 	}
-	nativePolicy, err := nativeapi.NewPolicy(nativeapi.PolicySpec{Version: nativeapi.PolicyVersion, Controller: controllerID, Host: "host", DomainID: domain, NativeSHA256: strings.Repeat("c", 64), LauncherSHA256: strings.Repeat("d", 64), ServerVersion: nativeapi.NativeVersion, Pools: policyPools})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var desc nativeidentity.Descriptor
-	native, controllerTLS, ownerTLS := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != nativeidentity.Path {
-			t.Error("unexpected native execution")
-			w.WriteHeader(500)
-			return
-		}
-		json.NewEncoder(w).Encode(desc)
-	}))
-	defer native.Close()
-	desc = nativeidentity.Descriptor{DomainID: domain, PolicyDigest: nativePolicy.Digest(), OwnerServerLeaf: nativeidentity.Fingerprint(native.TLS.Certificates[0].Certificate[0]), OwnerClientLeaf: nativeidentity.Fingerprint(ownerTLS.Certificates[0].Certificate[0]), NativeServerKey: strings.Repeat("e", 64), NativeOrigin: nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + domain)), NativeScope: nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + domain + "\x00default")), NativeServerName: "private-native-domain", NativeServerVersion: "6.0.4"}
-	observeNative := func() nativeidentity.Observation {
-		t.Helper()
-		observed, err := nativeidentity.Observe(ctx, nativeidentity.Configuration{Endpoint: native.URL, TLS: controllerTLS, OwnerServerLeaf: desc.OwnerServerLeaf, OwnerClientLeaf: desc.OwnerClientLeaf, PolicyDigest: desc.PolicyDigest, DomainID: domain})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return observed
-	}
 	total := admission.Resources{CPU: 4000, RAM: 4000, Disk: 4000, Runners: 4}
 	config := admission.Config{Global: total, MaxObservationAge: time.Minute,
-		Hosts: map[string]admission.Host{"host": {Budget: total, Healthy: true, Mode: "enabled", ObservedAt: now}},
+		Hosts: map[string]admission.Host{},
 		Pools: map[string]admission.Pool{}}
+	hosts := make([]string, 0, len(hostBudgets))
+	for host, budget := range hostBudgets {
+		hosts = append(hosts, host)
+		config.Hosts[host] = admission.Host{Budget: budget, Healthy: true, Mode: "enabled", ObservedAt: now}
+	}
+	slices.Sort(hosts)
 	policy := admission.BrokerPolicy{Revision: 0}
 	repoIndex := map[string]int{}
 	for _, p := range identities {
@@ -108,7 +100,7 @@ func enrolledSharedCapacityStore(t *testing.T, stock *httptest.Server, trust *tl
 			policy.Repositories = append(policy.Repositories, admission.BrokerRepositoryPolicy{ID: p.repo, Weight: 1, MaxRunners: 4})
 		}
 		policy.Repositories[i].Pools = append(policy.Repositories[i].Pools, admission.BrokerPoolPolicy{ID: p.id, MaxRunners: 4})
-		config.Pools[p.id] = admission.Pool{Budget: total, Hosts: []string{"host"}}
+		config.Pools[p.id] = admission.Pool{Budget: total, Hosts: hosts}
 	}
 	path := filepath.Join(t.TempDir(), "ledger.db")
 	store, err := admission.OpenSQLite(path, config)
@@ -123,34 +115,87 @@ func enrolledSharedCapacityStore(t *testing.T, stock *httptest.Server, trust *tl
 	if err != nil {
 		t.Fatal(err)
 	}
-	measured, err := admission.ObservedNativeHostBinding("host", observeNative())
-	if err != nil {
+	var measuredHosts []admission.HostBinding
+	policies := map[string]nativeapi.Policy{}
+	observations := map[string]func() nativeidentity.Observation{}
+	var inventory []admission.HostObservation
+	for _, host := range hosts {
+		sum := sha256.Sum256([]byte(host))
+		domain := hex.EncodeToString(sum[:])
+		nativePolicy, err := nativeapi.NewPolicy(nativeapi.PolicySpec{Version: nativeapi.PolicyVersion, Controller: controllerID, Host: host, DomainID: domain, NativeSHA256: strings.Repeat("c", 64), LauncherSHA256: strings.Repeat("d", 64), ServerVersion: nativeapi.NativeVersion, Pools: policyPools})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var desc nativeidentity.Descriptor
+		native, controllerTLS, ownerTLS := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != nativeidentity.Path {
+				t.Error("unexpected native execution")
+				w.WriteHeader(500)
+				return
+			}
+			json.NewEncoder(w).Encode(desc)
+		}))
+		t.Cleanup(native.Close)
+		desc = nativeidentity.Descriptor{DomainID: domain, PolicyDigest: nativePolicy.Digest(), OwnerServerLeaf: nativeidentity.Fingerprint(native.TLS.Certificates[0].Certificate[0]), OwnerClientLeaf: nativeidentity.Fingerprint(ownerTLS.Certificates[0].Certificate[0]), NativeServerKey: nativeidentity.Fingerprint([]byte("server-key/" + host)), NativeOrigin: nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + domain)), NativeScope: nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + domain + "\x00default")), NativeServerName: "native-" + host, NativeServerVersion: "6.0.4"}
+		observeNative := func() nativeidentity.Observation {
+			t.Helper()
+			observed, err := nativeidentity.Observe(ctx, nativeidentity.Configuration{Endpoint: native.URL, TLS: controllerTLS, OwnerServerLeaf: desc.OwnerServerLeaf, OwnerClientLeaf: desc.OwnerClientLeaf, PolicyDigest: desc.PolicyDigest, DomainID: domain})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return observed
+		}
+
+		measured, err := admission.ObservedNativeHostBinding(host, observeNative())
+		if err != nil {
+			t.Fatal(err)
+		}
+		measuredHosts = append(measuredHosts, measured)
+		policies[host] = nativePolicy
+		observations[host] = observeNative
+		inventory = append(inventory, admission.HostObservation{Host: host, ObservedAt: time.Now().UTC(), Healthy: true, GarmComplete: true, IncusComplete: true, OperationsComplete: true, Bounded: true})
+	}
+	if err := store.BindHostIdentities(ctx, fence, measuredHosts); err != nil {
 		t.Fatal(err)
 	}
-	if err = store.BindHostIdentities(ctx, fence, []admission.HostBinding{measured}); err != nil {
-		t.Fatal(err)
-	}
-	binding, err := store.LookupHostBinding(ctx, "host")
-	if err != nil {
-		t.Fatal(err)
-	}
-	enrolled, err := store.EnrollNativeDomain(ctx, admission.NativeDomainSpec{Controller: controllerID, Host: "host", HostBindingSequence: binding.Sequence, DomainID: domain, PolicyDigest: nativePolicy.Digest(), OwnerClientLeaf: desc.OwnerClientLeaf, OwnerServerLeaf: desc.OwnerServerLeaf}, observeNative())
-	if err != nil {
-		t.Fatal(err)
+	enrolledPolicies := map[int64]nativeapi.Policy{}
+	var firstBinding int64
+	for _, host := range hosts {
+		observation := observations[host]()
+		binding, err := store.LookupHostBinding(ctx, host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if firstBinding == 0 {
+			firstBinding = binding.Sequence
+		}
+		desc := observation.Record()
+		enrolled, err := store.EnrollNativeDomain(ctx, admission.NativeDomainSpec{Controller: controllerID, Host: host, HostBindingSequence: binding.Sequence, DomainID: desc.DomainID, PolicyDigest: desc.PolicyDigest, OwnerClientLeaf: desc.OwnerClientLeaf, OwnerServerLeaf: desc.OwnerServerLeaf}, observation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		enrolledPolicies[enrolled.Sequence] = policies[host]
 	}
 	for _, pool := range pools {
 		observed, err := stockidentity.Observe(ctx, stockidentity.Configuration{Endpoint: stock.URL, Token: "token", Provider: "capacity", Pool: pool, TLS: trust})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = store.RegisterBrokerPoolProfile(ctx, admission.BrokerPoolProfileRequest{SourceIdentity: observed.SourceIdentity(), SizeProfile: "small", Authority: scAuthority(pool), Execution: scExecution()}, observed, map[int64]nativeapi.Policy{enrolled.Sequence: nativePolicy}); err != nil {
+		name := "small"
+		if p, ok := sizes[pool]; ok {
+			name = p.name
+			if err := store.ProfileUpsert(ctx, name, p.size.CPU, p.size.RAM, p.size.Disk); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err = store.RegisterBrokerPoolProfile(ctx, admission.BrokerPoolProfileRequest{SourceIdentity: observed.SourceIdentity(), SizeProfile: name, Authority: scAuthority(pool), Execution: scExecution()}, observed, enrolledPolicies); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err = store.ReplaceBrokerPolicy(ctx, policy); err != nil {
 		t.Fatal(err)
 	}
-	if err = store.CompleteReconciliation(ctx, fence, admission.InventorySnapshot{Hosts: []admission.HostObservation{{Host: "host", ObservedAt: time.Now().UTC(), Healthy: true, GarmComplete: true, IncusComplete: true, OperationsComplete: true, Bounded: true}}}); err != nil {
+	if err = store.CompleteReconciliation(ctx, fence, admission.InventorySnapshot{Hosts: inventory}); err != nil {
 		t.Fatal(err)
 	}
 	if len(held) == 0 {
@@ -162,7 +207,7 @@ func enrolledSharedCapacityStore(t *testing.T, stock *httptest.Server, trust *tl
 	}
 	grants := make([]admission.BrokerGrantSpec, 0, len(held))
 	for _, pool := range held {
-		grants = append(grants, admission.BrokerGrantSpec{Authority: scAuthority(pool), Host: "host", HostBindingSequence: binding.Sequence, Resources: scSize, Execution: scExecution(), ExpiresAt: now.Add(time.Hour)})
+		grants = append(grants, admission.BrokerGrantSpec{Authority: scAuthority(pool), Host: "host", HostBindingSequence: firstBinding, Resources: scSize, Execution: scExecution(), ExpiresAt: now.Add(time.Hour)})
 	}
 	batchID := sha256.Sum256([]byte("shared-capacity-fixture-grants"))
 	if _, err := store.IssueBrokerGrants(ctx, admission.BrokerGrantBatch{ID: hex.EncodeToString(batchID[:]), ExpectedSequence: state.Sequence, PolicyRevision: state.Policy.Revision, EvidenceNotBefore: &now, Grants: grants}); err != nil {
@@ -185,7 +230,7 @@ type scRunner struct {
 }
 
 // All stock rows and TLS identities originate from this test's GET-only server.
-func scStock(t *testing.T, pools []scPool, demand []string, runners []scRunner) (*httptest.Server, *tls.Config, *garmapi.DemandClient) {
+func scStock(t *testing.T, pools []scPool, demand []string, runners []scRunner, jobLabels ...string) (*httptest.Server, *tls.Config, *garmapi.DemandClient) {
 	t.Helper()
 	rows, jobs, instances := []map[string]any{}, []map[string]any{}, []map[string]any{}
 	repos := []string{}
@@ -196,7 +241,11 @@ func scStock(t *testing.T, pools []scPool, demand []string, runners []scRunner) 
 		rows = append(rows, map[string]any{"id": p.id, "repo_id": p.repo, "provider_name": "capacity", "generation": 1, "max_runners": 4, "enabled": !p.disabled, "tags": []map[string]string{{"name": p.id}, {"name": "linux"}}, "flavor": "small", "image": "image", "os_arch": "amd64", "os_type": "linux"})
 		for i, id := range demand {
 			if p.id == id {
-				jobs = append(jobs, map[string]any{"workflow_job_id": i + 1, "repo_id": p.repo, "status": "queued", "labels": []string{id}, "created_at": time.Now().UTC().Add(-time.Minute)})
+				labels := jobLabels
+				if len(labels) == 0 {
+					labels = []string{id}
+				}
+				jobs = append(jobs, map[string]any{"workflow_job_id": i + 1, "repo_id": p.repo, "status": "queued", "labels": labels, "created_at": time.Now().UTC().Add(-time.Minute)})
 			}
 		}
 	}

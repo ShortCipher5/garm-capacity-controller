@@ -12,16 +12,19 @@ import (
 
 const hostInterval = 30 * time.Second
 const staleAfter = 90 * time.Second
+const headroomHistoryWindow = time.Hour
+const headroomHistoryLimit = 120
 
 type HeadroomSource interface {
 	ReadHeadroom(context.Context) (sshinventory.Headroom, error)
 }
 type HeadroomRow struct {
-	Host            string                 `json:"host"`
-	SampleExpiresAt *time.Time             `json:"sample_expires_at,omitempty"`
-	LastObservedAt  *time.Time             `json:"last_observed_at,omitempty"`
-	Status          string                 `json:"status"`
-	Sample          *sshinventory.Headroom `json:"sample,omitempty"`
+	Host            string                  `json:"host"`
+	SampleExpiresAt *time.Time              `json:"sample_expires_at,omitempty"`
+	LastObservedAt  *time.Time              `json:"last_observed_at,omitempty"`
+	Status          string                  `json:"status"`
+	Sample          *sshinventory.Headroom  `json:"sample,omitempty"`
+	History         []sshinventory.Headroom `json:"history,omitempty"`
 	held            *headroomLease
 }
 type headroomTarget struct {
@@ -89,6 +92,8 @@ func (c *HeadroomCache) poll(ctx context.Context) {
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			r := &c.rows[i]
+			now := time.Now().UTC()
+			r.History = headroomHistorySince(r.History, now)
 			if !osOK {
 				r.Status = "unavailable"
 				r.Sample = nil
@@ -98,6 +103,18 @@ func (c *HeadroomCache) poll(ctx context.Context) {
 			r.Sample = &data
 			r.held = held
 			r.LastObservedAt = &data.ObservedAt
+			// Static pinned inventory targets already opt in to OS telemetry.
+			// Enrolled samples have separate review and withdrawal lifetimes and
+			// remain restricted to their existing current-sample lease here.
+			if held == nil && !data.ObservedAt.After(now) && now.Before(data.ObservedAt.Add(staleAfter)) &&
+				(data.CPUIdleBasisPoints != nil || data.AvailableRAMMiB != nil || data.RootAvailableMiB != nil) &&
+				(len(r.History) == 0 || data.ObservedAt.After(r.History[len(r.History)-1].ObservedAt)) {
+				if len(r.History) == headroomHistoryLimit {
+					copy(r.History, r.History[1:])
+					r.History = r.History[:headroomHistoryLimit-1]
+				}
+				r.History = append(r.History, copyHeldHeadroom(data))
+			}
 			r.Status = "observed"
 			if data.CPUIdleBasisPoints == nil || data.AvailableRAMMiB == nil || data.RootAvailableMiB == nil || data.LogicalCPUs == nil || data.RAMMiB == nil || data.RootDiskMiB == nil {
 				r.Status = "partial"
@@ -114,6 +131,13 @@ func (c *HeadroomCache) snapshot(now time.Time) []HeadroomRow {
 	defer c.mu.RUnlock()
 	rows := append([]HeadroomRow(nil), c.rows...)
 	for i, r := range rows {
+		retained := headroomHistorySince(r.History, now)
+		rows[i].History = nil
+		for _, p := range retained {
+			if !p.ObservedAt.After(now) {
+				rows[i].History = append(rows[i].History, copyHeldHeadroom(p))
+			}
+		}
 		if r.Status != "unavailable" && r.Sample != nil {
 			expiry := r.Sample.ObservedAt.Add(staleAfter)
 			if r.held != nil && r.held.expires.Before(expiry) {
@@ -137,4 +161,12 @@ func (c *HeadroomCache) snapshot(now time.Time) []HeadroomRow {
 
 	}
 	return rows
+}
+
+func headroomHistorySince(history []sshinventory.Headroom, now time.Time) []sshinventory.Headroom {
+	cutoff := now.Add(-headroomHistoryWindow)
+	for len(history) > 0 && history[0].ObservedAt.Before(cutoff) {
+		history = history[1:]
+	}
+	return history
 }

@@ -83,13 +83,21 @@ func (s *SQLiteStore) StageStockRepositoryLink(ctx context.Context, pin Tier2Sto
 			return err
 		}
 		for _, repo := range policy.Repositories {
-			if repo.ID == repoID {
+			if repo.ID == repoID && !allPreparedSiblingPools(tx, repo) {
 				return ErrBrokerConflict
 			}
 			for _, pool := range repo.Pools {
 				if pool.ID == poolID {
 					return ErrBrokerConflict
 				}
+			}
+		}
+		if exists, err := stockPoolHolds(tx, false); err != nil {
+			return err
+		} else if exists {
+			var occupied bool
+			if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM stock_pool_holds WHERE pool_id=?)", poolID).Scan(&occupied); err != nil || occupied {
+				return ErrBrokerConflict
 			}
 		}
 		if _, err := tx.Exec(stockRepositoryDormantSchema); err != nil {
@@ -159,7 +167,7 @@ func checkStockDormantPolicyEdit(tx *sql.Tx, next BrokerPolicy) error {
 			return err
 		}
 		for _, repo := range next.Repositories {
-			if repo.ID == repoID {
+			if repo.ID == repoID && !allPreparedSiblingPools(tx, repo) {
 				return ErrDenied
 			}
 			for _, pool := range repo.Pools {

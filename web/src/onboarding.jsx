@@ -48,7 +48,7 @@ export function OnboardingPreflight({ read }) {
       <label>Allowlisted Incus profile<select aria-label="Allowlisted Incus profile" value={profile} onChange={(event) => { setProfile(event.target.value); setResult(null); }} disabled={busy}>{discovery.profiles.map((entry) => <option key={entry.id} value={entry.id}>{entry.id}</option>)}</select></label>
       <p>Checking profile {profile || "none"}. A profile is not an enrolled host or an independent capacity budget.</p>
       {!discovery.probe_enabled && <p>Probe execution is disabled. Separate management authorization and an explicit server-side probe opt-in are required.</p>}
-      <label>Preflight audit reason<input aria-label="Preflight audit reason" name="reason" maxLength="256" required disabled={busy} placeholder="No credentials or sensitive data" /></label>
+      <label>Preflight audit reason<input aria-label="Preflight audit reason" name="reason" maxLength={256} required disabled={busy} placeholder="No credentials or sensitive data" /></label>
       <label>Preflight management token<input aria-label="Preflight management token" ref={token} type="password" autoComplete="off" spellCheck={false} required disabled={busy || !discovery.probe_enabled} /></label>
       <p className="muted">Used for this explicit check only and cleared on submission. A read token cannot authorize it. Another explicit probe can perform a new read; request IDs correlate audit, not mutation replay.</p>
       <button className="primary" type="submit" disabled={busy || !profile || !discovery.probe_enabled}>{busy ? "Checking…" : "Run read-only preflight"}</button>

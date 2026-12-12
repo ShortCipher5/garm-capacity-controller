@@ -82,6 +82,16 @@ func (s *SQLiteStore) readTransaction(ctx context.Context, read func(*sql.Tx) er
 // readiness is reported false in the view; admission/dispatch and authoritative
 // reconciliation still enforce/persist their own readiness checks independently.
 func (s *SQLiteStore) ReadSnapshot(ctx context.Context) (SQLiteSnapshot, error) {
+	return s.readSnapshot(ctx, false)
+}
+
+// ReadFleetRunnerSnapshot binds each runner-state subtotal to the host
+// incarnation observed in that same database snapshot.
+func (s *SQLiteStore) ReadFleetRunnerSnapshot(ctx context.Context) (SQLiteSnapshot, error) {
+	return s.readSnapshot(ctx, true)
+}
+
+func (s *SQLiteStore) readSnapshot(ctx context.Context, fleetEpochs bool) (SQLiteSnapshot, error) {
 	var result SQLiteSnapshot
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		var err error
@@ -124,6 +134,13 @@ func (s *SQLiteStore) ReadSnapshot(ctx context.Context) (SQLiteSnapshot, error) 
 		if err != nil {
 			return err
 		}
+		s.populateFleetSnapshot(tx, &result, released)
+		if fleetEpochs {
+			result.RunnerHostEpochs, err = fleetRunnerEpochs(tx, result.Config.Hosts, result.HostBindings)
+			if err != nil {
+				return err
+			}
+		}
 		rows, err := tx.Query("SELECT sequence,kind,request_key,recorded_at FROM audit ORDER BY sequence DESC LIMIT 100")
 		if err != nil {
 			return err
@@ -150,6 +167,10 @@ func (s *SQLiteStore) ReadSnapshot(ctx context.Context) (SQLiteSnapshot, error) 
 		}
 		if result.Ready && !sqliteObservationsFresh(result.Config, s.now()) {
 			result.Ready = false
+		}
+		if !result.Ready {
+			result.GuardedInventoryHold, err = guardedInventoryHold(tx)
+			return err
 		}
 		return nil
 	})

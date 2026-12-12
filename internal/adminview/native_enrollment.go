@@ -23,9 +23,10 @@ import (
 // NativeEnrollmentOwner and recipes are private deployment configuration.
 // Browser requests can select only an immutable recipe/revision.
 type NativeEnrollmentOwner struct {
-	TrustIdentity string
-	Policy        nativeapi.Policy
-	Transport     nativeidentity.Configuration
+	ExpectedNativeKey string
+	TrustIdentity     string
+	Policy            nativeapi.Policy
+	Transport         nativeidentity.Configuration
 }
 type NativeEnrollmentRecipe struct {
 	ID      string
@@ -58,7 +59,7 @@ func (h *Handler) SetNativeEnrollmentRecipes(recipes []NativeEnrollmentRecipe) e
 				return ErrConfiguration
 			}
 			u, e := url.Parse(c.Endpoint)
-			if e != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.RawPath != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || !p.Protected() || hosts[p.Host()] || domains[p.DomainID()] || c.PolicyDigest != p.Digest() || c.DomainID != p.DomainID() {
+			if e != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.RawPath != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || (!p.Protected() && !p.GuardedDir()) || hosts[p.Host()] || domains[p.DomainID()] || c.PolicyDigest != p.Digest() || c.DomainID != p.DomainID() {
 				return ErrConfiguration
 			}
 			if controller != "" && controller != p.Controller() {
@@ -68,6 +69,18 @@ func (h *Handler) SetNativeEnrollmentRecipes(recipes []NativeEnrollmentRecipe) e
 			pin := func(s string) bool {
 				b, e := hex.DecodeString(s)
 				return e == nil && len(b) == 32 && hex.EncodeToString(b) == s
+			}
+			if p.GuardedDir() {
+				for _, v := range []string{o.ExpectedNativeKey, c.ExpectedOwnerEpoch, c.ExpectedOwnerScope} {
+					if !pin(v) || v == strings.Repeat("0", 64) {
+						return ErrConfiguration
+					}
+				}
+				if c.StorageBackend != nativeidentity.DirStorageBackend {
+					return ErrConfiguration
+				}
+			} else if c.StorageBackend != "" || c.ExpectedOwnerEpoch != "" || c.ExpectedOwnerScope != "" || o.ExpectedNativeKey != "" {
+				return ErrConfiguration
 			}
 			if !pin(c.OwnerClientLeaf) || !pin(c.OwnerServerLeaf) || c.OwnerClientLeaf == c.OwnerServerLeaf {
 				return ErrConfiguration
@@ -107,7 +120,10 @@ func (h *Handler) SetNativeEnrollmentRecipes(recipes []NativeEnrollmentRecipe) e
 			// Trust hash is review CAS only, not authority; actual TLS independently
 			// verifies the frozen roots and exact role leaf on every observation.
 			material = append(material, []any{p.Host(), p.Controller(), p.Digest(), c.Endpoint, c.DomainID, c.OwnerClientLeaf, c.OwnerServerLeaf, chain, o.TrustIdentity, c.TLS.ServerName})
-			r.Owners[i] = NativeEnrollmentOwner{TrustIdentity: o.TrustIdentity, Policy: p, Transport: c}
+			if p.GuardedDir() {
+				material = append(material, []string{c.StorageBackend, c.ExpectedOwnerEpoch, c.ExpectedOwnerScope, o.ExpectedNativeKey})
+			}
+			r.Owners[i] = NativeEnrollmentOwner{ExpectedNativeKey: o.ExpectedNativeKey, TrustIdentity: o.TrustIdentity, Policy: p, Transport: c}
 			hosts[p.Host()] = true
 			domains[p.DomainID()] = true
 		}
@@ -228,7 +244,7 @@ func (h *Handler) serveNativeEnrollment(w http.ResponseWriter, r *http.Request) 
 	obs := make([]nativeidentity.Observation, len(recipe.Owners))
 	bindings := make([]admission.HostBinding, len(recipe.Owners))
 	for i, o := range recipe.Owners {
-		obs[i], e = nativeidentity.Observe(ctx, o.Transport)
+		obs[i], e = nativeidentity.ObserveEnrollment(ctx, o.Transport, o.ExpectedNativeKey)
 		if e != nil {
 			result(503, "fresh pinned owner observation unavailable; reload before retry", recipe.Initial)
 			return

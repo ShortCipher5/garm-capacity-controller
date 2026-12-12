@@ -51,14 +51,30 @@ func exactJSON(r io.Reader, target any) bool {
 	return err == nil && len(raw) <= bodyLimit && json.Unmarshal(raw, target) == nil && bytes.Equal(raw, canonical(target))
 }
 
-func NewServer(address string, conf *tls.Config, c *Custodian, owner, reader string) (*http.Server, error) {
+func NewServer(address string, conf *tls.Config, c *Custodian, owner, reader string, leaseOnly ...string) (*http.Server, error) {
+	return NewInventoryAwareServer(address, conf, c, owner, reader, "", leaseOnly...)
+}
+func NewInventoryAwareServer(address string, conf *tls.Config, c *Custodian, owner, reader, inventory string, leaseOnly ...string) (*http.Server, error) {
 	pinned, own := exactTLS(conf)
+	if inventory != "" && (!validHash(inventory) || inventory == own || inventory == owner || inventory == reader) {
+		return nil, ErrHeld
+	}
 	if !addressOK(address) || pinned == nil || c == nil || !validHash(owner) || !validHash(reader) || own == owner || own == reader || owner == reader {
 		return nil, ErrHeld
 	}
+	lease := ""
+	if len(leaseOnly) > 1 {
+		return nil, ErrHeld
+	}
+	if len(leaseOnly) == 1 {
+		lease = leaseOnly[0]
+		if lease != "" && (!validHash(lease) || lease == own || lease == owner || lease == reader || lease == inventory) {
+			return nil, ErrHeld
+		}
+	}
 	pinned.ClientCAs, pinned.ClientAuth = pinned.RootCAs, tls.RequireAndVerifyClientCert
 	pinned.VerifyConnection = func(state tls.ConnectionState) error {
-		if key := verifiedKey(&state); key == owner || key == reader {
+		if key := verifiedKey(&state); key == owner || key == reader || inventory != "" && key == inventory || lease != "" && key == lease {
 			return nil
 		}
 		return ErrHeld
@@ -76,18 +92,32 @@ func NewServer(address string, conf *tls.Config, c *Custodian, owner, reader str
 		ctx, cancel := context.WithTimeout(r.Context(), 9*time.Second)
 		defer cancel()
 		key := verifiedKey(r.TLS)
+		if inventory != "" && key == inventory && r.URL.Path != "/v1/status" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		var response any
 		var err error
 		switch r.URL.Path {
 		case "/v1/lease":
 			var req LeaseRequest
-			if key == owner && exactJSON(r.Body, &req) {
+			if (key == owner || lease != "" && key == lease) && exactJSON(r.Body, &req) {
 				response, err = c.lease(ctx, req)
 			}
 		case "/v1/retire":
 			var req RetireRequest
 			if key == owner && exactJSON(r.Body, &req) {
 				response, err = struct{}{}, c.retire(ctx, req)
+			}
+		case "/v1/retirement-state":
+			var req RetirementStateRequest
+			if key == owner && exactJSON(r.Body, &req) {
+				response, err = c.retirementState(ctx, req)
+			}
+		case "/v1/status":
+			var req struct{}
+			if (key == reader || inventory != "" && key == inventory) && exactJSON(r.Body, &req) {
+				response, err = c.Status(ctx)
 			}
 		case "/v1/receipt", "/v1/recover", "/v1/checkpoint":
 			var req RetainedReceiptRequest
@@ -171,6 +201,21 @@ func (c *Client) Retire(ctx context.Context, req RetireRequest) error {
 	return c.post(ctx, "/v1/retire", req, &struct{}{})
 }
 
+// RetirementState requests the exact independently retained phase. Only a
+// ready or classified busy response permits submitting a retirement request.
+func (c *Client) RetirementState(ctx context.Context, req RetirementStateRequest) (RetirementState, error) {
+	var out retirementStateReply
+	if err := c.post(ctx, "/v1/retirement-state", req, &out); err != nil {
+		return "", err
+	}
+	switch out.State {
+	case RetirementReady, RetirementBusy, RetirementPending, RetirementDone:
+		return out.State, nil
+	default:
+		return "", ErrHeld
+	}
+}
+
 func (c *Client) Receipt(ctx context.Context, req RetainedReceiptRequest) (nativeidentity.DirStorageRetirementEnvelope, error) {
 	var out nativeidentity.DirStorageRetirementEnvelope
 	err := c.post(ctx, "/v1/receipt", req, &out)
@@ -187,6 +232,15 @@ func (c *Client) Checkpoint(ctx context.Context, req RetainedReceiptRequest) (wr
 	var result writeranchor.Head
 	if err := c.post(ctx, "/v1/checkpoint", req, &result); err != nil || result.Epoch == 0 || !validHash(result.CheckpointSHA256) {
 		return writeranchor.Head{}, ErrHeld
+	}
+	return result, nil
+}
+
+// Status reads the custodian's durable lifecycle state and any hold diagnostics.
+func (c *Client) Status(ctx context.Context) (StatusReport, error) {
+	var result StatusReport
+	if err := c.post(ctx, "/v1/status", struct{}{}, &result); err != nil {
+		return StatusReport{}, ErrHeld
 	}
 	return result, nil
 }

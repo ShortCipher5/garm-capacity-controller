@@ -7,7 +7,7 @@ permissions:
 jobs:
   go-model:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 24
     strategy:
       matrix:
         go-version: ['1.26.11', 'stable']
@@ -62,8 +62,116 @@ jobs:
         run: |
           python3 -B -c 'import sqv_staging_fds as stage; import sys; sys.exit(0 if stage._SUPPORTED else "hosted Linux must expose SQV descriptor and seal APIs")'
           python3 -B -m unittest -v test_sqv_isolated_plan test_sqv_staging_fds test_sqv_owned_reader_drain
+      - name: Verify guarded-dir acceptance verifier rejects mocks, skips, and missing capabilities
+        run: python3 -B -m unittest discover -s qualification/guardeddir -p 'test_*.py' -v
+      - name: Exercise real guarded-dir entry points on the rendered two-host disposable example
+        if: matrix.go-version == 'stable'
+        timeout-minutes: 16
+        run: python3 -B -m unittest discover -s deploy/guarded-dir -p 'test_*.py' -v
+      - name: Verify the production entry gate helpers and workflow wiring (CI-safe)
+        if: matrix.go-version == 'stable'
+        run: |
+          python3 -B -m unittest discover -s deploy/guarded-dir -p 'test_production_entry_gate.py' -v
+          python3 -B -m unittest discover -s deploy/guarded-dir -p 'test_workflow_wiring.py' -v
       - run: go vet ./...
-      - run: go test -race -count=1 ./...
+      - name: Run Go race suite and require guarded stock recovery, custody, rollout, and turnover
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -json -race -count=1 -timeout=18m ./... | python3 -c '
+          from collections import defaultdict
+          import json
+          import sys
+
+          mod = "github.com/ShortCipher5/garm-capacity-controller/"
+          required = {
+              (mod + "internal/tier1writer", "TestGuardedDirInstalledStockCreatePreAdmissionRecovery"): [],
+              (mod + "internal/tier1writer", "TestGuardedDirInstalledStockCreateBrokerCommissionToRelease"): [],
+              (mod + "internal/tier1writer", "TestUnattendedTwoHostThreeJobTurnover"): [],
+              (mod + "internal/tier1writer", "TestFirstCommissionedTwoHostThreeJobTurnover"): [],
+              (mod + "internal/tier1writer", "TestFirstCommissionedFourPoolOverflow"): [],
+              (mod + "internal/tier1writer", "TestFirstCommissionedSiblingPoolDispatchesAndRetiresOnOriginalHost"): [],
+              (mod + "internal/tier1writer", "TestGuardedDirInventoryExpiryAndColdRecovery"): [],
+              (mod + "internal/admission", "TestGuardedDirInventoryRetainsOccupiedAndWithdrawnChargeThroughRelease"): [],
+              (mod + "internal/tier1writer", "TestInstalledGuardedDirInventoryFollowsOriginalWithdrawal"): [],
+              (mod + "cmd/capacity-gateway", "TestCommissioningGatewayColdStartAndReopen"): [],
+              (mod + "internal/tier1writer", "TestFirstBirthWriterChecksActualParentWorkflowAndReplays"): [],
+              (mod + "internal/tier1writer", "TestFirstBirthIncompleteAttachmentRetainsOriginalAcrossRestarts"): [],
+              (mod + "internal/tier1writer", "TestFirstBirthPendingChargeBlocksOtherHostBeforeAnyPhysicalPromotion"): [],
+              (mod + "internal/tier1writer", "TestUnbornScopePolicyAndImmutableActivationReceipt"): [],
+              (mod + "internal/adminview", "TestTwoNewHostsAndReturnedStockPoolsReachOriginalWriterActivation"): [],
+              (mod + "internal/adminview", "TestFourFreshStockPoolsReachOriginalWriterActivation"): [],
+              (mod + "internal/admission", "TestSiblingPoolRegistrationPreservesAuthorityAndOriginalReceipts"): [],
+              (mod + "internal/garmmanagement", "TestStockStageDistinctOriginalsOnOneRepository"): [],
+              (mod + "internal/dirphysicalinventory", "TestInventoryProcessExitDuringRead"): [],
+              (mod + "internal/tier1writer", "TestUnattendedLostRankedReservationReplaysAfterQueueChanges"): [],
+              (mod + "internal/brokerinput", "TestProductionLaneCandidatesReserveAccordingToPriorityAndWeight"): [],
+              (mod + "internal/brokerinput", "TestActiveStockIdleFloorIsCappedAndWorkflowBoundPoolNeverPrewarms"): [],
+              (mod + "internal/dirfence", "TestOriginalPromotionAcrossEveryCommitCut"): [],
+              (mod + "internal/dirintake", "TestGenerationMediationCAOriginalOnly"): [],
+              (mod + "internal/dircapsule", "TestGenerationContinuityMatchesMeasuredOriginal"): [],
+              (mod + "internal/writeranchor", "TestRetirementGenerationReceiptReplayAndIsolation"): [],
+              (mod + "internal/tier1writer", "TestUnattendedSharedHostSelectsExactRepositoryAndPool"): [],
+              (mod + "internal/tier1writer", "TestUnattendedDrainingHostWaitsForReconciliation"): [],
+              (mod + "internal/tier1writer", "TestUnattendedExpiredStagedGrantRequiresOriginalDemand"): [],
+              (mod + "internal/tier1writer", "TestUnattendedDynamicExclusionNeedsIndependentAttestation"): [],
+              (mod + "internal/lanebirth", "TestHostBirthRequiresExactReleaseAndRecoversCommittedFence"): [],
+              (mod + "internal/admission", "TestActiveLegacyLanePreservesFenceAndRequiresReconciliation"): [],
+              (mod + "qualification/guardeddir/checkrelease", "TestArchivedHistoricalRetirementReceipts"): [],
+              (mod + "internal/tier1writer", "TestUnattendedMixedSizeSlotsTransferExactCharges"): [],
+              (mod + "internal/tier1writer", "TestConcurrentUnattendedHostsShareOneReservation"): [],
+              (mod + "internal/tier1writer", "TestUnattendedLostAttachAcknowledgementRestartsOnOriginal"): [],
+              (mod + "internal/tier1writer", "TestActiveWriterConcurrentMixedSizeGroup"): [],
+              (mod + "internal/tier1writer", "TestActivePolicyAndSizeCatalogReplayCASAndAuthority"): [],
+              (mod + "cmd/capacity-tier1-writer", "TestFleetConsoleActivePolicyOverTLS"): [],
+              (mod + "internal/tier1writer", "TestStockDirProviderTwoRepositoryTurnover"): [],
+              (mod + "internal/tier1writer", "TestGuardedDirAcceptanceMatrixExercisesRealFenceIntakeAndRollback"): [],
+              (mod + "internal/tier1writer", "TestGuardedDirRolloutControlsAllowlistPauseAndDrain"): [],
+              (mod + "internal/tier1writer", "TestGuardedDirTwoRepoNegativeQueuedUntilValidRetirementProof"): [],
+              (mod + "internal/tier1writer", "TestGuardedDirBrokerRejectsDeniedNumericRepositoryAndWorkflow"): [],
+              (mod + "internal/dircustody", "TestDirCustodianHoldsUnknownAndRecoversOnlyPositiveTerminal"): [],
+              (mod + "internal/dircustody", "TestExclusionAuthorityLifecycleLostACKContinuityAndStaleGeneration"): [],
+              (mod + "internal/dircustody", "TestExclusionAuthorityHoldsOnRebootAndStaleGeneration"): [],
+              (mod + "internal/dircustody", "TestCustodianBusyStorageRebootAndRestartDuringRetirementDiagnostics"): [],
+              (mod + "internal/dircustody", "TestRepeatableSetupAndOnboardingEligibility"): [],
+              (mod + "internal/dircustody", "TestOnboardingExcludesCoexistenceConflictInterruptedSetupAndMissingPrereqs"): [],
+              (mod + "internal/remotedisktelemetry", "TestGuardedDirDMIoctlLayoutAndLinearTableValidation"): [],
+              (mod + "internal/remotedisktelemetry", "TestVerifyNoSurvivingBackingReferencesFailClosedOnStatxAndMappings"): [],
+              (mod + "cmd/capacity-tier1-writer", "TestValidateServeConfigGuardedDirPolicyPins"): [],
+              (mod + "internal/admission", "TestDirAtomicReleaseRequiresExactPolicyPinsAndPreservesCharge"): [],
+              (mod + "internal/tier1writer", "TestGuardedDirPolicyPinsRequiredForAttachRetainedReleaseAndReceiptVerification"): [],
+              (mod + "internal/nativeidentity", "TestDirRetirementBindsDMIdentityAndPolicyGeneration"): [],
+              (mod + "qualification/custodywitness", "TestCheckStableCheckpoint"): [],
+              (mod + "internal/dircustody", "TestDirCustodianWithdrawHoldDurability"): [],
+              (mod + "internal/dircustody", "TestAllocateStorageAbruptExitAfterBind"): [],
+              (mod + "internal/dircustody", "TestProductionAllocEffectsFullyWired"): [],
+              (mod + "internal/dircustody", "TestFindBoundLoopScanEmptyEnumerationProvesAbsence"): [],
+              (mod + "internal/dircustody", "TestFindBoundLoopScanUnreadableEnumerationIsIncomplete"): [],
+              (mod + "internal/dircustody", "TestAllocateStorageProductionEntryFreshAndResume"): [],
+          }
+          test_output = defaultdict(list)
+          for line in sys.stdin:
+              event = json.loads(line)
+              package, test, action = event.get("Package"), event.get("Test"), event["Action"]
+              if action == "output":
+                  if test:
+                      test_output[package].append(event["Output"])
+                  else:
+                      print(event["Output"], end="", flush=True)
+              if action == "build-output":
+                  print(event["Output"], end="", flush=True)
+              key = (package, test)
+              if key in required and action in ("pass", "skip", "fail"):
+                  required[key].append(action)
+              if not test and action in ("pass", "skip", "fail"):
+                  output = test_output.pop(package, [])
+                  if action == "fail":
+                      print("".join(output), end="", flush=True)
+          for (pkg, test), results in required.items():
+              if results != ["pass"]:
+                  raise SystemExit(f"Expected one non-skipped pass for {pkg}:{test}, got {results}")
+          print(f"Verified all {len(required)} guarded-dir custody, rollout, recovery, and turnover fixtures (none skipped).")
+          '
       - name: Verify review-only Worker phase and point fixtures (no installed Worker)
         timeout-minutes: 2
         shell: bash

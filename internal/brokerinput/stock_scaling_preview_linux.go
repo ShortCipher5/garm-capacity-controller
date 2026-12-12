@@ -92,6 +92,10 @@ func scalePreviewScope(state admission.BrokerGrantState, snapshot capacitybroker
 	for host := range snapshot.Hosts {
 		bindings[host] = state.HostBindings[host].Sequence
 	}
+	poolBindings := map[string]int64{}
+	for pool, b := range state.PoolHostBindings {
+		poolBindings[pool] = b.Sequence
+	}
 	for pool, profile := range state.PoolProfiles {
 		profiles[pool] = profile.Sequence
 	}
@@ -101,7 +105,8 @@ func scalePreviewScope(state admission.BrokerGrantState, snapshot capacitybroker
 		Pools              map[string]admission.Pool
 		Bindings, Profiles map[string]int64
 		MaxAge             time.Duration
-	}{snapshot.Global, snapshot.Hosts, state.Config.Pools, bindings, profiles, state.Config.MaxObservationAge})
+		PoolBindings       map[string]int64 `json:",omitempty"`
+	}{snapshot.Global, snapshot.Hosts, state.Config.Pools, bindings, profiles, state.Config.MaxObservationAge, poolBindings})
 	if err != nil {
 		return [sha256.Size]byte{}, capacitybroker.ErrSnapshot
 	}

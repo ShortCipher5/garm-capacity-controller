@@ -98,3 +98,69 @@ VALUES('req-repo-1',?,'host-1',2000,4096,0,1,'running',?,27)`, poolID, now.Forma
 		t.Fatalf("expected durable repository_unlinks row, count=%d err=%v", unlinks, err)
 	}
 }
+
+func TestSavedRepositoryPauseSurvivesRestartAndConflictingEdits(t *testing.T) {
+	ctx := t.Context()
+	const a = "00000000-0000-4000-8000-000000000001"
+	const b = "00000000-0000-4000-8000-000000000002"
+	const pool = "00000000-0000-4000-8000-000000000003"
+	path := filepath.Join(t.TempDir(), "ledger.db")
+	store, err := OpenSQLite(path, fixture(time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := BrokerRepositoryPolicy{ID: a, Weight: 2, MaxRunners: 7, Pools: []BrokerPoolPolicy{{ID: pool, MaxRunners: 3, WarmIdle: 1}}}
+	other := BrokerRepositoryPolicy{ID: b, Weight: 1, MaxRunners: 2, Pools: []BrokerPoolPolicy{}}
+	policy := BrokerPolicy{Repositories: []BrokerRepositoryPolicy{original, other}}
+	if err := store.ReplaceBrokerPolicy(ctx, policy); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PauseRepositoryClaims(ctx, 1, a, "maintenance"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PauseRepositoryClaims(ctx, 2, b, "maintenance"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = OpenSQLite(path, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	view, err := store.ReadRepositoryLifecycle(ctx, a)
+	if err != nil || view.ResumeLimits == nil || !sameRepositoryPolicy(*view.ResumeLimits, original) {
+		t.Fatalf("lost original limits after restart: %+v %v", view, err)
+	}
+	if _, err := store.ResumeRepositoryClaims(ctx, 2, a, "stale request"); !errors.Is(err, ErrBrokerConflict) {
+		t.Fatalf("stale resume: %v", err)
+	}
+	if _, err := store.ResumeRepositoryClaims(ctx, 3, a, "back online"); err != nil {
+		t.Fatal(err)
+	}
+	policy, err = store.BrokerPolicy(ctx)
+	if err != nil || !sameRepositoryPolicy(policy.Repositories[0], original) {
+		t.Fatalf("restored policy: %+v %v", policy, err)
+	}
+	// Changing the already-paused repository replaces its previous intent.
+	policy.Repositories[1].Weight++
+	if err := store.ReplaceBrokerPolicy(ctx, policy); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ResumeRepositoryClaims(ctx, 5, b, "old intent"); !errors.Is(err, ErrRepositoryResumeUnavailable) {
+		t.Fatalf("invalid old intent: %v", err)
+	}
+	// A generic admin policy replacement cannot skip the explicit unlink
+	// audit or orphan a live pool by removing the row from the editor.
+	policy.Revision = 5
+	policy.Repositories = policy.Repositories[:1]
+	if err := store.ReplaceBrokerPolicyForHandoff(ctx, policy, ""); !errors.Is(err, ErrRepositoryUnlinkBlocked) {
+		t.Fatalf("removed repository using settings editor: %v", err)
+	}
+	policy.Repositories = []BrokerRepositoryPolicy{original, {ID: b, Weight: 2, Pools: []BrokerPoolPolicy{}}}
+	policy.Repositories[0].Pools = []BrokerPoolPolicy{}
+	if err := store.ReplaceBrokerPolicyForHandoff(ctx, policy, ""); !errors.Is(err, ErrRepositoryUnlinkBlocked) {
+		t.Fatalf("removed active pool using settings editor: %v", err)
+	}
+}

@@ -25,15 +25,15 @@ func TestGuardedDirDaemonExecutablePinsRunningBinary(t *testing.T) {
 		t.Fatal(err)
 	}
 	pid := os.Getpid()
-	executable, pin, err := pinDirDaemonExecutable(t.Context(), pid, hex.EncodeToString(digest.Sum(nil)))
+	executable, pin, err := pinDirDaemonExecutable(t.Context(), pid, 0, hex.EncodeToString(digest.Sum(nil)))
 	if err != nil {
 		t.Fatalf("running executable failed verification: %v", err)
 	}
 	defer executable.Close()
-	if !matchesDirDaemonExecutable(pid, pin) {
+	if !matchesDirDaemonExecutable(pid, 0, pin) {
 		t.Fatal("running executable lost its pinned identity")
 	}
-	if _, _, err := pinDirDaemonExecutable(t.Context(), pid, strings.Repeat("0", 64)); err == nil {
+	if _, _, err := pinDirDaemonExecutable(t.Context(), pid, 0, strings.Repeat("0", 64)); err == nil {
 		t.Fatal("wrong executable digest was accepted")
 	}
 	path, err := os.CreateTemp(t.TempDir(), "substituted-executable")
@@ -45,7 +45,7 @@ func TestGuardedDirDaemonExecutablePinsRunningBinary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if matchesDirDaemonExecutable(pid, other) {
+	if matchesDirDaemonExecutable(pid, 0, other) {
 		t.Fatal("different executable file identity was accepted")
 	}
 }

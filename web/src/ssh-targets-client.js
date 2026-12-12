@@ -1,7 +1,7 @@
 import {validSSHTarget} from './ssh-inventory-client.js';
 const object=v=>v&&typeof v==='object'&&!Array.isArray(v);
 const id=v=>typeof v==='string'&&/^[A-Za-z0-9_-]{1,64}$/.test(v);
-export async function sshTargetsRequest(token,body,{fetcher=globalThis.fetch,signal}={}){
+export async function sshTargetsRequest(token,body,/** @type {import("./client.js").FetchOptions} */ {fetcher=globalThis.fetch,signal}={}){
  if(!/^[0-9a-f]{64}$/.test(token))throw new Error('Enter the separate SSH target-management token.');
  if(body&&(!['review','approve','revoke','replace'].includes(body.action)||!id(body.target_id)||(body.action!=='revoke'&&!object(body.config))||(body.action==='revoke'&&(!/^[0-9a-f]{64}$/.test(body.review_digest)||body.confirm_revoke!==true))))throw new Error('Complete the server configuration first.');
  if(body?.action==='replace'&&(!id(body.old_target_id)||body.old_target_id===body.target_id||! /^[0-9a-f]{64}$/.test(body.old_review_digest)||body.confirm_replace!==true||body.verified_host_key!==true))throw new Error('Confirm the exact target replacement first.');

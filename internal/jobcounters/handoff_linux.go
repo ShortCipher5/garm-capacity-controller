@@ -49,6 +49,24 @@ type HeldWorkload interface {
 	Current() bool
 }
 
+// diskQualifiedWorkload is an optional extension implemented by a trusted
+// owner boundary that has independently bound the exact workload incarnation
+// to its own block device and occupied-filesystem reader.
+type diskQualifiedWorkload interface {
+	WorkloadDiskCustody() (DiskCustody, bool)
+}
+
+func workloadDiskCustody(w HeldWorkload) DiskCustody {
+	if dq, ok := w.(diskQualifiedWorkload); ok {
+		if disk, qualified := dq.WorkloadDiskCustody(); qualified && disk.valid() {
+			if _, err := disk.readUsed(); err == nil {
+				return disk
+			}
+		}
+	}
+	return DiskCustody{}
+}
+
 type nativeHeldWorkload struct {
 	origin       nativeapi.GuestCounterOrigin
 	ownerCurrent func() bool
@@ -150,6 +168,7 @@ type OriginalCustody struct {
 	cgroup    *os.File
 	dev, ino  uint64
 	bootBytes [16]byte
+	disk      DiskCustody
 
 	revoked bool
 	closed  bool
@@ -289,6 +308,7 @@ func establishOriginalCustodyWithOpener(ctx context.Context, workload HeldWorklo
 		dev:       dev,
 		ino:       ino,
 		bootBytes: bootBytes,
+		disk:      workloadDiskCustody(workload),
 	}, nil
 }
 
@@ -449,6 +469,11 @@ func (c *OriginalCustody) dossierForLocked(job cihealth.JobKey) (Dossier, error)
 	if job.Attempt.Source != c.facts.Enrolled.GitHubSource || job.Attempt.RepositoryID != c.facts.Enrolled.GitHubRepositoryID {
 		return Dossier{}, fmt.Errorf("%w: job scope does not match original runner enrollment", ErrProducer)
 	}
+	var disk *DiskCustody
+	if c.disk.Device != "" {
+		bound := c.disk
+		disk = &bound
+	}
 	return Dossier{
 		Job:                  job,
 		RunnerAgentID:        c.facts.Row.AgentID,
@@ -461,6 +486,7 @@ func (c *OriginalCustody) dossierForLocked(job cihealth.JobKey) (Dossier, error)
 		InitPID:              c.initPID,
 		Cgroup:               c.cgroup,
 		Current:              c.Current,
+		Disk:                 disk,
 	}, nil
 }
 
@@ -512,6 +538,7 @@ func (c *OriginalCustody) kernelKeyLocked() provisionalKernelKey {
 		startTicks: c.runtime.ProcessStartTicks,
 		cgroupDev:  c.dev,
 		cgroupIno:  c.ino,
+		device:     c.disk.Device,
 	}
 }
 

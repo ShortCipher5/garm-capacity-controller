@@ -1,0 +1,23 @@
+# Static, default-off unit for capacity-dir-fence (separate restore domain).
+# Runs under a dedicated unprivileged identity with zero access to Incus,
+# loop devices, or the writer SQLite ledger.
+[Unit]
+Description=GARM capacity independent dir generation fence (default-off)
+StopWhenUnneeded=no
+
+[Service]
+Type=exec
+User=garm-dir-fence
+Group=garm-dir-fence
+UMask=0077
+ExecStart=/usr/libexec/garm-capacity/capacity-dir-fence serve --allow-experimental-dir-fence /etc/garm-dir-fence/fence.json
+Restart=no
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+DevicePolicy=strict
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/garm-dir-fence /var/lib/garm-dir-fence-head
+StandardOutput=journal
+StandardError=journal

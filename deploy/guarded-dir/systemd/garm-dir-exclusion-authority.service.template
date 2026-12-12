@@ -1,0 +1,23 @@
+# Static, default-off systemd unit for the independent guarded-dir storage
+# exclusion and policy-continuity authority. Ordered after local filesystems
+# and garm-dir-fence.service, and before garm-dir-owner.service.
+[Unit]
+Description=GARM capacity guarded-dir independent storage exclusion authority (default-off)
+After=local-fs.target garm-dir-fence.service
+Requires=garm-dir-fence.service
+Before=garm-dir-owner.service garm-tier1-writer-dir.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+# Default-off: add --allow-experimental-dir-exclusion only after host onboarding
+# and preflight pass and enable_exclusion is set to true in private config.
+ExecStart=/usr/local/sbin/capacity-dir-exclusion-authority serve /etc/garm-dir-exclusion-authority/exclusion.json
+Restart=no
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+StandardOutput=journal
+StandardError=journal

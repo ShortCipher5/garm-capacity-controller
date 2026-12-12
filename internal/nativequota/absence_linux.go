@@ -3,7 +3,6 @@
 package nativequota
 
 import (
-	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -193,15 +192,6 @@ func (l DatasetLifetime) observeIdentityAbsence(ctx context.Context, extraCheck 
 	return DatasetIdentityAbsence{l.root.dataset, l.root.guid, l.original.dataset, l.original.guid, time.Now().UTC()}, nil
 }
 
-type inventoryBuffer struct{ bytes.Buffer }
-
-func (b *inventoryBuffer) Write(p []byte) (int, error) {
-	if b.Len()+len(p) > 8<<20 {
-		return 0, ErrQuota
-	}
-	return b.Buffer.Write(p)
-}
-
 // Any inventory diagnostic makes a completeness claim unsafe. Retain no
 // diagnostic bytes and do not echo potentially sensitive ZFS output.
 type inventoryDiagnostic struct{ seen bool }
@@ -236,12 +226,5 @@ func (r *Reader) readInventory(ctx context.Context, root string) ([]byte, error)
 	cmd := exec.CommandContext(ctx, "/proc/self/fd/4", mode, root)
 	cmd.ExtraFiles = []*os.File{binary, helper}
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
-	var output inventoryBuffer
-	cmd.Stdout = &output
-	var diagnostic inventoryDiagnostic
-	cmd.Stderr = &diagnostic
-	if cmd.Run() != nil || ctx.Err() != nil || diagnostic.seen {
-		return nil, ErrQuota
-	}
-	return output.Bytes(), nil
+	return readCommand(ctx, cmd, 8<<20)
 }

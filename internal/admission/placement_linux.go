@@ -123,8 +123,10 @@ func (s *SQLiteStore) admitPlacement(ctx context.Context, request PlacementReque
 }
 
 type placementGuard struct {
-	dirAllocationKey string
-	check            func(Allocations, HostBinding, Request, *BrokerGrant) error
+	validationOnly    bool
+	dirAllocationKey  string
+	pendingDirGrantID string
+	check             func(Allocations, HostBinding, Request, *BrokerGrant) error
 }
 
 func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, stock *stockProviderOrigin, guards ...placementGuard) (ExecutionPlan, error, error) {
@@ -235,17 +237,19 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 	if err != nil {
 		return ExecutionPlan{}, nil, err
 	}
-	shared, err := readSharedAdmission(tx, policy, allocated)
+	shared, err := s.readSharedAdmission(tx, policy, allocated)
 	if err != nil {
 		return ExecutionPlan{}, nil, err
 	}
 	var stockGrant *BrokerGrant
+	var pendingDirGrantID string
 	if stock != nil {
 		var dirAllocationKey string
 		if len(guards) != 0 {
 			dirAllocationKey = guards[0].dirAllocationKey
+			pendingDirGrantID = guards[0].pendingDirGrantID
 		}
-		selectedGrant, err := selectStockGrant(tx, request, stock.Authority, now, config, allocated, shared, dirAllocationKey)
+		selectedGrant, err := selectStockGrant(tx, request, stock.Authority, now, config, allocated, shared, dirAllocationKey, pendingDirGrantID)
 		if err != nil {
 			return deny("placement_denied_broker_grant", err)
 		}
@@ -277,6 +281,8 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 		allocated.Global = subtractGrant(allocated.Global, stockGrant.Spec.Resources)
 		allocated.Hosts[stockGrant.Spec.Host] = subtractGrant(allocated.Hosts[stockGrant.Spec.Host], stockGrant.Spec.Resources)
 		allocated.Pools[request.Pool] = subtractGrant(allocated.Pools[request.Pool], stockGrant.Spec.Resources)
+		byPool := allocated.HostPools[stockGrant.Spec.Host]
+		byPool[request.Pool] = subtractGrant(byPool[request.Pool], stockGrant.Spec.Resources)
 		request.Hosts = []string{stockGrant.Spec.Host}
 	}
 	if stock == nil && (!shared.permitsCharge(request.Pool, request.Resources, request.Resources.Runners, allocated.Pools[request.Pool].Runners) ||
@@ -289,6 +295,10 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 	ids := append([]string(nil), request.Hosts...)
 	sort.Strings(ids)
 	bindings, err := sqliteHostBindings(tx, config)
+	if err != nil {
+		return ExecutionPlan{}, nil, err
+	}
+	bindings, err = poolNativeBindings(tx, request.Pool, bindings)
 	if err != nil {
 		return ExecutionPlan{}, nil, err
 	}
@@ -323,6 +333,9 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 	}
 	result = ExecutionPlan{Request: req, Execution: request.Execution, HostBindingSequence: bindings[selected].Sequence, CreatedAt: now.UTC()}
 	result.Execution.Profiles = append([]string(nil), request.Execution.Profiles...)
+	if len(guards) == 1 && guards[0].validationOnly {
+		return result, nil, nil
+	}
 	raw, err := json.Marshal(result)
 	if err != nil || len(raw) > 16384 {
 		return ExecutionPlan{}, nil, ErrExecutionPlan
@@ -358,7 +371,7 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 	}
 	if stockGrant != nil {
 		last := s.now()
-		if last.Before(now) || !stockGrant.RedeemableAt(last) || !sqliteObservationsFresh(config, last) {
+		if last.Before(now) || !stockGrant.redeemableAt(last, stockGrant.ID == pendingDirGrantID) || !sqliteObservationsFresh(config, last) {
 			return ExecutionPlan{}, nil, ErrReconciliation
 		}
 	}
@@ -392,21 +405,13 @@ func sqliteCheckExecutionPlans(ctx context.Context, s *SQLiteStore) error {
 		if err != nil {
 			return err
 		}
-		config, _, _, _, err := sqliteMetadata(tx)
-		if err != nil {
-			return err
-		}
-		bindings, err := sqliteHostBindings(tx, config)
-		if err != nil {
-			return err
-		}
 		for _, key := range keys {
 			p, err := executionPlanRecord(tx, key)
 			if err != nil {
 				return err
 			}
-			binding, ok := bindings[p.Request.Host]
-			if !ok || binding.Sequence != p.HostBindingSequence {
+			binding, err := birthRouteHostBindingTx(tx, p.Request.Pool, p.Request.Host)
+			if err != nil || binding.Sequence != p.HostBindingSequence {
 				return ErrExecutionPlan
 			}
 			if r, exists := reservations[key]; exists {

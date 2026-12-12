@@ -32,6 +32,11 @@ func poolProfileFixture(t *testing.T, images ...protectedboot.ImageDescriptor) (
 
 func poolProfileFixtureWithInventoryAge(t *testing.T, inventoryAge time.Duration, images ...protectedboot.ImageDescriptor) (nativeFixture, BrokerPoolProfileRequest, stockidentity.Observation, map[int64]nativeapi.Policy) {
 	t.Helper()
+	return poolProfileFixtureOnStore(t, inventoryAge, func(c Config) *SQLiteStore { return sqliteFixtureStore(t, c, false) }, images...)
+}
+
+func poolProfileFixtureOnStore(t *testing.T, inventoryAge time.Duration, open func(Config) *SQLiteStore, images ...protectedboot.ImageDescriptor) (nativeFixture, BrokerPoolProfileRequest, stockidentity.Observation, map[int64]nativeapi.Policy) {
+	t.Helper()
 	spec := nativeapi.PolicySpec{Version: nativeapi.PolicyVersion, Controller: "controller", Host: "a", DomainID: strings.Repeat("a", 64),
 		NativeSHA256: strings.Repeat("b", 64), LauncherSHA256: strings.Repeat("c", 64), ServerVersion: nativeapi.NativeVersion,
 		Pools: map[string]nativeapi.Pool{profilePool: {Flavor: "small", Image: "prebuilt", Fingerprint: strings.Repeat("a", 64), Type: "container", Arch: "amd64", ExpectedProfiles: []string{"runner"}, StoragePool: "storage", Bridge: "bridge"}}}
@@ -47,7 +52,7 @@ func poolProfileFixtureWithInventoryAge(t *testing.T, inventoryAge time.Duration
 	}
 	config := fixture(time.Now())
 	config.MaxObservationAge = inventoryAge
-	f := nativeExecutionFixtureOnStore(t, config, sqliteFixtureStore(t, config, false), policy.Digest())
+	f := nativeExecutionFixtureOnStore(t, config, open(config), policy.Digest())
 	s := f.store
 	state, err := s.Snapshot(context.Background())
 	if err != nil {

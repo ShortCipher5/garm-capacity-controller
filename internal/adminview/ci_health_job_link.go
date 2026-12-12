@@ -48,11 +48,10 @@ func attachCIJobHandles(view *ciTimingView, facts []cihealth.AttemptFacts, selec
 				view.Attempts[i].Jobs[j].ID != ciInt(job.Key.JobID) || len(out) >= maxCIJobs {
 				return nil, errCIProjection
 			}
-			var random [32]byte
-			if _, err := rand.Read(random[:]); err != nil {
-				return nil, errCIProjection
+			handle, err := newCIHandle()
+			if err != nil {
+				return nil, err
 			}
-			handle := base64.RawURLEncoding.EncodeToString(random[:])
 			if _, duplicate := out[handle]; duplicate {
 				return nil, errCIProjection
 			}
@@ -116,4 +115,12 @@ func (s *CIHealthSnapshot) resolveCIJobLink(ctx context.Context, handle string) 
 		return nil
 	}
 	return body
+}
+
+func newCIHandle() (string, error) {
+	var random [32]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(random[:]), nil
 }

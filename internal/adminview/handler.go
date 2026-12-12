@@ -45,21 +45,24 @@ type Allocation struct {
 	Allocated admission.Resources `json:"allocated"`
 }
 type Host struct {
-	BackendBindingStatus string                `json:"backend_binding_status"`
-	Drain                retirement.Assessment `json:"drain_assessment"`
-	ID                   string                `json:"id"`
-	Mode                 string                `json:"mode"`
-	Healthy              bool                  `json:"last_observed_healthy"`
-	Fresh                bool                  `json:"observation_fresh"`
-	ObservedAt           time.Time             `json:"observed_at"`
-	AdmissionPaused      bool                  `json:"new_claims_paused"`
-	CPUCapMillis         int64                 `json:"cpu_cap_millis,omitempty"`
+	BackendBindingStatus      string                `json:"backend_binding_status"`
+	MonitoringBindingSequence int64                 `json:"monitoring_binding_sequence,omitempty"`
+	Drain                     retirement.Assessment `json:"drain_assessment"`
+	ID                        string                `json:"id"`
+	Mode                      string                `json:"mode"`
+	Healthy                   bool                  `json:"last_observed_healthy"`
+	Fresh                     bool                  `json:"observation_fresh"`
+	ObservationValidUntil     *time.Time            `json:"observation_valid_until,omitempty"`
+	ObservedAt                time.Time             `json:"observed_at"`
+	AdmissionPaused           bool                  `json:"new_claims_paused"`
+	CPUCapMillis              int64                 `json:"cpu_cap_millis,omitempty"`
 	// Detected is the last discovered physical capacity for this host, when
 	// onboarding discovery recorded it. Absent means not discovered; it is
 	// display data and never an admission input.
-	Detected         *admission.Resources    `json:"detected,omitempty"`
-	Metadata         *admission.HostMetadata `json:"metadata,omitempty"`
-	RunnerDiskHealth []runnerDiskHealthView  `json:"runner_disk_health,omitempty"`
+	Detected         *admission.Resources        `json:"detected,omitempty"`
+	Metadata         *admission.HostMetadata     `json:"metadata,omitempty"`
+	RunnerDiskHealth []runnerDiskHealthView      `json:"runner_disk_health,omitempty"`
+	RunnerStates     *admission.HostRunnerStates `json:"runner_states,omitempty"`
 	Allocation
 }
 type Pool struct {
@@ -75,30 +78,37 @@ type Event struct {
 	At         time.Time `json:"at"`
 }
 type Overview struct {
-	NonPoolOverhead              OverheadTotals `json:"non_pool_overhead"`
-	OnboardingPreflightAvailable bool           `json:"onboarding_preflight_available"`
-	ExecutionPlanCount           int64          `json:"immutable_execution_plans"`
-	UnplannedReservationCount    int64          `json:"legacy_unplanned_reservations"`
-	LegacySourcePreparationCount int64          `json:"legacy_source_preparations"`
-	GarmManagementAvailable      bool           `json:"garm_management_available"`
-	StockRepositoryHandoffID     string         `json:"stock_repository_handoff_id,omitempty"`
-	RepositoryCatalogAvailable   bool           `json:"repository_catalog_available,omitempty"`
-	CIHealthAvailable            bool           `json:"ci_health_available,omitempty"`
-	CIHealthSizingAvailable      bool           `json:"ci_health_sizing_available,omitempty"`
-	PolicyRevision               string         `json:"policy_revision"`
-	ManagementEnabled            bool           `json:"management_enabled"`
-	Mode                         string         `json:"mode"`
-	Provisioning                 bool           `json:"experimental_provisioning_enabled"`
-	Ready                        bool           `json:"admission_ready"`
-	Epoch                        int64          `json:"epoch"`
-	At                           time.Time      `json:"observed_at"`
-	Global                       Allocation     `json:"global"`
-	Hosts                        []Host         `json:"hosts"`
-	Pools                        []Pool         `json:"pools"`
-	States                       map[string]int `json:"states"`
-	Events                       []Event        `json:"events"`
+	FleetSummary                 *admission.FleetSummary `json:"fleet_summary,omitempty"`
+	FleetConsole                 *FleetConsoleCapability `json:"fleet_console,omitempty"`
+	FleetPolicyGeneration        uint64                  `json:"fleet_policy_generation,omitempty"`
+	NonPoolOverhead              OverheadTotals          `json:"non_pool_overhead"`
+	OnboardingPreflightAvailable bool                    `json:"onboarding_preflight_available"`
+	ExecutionPlanCount           int64                   `json:"immutable_execution_plans"`
+	UnplannedReservationCount    int64                   `json:"legacy_unplanned_reservations"`
+	LegacySourcePreparationCount int64                   `json:"legacy_source_preparations"`
+	GarmManagementAvailable      bool                    `json:"garm_management_available"`
+	StockRepositoryHandoffIDs    []string                `json:"stock_repository_handoff_ids,omitempty"`
+	StockRepositoryHandoffID     string                  `json:"stock_repository_handoff_id,omitempty"`
+	RepositoryCatalogAvailable   bool                    `json:"repository_catalog_available,omitempty"`
+	CIHealthAvailable            bool                    `json:"ci_health_available,omitempty"`
+	CIHealthSizingAvailable      bool                    `json:"ci_health_sizing_available,omitempty"`
+	PolicyRevision               string                  `json:"policy_revision"`
+	ManagementEnabled            bool                    `json:"management_enabled"`
+	Mode                         string                  `json:"mode"`
+	Provisioning                 bool                    `json:"experimental_provisioning_enabled"`
+	Ready                        bool                    `json:"admission_ready"`
+	GuardedInventoryHold         string                  `json:"guarded_inventory_hold,omitempty"`
+	Epoch                        int64                   `json:"epoch"`
+	At                           time.Time               `json:"observed_at"`
+	Global                       Allocation              `json:"global"`
+	Hosts                        []Host                  `json:"hosts"`
+	Pools                        []Pool                  `json:"pools"`
+	States                       map[string]int          `json:"states"`
+	Events                       []Event                 `json:"events"`
 }
 type Handler struct {
+	fleetPolicyGeneration       uint64
+	fleetConsole                *FleetConsoleCapability
 	repositoryIdentityReader    repositoryIdentityReader
 	repositoryRemoval           RepositoryRemovalBackend
 	incusSetup                  *setupHandler
@@ -121,6 +131,7 @@ type Handler struct {
 	nativePreparationHash       [32]byte
 	nativeEnrollments           map[string]frozenNativeRecipe
 	overheadRefresh             *overheadrefresh.Service
+	brokerProfilesMu            sync.RWMutex
 	brokerProfiles              map[string]BrokerProfileRecipe
 	allocatorStatus             AllocatorStatusSource
 	allocatorPlan               allocatorPlanSource
@@ -143,6 +154,7 @@ type Handler struct {
 	tier2StockStage             *tier2StockStageControl
 	tier2DormantGroup           *tier2DormantGroupControl
 	tier2RepoOrigin             *tier2RepoOriginControl
+	stockScopes                 map[string]commissionedStockScope
 	stockRepositoryHandoff      *stockRepositoryHandoffControl
 	onboardingHash              [32]byte
 	runnerDiskHealth            RunnerDiskHealthSource
@@ -172,6 +184,11 @@ func New(store *admission.SQLiteStore, token string, assets *os.Root, provision 
 	}
 	return &Handler{store: store, tokenHash: sha256.Sum256([]byte("Bearer " + token)), assets: assets, provision: provision, inFlight: make(chan struct{}, 16)}, nil
 }
+
+// SetFleetPolicyGeneration advertises a separately authenticated active-writer
+// policy endpoint. The ordinary handler keeps its existing write roles.
+func (h *Handler) SetFleetPolicyGeneration(generation uint64) { h.fleetPolicyGeneration = generation }
+
 func (h *Handler) audit(event string) {
 	if h.Audit != nil {
 		h.Audit(event)
@@ -198,9 +215,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	usagePath := strings.HasPrefix(r.URL.Path, "/admin/api/v1/usage/")
-	// Only the usage GET handler accepts a strict allowlist of query parameters.
+	fleetHistoryPath := strings.HasPrefix(r.URL.Path, fleetObservationPath)
+	// History and selected stock-pool GET handlers validate their exact query parameters.
 	// Credentials are never accepted in URLs.
-	if r.URL.RawQuery != "" && !(usagePath && r.Method == http.MethodGet) {
+	stockPoolRecipe := strings.HasPrefix(r.URL.Path, "/admin/api/v1/garm/repository-lifecycle/") && strings.HasPrefix(r.URL.RawQuery, "pool_recipe_id=")
+	if r.URL.RawQuery != "" && !((usagePath || fleetHistoryPath || stockPoolRecipe) && r.Method == http.MethodGet) {
 		fail(http.StatusBadRequest)
 		return
 	}
@@ -249,6 +268,28 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/admin/api/v1/allocator-status" {
 		h.serveAllocatorStatus(w, r)
+		return
+	}
+	if r.URL.Path == "/admin/api/v1/fleet-scopes" {
+		if r.Method != http.MethodGet {
+			fail(http.StatusMethodNotAllowed)
+			return
+		}
+		if !adminAuthenticated(r, h.tokenHash) {
+			fail(http.StatusUnauthorized)
+			return
+		}
+		if h.fleetConsole == nil && h.fleetPolicyGeneration == 0 {
+			fail(http.StatusNotFound)
+			return
+		}
+		view, err := h.store.ReadFleetScopes(r.Context())
+		if err != nil {
+			fail(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(view)
 		return
 	}
 	if r.URL.Path == "/admin/api/v1/capacity-states" {
@@ -367,7 +408,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveScalingSummary(w, r)
 		return
 	}
-	if r.URL.Path == "/admin/api/v1/policy" {
+	if r.URL.Path == "/admin/api/v1/policy" || strings.HasPrefix(r.URL.Path, policyReceiptPrefix) {
 		h.servePolicy(w, r)
 		return
 	}
@@ -385,6 +426,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if usagePath {
 		h.serveUsage(w, r)
+		return
+	}
+	if fleetHistoryPath {
+		h.serveFleetObservations(w, r)
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/admin/api/") {
@@ -418,8 +463,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(http.StatusServiceUnavailable)
 			return
 		}
+		view.FleetSummary = snapshot.FleetSummary
+		view.FleetPolicyGeneration = h.fleetPolicyGeneration
+		view.FleetConsole = h.fleetConsole
 		view.ManagementEnabled = h.management
 		view.GarmManagementAvailable = h.garm != nil
+		view.StockRepositoryHandoffIDs = h.commissionedRepositoryIDs("")
 		if h.stockRepositoryHandoff != nil {
 			view.StockRepositoryHandoffID = h.stockRepositoryHandoff.handoff.RepositoryID()
 		}
@@ -498,6 +547,7 @@ func overview(state admission.SQLiteSnapshot, provision bool, now time.Time) (Ov
 		return Overview{}, err
 	}
 	result := Overview{NonPoolOverhead: overhead, ExecutionPlanCount: state.ExecutionPlanCount, UnplannedReservationCount: state.UnplannedReservationCount, LegacySourcePreparationCount: state.LegacySourcePreparationCount, PolicyRevision: admission.PolicyRevision(state.Config), Mode: "experimental-ledger", Provisioning: provision, Ready: state.Ready, Epoch: state.Epoch, At: now, Global: Allocation{state.Config.Global, state.Allocated.Global}, Hosts: []Host{}, Pools: []Pool{}, States: map[string]int{}, Events: []Event{}}
+	result.GuardedInventoryHold = state.GuardedInventoryHold
 	for id, host := range state.Config.Hosts {
 		drain, err := retirement.Assess(state, id, now)
 		if err != nil {
@@ -505,8 +555,23 @@ func overview(state admission.SQLiteSnapshot, provision bool, now time.Time) (Ov
 		}
 		age := now.Sub(host.ObservedAt)
 		fresh := age >= 0 && age <= state.Config.MaxObservationAge
+		// A read-only client may age this observation out between reads. It
+		// cannot renew freshness or infer permission from this deadline.
+		var validUntil *time.Time
+		if fresh {
+			deadline := host.ObservedAt.UTC().Add(state.Config.MaxObservationAge)
+			validUntil = &deadline
+		}
 		bindingStatus := backendBindingStatus(state, id)
-		result.Hosts = append(result.Hosts, Host{BackendBindingStatus: bindingStatus, Drain: drain, ID: id, Mode: host.Mode, Healthy: host.Healthy, Fresh: fresh, ObservedAt: host.ObservedAt, AdmissionPaused: bindingStatus != "bound_observation" || !provision || !state.Ready || host.Mode != "enabled" || !host.Healthy || !fresh, CPUCapMillis: host.CPUCapMillis, Detected: host.Detected, Metadata: host.Metadata, Allocation: Allocation{host.Budget, state.Allocated.Hosts[id]}})
+		var monitorSequence int64
+		if bindingStatus == "bound_observation" {
+			monitorSequence = state.HostBindings[id].Sequence
+		}
+		var runnerStates *admission.HostRunnerStates
+		if counts, ok := state.HostRunnerStates[id]; ok {
+			runnerStates = &counts
+		}
+		result.Hosts = append(result.Hosts, Host{BackendBindingStatus: bindingStatus, MonitoringBindingSequence: monitorSequence, Drain: drain, ID: id, Mode: host.Mode, Healthy: host.Healthy, Fresh: fresh, ObservationValidUntil: validUntil, ObservedAt: host.ObservedAt, AdmissionPaused: bindingStatus != "bound_observation" || !provision || !state.Ready || host.Mode != "enabled" || !host.Healthy || !fresh, CPUCapMillis: host.CPUCapMillis, Detected: host.Detected, Metadata: host.Metadata, RunnerStates: runnerStates, Allocation: Allocation{host.Budget, state.Allocated.Hosts[id]}})
 	}
 	sort.Slice(result.Hosts, func(i, j int) bool { return result.Hosts[i].ID < result.Hosts[j].ID })
 	for id, pool := range state.Config.Pools {

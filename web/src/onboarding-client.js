@@ -16,7 +16,7 @@ export function validateOnboardingResult(value) {
   }
   return value;
 }
-export async function probeOnboarding(token, request, { signal, fetcher = globalThis.fetch } = {}) {
+export async function probeOnboarding(token, request, /** @type {import("./client.js").FetchOptions} */ { signal, fetcher = globalThis.fetch } = {}) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new OnboardingResponseError("Enter the separate 64-character management token.");
   let response;
   try {

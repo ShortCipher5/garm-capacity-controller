@@ -69,6 +69,13 @@ func (s *SQLiteStore) ActiveReleaseGuardedDir(ctx context.Context, env Tier1Writ
 		if err != nil {
 			return nil, err
 		}
+		if exists, err := dirLaneTableExists(tx); err != nil {
+			return nil, err
+		} else if exists {
+			if _, err := tx.Exec("UPDATE guarded_dir_lane_reservations SET state='released' WHERE state='consumed' AND request_key=? AND host=? AND pool=?", pin.Allocation.RequestKey, req.Host, req.Pool); err != nil {
+				return nil, err
+			}
+		}
 		return json.Marshal(r)
 	})
 	if err != nil {
@@ -95,7 +102,7 @@ func (s *SQLiteStore) ActiveReleaseGuardedDir(ctx context.Context, env Tier1Writ
 
 func releaseGuardedDirTx(tx *sql.Tx, req Request, pin GuardedDirRoute, evidence GuardedDirReleaseEvidence, clock func() time.Time) (Release, error) {
 	a := pin.Allocation
-	if !a.Staged() && req.Key != a.RequestKey || req.Host != a.Host || req.Pool != a.GARMPoolID || req.Resources.Runners != 1 {
+	if !pin.Valid() || !a.Staged() && req.Key != a.RequestKey || req.Host != a.Host || req.Pool != a.GARMPoolID || req.Resources.Runners != 1 {
 		return Release{}, ErrGuardedDirLifecycle
 	}
 	cfg, ready, _, _, err := sqliteMetadata(tx)
@@ -113,7 +120,8 @@ func releaseGuardedDirTx(tx *sql.Tx, req Request, pin GuardedDirRoute, evidence 
 	}
 	owner, storage := pin.keys()
 	trust := nativeidentity.DirRetirementTrust{OwnerKey: owner, CustodianKey: storage, Challenge: evidence.Challenge,
-		DeleteClaim: deleted.Claim, DeleteID: deleted.Operation, CheckpointSHA256: evidence.Current.CheckpointSHA256, CheckpointEpoch: evidence.Current.Epoch}
+		DeleteClaim: deleted.Claim, DeleteID: deleted.Operation, CheckpointSHA256: evidence.Current.CheckpointSHA256, CheckpointEpoch: evidence.Current.Epoch,
+		PolicyGeneration: pin.PolicyGeneration, ExclusionPolicySHA: pin.ExclusionPolicySHA256}
 	now := clock().UTC()
 	proof, err := nativeidentity.VerifyDirRetirement(evidence.Owner, evidence.Storage, original, trust, now)
 	if err != nil {

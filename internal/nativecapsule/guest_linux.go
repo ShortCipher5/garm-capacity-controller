@@ -142,10 +142,11 @@ func openCgroup(path string) (int, error) {
 // ObserveGuestPID resolves Incus's namespace-relative PID through real procfs.
 // The caller must bracket this with authenticated UUID/state reads. No mutation.
 type guestProcessScope struct {
-	birth     string
-	daemonPID int
-	owner     *Running
-	check     func(context.Context) error
+	birth      string
+	cgroupRoot string
+	daemonPID  int
+	owner      *Running
+	check      func(context.Context) error
 }
 
 func (s *guestKernel) checkScope(ctx context.Context) error {
@@ -174,7 +175,7 @@ func (r *Running) ObserveGuestPID(ctx context.Context, reported int, name string
 // ObserveGuardedDirGuestPID retains the kernel objects under an independently
 // authenticated daemon boundary. No names, IDs or JSON can restore these fds.
 func ObserveGuardedDirGuestPID(ctx context.Context, daemonPID, reported int, birth, name string,
-	expected nativeboundary.Limits, check func(context.Context) error) (GuestKernel, error) {
+	expected nativeboundary.Limits, check func(context.Context) error, cgroupPath string) (GuestKernel, error) {
 	if ctx == nil || daemonPID <= 1 || len(birth) != 64 || strings.ContainsAny(birth, "/.") || check == nil || check(ctx) != nil {
 		return GuestKernel{}, ErrCapsule
 	}
@@ -187,7 +188,14 @@ func ObserveGuardedDirGuestPID(ctx context.Context, daemonPID, reported int, bir
 	if err != nil || kind != unix.CLONE_NEWPID || check(ctx) != nil {
 		return GuestKernel{}, ErrCapsule
 	}
-	return observeGuestPID(ctx, reported, name, expected, parent, guestProcessScope{birth: birth, daemonPID: daemonPID, check: check})
+	root := ""
+	if cgroupPath != "" {
+		root = strings.TrimPrefix(cgroupPath, "/sys/fs/cgroup")
+		if root == cgroupPath || root == "/" || !filepath.IsAbs(root) || filepath.Clean(root) != root {
+			return GuestKernel{}, ErrCapsule
+		}
+	}
+	return observeGuestPID(ctx, reported, name, expected, parent, guestProcessScope{birth: birth, cgroupRoot: root, daemonPID: daemonPID, check: check})
 }
 
 func observeGuestPID(ctx context.Context, reported int, name string, expected nativeboundary.Limits, parent int,
@@ -286,7 +294,13 @@ func observeGuestCandidate(pid, reported int, pp []int, parent int, name string,
 		return GuestKernel{}, ErrCapsule
 	}
 	path, e := guestCgroup(raw, scope.birth)
-	if e != nil || !exactGuestPath(path, scope.birth, name) {
+	if scope.cgroupRoot != "" {
+		want := scope.cgroupRoot + "/guests/" + name + "/payload"
+		if string(raw) != "0::"+want+"\n" {
+			return GuestKernel{}, ErrCapsule
+		}
+		path, e = strings.TrimPrefix(want, "/"), nil
+	} else if e != nil || !exactGuestPath(path, scope.birth, name) {
 		return GuestKernel{}, ErrCapsule
 	}
 	limitPath := strings.TrimSuffix(path, "/payload")

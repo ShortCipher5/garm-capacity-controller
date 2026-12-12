@@ -15,11 +15,11 @@ Before CREATE, the writer must bind the repo, group, host, approved daemon/proje
 1. The native owner is the only Incus writer for the dedicated capsule. It has no access to the storage custody keys or the host loop controls. The custodian is independently commissioned and has no Incus admin or ledger credential. The canonical writer preserves the active ledger and consumes proof from both across restore domains. Each mutation is bound to the exact claim and spends its durable attempt before dispatch. A missing terminal receipt holds the charge and does not permit retry by name.
 2. The storage custodian owns a protected backing directory, the exclusive backing-file handle and the loop-device lifecycle. It records the original host boot, backing filesystem and inode, loop index/device/disk sequence, inner filesystem UUID, mount identities, source relative path and allocation generation. Enrollment must establish local ext4, complete isolation, non-shared mount propagation, one backing link, and that the authorized daemon sees the source on the same original filesystem. No stock pools, extra guests, remote/shared mounts, external journals, snapshots, export or alias of the allocation, VMs, privileged containers, sparse images, loop partitions, additional block holders, or guest loop controls are supported.
 3. Drain still requires evidence of closed intake and a terminal original job before stopping the original process. The owner then proves the original process, PID namespace and cgroup have ended and reconciles the exact Incus DELETE attempt. The custodian separately fences new access, ends its mount exports and obtains a positive kernel lifetime result. On Linux 6.12, clearing a loop association requests deferred autoclear, so success may precede the last close. A successful `LOOP_CTL_REMOVE` requires an unbound device with no openers. A live ext4 superblock holds a block-device file reference, including when a detached mount still has live artifacts. The custodian must own control across matching the original binding, closing it and removing that exact device. Device absence, `ENODEV`, a different disk sequence, a reboot or the return from `LOOP_CLR_FD` cannot stand in for a recorded successful removal. [Linux v6.12 loop clear](https://github.com/torvalds/linux/blob/v6.12/drivers/block/loop.c#L1139-L1168) · [Linux v6.12 loop remove](https://github.com/torvalds/linux/blob/v6.12/drivers/block/loop.c#L2003-L2044) · [Linux v6.12 block superblock shutdown](https://github.com/torvalds/linux/blob/v6.12/fs/super.c#L1606-L1614)
-4. A kernel removal result covers the loop device. It does not cover independent opens or links to the outer backing file. The custodian must prevent all such access throughout the allocation lifetime, verify the original file under the protected directory, retire its only link and close its own final file handle. Only an independently retained terminal receipt from that attempt, plus the original execution proof under current writer authority, can authorize one ledger release. A crash between the kernel operation and the durable receipt must remain held. A lost network response after the retained receipt can be reconciled read-only.
+4. A kernel removal result covers the loop device. It does not cover independent opens, mappings, or links to the outer backing file. Continuous exclusion throughout the allocation lifetime for confined non-platform actors is enforced by the commissioned platform boundary (enforcing AppArmor profiles denying backing paths and loop/DM devices, masked backing mount in a private mount namespace, dropped `CAP_DAC_READ_SEARCH`/`CAP_SYS_RAWIO`/`CAP_SYS_MODULE`, pinned BPF cgroup device filter, root-only ownership); unconfined host root and the kernel remain trusted platform components. At retirement, the custodian verifies the original file under the protected directory, checks its single link and conflict-free write lease, runs a point-in-time corroborating scan of `/proc/<pid>/fd` and `/proc/<pid>/maps` immediately before unlink (detecting surviving `O_PATH` descriptors and `mmap` mappings after `close(fd)`, and holding the slot on any unreadable/malformed table or failed/incomplete `statx`), and retires its only link and closes its own final handle. A point-in-time `/proc` scan is corroboration at teardown, not proof of continuous exclusion, and a successful unlink, close, or missing pathname alone is never retirement proof. Only an independently retained terminal receipt from that attempt (binding `original_sha256`, `allocation_sha256` including any enrolled DM identity, `policy_generation`, and `exclusion_policy_sha256`), plus the original execution proof under current writer authority, can authorize one ledger release. A crash between the kernel operation and the durable receipt must remain held. A lost network response after the retained receipt can be reconciled read-only.
 
 Loop device indices are shared host state and `LOOP_CTL_REMOVE` takes an index rather than an expected disk sequence. A protected configuration file naming an index cannot prove exclusion. Qualification needs an exclusive loop custodian for the chosen devices, with other host software and capsules prevented from allocating, rebinding, opening or exporting those devices or the outer file. The operator's root and the kernel remain trusted. If this exclusion and the independent receipt cannot be commissioned on a host, keep it observation-only. A narrower kernel interface that retires an exact generation and yields a retained positive result is an alternative if exclusive custody cannot be established. An Incus endpoint that only returns volume absence would not solve this boundary.
 
-An exclusive POSIX write lease can detect competing regular read/write opens on the backing file. It omits `O_PATH` references, can be broken, and does not fence operations on the loop index. A path handle can keep the original dentry referenced without taking a normal open count. A lease, a scan of `/proc/*/fd`, a flock and a private mount namespace are each insufficient as whole-host custody. An upstream generation-checked retire operation would need to return positive device teardown and a retained result. The backing-file custody requirement would still apply. [Linux v6.12 lease conflict checks](https://github.com/torvalds/linux/blob/v6.12/fs/locks.c#L1635-L1665) · [Linux v6.12 path-only descriptors](https://github.com/torvalds/linux/blob/v6.12/fs/open.c#L855-L895)
+An exclusive POSIX write lease can detect competing regular read/write opens on the backing file. It omits `O_PATH` references, can be broken, and does not fence operations on the loop index. A path handle can keep the original dentry referenced without taking a normal open count. A lease, a scan of `/proc/*/fd`, a flock and a private mount namespace are each insufficient as whole-host custody; the commissioned boundary supplies continuous prevention for confined actors, while the lease, the single-link check, and the descriptor-table reference scan supply the positive syscall-level detection at retirement. An upstream generation-checked retire operation would need to return positive device teardown and a retained result. The backing-file custody requirement would still apply. [Linux v6.12 lease conflict checks](https://github.com/torvalds/linux/blob/v6.12/fs/locks.c#L1635-L1665) · [Linux v6.12 path-only descriptors](https://github.com/torvalds/linux/blob/v6.12/fs/open.c#L855-L895)
 
 The current service verifies a signed exclusion statement. Its policy check does not install or measure access controls, its expiry cannot protect a syscall already in progress, and a loop index can be rebound by another privileged holder between closing the recorded device and removing the index. The unresolved contract is a platform-enforced interval from before publishing the allocation through terminal receipt retention. During that interval all other non-platform actors must be unable to open or rebind the index, retain or export the mount, or access the backing inode through paths, handles, inherited descriptors, or a mount-namespace entry. Root and kernel form the trusted platform. The writer, owner, guest, writer restore tooling and ordinary host services are outside that boundary.
 
@@ -29,7 +29,7 @@ The smallest alternative for review keeps the file image and Incus `dir` driver 
 
 The owner-side guard spends one durable slot in the existing standalone custodian journal for each original request key and phase (CREATE, START, STOP, DELETE). Owner generation, claim and dispatch body are bound to the attempt. The guard checks current writer authorization before and after the spend and bounds the native call by the earliest required evidence expiry. CREATE and START also require the independent storage lease. STOP requires the original job fence, and DELETE requires that fence and the original PID namespace exit. Lost acknowledgement of the spend leaves no permission to dispatch. Acknowledged spend followed by a lost native result leaves only exact read-back and reconciliation.
 
-The terminal verifier requires separately pinned owner and storage signatures, a fresh challenge, the current independently read custody checkpoint, the exact DELETE claim and operation, and the original boot-bound process/cgroup and storage incarnation. The owner records PID namespace exit and cgroup removal. The custodian records the positive loop retirement and the original backing file's final close and unlink. One stable release identity is derived from the original request key across rechecks. The additive dir release path consumes both proofs in the original reservation transaction when its experimental writer route is explicitly configured.
+The terminal verifier requires separately pinned owner and storage signatures, a fresh challenge, the current independently read custody checkpoint, the exact DELETE claim and operation, and the original boot-bound process/cgroup and storage incarnation. The owner records PID namespace exit and cgroup removal. The custodian records the positive loop retirement, the original backing file's final close and unlink, and the no-surviving-handle reference scan. One stable release identity is derived from the original request key across rechecks. The additive dir release path consumes both proofs in the original reservation transaction when its experimental writer route is explicitly configured. The backing itself stays a named single-link root-owned file under the commissioned boundary (`DirBackingCustodyClass`): an anonymous `O_TMPFILE` inode was rejected because no process could re-verify its identity or positively retire it after the allocating process exits, which violates durable allocation identity and safe restart recovery.
 
 ## Accounting and qualification
 
@@ -41,13 +41,15 @@ The assessment reads the configured repo, pool, host and group and their charges
 
 ## Runtime source and activation boundary
 
-The independent storage service is `capacity-dir-custodian`. Use its explicit provisioning command to initialize the new journal only. The service records the exact original, spends one physical retirement opportunity against its separated anchor, and publishes terminal evidence only after positive kernel withdrawal and durable local receipt publication. Its receipt and checkpoint reads use a separate reader role. A restart can replay an anchored receipt or publish a known durable terminal record. An intent without a terminal record stays held. [Custodian configuration](../cmd/capacity-dir-custodian/README.md)
+The independent storage service is `capacity-dir-custodian`. Use its explicit provisioning command to initialize the new journal only. The service records the exact original, spends one physical retirement opportunity against its separated anchor, and publishes terminal evidence after positive kernel withdrawal and durable local receipt publication. Its receipt and checkpoint reads use a separate reader role. A restart can replay an anchored receipt or publish from the exact durable withdrawal marker. An ambiguous physical attempt stays held. [Custodian configuration](../cmd/capacity-dir-custodian/README.md)
 
 The installed custodian currently serves retained evidence only. Source fixtures exercise the physical operation and receipt protocol with a simulated withdrawal. The command holds new leases and retirement calls until an installed exclusion mechanism enforces the host boundary throughout the physical syscall.
 
 The experimental writer exposes role-separated dir grant, placement, original lifecycle and release operations. The grant uses the existing demand and cap accounting, then pins one grant to its exact enrolled allocation. Placement consumes that grant and persists the allocation under the same durable reservation. The pinned route supplies independent receipt keys. Release requires both fresh original receipts and a separate current storage checkpoint read. It writes the dir proof, canonical release tombstone and audit in the same writer transaction. Existing stock and ZFS placement cannot consume a dir grant even if the writer restarts without its dir configuration. The active gateway's optional `guarded_dir_intents` receives a protected, short-lived, signed enforcer handoff and dispatches the shared allocator plan to the dir grant RPC.
 
-The owner can retain a signed immutable positive process terminal record in the canonical lifecycle journal and re-attest it under the same live scope after reconnect. Lost handles without a retained positive terminal record remain held.
+The owner retains the signed original DELETE and guest termination in the writer's lifecycle journal. After the original capsule PID1 exits, the owner records its positive pidfd result in the host journal, bound to that original terminal record and the owner's exact keeper checkpoint. After restart, this proof permits serving only original retirement under the same current generation. The resumed owner must match the writer's retained DELETE and independently read custody's exact phase. Custody can retry a confirmed busy withdrawal and can finish publishing a recorded successful withdrawal. Missing pidfd proof or an ambiguous physical withdrawal outcome keeps the original charge held.
+
+The active lane writer closes admission on startup and at the start of each inventory refresh. Lane planning requires host observations no older than one minute even when the ledger allows a longer age. After each collection finishes, the writer waits half the configured maximum observation age, capped at 30 seconds, before starting a new reconciliation barrier. Slow or failed collection can still hold new work. Check the oldest host observation and the inventory hold reason before retrying. The `guarded_dir_inventory` writer configuration maps each commissioned host to a read-only physical inventory endpoint, its pinned host identity and mTLS credentials. A complete refresh joins the managed GARM collection and pool ownership with the exact host generations, Incus resources and operations. An empty first host qualifies only through a fresh complete physical observation from its original commissioning scope. Missing, foreign or incomplete observations keep admission closed and show the reason in Allocation overview. Inventory refresh preserves all existing charges and leaves release to terminal custody and original execution proof.
 
 The stock Incus adapter compiles a separate 7.0.2 container-only policy and authenticates a pinned private Unix socket and daemon process. Startup hashes the running executable against the reviewed policy, holds the original executable file, and requires the default project's storage collection to show the exact configured pool as its sole visible entry. This read corroborates the separately enforced owner boundary. The mutation path spends the existing original request/phase guard. It reads back the first CREATE and START, holds the real PID namespace and cgroup identities and generates process retirement proof only after the same DELETE operation succeeded and those held objects are terminal. Ordinary project quota settings do not supply the disk-size boundary in the dir compiler.
 
@@ -63,7 +65,7 @@ A separate bootstrap claim binds the original stopped root and exact bootstrap p
 
 The staged START claim requires that immutable bootstrap receipt, current headroom and a fresh lease for the original stopped root. It binds the fixed START request to the earlier CREATE body. The owner adapter checks the same bootstrap receipt and reads back the exact files before starting, with a separate independent write spend. The writer accepts START lineage against that specific claim and retained stopped result. The stock writer dispatches these phases through a pinned owner mTLS endpoint. It returns an opaque handle only after exact START readback. Recovery consults the original canonical CREATE and the live owner, and cannot dispatch a second CREATE.
 
-The optional writer `guarded_dir_jobs` configuration uses the existing protected GitHub reader configuration and explicit GitHub numeric repository pins for every staged repository. After the ledger retains the exact START, the observer uses GitHub job listing only for discovery and verifies the actual job's membership on the exact run attempt. An authenticated terminal read may be the first positive assignment evidence for a short job. The journal retains assignment and completion across replay. A conflicting job attempt for the same numeric runner adds a permanent conflict record. The writer status shows assignment unobserved, completion pending, intake closure pending and conflicting evidence separately.
+The writer's `guarded_dir_jobs` section selects its protected GitHub reader and the numeric GitHub repository ID for each staged repository. Sites commissioning their first physical allocation must supply this section. For a new reservation, the writer reads the queued GitHub job and its parent run, verifies the original numeric repository and workflow, and matches the job to the independent GARM queue. A committed reservation retains its original replay receipt. After the ledger retains the exact START, the observer uses GitHub job listing only for discovery and verifies the actual job's membership on the exact run attempt. An authenticated terminal read may be the first positive assignment evidence for a short job. The journal retains assignment and completion across replay. A conflicting job attempt for the same numeric runner adds a permanent conflict record. The writer status shows assignment unobserved, completion pending, intake closure pending and conflicting evidence separately.
 
 On a clean Debian 13 host, use the existing Add Server flow for stock inspection or reviewed connector setup. A guarded installation requires its own new private capsule, pool and file-backed allocation. On a partially configured host, inspect the existing daemon and prerequisites, then preserve its configuration. On an already configured host, leave its pools and guests under native administration. Review the separately commissioned guarded scope before attempting enrollment. The pinned Incus 7.0.2 identity read requires the exact owner epoch, owner scope and authenticated domain. Source entry points support one-shot private daemon, pool and approved image birth. The owner service publishes the exact daemon descriptor and epoch, and serves CREATE, observe, and retirement over pinned mTLS. The existing installed launcher still needs the reviewed platform boundary and companion service that supplies its independently enforced generation, custody and intake callbacks. One protected dir policy maps one GARM pool. The current base enrollment pins one logical owner per host, so qualify the two repo fixture against two distinct logical hosts in one shared group.
 
@@ -82,7 +84,7 @@ Use two distinct disposable logical hosts with ext4 system volumes and two priva
 3. Run `capacity-native-domain --check-dir-allocation "$DIR_OBSERVATION_RECORD"`. Expect `observation_only` and the exact allocation digest and current outer free bytes. Recheck with a stale boot or a replaced path record and expect rejection. A readable observation leaves writes held.
 4. For the observation phase use a private offline v32 ledger. Take a consistent export with `capacity-ledger backup --source "$FIXTURE_LEDGER" --destination "$OFFLINE_LEDGER"`. The current diagnostic does not open the active v33 writer ledger. Use the offline source and protected allocation config with `capacity-ledger assess-dir-headroom --source "$OFFLINE_LEDGER" --config "$DIR_CONFIG" --witness "$DIR_WITNESS"`. Inspect the physical available bytes, group limit, group and host charges, and policy revision. Remove the witness argument and expect unknown headroom with the same charges. Never copy a live WAL database file in isolation.
 
-The installed binary also provides `capacity-native-domain --check-dir-acceptance "$DIR_ACCEPTANCE_RECORD"`. The canonical root-owned 0444 JSON contains the same `allocation` and `paths` as the earlier observation, the exact single-pool guarded dir `policy`, the reviewed absolute `incusd` and `launcher` paths, the protected `runner_image` path and the positive `image_byte_limit`. The command requires the staged allocation and policy to agree on host, scope, project, pool, and digest. It reads the actual pinned executable and image bytes and observes the local ext4 and loop identity. Expect `observation_only` and explicit write holds. A mismatch returns an error before any startup, image import or pool operation.
+The installed binary also provides `capacity-native-domain --check-dir-acceptance "$DIR_ACCEPTANCE_RECORD"`. The canonical root-owned 0444 JSON contains the same `allocation` and `paths` as the earlier observation, the exact commissioned guarded dir `policy`, the reviewed absolute `incusd` and `launcher` paths, the protected `runner_image` path and the positive `image_byte_limit`. The command requires the staged allocation and policy to agree on host, scope, project, pool, and digest. It reads the actual pinned executable and image bytes and observes the local ext4 and loop identity. Expect `observation_only` and explicit write holds. A mismatch returns an error before any startup, image import or pool operation.
 
 ### Guarded write phase after the prerequisites exist
 
@@ -94,7 +96,7 @@ The installed binary also provides `capacity-native-domain --check-dir-acceptanc
 | --- | --- |
 | Drop a custody spend acknowledgement | The charged phase remains unresolved. The owner delivers zero writes after the missing spend acknowledgement. |
 | Drop the native response for each of CREATE, START, STOP and DELETE | Reconcile the exact original only through retained read-back. No second call and no adoption by name. |
-| Terminate the custodian after the kernel operation and before publishing its terminal record | The original stays charged. Device or pathname absence cannot repair the missing terminal record. |
+| Terminate the custodian after the kernel operation and before retaining a positive withdrawal marker | The original stays charged. Device or pathname absence cannot repair the missing proof. |
 | Restart the controller and restore an older writer artifact in the test environment | The independent retained checkpoint rejects rollback and prevents a new attempt. A retained terminal receipt can be observed again without a second release. |
 | Revoke current authority or interrupt the witness connection | Placement holds and unresolved charges persist. Reconnection must prove the current authority and exact retained original. |
 | Replace a native resource using the same name or bind a replacement loop generation | The original claim and charge remain held. The replacement earns no release under the old identity. |
@@ -112,3 +114,146 @@ Run repository-wide race checks from a checkout whose ancestors satisfy the prot
 ### Rollback and recovery
 
 Pause the affected group and stop new claims or provider placement first. Preserve the active writer, owner and independent custodian state so pending requests can be reconciled. Leave occupied or ambiguous capacity charged. Preserve original operation IDs and exact retained checkpoints across controller restart. Leave the original guest running when its job or intake fence is unresolved. Disable future dir activation after placement is fenced and preserve the journals via their supported SQLite backup or shutdown procedures. Existing stock pools remain outside this procedure. No recovered artifact can resume the writer or reopen a physical attempt by itself.
+
+## Candidate host adapters, packaging, and remaining external blocker
+
+1. **Host-side storage platform adapter (`internal/dircustody/platform_linux.go`, `internal/nativedevice/dir_linux.go`, `cmd/capacity-dir-custodian`)**:
+   - Declares and verifies the `debian13-linux612-apparmor-bpf-cgroup-mntns/v1` boundary (trusted platform: Linux 6.12 kernel, systemd, root-administered commissioning and `capacity-dir-custodian`; unconfined host root outside the platform boundary is trusted and out of scope).
+   - Verifies a pinned deny-default `BPF_PROG_TYPE_CGROUP_DEVICE` filter on the private daemon cgroup (zero block devices / no `/dev/loop*`, no `/dev/loop-control`), an enforcing AppArmor profile denying `<backing_directory>/`, `<backing_directory>/**`, `/dev/loop*`, `/dev/loop-control`, `CAP_DAC_READ_SEARCH`, `CAP_SYS_RAWIO`, and `CAP_SYS_MODULE`, a non-host private mount namespace with `backing_directory` masked and private propagation on `source_directory`, and an exclusive host-side `loop-<index>.lock` bound to boot, allocation, and disk sequence.
+   - Wired behind default-off `capacity-dir-custodian serve --allow-experimental-dir-platform-custody`; without that flag, `serve` stays in read-only retained-evidence recovery mode. `capacity-dir-custodian preflight` inspects readiness read-only.
+2. **Protected runner transport, intake closure, and controlled-test-lane separation (`internal/protectedboot/mediation.go`, `internal/protectedinit/mediation_linux.go`, `internal/dirintake/{broker,commission,continuity,mediation_ca,egress}_linux.go`, `cmd/capacity-dir-intake-broker`, `internal/admission/guarded_dir_broker_commission_linux.go`, `internal/demandrepair/runner_eligibility.go`, `internal/demandobserver/guarded_dir_jobs_linux.go`)**:
+   - Binds to exact `GuardedDirDrainTarget` (`DirIncarnation`, numeric `RunnerID`, exact `(RepositoryID, WorkflowID, RunID, Attempt, JobID)`, `CompletedAt`), handles delayed/missing/duplicate events and same-name replacement, and corroborates the guest's `protectedinit` terminal journal (`state.json` after reaping descendants and closing `eth0`) as corroboration only—never as sole proof.
+   - **Normal stock CREATE broker commissioning before START**: `createGuardedDirProvider` commissions the per-runner broker over pinned mTLS (`POST /v1/intake/commission`) with exact `(Allocation, RunnerID, RunnerName, OwnerIncarnation, OwnerScopeSHA256, WriterGeneration, AllowedWorkflowIDs)`, verifies the broker-signed `CommissionReceipt`, binds the returned `ControlPlaneMediation` + Name-Constrained CA PEM into `stockjit.ProtectedBootstrap.WithMediation`, persists the immutable commissioning handoff in SQLite (`guarded_dir_broker_commissions`) BEFORE `START`, and delivers `/etc/garm-capacity/broker-control-plane-ca.pem` (`0444`, verified SHA-256 + Name Constraints) + `launch.json` + `jit` to the stopped guest via `nativeapi.DeliverBootstrap`. Missing commissioning holds `START` (zero unmanaged fallback); lost commissioning or CREATE ACKs reconcile the exact same original idempotently without reprovisioning or replacement.
+   - `protectedboot.ControlPlaneMediation` + `protectedinit.Boot()` wire the pinned stock `Runner.Listener` (`2.338.2` / `github-actions-jit-v2-v1/2.338.2`, official `linux-x64` archive SHA-256 `baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40`, `linux-arm64` `670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945`) to the enrolled per-runner broker over `HTTPS_PROXY` + `SSL_CERT_FILE=/etc/garm-capacity/broker-control-plane-ca.pem` + `SSL_CERT_DIR=/nonexistent` using a per-runner **Name-Constrained** CA (`PermittedDNSDomainsCritical: true`, `actions.githubusercontent.com`, `MaxPathLenZero: true`) without touching system TLS stores. Unknown or older runner versions (including `2.321.0`) stay explicitly held (`ErrUnapprovedRunnerRelease` / `unapproved_runner_release`). The host nftables template restricts traffic for the configured interface. Its sampled rules are diagnostic. `capacity-dir-intake-broker preflight` reports the current table view and read-only GitHub registration/runtime eligibility (`ObserveRunnerEligibility`: release/archive checksum + deprecation cutoff dates, active pinned workflows, and full paginated `GET /actions/runners` checking exact numeric ID and pre-assignment same-name conflicts, holding on incomplete inventory, with `live_assignment_certified: false`).
+   - **Independent egress continuity.** The stock Incus veth and nftables snapshot cannot prove an uninterrupted interval. The broker has only read credentials for a separately commissioned authority. The writer verifies the independent opening and a fresh read before START, then requires the matching verified interval through intake closure before authorizing retirement and new release. Keep installed guarded writes held until the authority can enforce the exclusive transport invariant. [Installed continuity gate](../deploy/guarded-dir/INSTALL_HANDOFF.md#independent-egress-continuity-gate)
+   - **Crash-recoverable two-phase settlement**: `dirintake.Broker` terminates TLS inside `HTTP CONNECT <control-plane-host>:443` tunnels, enforces the exact `v2.338.2` control-plane wire protocol (`POST /session`, `GET /message`, `POST /acknowledge`, `POST /acquirejob`, `POST /renewjob`, `POST /completejob`, `DELETE /session`), denies unrecognized control-plane paths/methods by default (`403`), serializes intake (`UNCOMMISSIONED -> OPEN -> SEALING -> SEALED -> SETTLING -> SETTLED`), requires exact completion identity with **no single-assignment fallback**, and persists an Ed25519-signed `PendingSettlement` (`SETTLING`) BEFORE calling `writeranchor.Prepare`+`Commit`, then persists `SETTLED`. Crashes between `SETTLING` and `anchor.Commit` or between `anchor.Commit` and `SETTLED` reconcile deterministically against the anchored head without resetting the anchor, while stale Epoch-1 rollbacks fail closed. Lost ACKs recover by exact readback.
+   - **Controlled test lane vs arbitrary shared-CI release**:
+     - `controlled_test_lane` restricts execution strictly to explicitly pinned numeric test `allowed_workflow_ids`.
+     - `shared_ci_arbitrary_workflows` is hard-held by code (`ErrCredentialIsolationRequired` / `arbitrary_workflows_require_listener_worker_credential_isolation`) because stock `actions/runner` runs `Runner.Listener`, `Runner.Worker`, and job steps under the same UID (`1001`) with read access to `.credentials_rsaparams`. An egress allowlist is **not** credential isolation.
+     - **Smallest viable runner/upstream change for arbitrary shared-CI workflows**: UID/credential separation inside `actions/runner` (`Runner.Listener` under dedicated UID `1001` owning `.credentials_rsaparams` `0600`, spawning `Runner.Worker` + job steps under distinct UID `1002` with only scoped job IPC/token), and/or an atomic server-side GitHub Actions intake-closure API returning a monotonic fence receipt and complete dispatched/settled job list.
+3. **Independent owner generation fence (`internal/dirfence`, `cmd/capacity-dir-fence`)**:
+   - Runs outside the writer SQLite restore domain on a dedicated `writeranchor.Store` plus optional separate-device monotonic head store, with distinct `owner`, `reader`, and `promoter` mTLS 1.3 roles.
+   - Serializes active constructive dispatch (`WithCurrent`) against generation promotion (`Promote`) and permanently rejects rolled-back older writer backups or superseded owners.
+   - Dir-only `capacity-tier1-writer` verifies independent dir generation fences and live owner epochs for `InstalledStatus.RetirementCustodyReady` with zero fallback to stock or ZFS custody.
+4. **Runnable candidate packaging and installed acceptance (`cmd/capacity-native-domain --dir-owner-config`, `cmd/capacity-dir-intake-broker`, `deploy/guarded-dir/`, `qualification/guardeddir/`)**:
+   - Default-off templates, narrow service identities, AppArmor profile, static systemd units, read-only preflight (`--check-dir-owner-config`, `capacity-dir-custodian preflight`, `capacity-dir-fence preflight`, `capacity-dir-intake-broker preflight`), operator rollback script (`deploy/guarded-dir/rollback-dir-scaling.sh`), and the disposable two-host, two-repo, cap-1 acceptance entry point (`qualification/guardeddir/run_acceptance.py`).
+   - `run_acceptance.py` keeps readiness (`--mode preflight` -> `disposable_installed_readiness`, `result: "ready" | "held"`, always `executed: false, passed: false`) strictly separate from observed runtime outcomes (`--mode init-outcome-template` + `--mode verify-outcome` -> `disposable_installed_outcome_verification`), requiring real observed two-repo cap-1 turnover plus `lost_ack` and `restart_restore` evidence and rejecting mock, unfilled, stale, partial, out-of-order, or mismatched records.
+
+### Serving multiple native pools on one host
+
+For a shared host domain, set `commissioned_pool_set: true` in the guarded-dir
+native policy. List each approved GARM pool UUID under `pools`, with its exact
+image, architecture, flavor and protected runner image descriptor. Commission
+each pool's normal activation scope, broker size profile and writer lane
+template for the same physical host. Use the same complete native policy on
+the host and writer so their domain and policy digests agree.
+
+Each pool-scoped lane instance uses its own journal, birth service, storage
+allocation and custody endpoints. The writer matches the selected host, pool,
+repository, group and allowed workflow to the corresponding template and
+restores that same template after restart. The owner opens only the image for
+its exact allocation. The guarded storage authority permits one unreleased allocation per physical host across all its pools. A multi-slot group can run jobs concurrently on distinct eligible hosts. Free CPU or RAM on an occupied host remains visible, and the next allocation on that host waits for the original release.
+
+
+### Queued work, idle supply and scaling limits
+
+The stock unattended provisioner chooses a real queued workflow using the
+shared allocator before it reserves storage. It observes GARM pool eligibility,
+idle runners, pending work and the already retained lane charges. Priority,
+weighted sharing, the age of fitting work, and each pool's commissioned
+workflow and server restrictions determine the next reservation. The writer
+checks the selected revision and expiry, charges repository and pool limits in
+the same SQLite transaction, and retains the original operation on replay.
+When a qualified job has no fitting slot, a capacity observation can record
+the writer's actual hold reason without reserving the slot.
+
+A guarded-dir lane requires an approved queued workflow identity. Its pool
+cannot maintain a job-free runner floor. Existing idle stock runners may cover
+eligible work. Changing a target cannot interrupt an active job or release
+its charge. The active policy editor identifies these pools and can clear an
+older saved target. For independently commissioned routes that accept ordinary
+spare runners, the active grant cycle accounts for the observed stock minimum
+and saved warm target, subject to the stock maximum and all ledger ceilings.
+Stock GARM still owns creation and retirement of those runners.
+
+## Adding a repository to an active guarded writer
+
+Keep the writer's GitHub API endpoint, authority, CA and rotating token path in
+the protected configuration selected by `guarded_dir_jobs.github_config`.
+The startup repository pins continue to work with previously approved hosts
+and workflows. To authorize new repositories or hosts without restarting,
+configure `fleet_dashboard.enrollment_approvals_file` at commissioning time.
+Use an absolute path to a private file owned by the writer, outside
+`fleet_dashboard.enrollment_dir`. Restrict publishing access to the rollout
+authority independently of the team staging bundles. Start with an empty JSON
+array and replace the file atomically when approving a scope.
+
+When this file is configured, each staged lane template requires its own
+approval. Keep at most 128 entries and 100 distinct active GitHub repositories.
+Each entry contains the following fields.
+
+| Field | Required match |
+| --- | --- |
+| `pool_id` | The commissioned GARM pool ID. Each pool appears once. |
+| `repository` | The exact `garm_id` and numeric `github_id` pair. Both must match the lane and commissioning scope. |
+| `github_url` | The provider's exact HTTPS repository URL on the startup GitHub authority. |
+| `rollout` | A complete `guarded_dir_rollout` policy with one eligible commissioned host, its onboarding digest, one numeric repository ID, and the template's sorted list of workflow IDs. |
+
+The writer must already be in commissioned live mode. A new approval cannot
+override a disabled host or change the original host's identity. Use the
+[active enrollment flow](admin-ui.md) to review and enroll the staged scope.
+The writer checks approval during review and confirmation. It installs the
+reader only for an enrolled scope. Readers share the existing GitHub transport
+and throttle. A new reader cannot change another repository's authorization.
+
+Keep approved files and bundles available through drain and retirement so
+a restart can reconstruct the original readers and lane templates. When the operator
+reloads staged enrollments, a missing or changed approval or lane template
+suspends new reservations and preparations for that pool. If the approval
+file cannot be validated, the writer suspends all lanes that depend on it.
+A suspended pool retains its original readers, committed receipts and
+retirement paths. Signed withdrawal of an unused preparation remains
+available. Restore the exact approved files and reload to resume new work.
+Suspension does not drain a pool or release any charge.
+Pause and drain through the active writer, verify detachment, then withdraw
+the corresponding approval and bundle. Detached pools are skipped on restart.
+
+### Refresh gateway and host demand without a restart
+
+First approve the exact pool, repository and provider on each
+[managed stock service](managed-stock-additions.md). The gateway and host
+files below cannot extend the stock service's independent read scope.
+
+Configure these optional paths during initial commissioning. Each file must
+be an absolute path to an owner-only regular file under the control of the
+respective service operator. Publish by atomic replacement. Keep each
+service's existing TLS and credential configuration. These files have no
+endpoint, key or credential fields.
+
+* On the stateless gateway, use
+  `active_tier1_writer.additional_lanes_file` only when all startup scopes
+  are guarded lane pools. Start with `{"lanes":[]}`. For each new pool add
+  one object with `repository_id` (GARM UUID) and `scope`. The scope has
+  the same `controller`, `pool_id`, `provider_name` and
+  `client_fingerprint` fields as a startup stock provider scope.
+  Obtain the provider leaf fingerprint independently. Pool IDs and client
+  leaves must be unique across all scopes. A staged change cannot replace
+  an original startup route. The allocator loads this input once per cycle
+  and checks its digest again before granting. Invalid input blocks new
+  grant cycles and added routes. Startup leaves retain their recovery path.
+* On **every** participating provisioner, use
+  `demand_garm.additional_demand_file` with the managed stock reader.
+  Start with `{"providers":[],"repositories":[]}`. List additional stock
+  provider names and additional repository objects containing `garm_id`,
+  `github_id` (positive numeric ID), `owner` and `name`. Include each
+  repository once across startup and added lists, with at most 100 total.
+  The provisioner reads this input on each poll to compare competing work.
+  It still needs its own commissioned pool, local host and workflow approvals
+  to reserve capacity. A new pool requires a separately commissioned
+  provisioner. Invalid observation input holds new demand.
+
+Stage the observation and gateway additions **before** committing writer
+enrollment. The planners require a complete observation of every active
+pool. Keep the gateway and demand entries through exact retirement and
+detachment. If a reader fails, restore its last approved file and verify
+reconciliation before retrying. Removing an entry does not release capacity.

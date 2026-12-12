@@ -661,7 +661,7 @@ test("Add Server refuses stale, foreign or incompatible package reviews and neve
   expect(writes).toBe(1);
 });
 
-test("Add Server stages only reviewed disabled Stock pool and recovers without confirming again",async({page})=>{
+for (const outcome of ["confirmed","unconfirmed"]) test("Add Server stages only reviewed disabled Stock pool and recovers without confirming again ("+outcome+")",async({page})=>{
   const exact={repository:"11111111-1111-4111-8111-111111111111",provider:"stock-incus",stage_id:"22222222-2222-4222-8222-222222222222"};
   const pool="33333333-3333-4333-8333-333333333333";
   const stageToken="e".repeat(64), management="c".repeat(64), spec="f".repeat(64), calls=[];
@@ -682,6 +682,7 @@ test("Add Server stages only reviewed disabled Stock pool and recovers without c
     if(action==="confirm")return route.abort();
     if(++statusChecks===1)return route.fulfill({status:409,json:{status:"no_verified_receipt_hold"}});
     if(statusChecks===2)return route.fulfill({json:{target:"testhost",status:"historical_disabled_stage",...exact,provider:"foreign",pool}});
+    if(outcome==="unconfirmed")return route.fulfill({status:409,json:{target:"testhost",status:"unconfirmed_disabled_pool_observed",...exact,pool,observed_at:new Date().toISOString()}});
     return route.fulfill({json:{target:"testhost",status:"historical_disabled_stage",...exact,pool}});
   });
   const panel=await open(page);
@@ -711,8 +712,15 @@ test("Add Server stages only reviewed disabled Stock pool and recovers without c
     await expect(create).toHaveCount(0);
   }
   await use("Check historical Stock pool stage without creating");
-  await expect(stage.getByText(pool,{exact:true})).toBeVisible();
-  await expect(stage.getByText(/This is not current qualification, activation or group membership/)).toBeVisible();
+  if(outcome==="unconfirmed") {
+    await expect(stage.getByText(/Native GARM reported disabled pool/)).toContainText(pool);
+    await expect(stage.getByText(/remains unconfirmed/)).toContainText(exact.stage_id);
+    await expect(stage.getByText(/Historical disabled Stock pool stage recorded/)).toHaveCount(0);
+  } else {
+    await expect(stage.getByText(pool,{exact:true})).toBeVisible();
+    await expect(stage.getByText(/This is not current qualification, activation or group membership/)).toBeVisible();
+  }
+  await expect(create).toHaveCount(0);
   expect(calls).toEqual([["review",{target:"testhost"}],
     ["confirm",{target:"testhost",review_token:stageToken,confirm:true}],
     ...Array.from({length:3},()=>["status",{target:"testhost"}])]);
@@ -825,6 +833,45 @@ test("Add Server preflight distinguishes clean, preserved, and partial hosts wit
   await expect(panel.getByText(/Last installation: Held/)).toBeVisible();
   await expect(panel.getByText(/Ask the host operator to reconcile the original setup attempt/)).toBeVisible();
   await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+  expect(calls).toEqual(Array.from({length:3},()=>({target_id:"testhost",action:"inspect"})));
+});
+
+test("Add Server preflight shows independent existing-host monitor adoption and withheld states without modifying the host",async({page})=>{
+  let monitor={
+    state:"ready",category:"configured",reason_code:"ready",next_action:"preserve",
+    activation:"fixed_ssh_command",adopted:true,lineage:"existing_host",
+  };
+  const calls=[];
+  await page.route("**/admin/api/v1/incus-setup",route=>{
+    const request=route.request();
+    expect(request.headers().authorization).toBe("Bearer "+token);
+    if(request.method()==="GET")return route.fulfill({json:{targets:[target]}});
+    calls.push(request.postDataJSON());
+    return route.fulfill({json:{target_id:"testhost",
+      report:{state:"configured",outcome:"observed",placement_eligible:false},
+      host_preflight:{
+        incus:{state:"configured",category:"configured",reason_code:"configured_root",next_action:"preserve"},
+        zfs:{state:"stock_dir_existing",category:"configured",reason_code:"stock_dir_existing",next_action:"preserve"},
+        monitor,
+      }}});
+  });
+  const panel=await open(page);
+  const monitorRow=panel.getByRole("region",{name:"Host preflight"}).getByRole("group",{name:"Host monitor",exact:true});
+  await inspect(panel);
+  await expect(monitorRow).toContainText("Adopted (existing host)");
+  await expect(monitorRow).toContainText("Independently commissioned existing-host monitor adopted and bound to this exact machine, boot, Incus daemon, and disabled enrollment without prepared-image lineage");
+  await expect(monitorRow).toContainText("Existing configuration, active jobs and services are preserved");
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+
+  monitor={state:"observation_unavailable",category:"unknown",reason_code:"monitor_observation_unavailable",next_action:"verify_evidence",lineage:"existing_host"};
+  await inspect(panel);
+  await expect(monitorRow).toContainText("Existing-host monitor adoption is withheld: verify the independently signed existing-host commissioning receipt");
+  await expect(monitorRow).toContainText("Existing host configuration and services remain untouched");
+
+  monitor={state:"ownership_mismatch",category:"foreign_conflicting",reason_code:"ownership_mismatch",next_action:"review_ownership",activation:"fixed_ssh_command",lineage:"existing_host"};
+  await inspect(panel);
+  await expect(monitorRow).toContainText("Identity mismatch");
+  await expect(monitorRow).toContainText("adoption was not recorded and the existing monitor was left unchanged");
   expect(calls).toEqual(Array.from({length:3},()=>({target_id:"testhost",action:"inspect"})));
 });
 
@@ -1055,4 +1102,32 @@ test("Add Server shows only a complete logical ZFS reference from the matching p
     await expect(panel.getByText("Configured ZFS source",{exact:true})).toHaveCount(0);
     await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
   }
+});
+
+test("selecting a commissioned repository binds the handoff receipt to that registration",async({page})=>{
+  const ids=["11111111-1111-4111-8111-111111111111","22222222-2222-4222-8222-222222222222"];
+  await page.route("**/admin/api/v1/incus-setup",route=>route.fulfill({json:{targets:[{...target,repository_handoff_target:target.target_id,stock_stage_target:target.target_id,repository_handoff_ids:ids}]}}));
+  const seen=[];
+  await page.route("**/admin/api/v1/incus-setup/repository-handoff/status",route=>{
+    const req=route.request(),body=req.postDataJSON();
+    expect(req.headers().authorization).toBe("Bearer "+"c".repeat(64));
+    expect(body.target).toBe(target.target_id);
+    seen.push(body.repository_id);
+    const returned=seen.length===2?ids[0]:body.repository_id;
+    return route.fulfill({json:{target:target.target_id,repository_id:returned,owner:"team",name:returned===ids[0]?"alpha":"beta",
+      link_id:"33333333-3333-4333-8333-333333333333",github_id:"111",github_owner_id:"2",credential_name:"native-app",credential_id:27,
+      credential_updated_at:"2026-01-01T00:00:00Z",observed_at:new Date().toISOString(),forge_endpoint:"github",status:"linked_verified_native_registration"}});
+  });
+  const panel=await open(page),selector=panel.getByRole("combobox",{name:"Commissioned native repository"}),handoff=panel.getByRole("region",{name:"Stock GARM repository handoff"});
+  await expect(handoff).toHaveCount(0);
+  async function check(){
+    await handoff.getByLabel("Repository handoff management token").fill("c".repeat(64));
+    await handoff.getByRole("button",{name:"Check verified repository link"}).click();
+  }
+  await selector.selectOption(ids[0]);await check();
+  await expect(handoff.getByText("team/alpha")).toBeVisible();
+  await selector.selectOption(ids[1]);await expect(handoff.getByText("team/alpha")).toHaveCount(0);
+  await check();await expect(handoff.getByText(/No link was verified/)).toBeVisible();
+  await check();await expect(handoff.getByText("team/beta")).toBeVisible();
+  expect(seen).toEqual([ids[0],ids[1],ids[1]]);
 });

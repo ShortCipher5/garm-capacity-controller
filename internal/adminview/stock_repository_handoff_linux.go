@@ -31,7 +31,7 @@ type stockRepositoryHandoffControl struct {
 }
 
 func (h *Handler) ConfigureStockRepositoryHandoff(target string, pin admission.Tier2StockStageTargetPin, handoff *garmmanagement.StockRepositoryHandoff, stager *garmmanagement.ReviewedTier2StockStager) error {
-	if h == nil || !h.management || !h.guidedOnboarding || h.stockRepositoryHandoff != nil ||
+	if h == nil || !h.management || !h.guidedOnboarding || (h.stockRepositoryHandoff != nil || len(h.stockScopes) > 0) ||
 		!admission.ValidOnboardingProfileID(target) || !pin.Valid() || handoff == nil || stager == nil {
 		return ErrConfiguration
 	}
@@ -42,7 +42,7 @@ func (h *Handler) ConfigureStockRepositoryHandoff(target string, pin admission.T
 func (h *Handler) serveStockRepositoryHandoff(w http.ResponseWriter, r *http.Request) {
 	c := h.stockRepositoryHandoff
 	action := strings.TrimPrefix(r.URL.Path, stockRepositoryHandoffPath)
-	if c == nil || !h.management || !h.guidedOnboarding || (action != "review" && action != "confirm" && action != "status") {
+	if (c == nil && len(h.stockScopes) == 0) || !h.management || !h.guidedOnboarding || (action != "review" && action != "confirm" && action != "status") {
 		tier2LinkError(w, 404, "unavailable")
 		return
 	}
@@ -63,16 +63,19 @@ func (h *Handler) serveStockRepositoryHandoff(w http.ResponseWriter, r *http.Req
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024))
 	var exact map[string]json.RawMessage
-	var in tier2LinkInput
+	var in scopedStockInput
 	confirm := action == "confirm"
 	if err != nil || !uniqueJSON(body) || json.Unmarshal(body, &exact) != nil || json.Unmarshal(body, &in) != nil ||
 		exact["target"] == nil || !admission.ValidOnboardingProfileID(in.Target) ||
-		(!confirm && len(exact) != 1) ||
-		(confirm && (len(exact) != 3 || exact["review_token"] == nil || exact["confirm"] == nil || !in.Confirm || !tier2LinkDigest(in.Token))) {
+		!stockSelectionValid(exact, in.RepositoryID, len(h.stockScopes) > 0, confirm) ||
+		(confirm && (exact["review_token"] == nil || exact["confirm"] == nil || !in.Confirm || !tier2LinkDigest(in.Token))) {
 		tier2LinkError(w, 400, "invalid_request")
 		return
 	}
-	if in.Target != c.target {
+	if len(h.stockScopes) > 0 {
+		c = h.stockScopeForTarget(in.RepositoryID, in.Target).handoff
+	}
+	if c == nil || in.Target != c.target {
 		tier2LinkError(w, 404, "unavailable")
 		return
 	}
@@ -125,6 +128,10 @@ func (h *Handler) serveStockRepositoryHandoff(w http.ResponseWriter, r *http.Req
 			tier2LinkError(w, 409, "link_unverified")
 			return
 		}
+	}
+	if response.RepositoryID != c.handoff.RepositoryID() {
+		tier2LinkError(w, 409, "scope_mismatch")
+		return
 	}
 	tier2LinkRespond(w, 200, response)
 }

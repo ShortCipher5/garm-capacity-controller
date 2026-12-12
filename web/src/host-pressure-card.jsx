@@ -1,6 +1,7 @@
 import React, { useId } from 'react';
 import { formatHostPressure } from './host-pressure.js';
 
+/** @type {[string, string[]][]} */
 const groups = [
   ['Host memory', ['memoryAvailableBytes', 'memoryTotalBytes', 'slabUnreclaimableBytes']],
   ['Memory pressure', ['memoryFullAvg10Hundredths', 'memoryFullAvg60Hundredths', 'memoryFullAvg300Hundredths']],

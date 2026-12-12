@@ -116,7 +116,7 @@ async function serverError(response, fallback) {
   } catch {}
   return fallback;
 }
-export async function fetchProfileDiscovery(token, profile, { signal, fetcher = globalThis.fetch } = {}) {
+export async function fetchProfileDiscovery(token, profile, /** @type {import("./client.js").FetchOptions} */ { signal, fetcher = globalThis.fetch } = {}) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new DiscoveryResponseError("Enter the 64-character lowercase hexadecimal management token.");
   if (!profileID(profile)) throw new DiscoveryResponseError("Choose an allowlisted onboarding profile.");
   let response;
@@ -148,7 +148,7 @@ export async function fetchProfileDiscovery(token, profile, { signal, fetcher = 
 // enrollHost posts one reviewed explicit enrollment. The server rejects
 // duplicate names, enabled initial modes and invalid budgets; those durable
 // outcomes are rendered as returned. Enrollment never adopts an existing host.
-export async function enrollHost(token, request, { signal, fetcher = globalThis.fetch } = {}) {
+export async function enrollHost(token, request, /** @type {import("./client.js").FetchOptions} */ { signal, fetcher = globalThis.fetch } = {}) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new ProfileResponseError("Enter the 64-character lowercase hexadecimal management token.");
   const { name, budget, review, detected, mode } = request || {};
   if (typeof name !== "string" || name.length < 1 || name.length > 256 || /[\u0000-\u001f\u007f]/.test(name)) throw new ProfileResponseError("Host names use 1–256 characters without control characters.");
@@ -176,4 +176,14 @@ export async function enrollHost(token, request, { signal, fetcher = globalThis.
   if (response.status === 409) throw new ProfileResponseError(await serverError(response, "Host already enrolled. Enrollment never rewrites an existing host."));
   if (response.status === 400) throw new ProfileResponseError(await serverError(response, "Invalid host enrollment. No host was enrolled."));
   if (!response.ok) throw new ProfileResponseError(await serverError(response, "Enrollment outcome unknown. Refresh the snapshot before attempting another enrollment."));
+  const receipt = await response.json().catch(() => null);
+  if (response.status !== 201 || receipt?.enrolled !== true || receipt.name !== name ||
+      receipt.review_recorded !== !!review || (review && !matchesEnrollmentReview(receipt.review, review))) {
+    throw new ProfileResponseError("The enrollment receipt did not match the reviewed server. Check the original enrollment receipt.");
+  }
+}
+
+export function matchesEnrollmentReview(actual, expected) {
+  return !!actual && !!expected && actual.id === expected.id && actual.profile_id === expected.profile_id &&
+    actual.revision === expected.revision;
 }

@@ -1,0 +1,24 @@
+# Static, default-off unit for capacity-tier1-writer in guarded-dir mode.
+# Runs under a dedicated unprivileged identity with zero access to Incus
+# sockets, loop devices, or host root.
+[Unit]
+Description=GARM capacity Tier 1 canonical writer (guarded-dir experimental, default-off)
+After=local-fs.target garm-dir-fence.service garm-dir-custodian.service garm-dir-exclusion-authority.service garm-dir-owner.service
+StopWhenUnneeded=no
+
+[Service]
+Type=exec
+User=garm-tier1-writer
+Group=garm-tier1-writer
+UMask=0077
+ExecStart=/usr/libexec/garm-capacity/capacity-tier1-writer serve --allow-experimental-tier1-writer --allow-experimental-guarded-dir-writer --config=/etc/garm-tier1-writer/writer-dir.json
+Restart=no
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+DevicePolicy=strict
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/garm-tier1-writer
+StandardOutput=journal
+StandardError=journal

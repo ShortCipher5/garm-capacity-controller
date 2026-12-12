@@ -4,6 +4,16 @@ A lightweight Go control plane **above [Garm](https://github.com/cloudbase/garm)
 
 > **Experimental, not production-qualified.** The [stock GARM release path](docs/stock-scaling-release-boundary.md) observes demand and capacity across pools and offers an optional read-only scaling preview. GitHub queues jobs; stock GARM creates, assigns and retires runners. The preview neither changes pool settings nor enforces a fleet quota. The separate experimental gateway/provider path is tested against authenticated fixtures and defaults to provisioning off. Neither path is qualified for production activation.
 
+## Operator console and unattended runner candidate
+
+Use **Servers** to inspect and enroll hosts, **Repositories** for native GARM links and lifecycle, **Scaling groups** for shared budgets and **Profiles** for runner sizes. CI Health displays authorized workflow history and links when its source is configured. The overview distinguishes stale connections, declared capacity and held runners. Notification thresholds are local browser preferences.
+
+The guarded candidate targets stock GARM v0.2.2, Debian 13 / Linux 6.12 and Incus 7.0.2 with ext4-backed dir storage. Its writer reserves resources in the active ledger before requesting host effects. Host-local provisioners retain each operation identity across restart. Jobs require enrolled stock pools and explicitly approved numeric workflows. The default-off host generation service prepares each successor against the writer reservation and independent host fence. The default guarded topology limits each physical host to one live allocation. A [separately commissioned concurrent configuration](deploy/guarded-dir/OPERATOR_RUNBOOK.md#concurrent-dir-pools) allows independent pools on the same server to share physical budgets. This configuration is under local qualification. Guarded registration requires an approved queued job. Eligible pools can separately request one [unregistered prepared image](docs/stock-idle-eligibility.md) per commissioned lane. Preparation defaults to zero and reserves the full runner size. Compatible stock routes can use registered warm idle. A repository can use several hosts when each host has its own commissioned stock pool. The commissioning console saves the pool IDs returned by GARM, and the active console shows placement and retirement against those IDs. Qualifying the full path requires two disposable hosts and their independently commissioned authorities.
+
+- [Unattended configuration, generation and recovery](docs/unattended-replenishment-916.md)
+- [Fleet console and disposable installation, upgrade and rollback](deploy/guarded-dir/OPERATOR_RUNBOOK.md#fleet-console-and-disposable-upgrade)
+- [Product acceptance checklist](https://github.com/ShortCipher5/garm-capacity-controller/issues/919)
+
 ## Why this is needed
 
 Repository pools can each have a sensible `max_runners` while their combined demand exceeds the CPU, RAM or runner budget of a shared host. Updating maxima periodically is not atomic enforcement: two pools can provision between updates, and existing idle runners can accept jobs without provisioning anything new.
@@ -21,11 +31,11 @@ The repository also contains experimental gateway, provider and ledger foundatio
 - **A real React UI** for allocations, hosts, pools, recorded health, conservative drain blockers and audit events. Separately authorized, reviewed host-mode and budget changes; no mock fallback.
 - **Consistent SQLite backup/restore primitives** for offline artifacts. Archives/restores remain permanently runtime-disabled; reconciliation does not activate them.
 
-The full goal also includes safe lifecycle management and historical measured usage. Scoped existing-pool labels/priority/idle settings and repository balancing have an experimental authenticated editor, but registration, deletion, native placement changes and job-safe retirement remain unavailable. Allocations are not measured utilization, and a priority field is not a fair scheduler.
+The guarded fleet console also has a scoped stock repository editor, host lifecycle controls, named group and profile management, measured server history and recorded job usage. Native stock registration uses a guided verification handoff. The unattended writer retains each charge until it verifies retirement of the original allocation.
 
-## Current boundaries
+## Standalone gateway and stock preview
 
-Physical deletion and project-observation-based release are blocked by the [retirement safety hold](docs/retirement-safety-hold.md). Provisioning opt-in does not override it. This is not an automatic capacity-recycling implementation.
+For the standalone gateway, physical deletion and project-observation-based release are blocked by the [retirement safety hold](docs/retirement-safety-hold.md). Provisioning opt-in does not override it. This is not an automatic capacity-recycling implementation.
 
 | Component | Implemented | Remaining qualification |
 | --- | --- | --- |
@@ -47,11 +57,12 @@ without enabling admission or management.
 
 ## Test without infrastructure
 
-Requires Linux, the Go compiler **1.25+**, CGO and a C compiler for the pinned SQLite driver. Standard tests need no credentials or live infrastructure.
+Requires Linux, the Go compiler **1.26.11**, CGO and a C compiler for the pinned SQLite driver. Standard tests need no credentials or live infrastructure.
 
 ```sh
-go test -race -count=1 ./...
+go test -race -timeout=60m -count=1 ./...
 go vet ./...
+gofmt -l .
 go build ./cmd/capacity-gateway ./cmd/capacity-provider
 ```
 
@@ -68,7 +79,15 @@ go build -o ./private/bin/capacity-ledger ./cmd/capacity-ledger
 The `private/` directory is ignored by Git. Building these artifacts does not
 initialize state or start a service.
 
-The required [pinned Garm qualification](docs/protocol-qualification.md) downloads exact public source into a **new disposable directory**, applies our patch, tests upstream demand paths and exercises the compiled provider against the actual gateway and disposable mTLS API fixtures:
+For stock Garm v0.2.2, use a clean disposable checkout at
+`fdb779af3b7e467cb71c6a77be2187e41bdfcef8`. Run the following regression
+checks against unmodified upstream code.
+
+```sh
+integration/garm-v0.2.1/stock-source-regressions.sh "$DISPOSABLE_STOCK_CHECKOUT"
+```
+
+The separate experimental v0.2.1 [provider protocol qualification](docs/protocol-qualification.md) downloads exact public source into a **new disposable directory**, applies our patch, tests upstream demand paths and exercises the compiled provider against the actual gateway and disposable mTLS API fixtures:
 
 ```sh
 integration/garm-v0.2.1/test.sh /tmp/garm-capacity-qualification-new
@@ -81,6 +100,7 @@ The actual UI is in `web/`. Use supported Node.js 22.12+ or newer:
 ```sh
 cd web
 npm ci
+npm run typecheck
 npm test
 npm run build
 npm run test:ui
@@ -110,9 +130,13 @@ Runtime startup never creates or adopts missing state. Use [NEW-only initializat
 
 Do not copy only an open WAL database file. Use the [consistent backup procedure](docs/backup-restore.md), fence old writers before historical restore, recover post-backup history and collect new complete authoritative inventory before scheduling.
 
-## Next
+## Qualification and recovery
 
-Never-dispatched preparation cleanup, evidence-gated recovery and retirement, secure operator packaging, isolated self-hosted CI qualification, then qualified recovery, registration/retirement workflows and historical telemetry. See the [stock scaling release boundary](docs/stock-scaling-release-boundary.md) for the current release direction and the [earlier roadmap](docs/roadmap.md) for the experimental foundations. Passing local or browser CI does not establish native Incus isolation, a complete lifecycle or production readiness.
+The [integration record](docs/product-integration-919.md) lists retained
+regressions and the evidence still required. Use the [operator runbook](deploy/guarded-dir/OPERATOR_RUNBOOK.md)
+for installation on separately authorized disposable hosts, rollback and
+retirement. Verify the exact commit, binaries, site approvals, storage
+backend and independent custody evidence before enabling any route.
 
 No live controller deployment is claimed. Tests must never access live runner infrastructure or commit credentials, private host addresses or user-specific configuration.
 

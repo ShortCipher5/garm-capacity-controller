@@ -43,3 +43,16 @@ test('cancelling pending replacement reports uncertainty and ignores late respon
  await page.route('**/admin/api/v1/ssh-targets',async route=>{if(route.request().method()==='GET')return route.fulfill({json:{scopes,targets:[old]}});const body=route.request().postDataJSON();if(body.action==='replace'){started=true;await pending}try{await route.fulfill({json:{...response(body),saved:body.action==='replace'}})}catch{}});
  await open(page);await page.getByLabel('Target to replace').selectOption('saved');await review(page);await page.getByLabel('Approve new SSH server identity').check();await page.getByLabel('SSH target-management token').fill(token);await page.getByRole('button',{name:'Replace approved SSH server'}).click();await expect.poll(()=>started).toBe(true);await page.getByRole('button',{name:'Cancel server configuration'}).click();finish();await expect(page.getByText(/Approval may already have saved/)).toBeVisible();await expect(page.getByText(/Local SSH target replaced atomically/)).toHaveCount(0);await expect(page.getByLabel('SSH target-management token')).toHaveValue('');
 });
+
+test("commissioning handoff opens Add Server after its own sign-in", async ({page}) => {
+  const writes=[];
+  page.on("request", req => { if(req.method()==="POST") writes.push(new URL(req.url()).pathname); });
+  await page.goto("/#ssh-target-registration");
+  await expect(page.getByLabel("Admin read token")).toHaveValue("");
+  await page.getByLabel("Admin read token").fill("a".repeat(64));
+  await page.getByRole("button",{name:"Connect read-only"}).click();
+  const setup=page.locator("#ssh-target-registration");
+  await expect(setup).toHaveAttribute("open","");
+  await expect(setup.getByLabel("SSH target-management token")).toHaveValue("");
+  expect(writes).toEqual([]);
+});

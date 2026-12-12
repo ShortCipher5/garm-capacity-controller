@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -27,11 +28,16 @@ type RemoteOwnerUsageRequest struct {
 }
 
 type remoteOwnerCounterSource struct {
-	req RemoteOwnerUsageRequest
+	req  RemoteOwnerUsageRequest
+	disk *atomic.Bool
 }
 
 func (s remoteOwnerCounterSource) EvidenceClass() cihealth.AttributionEvidenceClass {
 	return cihealth.EvidenceProviderJobCustody
+}
+
+func (s remoteOwnerCounterSource) diskQualified() bool {
+	return s.disk != nil && s.disk.Load()
 }
 
 func (s remoteOwnerCounterSource) openExclusive(ctx context.Context, x cihealth.StockJobExecutionObservation, row cihealth.StockRowEvidence) (exclusiveCounterWindow, cihealth.UsageOmissionReason) {
@@ -115,6 +121,9 @@ func (s remoteOwnerCounterSource) openExclusive(ctx context.Context, x cihealth.
 		return exclusiveCounterWindow{}, cihealth.UsageOmissionCollectionUnavailable
 	}
 
+	if s.disk != nil {
+		s.disk.Store(resp.DiskDevice != "")
+	}
 	points := resp.Points
 	runtime := resp.Runtime
 	job := x.Job
@@ -129,6 +138,9 @@ func (s remoteOwnerCounterSource) openExclusive(ctx context.Context, x cihealth.
 			At:                pt.After.UTC(),
 			CPUTimeNanos:      remoteResourceValue(pt.CPUNanos),
 			RAMBytes:          remoteResourceValue(pt.MemoryBytes),
+			DiskReadBytes:     remoteResourceValue(pt.DiskReadBytes),
+			DiskWriteBytes:    remoteResourceValue(pt.DiskWriteBytes),
+			DiskUsedBytes:     remoteResourceValue(pt.DiskUsedBytes),
 		}
 		if !completedCollectionLive(readCtx) || !current() {
 			return cihealth.JobResourceSample{}, cihealth.StockRunnerIncarnation{}, ErrCycleHistory
@@ -136,7 +148,12 @@ func (s remoteOwnerCounterSource) openExclusive(ctx context.Context, x cihealth.
 		return sample, runtime, nil
 	}
 
+	var placement *cihealth.ExecutionPlacement
+	if regFacts.Placement.Valid() && regFacts.Placement.RunnerID == row.AgentID {
+		placement = &regFacts.Placement
+	}
 	return exclusiveCounterWindow{
+		placement: placement,
 		origin:    origin,
 		initial:   initial,
 		closing:   closing,
@@ -178,7 +195,7 @@ func NewRemoteProviderJobCollector(
 		store:    store,
 		scope:    scope,
 		garm:     garm,
-		counters: remoteOwnerCounterSource{req: req},
+		counters: remoteOwnerCounterSource{req: req, disk: &atomic.Bool{}},
 		matrix:   cihealth.ProviderCustodyMatrix(),
 	}
 }

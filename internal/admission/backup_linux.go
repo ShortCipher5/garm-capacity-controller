@@ -10,10 +10,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/incusapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockhandle"
 	"github.com/mattn/go-sqlite3"
 )
 
@@ -28,7 +31,7 @@ func (s *SQLiteStore) BackupSQLite(ctx context.Context, destination string) erro
 	if s.poisoned.Load() {
 		return ErrUncertain
 	}
-	return sqliteExport(ctx, s.db, destination, "backup_created", func() error {
+	return sqliteExport(ctx, s.db, s.expectedSchemaVersion(), destination, "backup_created", func() error {
 		if err := s.runtimePathCheck(); err != nil {
 			return err
 		}
@@ -65,9 +68,6 @@ func sqliteExportFile(ctx context.Context, input, destination, auditKind string)
 		return err
 	}
 	location := url.URL{Scheme: "file", Path: source}
-	if err := sqlitePreflight(location); err != nil {
-		return err
-	}
 	location.RawQuery = "mode=ro&_busy_timeout=100&_foreign_keys=on"
 	db, err := sql.Open("sqlite3", location.String())
 	if err != nil {
@@ -75,14 +75,11 @@ func sqliteExportFile(ctx context.Context, input, destination, auditKind string)
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	var version int
-	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+	version, err := sqliteExportVersion(ctx, db)
+	if err != nil {
 		return err
 	}
-	if !sqliteSupportedVersion(version) {
-		return errors.New("export requires an owned versioned ledger")
-	}
-	return sqliteExport(ctx, db, destination, auditKind, func() error { return nil })
+	return sqliteExport(ctx, db, version, destination, auditKind, func() error { return nil })
 }
 
 // The immediate parent and source file must be private and owned by the
@@ -130,7 +127,7 @@ func sqlitePrivatePathWith(path string, exists bool, uid uint32, lstat func(stri
 	return absolute, nil
 }
 
-func sqliteExport(ctx context.Context, source *sql.DB, destination, auditKind string, sourceOK func() error) error {
+func sqliteExport(ctx context.Context, source *sql.DB, version int, destination, auditKind string, sourceOK func() error) error {
 	// Busy sources and continuously changing large databases must not wait forever.
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -161,6 +158,13 @@ func sqliteExport(ctx context.Context, source *sql.DB, destination, auditKind st
 	}
 	target.SetMaxOpenConns(1)
 	err = sqliteOnlineCopy(ctx, source, target)
+	if err == nil {
+		var copied int
+		copied, err = sqliteExportVersion(ctx, target)
+		if err == nil && copied != version {
+			err = errors.New("ledger version changed during export")
+		}
+	}
 	closeErr := target.Close()
 	if err != nil {
 		return err
@@ -174,7 +178,7 @@ func sqliteExport(ctx context.Context, source *sql.DB, destination, auditKind st
 
 	// Validate ownership before any writable migration, then validate logical
 	// accounting as well as physical integrity on the isolated copy.
-	artifact, err := OpenSQLite(temporary, Config{})
+	artifact, err := sqliteOpenExportCopy(ctx, temporary, version, auditKind)
 	if err != nil {
 		return err
 	}
@@ -193,7 +197,15 @@ func sqliteExport(ctx context.Context, source *sql.DB, destination, auditKind st
 		if _, err := tx.ExecContext(ctx, "UPDATE metadata SET ready=0,nonce='',began_at='' WHERE id=1"); err != nil {
 			return err
 		}
-		return sqliteAudit(tx, auditKind, "", artifact.now())
+		if err := sqliteAudit(tx, auditKind, "", artifact.now()); err != nil {
+			return err
+		}
+		var disabled bool
+		if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM ledger_lineage l JOIN metadata m USING(id)
+WHERE l.id=1 AND l.runtime_kind=? AND m.ready=0 AND m.nonce='' AND m.began_at='')`, kind).Scan(&disabled) != nil || !disabled {
+			return ErrRuntimeLineage
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
@@ -415,7 +427,7 @@ func sqliteCheckIndexedSlotReleases(ctx context.Context, s *SQLiteStore) error {
 		}
 		var orphan bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
- SELECT 1 FROM audit a WHERE a.kind='slot_reuse_released' AND a.sequence>? AND
+ SELECT 1 FROM audit a WHERE a.kind IN ('slot_reuse_released','released_guarded_dir_original','released_guarded_original_stock_runner') AND a.sequence>? AND
  NOT EXISTS(SELECT 1 FROM releases x WHERE x.request_key=a.request_key))`, firstIndexed.Int64).Scan(&orphan); err != nil {
 			return err
 		}
@@ -429,7 +441,7 @@ func sqliteCheckIndexedSlotReleases(ctx context.Context, s *SQLiteStore) error {
  COALESCE(a.n,0),COALESCE(a.recorded_at,''),COALESCE(a.last_sequence,0),COALESCE(a.kind,'')
 FROM releases x LEFT JOIN (
  SELECT request_key,count(*) AS n,min(recorded_at) AS recorded_at,max(sequence) AS last_sequence,min(kind) AS kind
- FROM audit WHERE kind IN ('slot_reuse_released','released_confirmed_absence') GROUP BY request_key
+ FROM audit WHERE kind IN ('slot_reuse_released','released_confirmed_absence','released_guarded_dir_original','released_guarded_original_stock_runner') GROUP BY request_key
 ) a ON a.request_key=x.request_key`)
 		if err != nil {
 			return err
@@ -455,6 +467,23 @@ FROM releases x LEFT JOIN (
 			}
 			var decoded any
 			switch auditKind {
+			case dirReleaseAudit:
+				if s.expectedSchemaVersion() != sqliteTier1ActiveVersion || scopedID != "" || pair != "" || auditSequence <= firstIndexed.Int64 {
+					return conflict
+				}
+				var evidence dirReleaseRecord
+				if readDirEvent(tx, hold.Key, "release", &evidence) != nil || !sqliteBackupDirRelease(tx, hold, evidence, at) {
+					return conflict
+				}
+				decoded = evidence
+			case guardedStockReleaseAudit:
+				var evidence guardedStockReleaseEvidence
+				if s.expectedSchemaVersion() != sqliteTier1ActiveVersion || scopedID != "" || pair != "" ||
+					auditSequence <= firstIndexed.Int64 || json.Unmarshal(record, &evidence) != nil ||
+					!sqliteBackupStockRelease(tx, hold, evidence, digest, auditSequence) {
+					return conflict
+				}
+				decoded = evidence
 			case "slot_reuse_released":
 				var evidence SlotReuseEvidence
 				if json.Unmarshal(record, &evidence) != nil || evidence.Version != SlotReuseEvidenceVersion ||
@@ -493,4 +522,241 @@ FROM releases x LEFT JOIN (
 		}
 		return rows.Err()
 	})
+}
+
+// This is a read of the SQLite view including committed WAL, never an
+// immutable main-file preflight. No runtime opener accepts additional versions.
+func sqliteExportVersion(ctx context.Context, db *sql.DB) (int, error) {
+	var version, app int
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return 0, err
+	}
+	if err := db.QueryRowContext(ctx, "PRAGMA application_id").Scan(&app); err != nil {
+		return 0, err
+	}
+	if app != 0x47434331 || (!sqliteSupportedVersion(version) && version != sqliteTier1ActiveVersion) {
+		return 0, errors.New("export requires an owned versioned ledger")
+	}
+	return version, nil
+}
+
+// A v33 copy has no writer, runtime identity or activation privileges. Keep
+// the private handle inside the exporter. In particular, never temporarily
+// reactivate an archive to reuse the active writer opener.
+func sqliteOpenExportCopy(ctx context.Context, path string, version int, auditKind string) (*SQLiteStore, error) {
+	if version != sqliteTier1ActiveVersion {
+		return OpenSQLite(path, Config{})
+	}
+	loc := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw&_foreign_keys=on&_synchronous=FULL&_txlock=immediate&_busy_timeout=100"}
+	db, err := sql.Open("sqlite3", loc.String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	a := &SQLiteStore{db: db, path: path, now: time.Now, expectedVersion: version, initialized: true}
+	if err := a.readTransaction(ctx, func(tx *sql.Tx) error { return sqliteCheckTier1Export(tx, auditKind) }); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return a, nil
+}
+
+func sqliteCheckTier1Export(tx *sql.Tx, auditKind string) error {
+	var lineage, kind string
+	if tx.QueryRow("SELECT lineage_id,runtime_kind FROM ledger_lineage WHERE id=1").Scan(&lineage, &kind) != nil || !nonZeroDigest(lineage) {
+		return ErrRuntimeLineage
+	}
+	switch auditKind {
+	case "backup_created":
+		if kind != "active" {
+			return ErrRuntimeLineage
+		}
+	case "backup_restored":
+		var blocked bool
+		if kind != "archive" || tx.QueryRow(`SELECT ready=0 AND nonce='' AND began_at='' AND
+		(SELECT kind='backup_created' AND request_key='' FROM audit ORDER BY sequence DESC LIMIT 1) FROM metadata WHERE id=1`).Scan(&blocked) != nil ||
+			!blocked {
+			return ErrRuntimeLineage
+		}
+	default:
+		return ErrRuntimeLineage
+	}
+	if err := sqliteCheckTier1ExportCatalog(tx, lineage); err != nil {
+		return err
+	}
+	if _, err := sqliteBrokerPolicy(tx); err != nil {
+		return err
+	}
+	if _, _, _, _, err := sqliteMetadata(tx); err != nil {
+		return err
+	}
+	return sqliteCheckTier1ExportActivation(tx, lineage)
+}
+
+func sqliteCheckTier1ExportCatalog(tx *sql.Tx, lineage string) error {
+	// Protect the permanent no-activation rule throughout export and restore.
+	var count int
+	if tx.QueryRow("SELECT count(*) FROM main.sqlite_schema WHERE tbl_name='ledger_lineage' OR (tbl_name IN ('metadata','audit') AND type='trigger')").Scan(&count) != nil ||
+		count != 4 {
+		return ErrRuntimeLineage
+	}
+	for _, ddl := range strings.Split(strings.TrimSpace(sqliteRuntimeSchema), ";\n") {
+		if strings.HasPrefix(ddl, "PRAGMA ") {
+			continue
+		}
+		if tx.QueryRow("SELECT count(*) FROM main.sqlite_schema WHERE tbl_name='ledger_lineage' AND sql=?", ddl).Scan(&count) != nil || count != 1 {
+			return ErrRuntimeLineage
+		}
+	}
+	if !guardedTier1CatalogExact(tx) {
+		return ErrTier1ActiveMigration
+	}
+	// preparedActiveTier1Schema additionally requires runtime_kind=active.
+	// Validate the same exact catalog for permanently disabled copies.
+	expected := map[string]int{}
+	for _, obj := range sqliteTier1ActiveOnlyObjects {
+		expected[obj.table]++
+		var got string
+		if tx.QueryRow("SELECT sql FROM main.sqlite_schema WHERE type=? AND name=? AND tbl_name=?", obj.kind, obj.name, obj.table).Scan(&got) != nil ||
+			got != obj.sql {
+			return ErrTier1ActiveMigration
+		}
+	}
+	for table, want := range expected {
+		if tx.QueryRow("SELECT count(*) FROM main.sqlite_schema WHERE tbl_name=? AND (type!='index' OR sql IS NOT NULL)", table).Scan(&count) != nil ||
+			count != want {
+			return ErrTier1ActiveMigration
+		}
+	}
+	if tx.QueryRow("SELECT count(*) FROM audit WHERE kind=? AND request_key=?", tier1ActiveMigrationAudit, lineage).Scan(&count) != nil ||
+		count != 1 {
+		return ErrTier1ActiveMigration
+	}
+	return nil
+}
+
+func sqliteCheckTier1ExportActivation(tx *sql.Tx, lineage string) error {
+	var activated, authority, recorded bool
+	if tx.QueryRow("SELECT EXISTS(SELECT 1 FROM tier1_active_activations),EXISTS(SELECT 1 FROM tier1_writer_authority),EXISTS(SELECT 1 FROM audit WHERE kind=?)", tier1ActiveActivationAudit).Scan(&activated, &authority, &recorded) != nil ||
+		activated != authority || activated != recorded {
+		return ErrTier1NotActivated
+	}
+	if !activated {
+		return nil
+	}
+	var authorityID, updated string
+	if tx.QueryRow("SELECT authority_id,updated_at FROM tier1_writer_authority WHERE id=1 AND last_operation_seq<=(SELECT max(sequence) FROM audit)").Scan(&authorityID, &updated) != nil ||
+		!nonZeroDigest(authorityID) {
+		return ErrTier1NotActivated
+	}
+	if _, err := time.Parse(time.RFC3339Nano, updated); err != nil {
+		return ErrTier1NotActivated
+	}
+	var payload, digest, controller, writer, qualification string
+	var seq int64
+	if tx.QueryRow("SELECT payload,payload_hash,controller_id,writer_authority_id,qualification_id,record_sequence FROM tier1_active_activations WHERE id=1 AND lineage_id=?", lineage).Scan(&payload, &digest, &controller, &writer, &qualification, &seq) != nil ||
+		!nativeAuditMatches(tx, seq, tier1ActiveActivationAudit, qualification) {
+		return ErrTier1NotActivated
+	}
+	var spec Tier1ActivationSpec
+	if json.Unmarshal([]byte(payload), &spec) != nil || ValidateTier1ActivationSpec(spec) != nil || spec.LineageID != lineage ||
+		spec.WriterAuthorityID != writer || spec.ControllerID != controller || spec.QualificationID != qualification {
+		return ErrTier1NotActivated
+	}
+	raw, hash, err := canonicalTier1ActivationPayload(spec)
+	if err != nil || raw != payload || hash != digest {
+		return ErrTier1NotActivated
+	}
+	if len(spec.DirPreparationKeys) > 0 {
+		if ok, err := prepCatalog.check(tx, false); err != nil || !ok {
+			return ErrTier1NotActivated
+		}
+	}
+	if err := applyActiveScopeExpansions(tx, &spec); err != nil {
+		return err
+	}
+	return applyBirthPromotions(tx, &spec)
+}
+
+func sqliteBackupDirRelease(tx *sql.Tx, req Request, record dirReleaseRecord, at time.Time) bool {
+	var original nativeidentity.DirIncarnation
+	var deleted DirDeleteRecord
+	if record.Request != req || readDirEvent(tx, req.Key, "started", &original) != nil || original != record.Original ||
+		!original.Valid() || readDirEvent(tx, req.Key, "delete", &deleted) != nil || deleted.Claim != record.Delete.Claim ||
+		deleted.Operation != record.Delete.Operation || deleted.ProcessRecord != record.Delete.ProcessRecord ||
+		!bytes.Equal(deleted.RetainedProcess, record.Delete.RetainedProcess) {
+		return false
+	}
+	a := original.PreStart.Allocation
+	var generation uint64
+	var payload string
+	if a.Host != req.Host || a.GARMPoolID != req.Pool ||
+		tx.QueryRow("SELECT writer_generation,payload FROM guarded_dir_charges WHERE request_key=? AND allocation_id=? AND allocation_sha=?", req.Key, a.ID, a.Digest()).Scan(&generation, &payload) != nil ||
+		generation == 0 {
+		return false
+	}
+	raw, err := json.Marshal(a)
+	if err != nil || string(raw) != payload || !nonZeroDigest(record.ReleaseKey) {
+		return false
+	}
+	if !a.Staged() {
+		// A legacy external pin cannot be inferred from a release receipt.
+		return false
+	}
+	pin, _, err := readDirGeneration(tx.QueryRow("SELECT serial,allocation_sha,payload,payload_sha FROM guarded_dir_generations WHERE allocation_sha=?", a.Digest()))
+	if err != nil || pin.Allocation != a || !pin.ValidDeployed() {
+		return false
+	}
+	charged, err := guardedDirCharge(tx, pin, generation)
+	if err != nil || charged != req {
+		return false
+	}
+	claim, err := readDirRetirementClaim(tx, req.Key, "delete")
+	if err != nil || claim.Claim != deleted.Claim || claim.Target.Original != original || !nonZeroDigest(claim.Dispatch) {
+		return false
+	}
+	// Check internal consistency at the recorded release time. This historical
+	// checkpoint and challenge cannot grant authority to retire anything now.
+	var owner nativeidentity.DirProcessRetirementEnvelope
+	if json.Unmarshal(record.Owner, &owner) != nil || owner.Statement.TerminalRecord != deleted.ProcessRecord {
+		return false
+	}
+	ownerKey, storageKey := pin.keys()
+	trust := nativeidentity.DirRetirementTrust{
+		OwnerKey: ownerKey, CustodianKey: storageKey, Challenge: owner.Statement.Challenge,
+		DeleteClaim: deleted.Claim, DeleteID: deleted.Operation,
+		CheckpointSHA256: record.Checkpoint.CheckpointSHA256, CheckpointEpoch: record.Checkpoint.Epoch,
+		PolicyGeneration: pin.PolicyGeneration, ExclusionPolicySHA: pin.ExclusionPolicySHA256,
+	}
+	proof, err := nativeidentity.VerifyDirRetirement(record.Owner, record.Storage, original, trust, at)
+	if err != nil || !proof.Matches(original, at) || proof.ReleaseKey() != record.ReleaseKey {
+		return false
+	}
+	retained, err := nativeidentity.VerifyDirRetainedProcess(deleted.RetainedProcess, ownerKey, original, deleted.Claim, deleted.Operation, at)
+	return err == nil && retained.TerminalRecord() == deleted.ProcessRecord && retained.CompletedAt.Equal(owner.Statement.CompletedAt)
+}
+
+func sqliteBackupStockRelease(tx *sql.Tx, req Request, ev guardedStockReleaseEvidence, digest string, seq int64) bool {
+	var raw string
+	var origin stockProviderOrigin
+	handle, err := stockhandle.Parse(ev.Handle)
+	if err != nil || ev.Version != "guarded-stock-release/v1" || ev.RequestKey != req.Key || ev.StorageBackend != "zfs" ||
+		tx.QueryRow("SELECT payload FROM stock_provider_origins WHERE request_key=?", req.Key).Scan(&raw) != nil ||
+		json.Unmarshal([]byte(raw), &origin) != nil || origin.Authority.PoolID != req.Pool {
+		return false
+	}
+	p, err := guardedStockPhysicalBindingTx(tx, origin.Authority, handle)
+	if err != nil || p.Host != req.Host || p.RequestKey != req.Key || ev.PermitID != p.PermitID ||
+		ev.OwnerIncarnation != p.OwnerIncarnation || ev.OwnerScopeSHA256 != p.OwnerScopeSHA256 || ev.ResourceID != p.ResourceID ||
+		ev.Generation != p.Generation || ev.Dataset != p.Dataset || ev.DatasetGUID != p.DatasetGUID ||
+		ev.PIDNamespaceIno != p.PIDNamespaceInode || ev.CgroupIno != p.CgroupInode {
+		return false
+	}
+	var payload, hash, op string
+	err = tx.QueryRow(`SELECT payload,payload_hash,operation_id FROM tier1_active_releases
+WHERE handle=? AND request_key=? AND permit_id=? AND owner_incarnation=?
+AND owner_scope_sha256=? AND group_id=? AND proof_digest=? AND record_sequence=?`,
+		ev.Handle, req.Key, p.PermitID, p.OwnerIncarnation, p.OwnerScopeSHA256, ev.GroupID, digest, seq).Scan(&payload, &hash, &op)
+	return err == nil && op == evidenceDigest([]byte("tier1-active-release-op/v1\x00"+req.Key+"\x00"+digest)) &&
+		hash == evidenceDigest([]byte("tier1-active-release/v1\x00"+ev.Handle+"\x00"+payload))
 }

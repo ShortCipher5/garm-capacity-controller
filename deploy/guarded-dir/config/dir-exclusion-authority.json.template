@@ -1,0 +1,53 @@
+{
+  "enable_exclusion": false,
+  "enrollment": {
+    "allocation": <STAGED-ALLOCATION-JSON>,
+    "paths": {
+      "backing_directory": "/var/lib/garm-dir-custody/backing",
+      "backing_file": "/var/lib/garm-dir-custody/backing/alloc.img",
+      "source_directory": "/var/lib/garm-dir-custody/mounts/alloc"
+    },
+    "policy_generation": 1,
+    "exclusion_policy_sha256": "<COMPUTED-BY-ComputePlatformPolicySHA256>"
+  },
+  "platform_enforcement": {
+    "boundary": "debian13-linux612-apparmor-bpf-cgroup-mntns/v1",
+    "daemon_device_pin": {
+      "birth_id": "<64-HEX-BIRTH-ID>",
+      "cgroup_path": "/sys/fs/cgroup/system.slice/garm-dir-owner.service",
+      "cgroup_inode": "<CGROUP-INODE>",
+      "pin_path": "/sys/fs/bpf/garm-dir/dir-daemon-devices-<64-HEX-DOMAIN-ID>",
+      "program_id": "<PROGRAM-ID>",
+      "link_id": "<LINK-ID>",
+      "program_sha256": "<DirDaemonProgramSHA256>"
+    },
+    "daemon_apparmor_profile": "garm-dir-private-daemon-<LOGICAL-HOST-NAME>",
+    "apparmor_profile_path": "/etc/apparmor.d/garm-dir-private-daemon-<LOGICAL-HOST-NAME>",
+    "apparmor_profile_sha256": "<64-HEX-PROFILE-SHA256>",
+    "loop_reservation_dir": "/var/lib/garm-dir-custody/locks",
+    "require_live_daemon_in_cgroup": false
+  },
+  "journal_directory": "/var/lib/garm-dir-exclusion-authority/journal",
+  "listen": "127.0.0.1:9446",
+  "server_tls": {
+    "ca": "/etc/garm-dir-exclusion-authority/ca.pem",
+    "certificate": "/etc/garm-dir-exclusion-authority/server.pem",
+    "key": "/etc/garm-dir-exclusion-authority/server.key"
+  },
+  "fence_endpoint": "https://127.0.0.1:9445",
+  "fence_spki_sha256": "<64-HEX-FENCE-SERVER-SPKI>",
+  "fence_tls": {
+    "ca": "/etc/garm-dir-exclusion-authority/fence-ca.pem",
+    "certificate": "/etc/garm-dir-exclusion-authority/fence-reader.pem",
+    "key": "/etc/garm-dir-exclusion-authority/fence-reader.key"
+  },
+  "owner_client_spki_sha256": "<64-HEX-OWNER-EXCLUSION-CLIENT-SPKI>",
+  "reader_client_spki_sha256": "<64-HEX-READER-EXCLUSION-CLIENT-SPKI>",
+  "owner_receipt_public_key_hex": "<64-HEX-OWNER-ED25519-PUB>",
+  "custodian_public_key_hex": "<64-HEX-CUSTODIAN-ED25519-PUB>",
+  "enforcer_signing_seed_file": "/etc/garm-dir-exclusion-authority/enforcer.seed",
+  "initial_anchor_head": {
+    "epoch": 1,
+    "checkpoint_sha256": "<64-HEX-ANCHOR-GENESIS>"
+  }
+}

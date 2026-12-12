@@ -1,0 +1,30 @@
+{
+  "enable_fence": false,
+  "listen": "127.0.0.1:9445",
+  "journal": "/var/lib/garm-dir-fence/journal/fence.db",
+  "head_store": "/var/lib/garm-dir-fence-head/head.db",
+  "state_directory": "/var/lib/garm-dir-fence/state",
+  "binding": {
+    "authority": "<64-HEX-FENCE-AUTHORITY>",
+    "scope": "<64-HEX-FENCE-SCOPE>",
+    "lineage": "<64-HEX-FENCE-LINEAGE>"
+  },
+  "head_binding": {
+    "authority": "<64-HEX-HEAD-AUTHORITY>",
+    "scope": "<64-HEX-HEAD-SCOPE>",
+    "lineage": "<64-HEX-HEAD-LINEAGE>"
+  },
+  "pinned_head": {
+    "epoch": 1,
+    "checkpoint_sha256": "<64-HEX-EPOCH-1-CHECKPOINT>"
+  },
+  "initial_allocation": <STAGED-ALLOCATION-JSON>,
+  "owner_spki_sha256": "<64-HEX-OWNER-SPKI>",
+  "reader_spki_sha256": "<64-HEX-READER-SPKI>",
+  "promoter_spki_sha256": "<64-HEX-PROMOTER-SPKI>",
+  "server_tls": {
+    "ca": "/etc/garm-dir-fence/ca.pem",
+    "certificate": "/etc/garm-dir-fence/server.pem",
+    "key": "/etc/garm-dir-fence/server.key"
+  }
+}

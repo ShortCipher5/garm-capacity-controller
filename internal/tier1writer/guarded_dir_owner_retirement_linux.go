@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontrol"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
@@ -31,6 +32,7 @@ type dirOwnerRetirement struct {
 	stop, delete                   nativeapi.DirNativeResult
 	stopAttempted, deleteAttempted bool
 	storageAttempted               bool
+	exportExited                   bool
 	deleteClaim                    string
 	terminal                       nativeapi.DirProcessTerminal
 	hasTerminal                    bool
@@ -85,6 +87,16 @@ func (o *GuardedDirNativeOwner) Retire(ctx context.Context, generation uint64, o
 	if err != nil {
 		return err
 	}
+	if c.Allocation.StorageLayout == nativeidentity.DirCapsuleLayout {
+		if _, err := c.Writer.retainGuardedDirTerminal(ctx, generation, original, o.retirement.terminal, challenge, c.OwnerKey); err != nil {
+			return err
+		}
+		if err := c.Native.WithdrawCapsuleExport(ctx, o.retirement.terminal, c.Head, c.OwnerKey); err != nil {
+			return err
+		}
+		o.retirement.exportExited = true
+		return c.finishCapsuleRetirement(ctx, generation, original, o.retirement.terminal)
+	}
 	var exclusion json.RawMessage
 	if !o.retirement.storageAttempted && c.RetirementExclusion != nil {
 		proof, err := o.retirement.terminal.Attest(challenge, c.OwnerKey)
@@ -100,6 +112,52 @@ func (o *GuardedDirNativeOwner) Retire(ctx context.Context, generation uint64, o
 		o.retirement.terminal, challenge, c.OwnerKey, exclusion)
 	o.retirement.storageAttempted = o.retirement.storageAttempted || attempted
 	return err
+}
+
+// finishCapsuleRetirement is shared by the live owner after positive pidfd
+// readback and the retirement-only owner after matching the durable readback.
+func (c *GuardedDirNativeOwnerConfig) finishCapsuleRetirement(ctx context.Context, generation uint64,
+	original nativeidentity.DirIncarnation, terminal nativeapi.DirProcessTerminal) error {
+	return c.CurrentGeneration.WithCurrent(ctx, c.Allocation, func(ctx context.Context) error {
+		if c.Keeper.VerifyRetainedCurrent(ctx, c.Head) != nil {
+			return ErrConflict
+		}
+		challenge, err := dirOwnerChallenge()
+		if err != nil {
+			return err
+		}
+		proof, err := terminal.Attest(challenge, c.OwnerKey)
+		if err != nil {
+			return err
+		}
+		s := proof.Statement
+		phase, err := c.Custody.RetirementState(ctx, dircustody.RetirementStateRequest{
+			RetainedReceiptRequest: dircustody.RetainedReceiptRequest{Original: original, Challenge: challenge, DeleteClaim: s.DeleteClaim, DeleteID: s.DeleteOperation},
+			ProcessRecord:          s.TerminalRecord,
+		})
+		if err != nil {
+			return err
+		}
+		var exclusion json.RawMessage
+		if phase == dircustody.RetirementReady || phase == dircustody.RetirementBusy {
+			// Tracking the exact phase can take time. Use a new challenge for
+			// the short-lived signed process and exclusion pair.
+			challenge, err = dirOwnerChallenge()
+			if err != nil {
+				return err
+			}
+			proof, err = terminal.Attest(challenge, c.OwnerKey)
+			if err != nil {
+				return err
+			}
+			exclusion, err = c.RetirementExclusion(ctx, original, proof.Statement, challenge)
+			if err != nil || len(exclusion) == 0 {
+				return ErrConflict
+			}
+		}
+		_, _, err = c.Writer.releaseGuardedDirTerminal(ctx, c.Custody, generation, original, proof, exclusion)
+		return err
+	})
 }
 
 func (o *GuardedDirNativeOwner) retireOriginal(ctx context.Context, generation uint64, target admission.GuardedDirDrainTarget, fence string) error {

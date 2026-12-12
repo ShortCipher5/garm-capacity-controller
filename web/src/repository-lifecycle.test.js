@@ -71,3 +71,18 @@ test("RepositoryLifecyclePanel separates pause/drain, controller-only unlink, an
     await server.close();
   }
 });
+
+test("placement and removal require matching revision, operation and repository receipts", async () => {
+  const {pauseRepositoryClaims, resumeRepositoryClaims, unlinkRepository, removeGarmRepository} = await import("./garm-client.js");
+  const request = {repository_id:"11111111-2222-4333-8444-555555555555",request_id:"22222222-3333-4444-8555-666666666666",revision:7,reason:"maintenance"};
+  const token="a".repeat(64);
+  const response = json => ({fetcher:async()=>({ok:true,status:200,json:async()=>json})});
+  const paused = {repository_id:request.repository_id,policy_revision:8,paused:true};
+  await pauseRepositoryClaims(token,request,response(paused));
+  await assert.rejects(pauseRepositoryClaims(token,request,response({...paused,repository_id:request.request_id})),/receipt did not match/);
+  await assert.rejects(pauseRepositoryClaims(token,request,response({...paused,policy_revision:9})),/receipt did not match/);
+  await assert.rejects(resumeRepositoryClaims(token,request,response(paused)),/receipt did not match/);
+  await assert.rejects(unlinkRepository(token,request,response({unlinked:true})),/receipt did not match/);
+  await assert.rejects(removeGarmRepository(token,request,response({protocol:"garm-repository-origin/v1",request_id:request.repository_id,
+    repository_id:request.repository_id,removed:true,github_repository_untouched:true})),/did not match/);
+});

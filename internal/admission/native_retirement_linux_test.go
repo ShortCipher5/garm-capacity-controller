@@ -188,6 +188,41 @@ func exerciseNativeRetirement(t *testing.T, f nativeFixture, permit string, jour
 	if e != nil {
 		t.Fatal(e)
 	}
+	// A valid DELETE claim must not outlive a damaged STOP chain. Replace
+	// the accepted operation with another canonical, correctly hashed row.
+	rollbackStop := errors.New("rollback STOP substitution")
+	if err := s.transaction(ctx, func(tx *sql.Tx) error {
+		accepted, err := nativeRetirementReceiptRow(tx, stop.ID, "accepted")
+		if err != nil {
+			return err
+		}
+		accepted.Record.OperationID = "66666666-6666-4666-8666-666666666666"
+		raw, hash, err := nativeJSON(accepted)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DROP TRIGGER native_retirement_receipt_immutable"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("UPDATE native_retirement_receipts SET operation_id=?,payload=?,payload_hash=? WHERE claim_id=? AND kind='accepted'", accepted.Record.OperationID, raw, hash, stop.ID); err != nil {
+			return err
+		}
+		if _, err := nativeRetirementClaim(tx, deleted.ID); !errors.Is(err, ErrRetirementAuthority) {
+			return errors.New("DELETE survived mismatched STOP acceptance")
+		}
+		if _, err := tx.Exec("DROP TRIGGER native_retirement_claim_permanent"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM native_retirement_claims WHERE claim_id=?", deleted.ID); err != nil {
+			return err
+		}
+		if _, err := nativeRetirementClaimByStep(tx, permit, NativeRetireDelete); !errors.Is(err, ErrRetirementAuthority) {
+			return errors.New("audited DELETE looked unclaimed")
+		}
+		return rollbackStop
+	}); !errors.Is(err, rollbackStop) {
+		t.Fatal(err)
+	}
 	if e = record(deleted, "accepted", stopID); e == nil {
 		t.Fatal("stop operation reused for delete")
 	}

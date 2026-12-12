@@ -31,34 +31,42 @@ type GuardedDirDaemon struct {
 	PID           int
 	LXCVersion    string
 	PoolSource    string
+	StorageSource string
+	CgroupRoot    string
 	Allocation    nativeidentity.DirAllocation
 	OwnerBoundary func(context.Context) error
 }
 
 type GuardedDirClient struct {
-	transport  *Client
-	daemon     GuardedDirDaemon
-	executable *os.File
-	pidfd      int
-	mu         sync.Mutex
+	transport        *Client
+	daemon           GuardedDirDaemon
+	executable       *os.File
+	pidfd            int
+	attachmentLive   func(context.Context, string) error
+	capsuleBroker    string
+	capsuleShutdown  func(string) error
+	capsuleJournal   *os.File
+	shutdownMu       sync.Mutex
+	shutdownTerminal string
+	mu               sync.Mutex
 }
 
-func dirDaemonExecutable(pid int) (*os.File, os.FileInfo, error) {
+func dirDaemonExecutable(pid int, expectedUID uint32) (*os.File, os.FileInfo, error) {
 	f, err := os.Open("/proc/" + strconv.Itoa(pid) + "/exe")
 	if err != nil {
 		return nil, nil, ErrNative
 	}
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 || info.Mode().Perm()&0111 == 0 ||
-		info.Sys().(*syscall.Stat_t).Uid != 0 || info.Size() <= 0 || info.Size() > 128<<20 {
+		info.Sys().(*syscall.Stat_t).Uid != expectedUID || info.Size() <= 0 || info.Size() > 128<<20 {
 		_ = f.Close()
 		return nil, nil, ErrNative
 	}
 	return f, info, nil
 }
 
-func pinDirDaemonExecutable(ctx context.Context, pid int, expected string) (*os.File, os.FileInfo, error) {
-	f, pin, err := dirDaemonExecutable(pid)
+func pinDirDaemonExecutable(ctx context.Context, pid int, uid uint32, expected string) (*os.File, os.FileInfo, error) {
+	f, pin, err := dirDaemonExecutable(pid, uid)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -71,8 +79,8 @@ func pinDirDaemonExecutable(ctx context.Context, pid int, expected string) (*os.
 	return f, pin, nil
 }
 
-func matchesDirDaemonExecutable(pid int, pin os.FileInfo) bool {
-	f, info, err := dirDaemonExecutable(pid)
+func matchesDirDaemonExecutable(pid int, uid uint32, pin os.FileInfo) bool {
+	f, info, err := dirDaemonExecutable(pid, uid)
 	if err != nil {
 		return false
 	}
@@ -115,8 +123,9 @@ func NewGuardedDirClient(ctx context.Context, d GuardedDirDaemon, p Policy) (*Gu
 	if err != nil {
 		return nil, ErrNative
 	}
+	d.StorageSource = d.PoolSource
 	out := &GuardedDirClient{daemon: d, pidfd: pidfd}
-	file, executable, err := pinDirDaemonExecutable(ctx, d.PID, p.spec.NativeSHA256)
+	file, executable, err := pinDirDaemonExecutable(ctx, d.PID, 0, p.spec.NativeSHA256)
 	out.executable = file
 	if err != nil || !out.peerAlive() {
 		out.Close()
@@ -125,7 +134,7 @@ func NewGuardedDirClient(ctx context.Context, d GuardedDirDaemon, p Policy) (*Gu
 	rt := &http.Transport{DisableKeepAlives: true, ResponseHeaderTimeout: 3 * time.Second}
 	rt.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		info, err := openPrivateSocket(d.Socket)
-		if err != nil || !os.SameFile(info, pin) || !out.peerAlive() || !matchesDirDaemonExecutable(d.PID, executable) || d.OwnerBoundary(ctx) != nil {
+		if err != nil || !os.SameFile(info, pin) || !out.peerAlive() || !matchesDirDaemonExecutable(d.PID, 0, executable) || d.OwnerBoundary(ctx) != nil {
 			return nil, ErrNative
 		}
 		dialer := net.Dialer{Timeout: 2 * time.Second}
@@ -143,7 +152,7 @@ func NewGuardedDirClient(ctx context.Context, d GuardedDirDaemon, p Policy) (*Gu
 		err = raw.Control(func(fd uintptr) { peer, _ = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) })
 		info, statErr := openPrivateSocket(d.Socket)
 		if err != nil || statErr != nil || peer == nil || peer.Uid != 0 || int(peer.Pid) != d.PID ||
-			!os.SameFile(info, pin) || !matchesDirDaemonExecutable(d.PID, executable) || !out.peerAlive() || d.OwnerBoundary(ctx) != nil {
+			!os.SameFile(info, pin) || !matchesDirDaemonExecutable(d.PID, 0, executable) || !out.peerAlive() || d.OwnerBoundary(ctx) != nil {
 			connection.Close()
 			return nil, ErrNative
 		}
@@ -241,12 +250,30 @@ func guardedDirPoolMatches(raw []byte, pool, source string) bool {
 
 func (c *GuardedDirClient) CheckScope(ctx context.Context) error { return c.scope(ctx) }
 
+// CheckDispatchAttachment requires the live guardian for the exact runner
+// before the owner consumes CREATE, bootstrap or START claims.
+func (c *GuardedDirClient) CheckDispatchAttachment(ctx context.Context, runner string) error {
+	if c == nil || (c.daemon.Allocation.StorageLayout == nativeidentity.DirCapsuleLayout && c.attachmentLive == nil) {
+		return ErrNative
+	}
+	if c.attachmentLive != nil {
+		return c.attachmentLive(ctx, runner)
+	}
+	return nil
+}
+
 // Prepare uses only the existing closed protected runner compiler and binds
 // the exact allocation to its native configuration. No intermediate shell or
 // generic request/command forwarding exists.
 func (c *GuardedDirClient) Prepare(a Allocation, userData string) (Prepared, error) {
 	if c == nil || c.transport == nil {
 		return Prepared{}, ErrPolicy
+	}
+	if c.daemon.Allocation.StorageLayout == nativeidentity.DirCapsuleLayout {
+		payload, err := protectedboot.Decode([]byte(userData))
+		if err != nil || payload.Mediation == nil || payload.Mediation.ProxyURL != "http://"+c.capsuleBroker {
+			return Prepared{}, ErrPolicy
+		}
 	}
 	return PrepareGuardedDir(c.transport.policy, c.daemon.Allocation, a, userData)
 }
@@ -264,7 +291,21 @@ func PrepareGuardedDir(policy Policy, original nativeidentity.DirAllocation, a A
 		a.Disk <= 0 || a.Disk > (1<<50)/(1<<20) || uint64(a.Disk)*(1<<20) < original.AllocatedBytes {
 		return Prepared{}, ErrPolicy
 	}
+	capsule := original.StorageLayout == nativeidentity.DirCapsuleLayout
+	if capsule {
+		if policy.spec.Pools[a.Pool].Bridge != nativeidentity.DirCapsuleBridge {
+			return Prepared{}, ErrPolicy
+		}
+		payload, err := protectedboot.Decode([]byte(userData))
+		if err != nil {
+			return Prepared{}, err
+		}
+		if _, err = protectedboot.CapsulePeer(payload.Mediation); err != nil {
+			return Prepared{}, err
+		}
+	}
 	p, err := policy.Compile(a, userData)
+	p.capsuleLink = capsule
 	if err != nil {
 		return Prepared{}, err
 	}
@@ -390,7 +431,7 @@ func (c *GuardedDirClient) DeliverGuardedDirBootstrap(ctx context.Context, p Pre
 		return GuardedDirBootstrapFiles{}, ErrNative
 	}
 	stopped := func() (string, error) {
-		if c.scope(ctx) != nil {
+		if c.scope(ctx) != nil || c.CheckDispatchAttachment(ctx, p.Name()) != nil {
 			return "", ErrNative
 		}
 		raw, err := c.transport.read(ctx, "/1.0/instances/"+p.name)
@@ -507,6 +548,9 @@ func (c *GuardedDirClient) submitGuardedDir(ctx context.Context, p Prepared, act
 		if err != nil || resource != expected || (action.phase != "start" && generation != original.RootGeneration) {
 			return DirNativeResult{}, ErrNative
 		}
+	}
+	if (action.phase == "create" || action.phase == "start") && c.CheckDispatchAttachment(ctx, p.Name()) != nil {
+		return DirNativeResult{}, ErrNative
 	}
 	op, err := c.transport.submit(ctx, computed.method, computed.path, computed.body, p.name)
 	if err != nil {

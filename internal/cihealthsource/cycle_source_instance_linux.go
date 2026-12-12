@@ -24,3 +24,9 @@ func captureCycleSource(source Source) cycleSourceInstance {
 		return cycleSourceInstance{}
 	}
 }
+
+// ObservedBy verifies the exact live background reader that collected these
+// observations. Equal API origins alone cannot transfer a cycle's authority.
+func (c Cycle) ObservedBy(reader *demandobserver.CIHealthSource) bool {
+	return reader.LifetimeActive() && c.source.observer == reader
+}

@@ -107,7 +107,13 @@ func enrolledPlanningSnapshotWithReadiness(state admission.BrokerGrantState, cha
 	fail := func() (capacitybroker.Snapshot, map[string]map[string]admission.BrokerProfileDomain, error) {
 		return capacitybroker.Snapshot{}, nil, capacitybroker.ErrSnapshot
 	}
-	if source == "" || observation.SourceIdentity() != source || len(state.PoolProfiles) != len(state.Config.Pools) {
+	activeProfiles := 0
+	for id := range state.PoolProfiles {
+		if _, ok := state.Config.Pools[id]; ok {
+			activeProfiles++
+		}
+	}
+	if source == "" || observation.SourceIdentity() != source || activeProfiles+len(state.PendingBirthPools) != len(state.Config.Pools) {
 		return fail()
 	}
 	observed := map[string]garmapi.DiscoveredPool{}
@@ -122,6 +128,15 @@ func enrolledPlanningSnapshotWithReadiness(state admission.BrokerGrantState, cha
 	for id, pool := range state.Config.Pools {
 		p, ok := state.PoolProfiles[id]
 		remote, seen := observed[id]
+		if birth, pending := state.PendingBirthPools[id]; pending {
+			if ok || !seen || birth.SourceIdentity != source || birth.PoolFingerprint != remote.OwnershipFingerprint || birth.Repository != remote.RepositoryID || !slices.Contains(pool.Hosts, birth.Host) {
+				return fail()
+			}
+			// This entry accounts for an independent pre-birth recipe. It
+			// supplies neither a grant domain nor a physical execution profile.
+			profiles[id] = LedgerProfile{Repository: birth.Repository, Size: birth.Resources}
+			continue
+		}
 		if !ok || !seen || p.Sequence <= 0 || p.SourceIdentity != source || remote.OwnershipFingerprint != p.PoolFingerprint || p.Pool != id || p.Authority.PoolID != id || p.Repository != remote.RepositoryID || p.Execution.Name != "" {
 			return fail()
 		}
@@ -134,7 +149,7 @@ func enrolledPlanningSnapshotWithReadiness(state admission.BrokerGrantState, cha
 		}
 		for _, host := range pool.Hosts {
 			d, ok := domains[id][host]
-			binding, exists := state.HostBindings[host]
+			binding, exists := state.PoolBinding(id, host)
 			if !ok || !exists || d.HostBindingSequence != binding.Sequence {
 				return fail()
 			}
@@ -144,6 +159,11 @@ func enrolledPlanningSnapshotWithReadiness(state admission.BrokerGrantState, cha
 	snapshot, err := ledgerSnapshot(state, charges, profiles, opt)
 	if err != nil {
 		return fail()
+	}
+	for id := range state.PendingBirthPools {
+		p := snapshot.Pools[id]
+		p.Hosts = nil // A stock grant cannot target an unborn native route.
+		snapshot.Pools[id] = p
 	}
 	if err = matchStockInflight(&snapshot, state, observation); err != nil {
 		return capacitybroker.Snapshot{}, nil, err
@@ -218,6 +238,7 @@ func fixedStockGrantPolicy(policy admission.BrokerPolicy, observation garmapi.De
 			if observed := maximum[pool.ID]; pool.MaxRunners > 0 && observed < uint64(pool.MaxRunners) {
 				pool.MaxRunners = int64(observed)
 				pool.WarmIdle = min(pool.WarmIdle, pool.MaxRunners)
+				pool.MinPrepared = min(pool.MinPrepared, pool.MaxRunners)
 			}
 		}
 	}
@@ -267,7 +288,7 @@ const cycleRetirementLimit = 64
 func cycleRetirementCandidates(grants []admission.BrokerGrant, now time.Time) []admission.BrokerGrant {
 	candidates := make([]admission.BrokerGrant, 0, cycleRetirementLimit)
 	for _, g := range grants {
-		if g.State == "unused" && !g.Spec.ExpiresAt.IsZero() && (g.Superseded() || !g.Spec.ExpiresAt.After(now)) {
+		if g.State == "unused" && !g.StagedDirStorage && !g.PendingDirCreate && !g.Spec.ExpiresAt.IsZero() && (g.Superseded() || !g.Spec.ExpiresAt.After(now)) {
 			candidates = append(candidates, g)
 			if len(candidates) == cycleRetirementLimit {
 				break

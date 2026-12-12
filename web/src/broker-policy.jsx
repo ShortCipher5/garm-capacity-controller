@@ -1,3 +1,4 @@
+import {RegisteredPools} from "./registered-pools.jsx";
 import {ServerGroups} from './server-groups.jsx';
 import {AllocatorPlan} from "./allocator-plan.jsx";
 import {warmIdleDraftTotal} from './broker-policy-review.js';
@@ -5,7 +6,9 @@ import {BrokerPolicyReview} from './broker-policy-review.jsx';
 import {BrokerStatus} from "./broker-status.jsx";
 import React, { useEffect, useRef, useState } from 'react';
 import { saveBrokerPolicy, validateBrokerSaveInput } from './broker-policy-client.js';
-export function BrokerPolicy({ readPolicy, readPlan }) {
+export function BrokerPolicy({ fleetGeneration, fleetConsole, verifiedNativeLinks, readPolicy, readPlan, readGarm }) {
+  const commissioned = Boolean(fleetConsole || fleetGeneration);
+  const fixedAssignments=commissioned || verifiedNativeLinks;
   const [comparisonStale,setComparisonStale]=useState(false), [savedPolicy,setSavedPolicy]=useState(null);
   const [view,setView]=useState(null), [message,setMessage]=useState(''), [busy,setBusy]=useState(false), [blocked,setBlocked]=useState(true);
   const active=useRef(null), alive=useRef(true), token=useRef(null);
@@ -29,37 +32,55 @@ export function BrokerPolicy({ readPolicy, readPlan }) {
     catch (error) { setMessage(error.message); if (token.current) token.current.value = ''; return; }
     const controller=new AbortController();active.current=controller;setBusy(true);setBlocked(true);setComparisonStale(true);
     const timer=setTimeout(()=>controller.abort(),15000);
-    try{await saveBrokerPolicy(credential,view.policy,{signal:controller.signal});if(alive.current)setMessage('Capacity policy saved. If the managed cap reconciler is enabled, lower positive pool caps may asynchronously reduce GARM maxima. No runner drain or capacity release is implied. Reload before further edits.');}
+    try{await saveBrokerPolicy(credential,view.policy,{signal:controller.signal, fleetGeneration});if(alive.current)setMessage('Capacity policy saved. If the managed cap reconciler is enabled, lower positive pool caps may asynchronously reduce GARM maxima. No runner drain or capacity release is implied. Reload before further edits.');}
     catch(e){if(alive.current){setMessage(e.message);setComparisonStale(true);}}
     finally{clearTimeout(timer);active.current=null;if(token.current)token.current.value='';if(alive.current)setBusy(false);}
   }
   return <section id="broker-policy"><h2>Repository capacity policy</h2><div className="card">
     <p>Saved allocation inputs, not an activation switch. The grant planner consumes saved policy only when its separate runtime prerequisites permit. Saving alone does not enroll pools, reserve capacity, drain runners or change existing charges.</p>
     <p>If the deployment enables managed saved-cap reconciliation, saving a lower positive pool cap may asynchronously lower that GARM pool maximum. It never raises the maximum; zero caps and values below current idle minimums are skipped. <a href="#garm-management">Read actual reconciler status and journal</a> before relying on remote changes. This policy page alone cannot establish whether the service is configured or running.</p>
-    <p>Equal fairness uses weight 1. Caps are ceilings, not guarantees; zero means no new capacity. Warm idle is a soft spare-runner target per pool. Pool ownership is not yet verified here.</p>
+    <p>Higher priority repositories receive available capacity first. Jobs waiting 30 minutes take precedence in queue order when they fit. Equal priority uses weighted fair sharing. Equal fairness uses weight 1. Caps are ceilings, not guarantees; zero means no new capacity. Warm idle is a soft spare-runner target per pool. Pool ownership is not yet verified here.</p>
     <button type="button" disabled={busy||!readPolicy} onClick={load}>Reload policy (discard edits)</button>
     {message&&<p role="status">{message}</p>}
     {view&&<BrokerStatus status={view.status} stale={comparisonStale} />}
-    <AllocatorPlan readPlan={readPlan} policyRevision={savedPolicy?.revision} ledgerSequence={view?.status?.sequence} policyStale={comparisonStale} />
+    {readPlan && <AllocatorPlan readPlan={readPlan} policyRevision={savedPolicy?.revision} ledgerSequence={view?.status?.sequence} policyStale={comparisonStale} />}
     {view&&<form onSubmit={save}>{!view.writes_enabled&&<p>Read-only mode: explore unsaved changes locally. No save is available. Allocation previews still use saved policy, not this draft.</p>}<p>Last loaded revision {savedPolicy?.revision}{comparisonStale ? ' (not verified as current; reload required)' : ''}</p><fieldset disabled={busy||blocked}>
-      {view.policy.repositories.map((r,i)=>{const idleTotal=warmIdleDraftTotal(r.pools);return <div className="card" key={i}>
+      {commissioned
+        ? <p>The active writer uses commissioned repository, pool and server assignments. You can edit priorities, weights, caps, shared group ceilings and per-size limits, and create, edit or remove scaling groups within commissioned groups. Membership changes require fresh inventory and zero retained charges on affected hosts and pools. To enroll an additional server, repository or pool, create a new outer group, or detach a drained scope, open <a href="#garm-management">Repositories → Commissioned pools</a>.</p>
+        : verifiedNativeLinks ? <p>Review the native registration in Add Server, then open <a href="#garm-management">Repository lifecycle</a> to link its verified pool.</p> : <RegisteredPools read={readGarm} policy={view.policy} disabled={busy||blocked} onAdd={repositories=>edit(()=>repositories)}/>}
+      {view.policy.repositories.map((r,i)=>{const idleTotal=warmIdleDraftTotal(r.pools);const persisted=savedPolicy?.repositories.some(repo=>repo.id===r.id) && view.policy.repositories.findIndex(repo=>repo.id===r.id)===i;return <div className="card" key={i}>
         <h3>Repository row {i + 1}</h3>
-        <label>GARM repository UUID<input required value={r.id} onChange={e=>repo(i,'id',e.target.value)}/></label>
+        <label>GARM repository UUID<input required readOnly={fixedAssignments || persisted} value={r.id} onChange={e=>repo(i,'id',e.target.value)}/></label>
+        <label>Scheduling priority<input type="number" min="0" max="1000000" required value={r.priority ?? 0} onChange={e=>repo(i,'priority',e.target.value===''?'':Number(e.target.value))}/></label>
         <label>Fairness weight<input type="number" min="1" max="4294967295" required value={r.weight} onChange={e=>repo(i,'weight',e.target.value===''?'':Number(e.target.value))}/></label>
         <label>Repository runner cap<input type="number" min="0" max="1000000" required value={r.max_runners} onChange={e=>repo(i,'max_runners',e.target.value===''?'':Number(e.target.value))}/></label>
         {r.pools.map((p,j)=><div key={j}>
           <h4>Pool row {j + 1}</h4>
-          <label>GARM pool UUID<input required value={p.id} onChange={e=>pool(i,j,'id',e.target.value)}/></label>
+          <label>GARM pool UUID<input required readOnly={fixedAssignments} value={p.id} onChange={e=>pool(i,j,'id',e.target.value)}/></label>
           <label>Pool runner cap<input type="number" min="0" max={r.max_runners===''?undefined:r.max_runners} required value={p.max_runners} onChange={e=>pool(i,j,'max_runners',e.target.value===''?'':Number(e.target.value))}/></label>
-          <label>Warm idle target<input type="number" min="0" max={p.max_runners===''?undefined:p.max_runners} required value={p.warm_idle} onChange={e=>pool(i,j,'warm_idle',e.target.value===''?'':Number(e.target.value))}/></label>
-          <button type="button" onClick={()=>repo(i,'pools',r.pools.filter((_,x)=>x!==j))}>Remove pool from draft policy</button>
+          {view.workflow_bound_pools?.includes(p.id) && <p>Workflow-bound pool. New runners need an approved queued job. A job-free warm idle target cannot be fulfilled. Effective warm idle is 0. {view.pool_sizes?.[p.id] && <>Commissioned size {view.pool_sizes[p.id]}. </>}{view.concurrent_dir_pools ? "Each independently commissioned pool can hold one live allocation within the shared server budget." : "This server can hold one live allocation across its pools."} {p.warm_idle>0 && <button type="button" onClick={()=>pool(i,j,"warm_idle",0)}>Clear saved warm target</button>}</p>}
+          {view.workflow_bound_pools?.includes(p.id) && <>
+            <label>Prepared minimum<input type="number" required min="0" max={p.max_runners > 0 ? 1 : 0}
+              disabled={!view.preparation_eligible_pools?.includes(p.id) || p.warm_idle !== 0}
+              value={p.min_prepared ?? 0} onChange={e=>pool(i,j,'min_prepared',e.target.value===''?'':Number(e.target.value))}/></label>
+            {!view.preparation_eligible_pools?.includes(p.id)
+              ? <p>Preparation unavailable. This pool requires independent commissioning and an approved preparation signing key.</p>
+              : p.warm_idle !== 0 ? <p>Clear the warm idle target before requesting preparation.</p>
+              : <p>Choose 0 or 1 unregistered slot within the pool cap. Prepared slots use the full runner budget. Setting zero requests withdrawal. Charges remain until verified removal.</p>}
+            {(p.min_prepared > 0 && (!view.preparation_eligible_pools?.includes(p.id) || p.max_runners === 0)) &&
+              <button type="button" onClick={()=>pool(i,j,"min_prepared",0)}>Clear prepared minimum</button>}
+          </>}
+          <label>Warm idle target<input disabled={view.workflow_bound_pools?.includes(p.id)} type="number" min="0" max={p.max_runners===''?undefined:p.max_runners} required value={p.warm_idle} onChange={e=>pool(i,j,'warm_idle',e.target.value===''?'':Number(e.target.value))}/></label>
+          <button type="button" disabled={fixedAssignments} onClick={()=>repo(i,'pools',r.pools.filter((_,x)=>x!==j))}>Remove pool from draft policy</button>
         </div>)}
         <p>Draft soft pool idle targets combined: {idleTotal ?? 'not available until pool values are valid'}. This is not a guaranteed repository idle floor.</p>
-        <button type="button" onClick={()=>repo(i,'pools',[...r.pools,{id:'',max_runners:0,warm_idle:0}])}>Add pool</button>
-        <button type="button" onClick={()=>edit(rows=>rows.filter((_,j)=>j!==i))}>Remove repository from draft policy</button>
+        <button type="button" disabled={fixedAssignments} onClick={()=>repo(i,'pools',[...r.pools,{id:'',max_runners:0,warm_idle:0}])}>Add pool</button>
+        {persisted
+          ? <a href="#garm-management">Review repository pause, drain and unlink</a>
+          : <button type="button" disabled={fixedAssignments} onClick={()=>edit(rows=>rows.filter((_,j)=>j!==i))}>Remove repository from draft policy</button>}
       </div>;})}
-      <button type="button" onClick={()=>edit(rows=>[...rows,{id:'',weight:1,max_runners:0,pools:[]}])}>Add repository</button>
-      <ServerGroups view={view} savedPolicy={savedPolicy} stale={comparisonStale} change={groups=>{setMessage('');setView(v=>({...v,policy:{...v.policy,groups}}));}}/>
+      <button type="button" disabled={fixedAssignments} onClick={()=>edit(rows=>[...rows,{id:'',weight:1,max_runners:0,pools:[]}])}>Add repository</button>
+      <ServerGroups commissioned={commissioned} view={view} savedPolicy={savedPolicy} stale={comparisonStale} change={groups=>{setMessage('');setView(v=>({...v,policy:{...v.policy,groups}}));}}/>
       <BrokerPolicyReview saved={savedPolicy} draft={view.policy} stale={comparisonStale}/>
       {view.writes_enabled&&<><label>Separate management token<input type="password" autoComplete="off" ref={token}/></label>
       <button type="submit">Save capacity policy</button></>}

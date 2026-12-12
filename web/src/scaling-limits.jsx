@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 
 // ScalingLimitsSummary presents Desired Controller Policy, Effective Upstream
 // Stock GARM Settings, and Live Charged Usage side-by-side without conflating
@@ -43,13 +43,14 @@ function SharedGroupCapacity({ group }) {
   const dimensions = [
     ["CPU", limit.cpu_millis, charged.cpu_millis],
     ["RAM", limit.ram_mib, charged.ram_mib],
+    ...(limit.disk_mib > 0 ? [["disk", limit.disk_mib, charged.disk_mib]] : []),
     ["runner slots", limit.runners, charged.runners],
   ];
   const zero = dimensions.filter(([, cap]) => cap === 0).map(([name]) => name);
   const full = dimensions.filter(([, cap, used]) => cap > 0 && used >= cap).map(([name]) => name);
   return (
     <div className="shared-group-capacity">
-      <div>Shared group {group.name || group.id} · {charged.runners}/{limit.runners} slots charged</div>
+      <div>{group.parent_id ? "Scaling group" : "Shared group"} {group.name || group.id} · {charged.runners}/{limit.runners} slots charged</div>
       {details ? <div>{details.unknown_runners} unknown · {details.unused_grant_runners} unused grants (included in charges)</div>
         : <div>Shared charge breakdown unavailable</div>}
       {zero.length > 0 && <div className="drain-warning">Zero shared budget for {zero.join(", ")}. <a href="#broker-policy">Review shared group limits</a>.</div>}
@@ -73,23 +74,41 @@ function PoolHoldAction({ hold, settingsObserved }) {
   }
 }
 
-export function ScalingLimitsSummary({ read, initialView = null }) {
+export function ScalingLimitsSummary({ read, initialView = null, overview = undefined, follow = false, onObservation }) {
   const [view, setView] = useState(initialView);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
 
+  const previous = useRef(overview);
+  const active = useRef(null);
+  // Only follow a summary that the operator loaded successfully. A failure
+  // clears the view, so it takes another explicit read to resume.
+  useEffect(() => {
+    if (previous.current !== overview && follow && view) void load();
+    previous.current = overview;
+  }, [overview, follow, view]);
+  useEffect(() => () => active.current?.abort(), []);
+
   async function load() {
     if (busy || typeof read !== "function") return;
+    const controller = new AbortController();
+    active.current = controller;
+    const timeout = setTimeout(() => controller.abort(), 15000);
     setBusy(true);
     setMessage("");
     setView(null);
+    onObservation?.(null);
     try {
-      const next = await read();
+      const next = await read({signal:controller.signal});
+      if (controller.signal.aborted) throw new Error("Scaling summary read timed out.");
       setView(next);
+      onObservation?.(next);
     } catch (err) {
       setView(null);
-      setMessage(err instanceof Error ? err.message : "Scaling and limit summary is unavailable.");
+      setMessage(err instanceof Error && err.message ? err.message : "Scaling and limit summary is unavailable. Load it again to restore group warnings.");
     } finally {
+      clearTimeout(timeout);
+      active.current = null;
       setBusy(false);
     }
   }
@@ -97,7 +116,7 @@ export function ScalingLimitsSummary({ read, initialView = null }) {
   const groupsByPool = new Map();
   for (const group of view?.groups || []) {
     for (const pool of group.pools || []) {
-      groupsByPool.set(pool, groupsByPool.has(pool) ? null : group);
+      groupsByPool.set(pool, [...(groupsByPool.get(pool)||[]),group]);
     }
   }
 
@@ -180,9 +199,10 @@ export function ScalingLimitsSummary({ read, initialView = null }) {
                         <tr key={pool.pool_id}>
                           <td>
                             ↳ Pool <code>{pool.pool_id}</code>
-                            {pool.size_profile && <div className="muted">Size profile: <code>{pool.size_profile}</code> (rev {pool.size_profile_sequence})</div>}
+                            {pool.size_profile && <div className="muted">Size profile: <code>{pool.size_profile}</code> {pool.commissioned_size ? "(commissioned before first birth)" : `(rev ${pool.size_profile_sequence})`}</div>}
                           </td>
                           <td>Cap {pool.controller_max_runners} · Warm idle {pool.controller_warm_idle}
+                            {pool.controller_min_prepared !== undefined && <div>Unregistered prepared minimum {pool.controller_min_prepared}</div>}
                             {pool.ledger_budget && <div>Ledger budget {resources(pool.ledger_budget)}</div>}
                           </td>
                           <td>
@@ -191,14 +211,21 @@ export function ScalingLimitsSummary({ read, initialView = null }) {
                               : upstreamPoolStatus[pool.upstream_state] || "Upstream GARM settings unavailable"}
                             {pool.upstream_differs_from_controller && <div className="drain-warning">Differs from controller policy</div>}
                           </td>
-                          <td>{pool.ledger_charged ? resources(pool.ledger_charged) : pool.live_allocated_runners}</td>
+                          <td>{pool.ledger_charged ? resources(pool.ledger_charged) : pool.live_allocated_runners}
+                            {pool.preparation_state && <div>Includes one {pool.preparation_state === "prepared" ? "confirmed preparation" : "held preparation"} ({pool.preparation_state}){pool.preparation_size && <> · {resources(pool.preparation_size)}</>}</div>}
+                          </td>
                           <td>
                             <PlacementStatus entry={pool} withinLimit="Within pool cap"
                               upstreamVerified={pool.upstream_state === "observed" && Boolean(pool.upstream_garm)} />
                             <PoolHoldAction hold={pool.placement_hold}
                               settingsObserved={pool.upstream_state === "observed" && Boolean(pool.upstream_garm)} />
-                            {groupsByPool.get(pool.pool_id) && <SharedGroupCapacity group={groupsByPool.get(pool.pool_id)} />}
-                            {groupsByPool.has(pool.pool_id) && groupsByPool.get(pool.pool_id) === null && <div>Shared group membership unverified</div>}
+                            {(() => {
+                              const groups=groupsByPool.get(pool.pool_id)||[];
+                              if (groups.length>1 && !(groups.length===2 && groups.some(parent=>!parent.parent_id && groups.some(child=>child.parent_id===parent.id)))) {
+                                return <div>Shared group membership unverified</div>;
+                              }
+                              return groups.map(group=><SharedGroupCapacity key={group.id} group={group}/>);
+                            })()}
                           </td>
                         </tr>
                       ))}
@@ -217,7 +244,7 @@ export function ScalingLimitsSummary({ read, initialView = null }) {
               <ul>
                 {view.groups.map((g) => (
                   <li key={g.id}>
-                    <strong>{g.name || g.id}</strong> · hosts <code>{g.hosts.join(", ")}</code>, pools <code>{g.pools.join(", ")}</code> · {g.live_allocated_runners}/{g.controller_max_runners} slots charged
+                    <strong>{g.name || g.id}</strong>{g.parent_id && <> · scaling group within {view.groups.find(parent=>parent.id===g.parent_id)?.name || g.parent_id}</>} · hosts <code>{g.hosts.join(", ")}</code>, pools <code>{g.pools.join(", ")}</code> · {g.live_allocated_runners}/{g.controller_max_runners} slots charged
                     {g.limit && g.charged && <div>Budget {resources(g.limit)} · Charged {resources(g.charged)}</div>}
                     {g.over_limit_new_placements_stopped ? <> · <strong>Over limit — new placements stopped</strong></> :
                       g.placement_hold && <div>{placementHoldLabel(g.placement_hold)}</div>}

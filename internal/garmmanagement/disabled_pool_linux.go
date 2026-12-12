@@ -38,9 +38,11 @@ type disabledPoolRemote interface {
 	VerifyDisabledRepoPool(context.Context, garmapi.DisabledPoolReceipt, garmapi.DisabledPoolSpec) (garmapi.ManagedPool, error)
 }
 type disabledPoolIntent struct {
-	Operation string                   `json:"operation"`
-	Protocol  string                   `json:"protocol"`
-	Spec      garmapi.DisabledPoolSpec `json:"spec"`
+	Operation    string                   `json:"operation"`
+	Protocol     string                   `json:"protocol"`
+	Spec         garmapi.DisabledPoolSpec `json:"spec"`
+	PoolRecipeID string                   `json:"pool_recipe_id,omitempty"`
+	HostID       string                   `json:"host_id,omitempty"`
 }
 
 // capturePoolReceipt preserves the exact intent's UUID before a subsequent
@@ -60,7 +62,14 @@ func (j *Journal) capturePoolReceipt(ctx context.Context, intent Intent, hash, e
 		client != nil && client.ManagementIdentity() == result.ManagementIdentity &&
 		client.MatchesValidatedDisabledPoolPost(receipt, result.PoolID, result.RepositoryID, expected, spec)
 	payload := encoded(result)
-	return j.transaction(ctx, func(tx *sql.Tx) error {
+	// Keep both original acknowledgements for inspection. A native UUID
+	// already captured by another request cannot confirm the current stage.
+	var duplicate bool
+	err := j.transaction(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM audit WHERE kind=? AND request_id<>?
+ AND json_extract(CAST(observation_json AS TEXT),'$.pool_id')=?)`, disabledPoolCreateCaptureEvent, id, result.PoolID).Scan(&duplicate); err != nil {
+			return err
+		}
 		update, err := tx.Exec(`UPDATE intents SET result_json=?,updated_at=?
  WHERE request_id=? AND request_hash=? AND target=? AND kind='repository' AND role='management'
  AND expected=? AND reason=? AND before_json=? AND desired_json=? AND dispatch_json IS NULL
@@ -81,6 +90,10 @@ func (j *Journal) capturePoolReceipt(ctx context.Context, intent Intent, hash, e
 		}
 		return nil
 	})
+	if err == nil && duplicate {
+		return ErrOutcomeUnknown
+	}
+	return err
 }
 
 // CreateDisabledPool is a typed experimental library foundation, not an admin
@@ -93,6 +106,7 @@ func (m *Manager) CreateDisabledPool(ctx context.Context, requestID, repositoryI
 }
 
 type disabledPoolDispatchChecks struct {
+	poolRecipeID, hostID string
 	// reprove runs network-backed source checks after durable reservation, but
 	// before the writer performs its final exact repository read.
 	reprove func(context.Context) error
@@ -116,7 +130,8 @@ func (m *Manager) createDisabledPool(ctx context.Context, requestID, repositoryI
 		return StagedPool{}, err
 	}
 	protocol := garmapi.DisabledPoolProtocol(owned)
-	desired := disabledPoolIntent{disabledPoolCreateOperation, protocol, owned}
+	desired := disabledPoolIntent{Operation: disabledPoolCreateOperation, Protocol: protocol, Spec: owned,
+		PoolRecipeID: checks.poolRecipeID, HostID: checks.hostID}
 	hash, err := requestHash(requestID, repositoryID, expected, "repository", reason, desired)
 	if err != nil {
 		return StagedPool{}, err
@@ -174,7 +189,9 @@ func (m *Manager) createDisabledPool(ctx context.Context, requestID, repositoryI
 		client, _ := m.remote.(*garmapi.ManagementClient)
 		captureErr := m.journal.capturePoolReceipt(persist, intent, hash, expected, result, client, receipt, owned, remoteErr)
 		finish()
-		if captureErr != nil {
+		if errors.Is(captureErr, ErrOutcomeUnknown) {
+			remoteErr = garmapi.ErrManagementOutcomeUnknown
+		} else if captureErr != nil {
 			return StagedPool{}, ErrOutcomeUnknown
 		}
 	}

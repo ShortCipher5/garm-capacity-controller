@@ -125,7 +125,14 @@ export function validateCIJobResourceUsage(value) {
   if (value.state === "unavailable" || value.state === "stale") {
     return Object.hasOwn(value, "measured") ? null : value;
   }
-  if (!exactKeys(measured, ["samples", "window_ns", "disk"], ["cpu", "ram"])) return null;
+  if (!exactKeys(measured, ["samples", "window_ns", "disk"], ["cpu", "ram", "placement"])) return null;
+  if (Object.hasOwn(measured, "placement")) {
+    const p = measured.placement;
+    if (!exactKeys(p, ["server", "profile", "revision", "runner_id"]) ||
+        typeof p.server !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(p.server) || p.server.trim() !== p.server ||
+        typeof p.profile !== "string" || !/^[a-z0-9-]{1,64}$/.test(p.profile) || p.profile.trim() !== p.profile ||
+        !decimal(p.revision, false) || !decimal(p.runner_id, false)) return null;
+  }
   if (!Number.isInteger(measured.samples) || measured.samples < 1 || measured.samples > maxUsageSamples) return null;
   if (!decimal(measured.window_ns, false)) return null;
   const windowNs = BigInt(measured.window_ns);
@@ -170,6 +177,8 @@ const reasonTexts = {
   job_too_short_uncaptured: "The job ended before any sample covered it. Its usage is uncaptured, not zero.",
   overlapping_jobs: "Another job overlapped this runner window, so attribution to this job alone is ambiguous.",
   disk_not_independently_measured: "Disk usage is not independently measured for this job; host free disk is not job usage.",
+  disk_unsupported_by_sources: "Per-job disk measurement is unsupported by the bound source for this runner; no disk usage is inferred.",
+  collection_unavailable: "Verified resource collection is not available for this job.",
 };
 
 export function ciUsageStateLabel(state) { return stateLabels[state] ?? "Unavailable"; }

@@ -38,7 +38,7 @@ export function UsageChart({ samples, dimension = "cpu_used_millis", label = "CP
         <g key={step}>
           <line className="grid-line" x1={padX} x2={width - 10} y1={y(max * step)} y2={y(max * step)} />
           <text x={4} y={y(max * step) + 3}>
-            {fmt(Math.round(max * step))}
+            {Number(max * step).toLocaleString(undefined, { maximumFractionDigits: 2 })}
           </text>
         </g>
       ))}

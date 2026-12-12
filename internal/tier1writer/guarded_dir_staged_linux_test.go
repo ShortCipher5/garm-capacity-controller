@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
@@ -423,5 +424,15 @@ func recordStagedFixtureAssignment(t *testing.T, store *admission.SQLiteStore, p
 	}
 	if err := store.RecordGuardedDirCompletion(ctx, pin, 1, target, source, receipt); err != nil {
 		t.Fatal(err)
+	}
+	scope := cihealth.TrendScope{Source: source.SourceID(), RepositoryID: 23, WorkflowID: 17}
+	rows, limited, err := store.GuardedDirJobHistory(ctx, scope, source.Repositories()[0], time.Now())
+	if err != nil || limited || len(rows) != 1 || rows[0].Job.JobID != jobID || rows[0].Job.Attempt.Attempt != 1 || rows[0].Host != pin.Allocation.Host ||
+		rows[0].RunnerID != target.RunnerID || rows[0].CompletedAt.Sub(rows[0].StartedAt) != time.Nanosecond || rows[0].Resources.CPU == 0 {
+		t.Fatalf("exact writer job and allocation missing: %+v %v", rows, err)
+	}
+	scope.WorkflowID++
+	if other, _, err := store.GuardedDirJobHistory(ctx, scope, source.Repositories()[0], time.Now()); err != nil || len(other) != 0 {
+		t.Fatalf("cross-workflow writer evidence: %v", err)
 	}
 }

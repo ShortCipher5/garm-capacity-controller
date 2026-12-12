@@ -116,12 +116,14 @@ func VerifyPinnedExecutables(ctx context.Context, executable, launcher, binaryPi
 	return nil
 }
 
-// StartFreshPinned checks the exact opened artifacts and supplied platform
-// boundary before consuming a new birth. The boundary must be enforced by
-// the platform independently of this launch.
+// StartFreshPinned is the guarded-dir birth entry point. Storage exclusion
+// cannot substitute for the missing independent pre-START egress attachment.
 func StartFreshPinned(ctx context.Context, directory, executable, launcher, binaryPin, launcherPin string, boundary func(context.Context) error) (*Domain, error) {
 	if len(binaryPin) != 64 || len(launcherPin) != 64 || boundary == nil {
 		return nil, ErrDomain
+	}
+	if !InspectDirEgress().ExclusivePathReady {
+		return nil, ErrDirEgressAttachment
 	}
 	return startFresh(ctx, directory, executable, launcher, binaryPin, launcherPin, boundary)
 }

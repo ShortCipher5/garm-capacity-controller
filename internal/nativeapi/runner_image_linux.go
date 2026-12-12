@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"io"
 	"net/http"
 	"os"
@@ -42,6 +43,19 @@ func (s PolicySpec) MatchesRunnerImages(images map[string]string) bool {
 		}
 	}
 	return true
+}
+
+// OpenGuardedDirRunnerImage opens only the image pinned for this allocation.
+// The original host policy digest covers all commissioned routes.
+func OpenGuardedDirRunnerImage(ctx context.Context, policy Policy, allocation nativeidentity.DirAllocation, path string, limit int64) (*RunnerImages, error) {
+	pool, ok := policy.spec.Pools[allocation.GARMPoolID]
+	if !ok || !allocation.Valid() || policy.spec.Version != GuardedDirPolicyVersion || allocation.Controller != policy.Controller() || allocation.Host != policy.Host() ||
+		allocation.DomainID != policy.DomainID() || allocation.PolicyDigest != policy.Digest() || allocation.NativePool != pool.StoragePool {
+		return nil, ErrPolicy
+	}
+	images := policy.spec
+	images.Pools = map[string]Pool{allocation.GARMPoolID: pool}
+	return OpenRunnerImages(ctx, images, map[string]string{pool.Fingerprint: path}, limit)
 }
 
 // OpenRunnerImages verifies the exact approved local bytes before capsule

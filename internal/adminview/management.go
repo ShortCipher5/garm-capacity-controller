@@ -39,6 +39,8 @@ func (h *Handler) configureManagementCredential(token string) error {
 	return nil
 }
 
+const policyReceiptPrefix = "/admin/api/v1/policy/receipts/"
+
 func (h *Handler) servePolicy(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	fail := func(code int, message string) {
@@ -47,6 +49,28 @@ func (h *Handler) servePolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	if !h.management {
 		fail(http.StatusNotFound, "management disabled")
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, policyReceiptPrefix) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			fail(http.StatusMethodNotAllowed, "GET required")
+			return
+		}
+		if !adminAuthenticated(r, h.writeHash) || !sameOrigin(r) {
+			fail(http.StatusForbidden, "management authorization required")
+			return
+		}
+		receipt, err := h.store.ReadPolicyChangeReceipt(r.Context(), strings.TrimPrefix(r.URL.Path, policyReceiptPrefix))
+		if errors.Is(err, admission.ErrDenied) {
+			fail(http.StatusNotFound, "original policy receipt unavailable")
+			return
+		}
+		if err != nil {
+			fail(http.StatusServiceUnavailable, "original policy receipt could not be verified")
+			return
+		}
+		_ = json.NewEncoder(w).Encode(receipt)
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -116,7 +140,11 @@ func (h *Handler) servePolicy(w http.ResponseWriter, r *http.Request) {
 		h.audit("management change outcome unavailable")
 		fail(http.StatusServiceUnavailable, "outcome unavailable; refresh policy and audit before retrying")
 	default:
-		_ = json.NewEncoder(w).Encode(map[string]bool{"applied": true})
+		if change.RequestID != "" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"applied": true, "request_id": change.RequestID, "action": change.Action, "target": change.Target, "revision": change.Revision})
+		} else {
+			_ = json.NewEncoder(w).Encode(map[string]bool{"applied": true})
+		}
 	}
 }
 

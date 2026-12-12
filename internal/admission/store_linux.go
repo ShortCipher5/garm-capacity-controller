@@ -327,7 +327,7 @@ func validState(state string) bool {
 }
 
 func validateConfig(c Config) error {
-	if !nonnegative(c.Global) || c.MaxObservationAge <= 0 || len(c.Hosts) == 0 || len(c.Pools) == 0 {
+	if !nonnegative(c.Global) || c.MaxObservationAge <= 0 || c.Hosts == nil || c.Pools == nil {
 		return errors.New("invalid policy")
 	}
 	for name, h := range c.Hosts {

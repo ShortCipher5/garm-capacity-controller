@@ -72,6 +72,11 @@ func TestGuardedDirPathRefusesSymlinkAndHardlink(t *testing.T) {
 		file.Close()
 		t.Fatal("accepted a symlinked parent")
 	}
+	path, err := readGuardedDirPath(target, unix.O_PATH)
+	if err != nil {
+		t.Fatalf("open exact backing path handle: %v", err)
+	}
+	path.Close()
 	file, err := readGuardedDirPath(target, unix.O_RDONLY)
 	if err != nil {
 		t.Fatal(err)

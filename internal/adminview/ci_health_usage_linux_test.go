@@ -86,3 +86,48 @@ func TestCIHealthUsageOnExactJobFallsBackToOriginalTiming(t *testing.T) {
 		t.Fatal("accepted future timing")
 	}
 }
+
+func TestRecordedJobResultsRequireExplicitVersionAndValidLease(t *testing.T) {
+	h, _, token := fixture(t)
+	s, err := NewCIHealthSnapshot([]CIHealthRepository{{"github", 12}})
+	if err != nil || h.SetCIHealthSnapshot(s) != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	s.clock = func() time.Time { return now }
+	s.latest = now
+	s.body = []byte(`{"timing":{}}`)
+	legacy := []byte(`{"recorded_jobs":{"jobs":[{}]}}`)
+	results := []byte(`{"recorded_jobs":{"jobs":[{"conclusion":"failure"}]}}`)
+	current := true
+	recorded := ciUsageResponse{body: legacy, withResults: results, expires: now.Add(time.Second), current: func() bool { return current }}
+	s.recorded = recorded
+	check := func(want []byte, site string, versions ...string) {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, "https://127.0.0.1/admin/api/v1/ci-health", nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("Sec-Fetch-Site", site)
+		for _, version := range versions {
+			r.Header.Add("X-GARM-CI-Recorded-Results", version)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), want) {
+			t.Fatalf("site %s versions %v: %d %s", site, versions, w.Code, w.Body.String())
+		}
+	}
+	const opt = "leased-v1"
+	check(legacy, "same-origin")
+	check(legacy, "same-origin", "unknown")
+	check(legacy, "same-origin", opt, opt)
+	check(legacy, "cross-site", opt)
+	check(results, "same-origin", opt)
+	current = false
+	check(s.body, "same-origin", opt)
+	current = true
+	check(s.body, "same-origin", opt)
+	s.recorded = recorded
+	now = recorded.expires
+	check(s.body, "same-origin", opt)
+	check(s.body, "same-origin")
+}

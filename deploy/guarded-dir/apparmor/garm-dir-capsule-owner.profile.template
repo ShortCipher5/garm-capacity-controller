@@ -1,0 +1,57 @@
+# Reviewed Debian 13 / Linux 6.12 enforcing AppArmor profile for
+# capacity-native-domain running as the guarded-dir capsule owner.
+# Replace <BACKING_DIR>, <SOURCE_DIR>, <DOMAIN_DIR>, <OWNER_CONFIG_DIR>, and
+# <CAPSULE_SLICE> during commissioning, then load in ENFORCE mode:
+#   apparmor_parser -r /etc/apparmor.d/garm-dir-capsule-owner
+
+include <tunables/global>
+
+profile garm-dir-capsule-owner flags=(attach_disconnected) {
+  include <abstractions/base>
+  include <abstractions/nameservice>
+
+  # Deny guardian/egress-authority keys and state, backing images, loop and
+  # device-mapper controls, host system bus, and other native sockets.
+  deny /etc/garm-dir-egress-authority/** rwklmx,
+  deny /var/lib/garm-dir-egress-authority/** rwklmx,
+  deny /etc/garm-dir-exclusion-authority/** rwklmx,
+  deny /var/lib/garm-dir-exclusion-authority/** rwklmx,
+  deny /etc/garm-dir-custody/** rwklmx,
+  deny <BACKING_DIR>/ rwklmx,
+  deny <BACKING_DIR>/** rwklmx,
+  deny /dev/loop* rwklmx,
+  deny /dev/loop-control rwklmx,
+  deny /dev/mapper/** rwklmx,
+  deny /dev/dm-* rwklmx,
+  deny /run/dbus/** rwklmx,
+  deny /var/lib/incus/unix.socket rwklmx,
+
+  # Deny mount, network, BPF, ptrace, and profile transition privileges.
+  deny mount,
+  deny umount,
+  deny change_profile,
+  deny ptrace,
+  deny capability sys_admin,
+  deny capability net_admin,
+  deny capability sys_ptrace,
+  deny capability bpf,
+  deny capability sys_rawio,
+  deny capability sys_module,
+
+  # Permit owner executable, private owner config/journal, scoped source
+  # read-back, and cgroup/proc observations for the exact capsule slice.
+  /usr/libexec/garm-capacity/capacity-native-domain mr,
+  /usr/local/sbin/capacity-native-domain mr,
+  <OWNER_CONFIG_DIR>/** r,
+  <DOMAIN_DIR>/** rwk,
+  <SOURCE_DIR>/** r,
+  /sys/fs/cgroup/<CAPSULE_SLICE>/** r,
+  /proc/self/attr/apparmor/current r,
+  /proc/@{pid}/status r,
+  /proc/@{pid}/cgroup r,
+  /proc/@{pid}/mountinfo r,
+  /proc/@{pid}/ns/* r,
+  /proc/sys/kernel/random/boot_id r,
+  network inet stream,
+  network unix stream,
+}

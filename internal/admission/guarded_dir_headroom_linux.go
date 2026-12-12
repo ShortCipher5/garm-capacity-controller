@@ -75,8 +75,8 @@ func (s *SQLiteStore) assessGuardedDir(ctx context.Context, a nativeidentity.Dir
 		out.PolicyRevision = p.Revision
 		g := groups.groups[a.GroupID]
 		if _, known := c.Hosts[a.Host]; !known || !slices.Contains(c.Pools[a.GARMPoolID].Hosts, a.Host) ||
-			g.ID == "" || groups.byHost[a.Host] != g.ID || groups.byPool[a.GARMPoolID] != g.ID ||
-			!slices.Contains(g.Repositories, a.RepositoryID) || !policyListsRepoPool(p, a.RepositoryID, a.GARMPoolID) {
+			g.ID == "" || !groups.hasHost(g.ID, a.Host) || groups.byPool[a.GARMPoolID] != g.ID ||
+			!g.includesPool(a.RepositoryID, a.GARMPoolID) || !policyListsRepoPool(p, a.RepositoryID, a.GARMPoolID) {
 			return nil
 		}
 		r, err := sqliteReservations(tx)
@@ -96,7 +96,7 @@ func (s *SQLiteStore) assessGuardedDir(ctx context.Context, a nativeidentity.Dir
 			return err
 		}
 		out.HostCharged = total.Hosts[a.Host]
-		group, ok := g.Charged(total)
+		group, ok := groups.charged(g.ID, total)
 		if !ok {
 			return ErrDenied
 		}
@@ -105,15 +105,23 @@ func (s *SQLiteStore) assessGuardedDir(ctx context.Context, a nativeidentity.Dir
 		if !fitsBounded(group.Runners, 1, g.Limit.Runners) {
 			out.GroupRunnerStatus = "configured_group_runner_limit_reached"
 		}
+		if id := groups.subdivision[a.GARMPoolID]; id != "" {
+			used, ok := groups.charged(id, total)
+			if !ok {
+				return ErrDenied
+			}
+			if !fitsBounded(used.Runners, 1, groups.groups[id].Limit.Runners) {
+				out.GroupRunnerStatus = "configured_group_runner_limit_reached"
+			}
+		}
 		if _, existing := r[a.RequestKey]; existing {
 			out.HeadroomStatus = "original_request_already_recorded"
 			return nil
 		}
-		bindings, err := sqliteHostBindings(tx, c)
+		binding, err := birthRouteHostBindingTx(tx, a.GARMPoolID, a.Host)
 		if err != nil {
 			return err
 		}
-		binding := bindings[a.Host]
 		if binding.ServerVersion != "7.0.2" || binding.ServerKeyFingerprint != a.NativeServerKey ||
 			binding.OriginFingerprint != a.NativeOrigin || binding.ScopeFingerprint != a.NativeScope {
 			out.HeadroomStatus = "native_scope_unbound_or_mismatched"
