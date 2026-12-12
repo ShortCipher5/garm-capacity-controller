@@ -179,3 +179,37 @@ The command only checks local evidence consistency. It cannot prove simultaneous
 reads or an independent producer, infer capacity from a queued job, assert
 exclusive custody, dispense release credit or prove rollout. Do not retry a
 failed live observation or remove charges to make this result pass.
+
+### Collect exact paired job observations
+
+After separate site authorization, a reviewer can use the inert
+`garm-stock-pair.yml.template` in two private disposable non-fork repositories
+named `garm-qual-…`. Review and enable the exact workflow bytes as
+`.github/workflows/garm-stock-pair.yml` and pin the lightweight
+`garm-qual-reviewed` tag to each reviewed source commit. Approve the numeric
+workflows, pool labels and runner eligibility independently. Keep an
+independent record of run IDs and tag commits. The operator controls each
+dispatch. An uncertain response requires locating the original run before
+continuing. Reusing a case and slot makes the observation ambiguous.
+
+Use a unique 32-character lowercase hexadecimal case ID for the pair.
+Collect B during contention and collect both original completions. Supply a
+scoped read credential through `GARM_RECOVERY_ACTIONS_READ_TOKEN` in the
+authorized observer environment with metadata, contents and Actions read
+access. Run from this directory with a private output directory.
+
+```sh
+python3 collect_pair.py --repo "$REPO_B" --sha "$SHA_B" --case "$CASE" --slot b --run-id "$RUN_B" --phase queued --output waiting_initial.json
+python3 collect_pair.py --repo "$REPO_A" --sha "$SHA_A" --case "$CASE" --slot a --run-id "$RUN_A" --phase completed --output retiring_final.json
+python3 collect_pair.py --repo "$REPO_B" --sha "$SHA_B" --case "$CASE" --slot b --run-id "$RUN_B" --phase completed --output waiting_final.json
+```
+
+The collector uses bounded reads and refuses redirects, pagination, reruns,
+duplicate cases, unexpected revisions and existing output files. Preserve
+uncertain files for inspection. Place each JSON object under its filename
+stem in the turnover bundle described above. Run `check_turnover.py` with
+the original reviewed receipt and bundle digest and add `--pair-case "$CASE"`.
+The reviewer must independently authenticate the inputs and correlate the
+physical receipts. The installed A/B/A trial also requires the third job,
+fresh inventory, failure injections and the independently signed evidence
+in the [DIR procedure](../../../qualification/guardeddir/README.md).
