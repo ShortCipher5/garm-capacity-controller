@@ -117,21 +117,26 @@ func matchPrepared(v tier1writer.PlanningStateResponse, s capacitybroker.Snapsho
 	return assignments, nil
 }
 
-// planDirPreparation runs only after the real grant cycle produced no work.
+// planDirPreparation returns whether it requested a mutation. A policy
+// reduction may require withdrawing an unused backing before granting an
+// attached lane. Otherwise real grants always take precedence.
 // The second Stock plan uses the warm slot calculation solely as a fitting
 // proposal. Its result never enters the stock grant or CREATE path.
-func planDirPreparation(ctx context.Context, w preparationPlanner, v tier1writer.PlanningStateResponse, obs garmapi.DemandObservation, opt capacitybroker.Options, veto ActivePlacementVeto, guard PreparationGuard) error {
-	if !v.ConcurrentDirPools || len(v.PreparationPools) == 0 {
-		return nil
+func planDirPreparation(ctx context.Context, w preparationPlanner, v tier1writer.PlanningStateResponse, obs garmapi.DemandObservation, opt capacitybroker.Options, veto ActivePlacementVeto, guard PreparationGuard, grantsPending bool) (bool, error) {
+	if !v.ConcurrentDirPools || len(v.PreparationPools) == 0 || grantsPending && len(v.State.DirPreparations) == 0 {
+		return false, nil
 	}
-	state := v.State
-	snap, domains, err := enrolledPlanningSnapshot(state, v.Charges, obs, obs.SourceIdentity(), opt)
+	state, charges, err := v.State.WithReadyDirCharges(v.ReadyDirJobs, v.Charges)
 	if err != nil {
-		return err
+		return false, capacitybroker.ErrSnapshot
+	}
+	snap, domains, err := enrolledPlanningSnapshot(state, charges, obs, obs.SourceIdentity(), opt)
+	if err != nil {
+		return false, err
 	}
 	originals, err := preparationIndex(v, snap)
 	if err != nil {
-		return err
+		return false, err
 	}
 	policy := fixedStockGrantPolicy(state.Policy, obs)
 	// A locked job cannot authorize a new lane. It also cannot justify
@@ -169,19 +174,19 @@ func planDirPreparation(ctx context.Context, w preparationPlanner, v tier1writer
 	}
 	plan, err := Stock(snap, policy, obs, opt)
 	if err != nil {
-		return err
+		return false, err
 	}
 	until := plan.ObservedAt.Add(min(opt.MaxAge, state.Config.MaxObservationAge, time.Minute))
-	dispatch := func(pool, id string) error {
+	dispatch := func(pool, id string) (bool, error) {
 		if guard != nil {
 			if err := guard(pool); err != nil {
-				return err
+				return false, err
 			}
 		}
 		if !time.Now().Before(until) {
-			return capacitybroker.ErrSnapshot
+			return false, capacitybroker.ErrSnapshot
 		}
-		return w.PlanDirPreparation(ctx, v.Generation, state.Sequence, pool, id, until)
+		return true, w.PlanDirPreparation(ctx, v.Generation, state.Sequence, pool, id, until)
 	}
 	// On target reduction or a stopped route ask the host to withdraw the
 	// exact unused image. Preparing and withdrawing originals remain charged.
@@ -192,14 +197,17 @@ func planDirPreparation(ctx context.Context, w preparationPlanner, v tier1writer
 	}
 	_, excess, err := preparationBudget(state, snap)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if excess.ID != "" {
 		return dispatch(excess.Pool, excess.ID)
 	}
+	if grantsPending {
+		return false, nil
+	}
 	for _, a := range plan.Assignments {
 		if !a.Warm {
-			return nil
+			return false, nil
 		}
 	}
 	// A competing queued job must never wait forever behind unrelated warm
@@ -217,7 +225,7 @@ func planDirPreparation(ctx context.Context, w preparationPlanner, v tier1writer
 	if len(originals) > 0 && canCompete {
 		for _, p := range state.DirPreparations {
 			if p.State == "withdrawing" {
-				return nil
+				return false, nil
 			}
 		}
 		if deadline := time.Now().Add(15 * time.Second); deadline.Before(until) {
@@ -241,7 +249,7 @@ func planDirPreparation(ctx context.Context, w preparationPlanner, v tier1writer
 				}
 				eligible, err := w.ReadDirPreparationEligibility(sample, v.Generation, pool, jobs[j.ID])
 				if err != nil {
-					return err
+					return false, err
 				}
 				if !eligible {
 					continue
@@ -266,24 +274,24 @@ func planDirPreparation(ctx context.Context, w preparationPlanner, v tier1writer
 		}
 	}
 	if hadDemand || len(plan.Assignments) == 0 {
-		return nil
+		return false, nil
 	}
 	a := plan.Assignments[0]
 	if !a.Warm || a.JobID != "" || !wanted[a.Pool] || a.Host != v.PreparationPools[a.Pool] {
-		return capacitybroker.ErrSnapshot
+		return false, capacitybroker.ErrSnapshot
 	}
 	if veto != nil {
 		profile, ok := state.PoolProfiles[a.Pool]
 		domain, found := domains[a.Pool][a.Host]
 		if !ok || !found {
-			return ErrPlacementPressureUnavailable
+			return false, ErrPlacementPressureUnavailable
 		}
 		deadline, err := veto(ctx, v, []admission.BrokerGrantSpec{{Host: a.Host, Authority: profile.Authority, HostBindingSequence: domain.HostBindingSequence, Resources: profile.Resources, Execution: profile.Execution, ExpiresAt: until}})
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !time.Now().Before(deadline) {
-			return ErrPlacementPressureUnavailable
+			return false, ErrPlacementPressureUnavailable
 		}
 		if deadline.Before(until) {
 			until = deadline

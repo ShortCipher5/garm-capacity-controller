@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
 	"reflect"
 	"sort"
 )
@@ -259,6 +260,7 @@ func (s *SQLiteStore) ReadConcurrentDirGrantPlan(ctx context.Context, routes []G
 				return BrokerGrantState{}, nil, nil, ErrDenied
 			}
 			ready[w.Pool] = w.WorkflowJobID
+			state.ReadyDirCharges = append(state.ReadyDirCharges, w.charge)
 			continue
 		}
 		if !state.Allocated.addPoolCharge(w.Host, w.Pool, w.charge.Resources) {
@@ -267,4 +269,39 @@ func (s *SQLiteStore) ReadConcurrentDirGrantPlan(ctx context.Context, routes []G
 		charges = append(charges, w.charge)
 	}
 	return state, charges, ready, nil
+}
+
+// WithReadyDirCharges restores every grant credit to a detached planning
+// view. Reuse the frozen charge from the same revision, never the pool's
+// current size or a separate read. No durable allocation changes here.
+func (s BrokerGrantState) WithReadyDirCharges(ready map[string]int64, charges []BrokerPlanningCharge) (BrokerGrantState, []BrokerPlanningCharge, error) {
+	if len(ready) != len(s.ReadyDirCharges) {
+		return BrokerGrantState{}, nil, ErrDenied
+	}
+	if len(ready) == 0 {
+		return s, charges, nil
+	}
+	a := s.Allocated
+	if a.Hosts == nil || a.Pools == nil {
+		return BrokerGrantState{}, nil, ErrDenied
+	}
+	a.Hosts = maps.Clone(a.Hosts)
+	a.Pools = maps.Clone(a.Pools)
+	a.HostPools = maps.Clone(a.HostPools)
+	for host, usage := range a.HostPools {
+		a.HostPools[host] = maps.Clone(usage)
+	}
+	seen := map[string]bool{}
+	out := make([]BrokerPlanningCharge, len(charges), len(charges)+len(ready))
+	copy(out, charges)
+	for _, c := range s.ReadyDirCharges {
+		if ready[c.Pool] <= 0 || seen[c.Pool] || c.Resources.Runners != 1 || c.Resources.CPU <= 0 || c.Resources.RAM <= 0 || c.Resources.Disk <= 0 || !a.addPoolCharge(c.Host, c.Pool, c.Resources) {
+			return BrokerGrantState{}, nil, ErrDenied
+		}
+		seen[c.Pool] = true
+		out = append(out, c)
+	}
+	s.Allocated = a
+	s.ReadyDirCharges = nil
+	return s, out, nil
 }

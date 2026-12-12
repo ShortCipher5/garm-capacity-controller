@@ -112,10 +112,13 @@ func activeGrantCycleWithIssuer(ctx context.Context, writer *tier1writer.Client,
 	if err != nil {
 		return GrantCycleResult{}, 0, err
 	}
-	if len(batch.Grants) == 0 {
-		if err := planDirPreparation(ctx, writer, planState, observation, opt, veto, guard); err != nil {
-			return GrantCycleResult{}, 0, err
-		}
+	changed, err := planDirPreparation(ctx, writer, planState, observation, opt, veto, guard, len(batch.Grants) > 0)
+	if err != nil {
+		return GrantCycleResult{}, 0, err
+	}
+	if changed || len(batch.Grants) == 0 {
+		// A withdrawal changes the audit revision. Replan the real grant on
+		// the next cycle, after the host confirms withdrawal.
 		return GrantCycleResult{Plan: plan}, planState.State.Sequence, nil
 	}
 	if veto != nil {

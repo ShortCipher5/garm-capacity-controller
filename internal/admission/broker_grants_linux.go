@@ -75,6 +75,9 @@ func (v BrokerGrantState) PoolBinding(pool, host string) (HostBinding, bool) {
 }
 
 type BrokerGrantState struct {
+	// ReadyDirCharges are frozen reservations discounted only in the
+	// concurrent grant plan so each lane can redeem its existing slot.
+	ReadyDirCharges    []BrokerPlanningCharge         `json:"ready_dir_charges,omitempty"`
 	DirPreparations    []DirPreparation               `json:"dir_preparations,omitempty"`
 	PoolHostBindings   map[string]HostBinding         `json:",omitempty"`
 	PoolNativeDomains  map[string]NativeDomainBinding `json:",omitempty"`

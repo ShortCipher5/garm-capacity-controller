@@ -65,7 +65,8 @@ func TestPreparationPlanOnlyAfterDemandWithPressureAndScopeFence(t *testing.T) {
 	v, obs, opt := preparationView(t)
 	var c preparationCall
 	run := func(veto ActivePlacementVeto, guard PreparationGuard) error {
-		return planDirPreparation(t.Context(), &c, v, obs, opt, veto, guard)
+		_, err := planDirPreparation(t.Context(), &c, v, obs, opt, veto, guard, false)
+		return err
 	}
 	if err := run(nil, nil); err != nil || c.count != 0 {
 		t.Fatalf("prepared ahead of job %v %+v", err, c)
@@ -192,28 +193,28 @@ func testPreparationCompetitor(t *testing.T, otherRepo string) {
 	var c preparationCall
 	p := retainPreparation(&v)
 	obs.Jobs[0].Locked = true
-	if err := planDirPreparation(t.Context(), &c, v, obs, opt, nil, nil); err != nil || c.count != 0 {
+	if _, err := planDirPreparation(t.Context(), &c, v, obs, opt, nil, nil, false); err != nil || c.count != 0 {
 		t.Fatal("stock lock triggered withdrawal")
 	}
 	obs.Jobs[0].Locked = false
 	target.MaxRunners = 0
-	if err := planDirPreparation(t.Context(), &c, v, obs, opt, nil, nil); err != nil || c.count != 0 {
+	if _, err := planDirPreparation(t.Context(), &c, v, obs, opt, nil, nil, false); err != nil || c.count != 0 {
 		t.Fatal("paused competitor triggered withdrawal")
 	}
 	target.MaxRunners = 1
-	if err := planDirPreparation(t.Context(), unavailableEligibility{&c}, v, obs, opt, nil, nil); !errors.Is(err, tier1writer.ErrConflict) || c.count != 0 {
+	if _, err := planDirPreparation(t.Context(), unavailableEligibility{&c}, v, obs, opt, nil, nil, false); !errors.Is(err, tier1writer.ErrConflict) || c.count != 0 {
 		t.Fatal("unknown eligibility triggered withdrawal")
 	}
 	var planner preparationPlanner = &c
 	if otherRepo == repo {
-		if err := planDirPreparation(t.Context(), allPreparationEligible{&c}, v, obs, opt, nil, nil); err != nil || c.count != 0 {
+		if _, err := planDirPreparation(t.Context(), allPreparationEligible{&c}, v, obs, opt, nil, nil, false); err != nil || c.count != 0 {
 			t.Fatalf("matching image withdrawn %v", err)
 		}
 	} else {
 		obs.Jobs = append(obs.Jobs, garmapi.QueuedJob{RepositoryID: repo, WorkflowJobID: 2, Locked: true, CreatedAt: obs.StartedAt, CandidatePoolIDs: []string{pool}})
 		planner = allPreparationEligible{&c}
 	}
-	if err := planDirPreparation(t.Context(), planner, v, obs, opt, nil, nil); err != nil || c.count != 1 || c.id != p.ID || c.pool != pool {
+	if _, err := planDirPreparation(t.Context(), planner, v, obs, opt, nil, nil, false); err != nil || c.count != 1 || c.id != p.ID || c.pool != pool {
 		t.Fatalf("competing job blocked %+v %v", c, err)
 	}
 }
@@ -252,7 +253,7 @@ func TestPreparationShrinkingCeilings(t *testing.T) {
 	run := func(expected string) {
 		t.Helper()
 		var c preparationCall
-		if err := planDirPreparation(t.Context(), &c, v, obs, opt, nil, nil); err != nil || c.pool != expected || c.count > 1 || c.count == 1 && c.id == "" {
+		if _, err := planDirPreparation(t.Context(), &c, v, obs, opt, nil, nil, false); err != nil || c.pool != expected || c.count > 1 || c.count == 1 && c.id == "" {
 			t.Fatalf("wanted withdrawal %q got %+v %v", expected, c, err)
 		}
 		if s.Allocated.Global != total || s.Allocated.Pools[a.Pool] != scSize || s.Allocated.Pools[b.Pool] != scSize {
@@ -280,7 +281,16 @@ func TestPreparationShrinkingCeilings(t *testing.T) {
 	run("")
 	s.Policy.Groups[0].Limit.Runners = 1
 	run(first)
+	// A proposed grant must not hide a required withdrawal, even if
+	// grant redemption would be refused against the full ledger.
+	var beforeGrant preparationCall
+	if changed, err := planDirPreparation(t.Context(), &beforeGrant, v, obs, opt, nil, nil, true); err != nil || !changed || beforeGrant.pool != first || beforeGrant.id == "" {
+		t.Fatalf("missed shrink before issue %+v %v", beforeGrant, err)
+	}
 	s.Policy.Groups[0].Limit = total
+	if changed, err := planDirPreparation(t.Context(), &beforeGrant, v, obs, opt, nil, nil, true); err != nil || changed || beforeGrant.count != 1 {
+		t.Fatalf("preparation outranked eligible grant %+v %v", beforeGrant, err)
+	}
 	s.Policy.Groups[0].ProfileLimits = map[string]int64{"small": 1}
 	run(first)
 	s.Policy.Groups[0].ProfileLimits = nil
