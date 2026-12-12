@@ -46,12 +46,12 @@ func (lane GuardedDirWriterEnrollment) ObservePendingBirthJob(ctx context.Contex
 	}
 	return func(scope admission.Tier1BirthScope, row admission.DirLaneReservation, now time.Time) (time.Time, bool) {
 		expiry := queue.StartedAt.Add(15 * time.Second)
-		if !eligible || row.Pool != requested.Pool || row.RepositoryNumericID != requested.RepositoryNumericID || row.WorkflowJobID != requested.WorkflowJobID || row.WorkflowDefinitionID != requested.WorkflowDefinitionID ||
+		if row.Pool != requested.Pool || row.RepositoryNumericID != requested.RepositoryNumericID || row.WorkflowJobID != requested.WorkflowJobID || row.WorkflowDefinitionID != requested.WorkflowDefinitionID ||
 			scope.ReceiptSHA256 != b.ReceiptSHA256 || queue.SourceIdentity() != scope.SourceIdentity || queue.StartedAt.IsZero() ||
 			queue.FinishedAt.Before(queue.StartedAt) || queue.FinishedAt.After(now) || !expiry.After(now) {
 			return time.Time{}, false
 		}
-		return expiry, true
+		return expiry, eligible
 	}, nil
 }
 

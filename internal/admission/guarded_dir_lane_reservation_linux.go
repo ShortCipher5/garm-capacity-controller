@@ -182,6 +182,8 @@ func DiskChargeCoversBacking(diskMiB int64, backingBytes uint64) bool {
 	return diskMiB > 0 && backingBytes > 0 && uint64(diskMiB) >= 1+(backingBytes-1)/(1<<20)
 }
 
+// DirLaneJobCheck returns a nonzero expiry only for a complete, authenticated
+// queue observation. False with no expiry always means unknown evidence.
 type DirLaneJobCheck func(Tier1BirthScope, DirLaneReservation, time.Time) (time.Time, bool)
 
 type DirLanePlanFence struct {
@@ -235,6 +237,10 @@ func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelop
 				return nil, ErrGuardedDirLifecycle
 			}
 			queueExpiry, ok := plans[0].PendingJob(b, in, s.now())
+			if !ok && queueExpiry.After(s.now()) {
+				birthExpiry = queueExpiry
+				return nil, errLaneDemandExcluded
+			}
 			if !ok || !queueExpiry.After(s.now()) {
 				return nil, ErrGuardedDirLifecycle
 			}
@@ -343,6 +349,13 @@ func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelop
 		return json.Marshal(in)
 	}, checkPlan)
 	if err != nil {
+		if errors.Is(err, errLaneDemandExcluded) {
+			// Observation-only requests could never have committed an award.
+			if plans[0].WaitOnly || s.fenceExcludedLanePlan(ctx, env, in, birthExpiry) {
+				return DirLaneReservation{}, false, 0, ErrBrokerConflict
+			}
+			return DirLaneReservation{}, false, 0, ErrGuardedDirLifecycle
+		}
 		s.observeDirLaneWait(ctx, env, in, err)
 		return DirLaneReservation{}, false, 0, err
 	}
