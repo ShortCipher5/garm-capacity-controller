@@ -10,7 +10,15 @@ import (
 // or run URLs. Only the exact supported reader and live cycle can supply a
 // locator; attempts without one carry no handle and render as unavailable.
 func (s *CIHealthSnapshot) PublishLiveTiming(cycle cihealthsource.Cycle, reader *demandobserver.CIHealthSource) error {
-	return s.publishTiming(cycle.ObservedAt(), cycle.Facts(), cycle.State() == cihealthsource.CyclePartial,
+	var active func() bool
+	if s != nil && s.dirCycle != nil {
+		if !cycle.ObservedBy(reader) || !s.dirCycle(cycle) {
+			return ErrConfiguration
+		}
+		// Replacement closes the old reader before exposing its successor.
+		active = reader.LifetimeActive
+	}
+	return s.publishReaderTiming(cycle.ObservedAt(), cycle.Facts(), cycle.State() == cihealthsource.CyclePartial,
 		func(key cihealth.JobKey) (func() (string, bool), bool) {
 			link, ok := cycle.ObservedJobLink(reader, key)
 			if !ok {
@@ -24,5 +32,5 @@ func (s *CIHealthSnapshot) PublishLiveTiming(cycle cihealthsource.Cycle, reader 
 				return nil, false
 			}
 			return link.URL, true
-		})
+		}, active)
 }

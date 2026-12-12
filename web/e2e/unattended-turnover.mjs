@@ -33,6 +33,7 @@ try {
   await page.getByRole("button", { name: "Load timing snapshot" }).click();
   const recorded = page.getByRole("region", { name: "Recorded runner assignments" });
   await expect(recorded).toBeVisible();
+  await expect(page.getByText(/Partial coverage: not all requested observations were included/)).toBeVisible();
   const table = recorded.getByRole("table").first();
   await expect(table.getByRole("row")).toHaveCount(4);
   for (const j of fixture.jobs) {

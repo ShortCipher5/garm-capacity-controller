@@ -45,19 +45,18 @@ func startDirFleetHistory(ctx context.Context, srv *tier1writer.Server, jobs *de
 		}
 		timer := time.NewTimer(0)
 		defer timer.Stop()
-		// Each pass uses the timing reader's existing four-repository budget.
-		// Rotate larger enrollments and retain witnesses only within the batch.
-		const perPass = 4
 		var source *demandobserver.CIHealthSource
 		var repos []string
 		var continuations []*cihealthsource.ActiveContinuation
 		var queues []cihealthsource.QueueSightings
+		const perPass = cihealthsource.FleetPollRepositories
 		batch := 0
 		for {
 			select {
 			case <-life.Done():
 				return
 			case <-timer.C:
+				started := time.Now()
 				// A new approved reader means a new source instance even when
 				// the API origin is unchanged. Never carry one-use witnesses or
 				// queue sightings between instances.
@@ -69,27 +68,33 @@ func startDirFleetHistory(ctx context.Context, srv *tier1writer.Server, jobs *de
 					}
 					continuations = make([]*cihealthsource.ActiveContinuation, (len(repos)+perPass-1)/perPass)
 					queues = make([]cihealthsource.QueueSightings, len(continuations))
-					batch %= len(continuations)
 				}
-				if !source.LifetimeActive() {
+				if !source.LifetimeActive() || len(repos) == 0 {
+					snapshot.Withdraw()
+					sizing.Withdraw()
 					timer.Reset(4 * time.Minute)
 					continue
 				}
-				end := time.Now().UTC().Truncate(time.Second)
+				batch %= len(continuations)
 				first := batch * perPass
 				selected := repos[first:min(first+perPass, len(repos))]
-				cycle, err := cihealthsource.ReadCycleContinuing(life, source, selected, end.Add(-24*time.Hour), end, continuations[batch])
+				end := time.Now().UTC().Truncate(time.Second)
+				cycle, err := cihealthsource.ReadFleetCycle(life, source, selected, end.Add(-24*time.Hour), end, continuations[batch])
 				cycle = queues[batch].Observe(cycle)
 				continuations[batch] = nil
+				interval := cihealthsource.FleetPollInterval
 				if err != nil || cycle.State() == cihealthsource.CycleUnavailable || snapshot.PublishDirFleetTiming(life, cycle, source, srv.Store()) != nil {
 					snapshot.Withdraw()
 					sizing.Withdraw()
+					interval = 4 * time.Minute
 				} else {
 					continuations[batch] = cycle.ActiveContinuation()
-					publishDirFleetSizing(life, srv.Store(), source, sizing, end)
+					publishDirFleetSizing(life, srv.Store(), source, sizing, time.Now().UTC())
 				}
-				batch = (batch + 1) % len(continuations)
-				timer.Reset(4 * time.Minute)
+				batch++
+				// Measure from the actual start. Never catch up missed ticks or
+				// overlap reads. The reader's independent rate gate still applies.
+				timer.Reset(interval - time.Since(started))
 			}
 		}
 	}()
@@ -107,7 +112,7 @@ func publishDirFleetSizing(ctx context.Context, store *admission.SQLiteStore, so
 		sizing.Withdraw()
 		return
 	}
-	if err := sizing.PublishCohorts(at, advisories); err != nil {
+	if err := sizing.PublishDirFleetSizing(source, at, advisories); err != nil {
 		sizing.Withdraw()
 	}
 }

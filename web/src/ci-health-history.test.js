@@ -295,6 +295,11 @@ test("writer assignment history requires scoped exact identity, valid endpoints 
   s.recorded_jobs = {jobs:[row],expires_at:"2026-01-21T00:00:20Z"};
   assert.equal(validateCIHealthSnapshot(s),s);
   assert.equal(ciHealthLease(s,Date.parse(at),50).wallDeadline,Date.parse(s.recorded_jobs.expires_at));
+  const partial = structuredClone(s);
+  partial.coverage = "bounded_partial";
+  assert.equal(validateCIHealthSnapshot(partial), partial);
+  partial.recorded_jobs.jobs[0].workflow_id = "999999";
+  assert.throws(() => validateCIHealthSnapshot(partial));
   row.conclusion = "failure";
   assert.equal(validateCIHealthSnapshot(s),s);
   const incomplete = structuredClone(s);

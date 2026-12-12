@@ -51,7 +51,7 @@ func checkRetiredTurnoverHistory(t *testing.T, x *tier1writer.UnattendedFixture,
 			t.Fatal("unenrolled cohort reached the dashboard")
 		}
 	}
-	if err := sizing.PublishCohorts(before, prior); err != nil {
+	if err := sizing.PublishDirFleetSizing(first, before, prior); err != nil {
 		t.Fatal(err)
 	}
 	var repos []string
@@ -67,9 +67,16 @@ func checkRetiredTurnoverHistory(t *testing.T, x *tier1writer.UnattendedFixture,
 	if first.LifetimeActive() || source == first || source.SourceID() != original.SourceID() || len(source.Repositories()) != len(repos) {
 		t.Fatal("dynamic dashboard lost approved source")
 	}
+	reviewed := time.Now().UTC()
+	for i := range prior {
+		prior[i].Window.AsOf = reviewed
+	}
+	if sizing.PublishDirFleetSizing(first, reviewed, prior) == nil || sizing.PublishDirFleetSizing(original, reviewed, prior) == nil || sizing.PublishCohorts(reviewed, prior) == nil {
+		t.Fatal("retired or foreign reader refreshed fleet sizing")
+	}
 	// The source accepts GitHub query bounds with whole-second precision.
 	end := time.Now().UTC().Truncate(time.Second)
-	cycle, err := cihealthsource.ReadCycle(ctx, source, repos, end.Add(-time.Hour), end)
+	cycle, err := cihealthsource.ReadFleetCycle(ctx, source, repos, end.Add(-time.Hour), end, nil)
 	if err != nil || cycle.State() != cihealthsource.CycleObserved || len(cycle.Facts()) != len(receipts) {
 		t.Fatalf("shared GitHub cycle: state=%v attempts=%d err=%v", cycle.State(), len(cycle.Facts()), err)
 	}
@@ -97,7 +104,7 @@ func checkRetiredTurnoverHistory(t *testing.T, x *tier1writer.UnattendedFixture,
 	if retries != len(jobs) {
 		t.Fatalf("retired sizing history has %d retries, want %d", retries, len(jobs))
 	}
-	if err := sizing.PublishCohorts(asOf, advisories); err != nil {
+	if err := sizing.PublishDirFleetSizing(source, asOf, advisories); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err := x.Server.Store().ReadSnapshot(ctx)
@@ -171,6 +178,38 @@ func checkRetiredTurnoverHistory(t *testing.T, x *tier1writer.UnattendedFixture,
 			disk.Write == nil || disk.Write.Bytes != fmt.Sprint(j.JobID<<11) || disk.Write.Complete ||
 			disk.Used == nil || disk.Used.SamplePeakBytes != fmt.Sprint(j.JobID<<20) || disk.Used.GaugeSamples != 2 {
 			t.Fatalf("retired runner %d job %d disk attribution: %+v", j.RunnerID, j.JobID, disk)
+		}
+	}
+	// Even a busy repository cannot suppress the independently leased
+	// workflow from the second repository. Legacy readers get timing alone.
+	restore := x.AddBusyHistory()
+	busy, err := cihealthsource.ReadFleetCycle(ctx, source, repos, end.Add(-time.Hour), end, nil)
+	restore()
+	if err != nil || busy.State() != cihealthsource.CyclePartial {
+		t.Fatalf("expected busy partial cycle: %v %v", busy.State(), err)
+	}
+	if err := snap.PublishDirFleetTiming(ctx, busy, source, x.Server.Store()); err != nil {
+		t.Fatal(err)
+	}
+	for _, optIn := range []bool{false, true} {
+		if optIn {
+			request.Header.Set("X-GARM-CI-Partial-Assignments", "leased-v1")
+		}
+		res, err := dashboard.Client().Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var partial struct {
+			Coverage string `json:"coverage"`
+			History  struct {
+				Jobs    []recordedJob `json:"jobs"`
+				Limited bool          `json:"selection_limited"`
+			} `json:"recorded_jobs"`
+		}
+		err = json.NewDecoder(res.Body).Decode(&partial)
+		res.Body.Close()
+		if err != nil || partial.Coverage != "bounded_partial" || partial.History.Limited != optIn || (!optIn && len(partial.History.Jobs) > 0) || (optIn && len(partial.History.Jobs) != len(jobs)) {
+			t.Fatalf("partial history opt-in=%v: %v %v %d jobs: %v", optIn, partial.Coverage, partial.History.Limited, len(partial.History.Jobs), err)
 		}
 	}
 	if !withBrowser {

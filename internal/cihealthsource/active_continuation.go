@@ -44,7 +44,7 @@ func (c Cycle) ActiveContinuation() *ActiveContinuation {
 // for one exact attempt previously seen active per repository. The hint is not
 // a source proof, and the hard per-cycle and per-repository bounds do not grow.
 func ReadCycleContinuing(ctx context.Context, source Source, enrolledGarmRepos []string, from, to time.Time, hint *ActiveContinuation) (Cycle, error) {
-	return readCycle(ctx, source, enrolledGarmRepos, from, to, hint)
+	return readCycle(ctx, source, enrolledGarmRepos, from, to, hint, maxCycleHTTPReads)
 }
 
 func continuationScopes(repos []demandrepair.CIRepository) []continuationScope {

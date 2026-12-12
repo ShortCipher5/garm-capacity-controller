@@ -34,7 +34,16 @@ func NewDirFleetSnapshots(jobs *demandobserver.FleetJobSources) (*CIHealthSnapsh
 	}
 	observed := func(c cihealthsource.Cycle) bool { return c.ObservedBy(jobs.HistoryReader()) }
 	return &CIHealthSnapshot{scopes: current, dirCycle: observed, clock: time.Now, generation: &ciHealthGeneration{}},
-		&CISizingSnapshot{scopes: current, clock: time.Now, generation: &ciSizingGeneration{}}, nil
+		&CISizingSnapshot{scopes: current, dirReader: jobs.HistoryReader, clock: time.Now, generation: &ciSizingGeneration{}}, nil
+}
+
+// PublishDirFleetSizing binds even aggregate local history to the exact
+// approved reader that supplied its roster. Re-enrollment retires that lease.
+func (s *CISizingSnapshot) PublishDirFleetSizing(source *demandobserver.CIHealthSource, at time.Time, advisories []cihealth.JobSizingAdvisory) error {
+	if s == nil || s.dirReader == nil || !source.LifetimeActive() || source != s.dirReader() {
+		return ErrConfiguration
+	}
+	return s.publishCohorts(at, advisories, source.LifetimeActive)
 }
 
 type ciRecordedJob struct {
@@ -69,13 +78,16 @@ type ciRecordedHistory struct {
 }
 
 func (s *CIHealthSnapshot) PublishDirFleetTiming(ctx context.Context, cycle cihealthsource.Cycle, source *demandobserver.CIHealthSource, ledger *admission.SQLiteStore) error {
-	if s == nil || !cycle.ObservedBy(source) || s.dirCycle != nil && !s.dirCycle(cycle) {
+	if s == nil || !cycle.ObservedBy(source) {
 		return ErrConfiguration
 	}
 	if err := s.PublishLiveTiming(cycle, source); err != nil {
 		return err
 	}
-	if cycle.State() != cihealthsource.CycleObserved || ledger == nil {
+	// A partial scan may still contain complete exact attempts. Each workflow
+	// must independently supply a live lease before any ledger read.
+	partial := cycle.State() == cihealthsource.CyclePartial
+	if (!partial && cycle.State() != cihealthsource.CycleObserved) || ledger == nil {
 		return nil
 	}
 	// The current read remains available if history cannot be read or verified.
@@ -88,7 +100,7 @@ func (s *CIHealthSnapshot) PublishDirFleetTiming(ctx context.Context, cycle cihe
 	var checks []func() bool
 	scopes := map[cihealth.TrendScope]bool{}
 	at := cycle.ObservedAt()
-	view := ciRecordedHistory{Expires: at.Add(ciDisplayLifetime)}
+	view := ciRecordedHistory{Limited: partial, Expires: at.Add(ciDisplayLifetime)}
 	jobs := map[string]ciJobLinkTarget{}
 	runs := map[string]ciRunLinkTarget{}
 	for _, a := range cycle.Facts() {
@@ -201,7 +213,7 @@ func (s *CIHealthSnapshot) PublishDirFleetTiming(ctx context.Context, cycle cihe
 		body = append(body, bytes...)
 		return append(body, '}')
 	}
-	s.recorded = ciUsageResponse{body: join(bytes), withResults: join(withResults), expires: view.Expires, current: valid}
+	s.recorded = ciUsageResponse{partial: partial, body: join(bytes), withResults: join(withResults), expires: view.Expires, current: valid}
 	for k, v := range jobs {
 		s.jobLinks[k] = v
 	}

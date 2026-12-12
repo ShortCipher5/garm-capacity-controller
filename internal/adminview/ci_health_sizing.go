@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 )
 
 // CISizingSnapshot is an optional view publisher for a verified advisory
@@ -18,14 +19,16 @@ import (
 // state. The active writer's fleet dashboard publishes bounded comparable
 // cohorts from retained guarded-dir history; recommendations stay advisory.
 type CISizingSnapshot struct {
-	scopes     func() []ciViewScope
-	clock      func() time.Time
-	mu         sync.Mutex
-	latest     time.Time
-	checked    time.Time
-	generation *ciSizingGeneration
-	body       []byte
-	stopped    bool
+	scopes       func() []ciViewScope
+	dirReader    func() *demandobserver.CIHealthSource
+	readerActive func() bool
+	clock        func() time.Time
+	mu           sync.Mutex
+	latest       time.Time
+	checked      time.Time
+	generation   *ciSizingGeneration
+	body         []byte
+	stopped      bool
 }
 
 type ciSizingGeneration struct{ reserved byte }
@@ -51,6 +54,10 @@ func (s *CISizingSnapshot) Publish(observedAt time.Time, advisory cihealth.JobSi
 // cohorts for the approved repository scopes. The first cohort is also projected
 // into "sizing" for single-cohort readers. Nothing here resizes a profile.
 func (s *CISizingSnapshot) PublishCohorts(observedAt time.Time, advisories []cihealth.JobSizingAdvisory) error {
+	return s.publishCohorts(observedAt, advisories, nil)
+}
+
+func (s *CISizingSnapshot) publishCohorts(observedAt time.Time, advisories []cihealth.JobSizingAdvisory, active func() bool) error {
 	if s == nil || s.scopes == nil || len(advisories) == 0 || len(advisories) > 16 {
 		return ErrConfiguration
 	}
@@ -79,10 +86,11 @@ func (s *CISizingSnapshot) PublishCohorts(observedAt time.Time, advisories []cih
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.validAtLocked(at) || lease != s.generation {
+	if !s.validAtLocked(at) || lease != s.generation || s.dirReader != nil && (active == nil || !active()) {
 		return errCIProjection
 	}
 	s.latest, s.body, s.generation = at, wire, &ciSizingGeneration{}
+	s.readerActive = active
 	return nil
 }
 
@@ -200,6 +208,7 @@ func (s *CISizingSnapshot) Stop() {
 
 func (s *CISizingSnapshot) fenceLocked() {
 	s.body, s.generation = nil, &ciSizingGeneration{}
+	s.readerActive = nil
 	if s.checked.After(s.latest) {
 		s.latest = s.checked
 	}
@@ -209,6 +218,10 @@ func (s *CISizingSnapshot) read() []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now, stable := s.wallLocked()
+	if s.readerActive != nil && !s.readerActive() {
+		s.fenceLocked()
+		return nil
+	}
 	if !stable || now.Before(s.latest) || !now.Before(s.latest.Add(ciDisplayLifetime)) {
 		s.body = nil
 	}
