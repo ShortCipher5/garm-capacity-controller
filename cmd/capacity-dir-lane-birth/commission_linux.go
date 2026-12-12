@@ -35,8 +35,9 @@ type commissioningConfig struct {
 }
 
 type commissioner struct {
-	server  *http.Server
-	inspect func(context.Context) (string, error)
+	server          *http.Server
+	withdrawalReady func(context.Context) error
+	inspect         func(context.Context) (string, error)
 }
 
 func makeCommissioner(c config, onboard dircustody.OnboardingConfig, native tls.Certificate, live bool) (*commissioner, error) {
@@ -68,15 +69,20 @@ func makeCommissioner(c config, onboard dircustody.OnboardingConfig, native tls.
 	key := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
 	serverPin := hex.EncodeToString(key[:])
 	scope := firstScope(c)
-	inspect := func(ctx context.Context) (string, error) {
+	verify := func(ctx context.Context, check func(context.Context, string, dircustody.OnboardingConfig, dircustody.InitialHostCommission) error) (string, error) {
 		boot, err := nativecapsule.CommissioningBootID(scope.HostIdentitySHA256)
 		if err != nil {
 			return "", err
 		}
-		if err := dircustody.VerifyHostCommission(ctx, c.StateDirectory, onboard, dircustody.InitialHostCommission{Scope: scope, BootID: boot, ServerSPKI: serverPin, ObserverLeaf: k.ObserverLeaf}); err != nil {
+		if err := check(ctx, c.StateDirectory, onboard, dircustody.InitialHostCommission{Scope: scope, BootID: boot, ServerSPKI: serverPin, ObserverLeaf: k.ObserverLeaf}); err != nil {
 			return "", err
 		}
 		return boot, nil
+	}
+	inspect := func(ctx context.Context) (string, error) { return verify(ctx, dircustody.VerifyHostCommission) }
+	withdrawalReady := func(ctx context.Context) error {
+		_, err := verify(ctx, dircustody.VerifyWithdrawalCommission)
+		return err
 	}
 	handler, err := dircommission.Handler(scope, k.ObserverLeaf, serverPin, native, inspect)
 	if err != nil {
@@ -87,7 +93,7 @@ func makeCommissioner(c config, onboard dircustody.OnboardingConfig, native tls.
 	trust.MinVersion = tls.VersionTLS13
 	trust.MaxVersion = tls.VersionTLS13
 	trust.SessionTicketsDisabled = true
-	return &commissioner{server: &http.Server{Addr: k.Listen, Handler: handler, TLSConfig: trust, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 8 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 8192}, inspect: inspect}, nil
+	return &commissioner{server: &http.Server{Addr: k.Listen, Handler: handler, TLSConfig: trust, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 8 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 8192}, inspect: inspect, withdrawalReady: withdrawalReady}, nil
 }
 
 func (c *commissioner) serve(ctx context.Context) error {

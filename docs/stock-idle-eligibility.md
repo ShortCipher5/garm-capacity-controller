@@ -108,3 +108,18 @@ Three local runs moved 36–111 ms of allocation, formatting and sync before
 demand. Handoff took 31–51 ms with zero further formatter calls. Device
 and host effects were fixtures. Measure full job startup independently on
 an authorized installation with the intended sizes and storage.
+
+When a reduced repository, profile, group, pool, host or global limit leaves
+too many charges, affected preparations cannot transfer into jobs. The
+planner selects an unused original for withdrawal, preferring unfinished
+work and then the lowest pool ID. It waits for signed confirmation before
+requesting another reduction in that budget. Jobs keep their original
+charges and can finish.
+
+If low storage headroom prevents a fresh inventory, set the affected
+minimum to zero or drain the host. With verified stock ownership and the
+original charge, the allocator can still request withdrawal. The host
+requires its existing commission seal and every other identity and custody
+check. Only withdrawal tolerates the low headroom. The inventory hold
+continues until a fresh post-barrier observation succeeds. Suspended
+approvals block new preparation work and permit confirmed cleanup.

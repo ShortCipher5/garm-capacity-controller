@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
@@ -28,6 +29,10 @@ func eligibleForHostBirth(report OnboardingReport) bool {
 	return len(report.Checks) > 0 && report.CoexistenceStatus == "verified"
 }
 func birthHostReady(ctx context.Context, cfg OnboardingConfig, probe OnboardingProbe) error {
+	return commissionedHostReady(ctx, cfg, probe, false)
+}
+
+func commissionedHostReady(ctx context.Context, cfg OnboardingConfig, probe OnboardingProbe, withdrawal bool) error {
 	if ctx == nil || ctx.Err() != nil || cfg.SetupStateFile == "" || !cfg.RequireCleanSetupRecord {
 		return ErrHeld
 	}
@@ -39,6 +44,11 @@ func birthHostReady(ctx context.Context, cfg OnboardingConfig, probe OnboardingP
 	cfg.RequireCleanSetupRecord = false
 	cfg.SetupStateFile = ""
 	report := checkHostOnboarding(ctx, cfg, probe)
+	// A withdrawal consumes no new backing space. Preserve the independent
+	// filesystem and host checks, including the configured positive floor.
+	if withdrawal && cfg.MinFreeBytes > 0 {
+		report.MissingItems = slices.DeleteFunc(report.MissingItems, func(item string) bool { return item == "insufficient_storage_headroom" })
+	}
 	if !eligibleForHostBirth(report) {
 		return ErrHeld
 	}
@@ -65,6 +75,16 @@ type InitialHostCommission struct {
 // VerifyHostCommission retains the immutable first scope under the root-owned
 // ext4 host journal. The resulting proof cannot create a runnable route.
 func VerifyHostCommission(ctx context.Context, root string, cfg OnboardingConfig, claim InitialHostCommission) error {
+	return verifyCommission(ctx, root, cfg, claim, false)
+}
+
+// VerifyWithdrawalCommission permits only cleanup of an existing, sealed
+// identity. It cannot initialize a host or authorize allocation.
+func VerifyWithdrawalCommission(ctx context.Context, root string, cfg OnboardingConfig, claim InitialHostCommission) error {
+	return verifyCommission(ctx, root, cfg, claim, true)
+}
+
+func verifyCommission(ctx context.Context, root string, cfg OnboardingConfig, claim InitialHostCommission, withdrawal bool) error {
 	if os.Geteuid() != 0 || !claim.Scope.Valid() || !validHash(claim.ObserverLeaf) || !validHash(claim.ServerSPKI) || claim.Scope.Host != cfg.Host || claim.Scope.OnboardingSHA256 != cfg.Digest() {
 		return ErrHeld
 	}
@@ -78,7 +98,7 @@ func VerifyHostCommission(ctx context.Context, root string, cfg OnboardingConfig
 		}
 		return os.ReadFile(path)
 	}
-	if birthHostReady(ctx, cfg, probe) != nil || claim.BootID != probe.CheckHostBootID() {
+	if commissionedHostReady(ctx, cfg, probe, withdrawal) != nil || claim.BootID != probe.CheckHostBootID() {
 		return ErrHeld
 	}
 	dir, err := lockDirectory(root)
@@ -86,10 +106,10 @@ func VerifyHostCommission(ctx context.Context, root string, cfg OnboardingConfig
 		return err
 	}
 	defer dir.Close()
-	return retainHostCommission(dir, claim)
+	return checkHostCommissionSeal(dir, claim, !withdrawal)
 }
 
-func retainHostCommission(dir *os.File, claim InitialHostCommission) error {
+func checkHostCommissionSeal(dir *os.File, claim InitialHostCommission, initialize bool) error {
 	const name = "prospective-host.json"
 	want := canonical(claim)
 	raw, err := readRecord(dir, name)
@@ -99,7 +119,7 @@ func retainHostCommission(dir *os.File, claim InitialHostCommission) error {
 		}
 		return nil
 	}
-	if !errors.Is(err, errRecordAbsent) {
+	if !initialize || !errors.Is(err, errRecordAbsent) {
 		return ErrHeld
 	}
 	// A missing seal can only initialize a pristine host generation journal.

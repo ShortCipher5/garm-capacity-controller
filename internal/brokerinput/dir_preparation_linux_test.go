@@ -217,3 +217,125 @@ func testPreparationCompetitor(t *testing.T, otherRepo string) {
 		t.Fatalf("competing job blocked %+v %v", c, err)
 	}
 }
+
+func TestPreparationShrinkingCeilings(t *testing.T) {
+	v, _, opt := preparationView(t)
+	_, _, source := scStock(t, []scPool{{pool, repo, false}, {scPoolB, repo, false}}, []string{scPoolB}, nil, "linux")
+	obs, err := source.Observe(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	opt.Now = time.Now()
+	s := &v.State
+	s.PendingBirthPools = map[string]admission.PendingBirthPool{}
+	s.PoolProfiles = nil
+	for _, remote := range obs.Pools {
+		s.Config.Pools[remote.ID] = s.Config.Pools[pool]
+		s.PendingBirthPools[remote.ID] = admission.PendingBirthPool{Host: "host", Repository: repo, SourceIdentity: obs.SourceIdentity(), PoolFingerprint: remote.OwnershipFingerprint, SizeProfile: "small", Resources: scSize}
+	}
+	r := &s.Policy.Repositories[0]
+	r.MaxRunners = 2
+	r.Pools = append(r.Pools, admission.BrokerPoolPolicy{ID: scPoolB, MaxRunners: 1, MinPrepared: 1})
+	v.WorkflowBoundPools[scPoolB] = true
+	v.PreparationPools[scPoolB] = "host"
+	v.LaneRoutes[scPoolB] = v.LaneRoutes[pool]
+	a := retainPreparation(&v)
+	b := a
+	b.ID, b.Pool = strings.Repeat("d", 64), scPoolB
+	s.DirPreparations = append(s.DirPreparations, b)
+	v.Charges = append(v.Charges, admission.BrokerPlanningCharge{ID: "preparation:" + b.ID, Pool: b.Pool, Host: "host", Resources: scSize})
+	total := admission.Resources{CPU: 2000, RAM: 2000, Disk: 2000, Runners: 2}
+	s.Allocated.Global, s.Allocated.Hosts["host"], s.Config.Global = total, total, total
+	s.Allocated.Pools[b.Pool], s.Allocated.HostPools["host"][b.Pool] = scSize, scSize
+	g := admission.ServerGroup{ID: "44444444-4444-4444-8444-444444444444", Name: "test", Hosts: []string{"host"}, Repositories: []string{repo}, Pools: []string{}, Limit: total}
+	s.Policy.Groups = []admission.ServerGroup{g}
+	run := func(expected string) {
+		t.Helper()
+		var c preparationCall
+		if err := planDirPreparation(t.Context(), &c, v, obs, opt, nil, nil); err != nil || c.pool != expected || c.count > 1 || c.count == 1 && c.id == "" {
+			t.Fatalf("wanted withdrawal %q got %+v %v", expected, c, err)
+		}
+		if s.Allocated.Global != total || s.Allocated.Pools[a.Pool] != scSize || s.Allocated.Pools[b.Pool] != scSize {
+			t.Fatal("withdrawal proposal changed charges")
+		}
+	}
+	run("")
+	r.MaxRunners = 1
+	first := min(pool, scPoolB)
+	run(first)
+	s.DirPreparations[0], s.DirPreparations[1] = b, a
+	run(first)
+	jobs := map[string]int64{queuedKey(obs.Jobs[0]): 42}
+	if plan, _, err := SelectStockLane(v, obs, jobs, opt.Now); err != nil || len(plan.Assignments) != 0 {
+		t.Fatalf("over-budget transfer %+v %v", plan, err)
+	}
+	s.DirPreparations[0].State = "withdrawing"
+	run("")
+	s.DirPreparations[0].State = "preparing"
+	s.DirPreparations[0].BackingDigest = ""
+	run(scPoolB)
+	s.DirPreparations[0] = b
+	r.MaxRunners = 2
+	s.Policy.Groups[0].Limit.Disk = 0
+	run("")
+	s.Policy.Groups[0].Limit.Runners = 1
+	run(first)
+	s.Policy.Groups[0].Limit = total
+	s.Policy.Groups[0].ProfileLimits = map[string]int64{"small": 1}
+	run(first)
+	s.Policy.Groups[0].ProfileLimits = nil
+	s.Config.Global = scSize
+	run(first)
+	s.Config.Global = total
+	host := s.Config.Hosts["host"]
+	host.Budget.CPU = 1000
+	s.Config.Hosts["host"] = host
+	run(first)
+	host.Budget = total
+	s.Config.Hosts["host"] = host
+	cfg := s.Config.Pools[b.Pool]
+	cfg.Budget.RAM = 500
+	s.Config.Pools[b.Pool] = cfg
+	run(b.Pool)
+}
+
+func TestPreparationInventoryHoldOnlyAllowsExplicitWithdrawal(t *testing.T) {
+	v, obs, opt := preparationView(t)
+	p := retainPreparation(&v)
+	var c preparationCall
+	run := func(g PreparationGuard) error { return withdrawStoppedPreparation(t.Context(), &c, v, obs, opt, g) }
+	v.State.Ready = false
+	if err := run(nil); err != nil || c.count != 0 {
+		t.Fatal("hold alone triggered withdrawal", err)
+	}
+	target := &v.State.Policy.Repositories[0].Pools[0]
+	target.MinPrepared = 0
+	if err := run(func(string) error { return tier1writer.ErrFenced }); !errors.Is(err, tier1writer.ErrFenced) || c.count != 0 {
+		t.Fatal("gateway fence ignored", err)
+	}
+	v.Charges[0].ID = "foreign"
+	if err := run(nil); err == nil || c.count != 0 {
+		t.Fatal("missing charge accepted")
+	}
+	v.Charges[0].ID = "preparation:" + p.ID
+	fingerprint := obs.Pools[0].OwnershipFingerprint
+	obs.Pools[0].OwnershipFingerprint = "foreign"
+	if err := run(nil); err == nil || c.count != 0 {
+		t.Fatal("changed pool accepted")
+	}
+	obs.Pools[0].OwnershipFingerprint = fingerprint
+	if err := run(nil); err != nil || c.count != 1 || c.id != p.ID || c.pool != p.Pool || c.generation != p.Generation || c.sequence != v.State.Sequence || v.State.Allocated.Global != p.Size {
+		t.Fatal("explicit withdrawal refused", c, err)
+	}
+	target.MinPrepared = 1
+	host := v.State.Config.Hosts[p.Host]
+	host.Mode = "draining"
+	v.State.Config.Hosts[p.Host] = host
+	if err := run(nil); err != nil || c.count != 2 || c.id != p.ID {
+		t.Fatal("drain refused", err)
+	}
+	v.State.DirPreparations[0].State = "withdrawing"
+	if err := run(nil); err != nil || c.count != 2 {
+		t.Fatal("duplicate withdrawal", err)
+	}
+}

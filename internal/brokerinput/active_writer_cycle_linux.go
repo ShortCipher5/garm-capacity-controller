@@ -74,6 +74,12 @@ func activeGrantCycleWithIssuer(ctx context.Context, writer *tier1writer.Client,
 	if err != nil {
 		return GrantCycleResult{}, 0, err
 	}
+	if !planState.State.Ready {
+		if err := withdrawStoppedPreparation(ctx, writer, planState, observation, opt, guard); err != nil {
+			return GrantCycleResult{}, 0, err
+		}
+		return GrantCycleResult{}, 0, capacitybroker.ErrSnapshot
+	}
 	if _, _, err = enrolledCycle(activeIdleTargets(planState, observation), planState.Charges, activeGrantDemand(planState, observation), sourceIdentity, opt, ttl); err != nil {
 		return GrantCycleResult{}, 0, err
 	}

@@ -242,7 +242,7 @@ func run(ctx context.Context, mode, path string) error {
 	var observers sync.WaitGroup
 	if prepKey != nil {
 		platform.PrepareFromBacking = dircustody.PrepareHostGenerationFromBacking
-		observers.Go(func() { platform.ObservePreparations(observe, prepKey, ready) })
+		observers.Go(func() { platform.ObservePreparations(observe, prepKey, ready, commission.withdrawalReady) })
 	}
 	observers.Go(func() { platform.ObserveReleases(observe) })
 	defer func() { cancel(); observers.Wait() }()

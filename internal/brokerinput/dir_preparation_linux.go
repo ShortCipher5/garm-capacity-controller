@@ -56,6 +56,10 @@ func matchPrepared(v tier1writer.PlanningStateResponse, s capacitybroker.Snapsho
 	if err != nil || len(originals) == 0 {
 		return nil, err
 	}
+	blocked, _, err := preparationBudget(v.State, s)
+	if err != nil {
+		return nil, err
+	}
 	enabled := map[string]bool{}
 	for _, remote := range obs.Pools {
 		enabled[remote.ID] = remote.Enabled && remote.MinIdleRunners == 0
@@ -69,7 +73,7 @@ func matchPrepared(v tier1writer.PlanningStateResponse, s capacitybroker.Snapsho
 			}
 			pool := s.Pools[target.ID]
 			route := v.LaneRoutes[target.ID]
-			if original.State == "prepared" && original.BackingDigest != "" && enabled[target.ID] && target.MaxRunners > 0 &&
+			if !blocked[target.ID] && original.State == "prepared" && original.BackingDigest != "" && enabled[target.ID] && target.MaxRunners > 0 &&
 				route.Host == original.Host && route.Group == original.GroupID && s.Hosts[original.Host].AcceptNew && slices.Contains(pool.Hosts, original.Host) {
 				slots[target.ID] = 1
 			}
@@ -186,6 +190,13 @@ func planDirPreparation(ctx context.Context, w preparationPlanner, v tier1writer
 			return dispatch(p.Pool, p.ID)
 		}
 	}
+	_, excess, err := preparationBudget(state, snap)
+	if err != nil {
+		return err
+	}
+	if excess.ID != "" {
+		return dispatch(excess.Pool, excess.ID)
+	}
 	for _, a := range plan.Assignments {
 		if !a.Warm {
 			return nil
@@ -279,4 +290,70 @@ func planDirPreparation(ctx context.Context, w preparationPlanner, v tier1writer
 		}
 	}
 	return dispatch(a.Pool, "")
+}
+
+// An inventory hold can itself be caused by insufficient free space. The
+// operator can still stop an exact existing preparation. Only an explicit
+// policy reduction or host stop can trigger this request, never missing
+// evidence. The caller continues to report the hold after dispatch.
+func withdrawStoppedPreparation(ctx context.Context, w preparationPlanner, v tier1writer.PlanningStateResponse, obs garmapi.DemandObservation, opt capacitybroker.Options, guard PreparationGuard) error {
+	s := v.State
+	if s.Ready || !v.ConcurrentDirPools || len(s.DirPreparations) == 0 {
+		return nil
+	}
+	until := obs.StartedAt.Add(min(opt.MaxAge, s.Config.MaxObservationAge, time.Minute))
+	if s.Sequence <= 0 || v.Generation == 0 || admission.ValidateBrokerPolicy(s.Policy) != nil || obs.SourceIdentity() == "" || obs.Digest == "" || obs.FinishedAt.Before(obs.StartedAt) || obs.FinishedAt.After(opt.Now) || !opt.Now.Before(until) {
+		return capacitybroker.ErrSnapshot
+	}
+	var candidate admission.DirPreparation
+	for _, p := range s.DirPreparations {
+		host, ok := s.Config.Hosts[p.Host]
+		if !ok || p.ID == "" || p.Host == "" || p.Generation != v.Generation || !v.WorkflowBoundPools[p.Pool] || v.PreparationPools[p.Pool] != p.Host {
+			return capacitybroker.ErrSnapshot
+		}
+		if p.State != "preparing" && p.State != "prepared" {
+			continue
+		}
+		for _, r := range s.Policy.Repositories {
+			if r.ID == p.Repository && slices.ContainsFunc(r.Pools, func(t admission.BrokerPoolPolicy) bool {
+				return t.ID == p.Pool && (t.MinPrepared == 0 || host.Mode == "disabled" || host.Mode == "draining")
+			}) && preferWithdrawal(p, candidate) {
+				candidate = p
+			}
+		}
+	}
+	p := candidate
+	if p.ID == "" {
+		return nil
+	}
+	profile, active := s.PoolProfiles[p.Pool]
+	b, pending := s.PendingBirthPools[p.Pool]
+	if active == pending {
+		return capacitybroker.ErrSnapshot
+	}
+	if pending {
+		if b.Host != p.Host {
+			return capacitybroker.ErrSnapshot
+		}
+	} else {
+		b = admission.PendingBirthPool{Repository: profile.Repository, SizeProfile: profile.SizeProfile, Resources: profile.Resources, PoolFingerprint: profile.PoolFingerprint, SourceIdentity: profile.SourceIdentity}
+	}
+	if p.Size != b.Resources || p.Size.Runners != 1 || p.Profile != b.SizeProfile || p.Repository != b.Repository || b.SourceIdentity != obs.SourceIdentity() || b.PoolFingerprint == "" || s.Allocated.Pools[p.Pool] != p.Size ||
+		!slices.ContainsFunc(v.Charges, func(c admission.BrokerPlanningCharge) bool {
+			return c.ID == "preparation:"+p.ID && c.Pool == p.Pool && c.Host == p.Host && c.Resources == p.Size
+		}) ||
+		!slices.ContainsFunc(obs.Pools, func(r garmapi.DiscoveredPool) bool {
+			return r.ID == p.Pool && r.RepositoryID == p.Repository && r.OwnershipFingerprint == b.PoolFingerprint
+		}) {
+		return capacitybroker.ErrSnapshot
+	}
+	if guard != nil {
+		if err := guard(p.Pool); err != nil {
+			return err
+		}
+	}
+	if !time.Now().Before(until) {
+		return capacitybroker.ErrSnapshot
+	}
+	return w.PlanDirPreparation(ctx, v.Generation, s.Sequence, p.Pool, p.ID, until)
 }

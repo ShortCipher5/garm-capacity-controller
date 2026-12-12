@@ -253,10 +253,16 @@ func TestOriginalHostCommissionCannotChangePoolBootOrNativeKey(t *testing.T) {
 	claim := InitialHostCommission{BootID: "first-boot"}
 	claim.Scope.PoolID = "first-pool"
 	claim.Scope.NativeServerKey = "original-key"
-	if err := retainHostCommission(dir, claim); err != nil {
+	if checkHostCommissionSeal(dir, claim, false) == nil {
+		t.Fatal("withdrawal created a new seal")
+	}
+	if err := checkHostCommissionSeal(dir, claim, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := retainHostCommission(dir, claim); err != nil {
+	if err := checkHostCommissionSeal(dir, claim, false); err != nil {
+		t.Fatal("existing seal rejected", err)
+	}
+	if err := checkHostCommissionSeal(dir, claim, true); err != nil {
 		t.Fatal("identical retry refused", err)
 	}
 	for _, mutate := range []func(*InitialHostCommission){
@@ -266,8 +272,37 @@ func TestOriginalHostCommissionCannotChangePoolBootOrNativeKey(t *testing.T) {
 	} {
 		other := claim
 		mutate(&other)
-		if retainHostCommission(dir, other) == nil {
+		if checkHostCommissionSeal(dir, other, false) == nil || checkHostCommissionSeal(dir, other, true) == nil {
 			t.Fatal("first scope was replaced", other)
 		}
+	}
+}
+
+func TestWithdrawalCommissionOnlyRelaxesFreeSpace(t *testing.T) {
+	cfg, probe, _ := makeSyntheticOnboardingFixture(t)
+	if _, err := runHostSetup(t.Context(), cfg, true, probe, true); err != nil {
+		t.Fatal(err)
+	}
+	probe.CheckExt4RW = func(string) (uint64, bool) { return cfg.MinFreeBytes - 1, true }
+	if birthHostReady(t.Context(), cfg, probe) == nil {
+		t.Fatal("low headroom authorized birth")
+	}
+	if err := commissionedHostReady(t.Context(), cfg, probe, true); err != nil {
+		t.Fatal("low headroom blocked withdrawal", err)
+	}
+	bad := probe
+	bad.CheckExt4RW = func(string) (uint64, bool) { return 0, false }
+	if commissionedHostReady(t.Context(), cfg, bad, true) == nil {
+		t.Fatal("unknown filesystem accepted")
+	}
+	bad = probe
+	bad.CheckHostBootID = func() string { return "55555555-5555-4555-8555-555555555555" }
+	if commissionedHostReady(t.Context(), cfg, bad, true) == nil {
+		t.Fatal("changed boot accepted")
+	}
+	bad = probe
+	bad.CheckBPFFS = func(string) bool { return false }
+	if commissionedHostReady(t.Context(), cfg, bad, true) == nil {
+		t.Fatal("missing host enforcement accepted")
 	}
 }

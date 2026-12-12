@@ -24,7 +24,7 @@ type preparationWriter interface {
 var _ preparationWriter = (*tier1writer.Client)(nil)
 
 type preparationOps struct {
-	ready                    func(context.Context) error
+	ready, withdrawalReady   func(context.Context) error
 	prepare, recover, cancel func(context.Context, dircustody.HostGenerationSpec, string) (string, error)
 	withdraw                 func(context.Context, dircustody.HostGenerationSpec, string, string) (string, error)
 }
@@ -40,8 +40,8 @@ func validDigest(s string) bool {
 // ObservePreparations runs only on the commissioned host. The local socket
 // cannot request idle work, select an image, withdraw it or sign a result.
 // A failed poll leaves the writer's original charge in place for retry.
-func (p Platform) ObservePreparations(ctx context.Context, key ed25519.PrivateKey, ready func(context.Context) error) {
-	ops := preparationOps{ready: ready, cancel: dircustody.CancelIdleBacking, prepare: dircustody.PrepareIdleBacking, recover: dircustody.RecoverIdleBacking, withdraw: dircustody.WithdrawIdleBacking}
+func (p Platform) ObservePreparations(ctx context.Context, key ed25519.PrivateKey, ready, withdrawalReady func(context.Context) error) {
+	ops := preparationOps{ready: ready, withdrawalReady: withdrawalReady, cancel: dircustody.CancelIdleBacking, prepare: dircustody.PrepareIdleBacking, recover: dircustody.RecoverIdleBacking, withdraw: dircustody.WithdrawIdleBacking}
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -107,7 +107,11 @@ func (p Platform) pollPreparation(ctx context.Context, key ed25519.PrivateKey, o
 		return ErrHeld
 	}
 	spec, _, err := p.generationSpec(ctx, row.Generation, row.RequestKey, row.Epoch, nil)
-	if err != nil || ops.ready(ctx) != nil {
+	ready := ops.ready
+	if row.State == "withdrawing" {
+		ready = ops.withdrawalReady
+	}
+	if err != nil || ready == nil || ready(ctx) != nil {
 		return ErrHeld
 	}
 	authority, err := check()

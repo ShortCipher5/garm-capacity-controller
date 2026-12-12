@@ -129,6 +129,15 @@ func TestPreparationRequiresDurableMatchingScopeAndRecoversPaused(t *testing.T) 
 	}
 	w.row.State = "withdrawing"
 	w.row.Sequence++
+	ops.ready = func(context.Context) error { return ErrHeld }
+	if poll() == nil || withdrawn != 0 {
+		t.Fatal("missing withdrawal verification accepted")
+	}
+	ops.withdrawalReady = func(context.Context) error { return ErrHeld }
+	if poll() == nil || withdrawn != 0 {
+		t.Fatal("failed withdrawal verification accepted")
+	}
+	ops.withdrawalReady = ready
 	if err := poll(); err != nil || withdrawn != 1 || len(w.reports) != 3 {
 		t.Fatal("withdrawal failed")
 	}
