@@ -208,6 +208,18 @@ For local browser verification, build the web client, then run
 The fixture uses loopback authorities. Installed proof requires separate
 authorization under #907. ZFS requires its own qualification under #892.
 
+Allow free space beyond the configured backing floor. The grant check
+reads available ext4 space **after** preallocation and also requires room
+for the candidate and existing logical disk charges. A tight filesystem can
+pass allocation and then hold a grant. Keep the original charge, restore
+physical headroom and reconcile. Include this case in the disposable test.
+
+For host or repository additions follow the [active reader and gateway
+handoff](../../docs/guarded-dir-scaling.md#refresh-gateway-and-host-demand-without-a-restart).
+Upgrade writer and host birth clients together. The new birth client reads
+the scoped lane authority endpoint. An older writer without that endpoint
+holds new generations until both components agree.
+
 ### Pin the installation
 
 Obtain the full 40-character SHA and exact-head CI run URLs from the reviewed
