@@ -41,7 +41,7 @@ try {
     await expect(row).toContainText(`${j.Run} · attempt ${j.Attempt}`);
     await expect(row).toContainText(`${j.Host} · runner ${j.Runner}`);
     await expect(row).toContainText(`${j.Profile} · revision ${j.Revision}`);
-    await expect(row).toContainText("Completed");
+    await expect(row).toContainText("Completed · Success");
     await row.getByText("CPU, memory and disk", { exact: true }).click();
     await expect(row).toContainText(`average ${j.AverageCPU} mCPU, interval peak ${j.PeakCPU} mCPU`);
     await expect(row).toContainText(`time-weighted mean ${j.MeanRAM} B`);
@@ -58,6 +58,22 @@ try {
       if (label !== "Disk used") await expect(measurement).toContainText("partial coverage");
     }
   }
+  const selected = fixture.jobs[0];
+  const filters = page.getByRole("group", {name:"Filter workflow history"});
+  for (const [name, value] of [["Run ID",selected.Run],["Attempt number",selected.Attempt],["Job ID",selected.Job],["Runner registration ID",selected.Runner]]) {
+    await filters.getByLabel(name,{exact:true}).fill(String(value));
+  }
+  await expect(table.getByRole("row")).toHaveCount(2);
+  await recorded.getByText("Compare weekly runner usage").click();
+  await recorded.getByLabel("Assignment metric").selectOption("used");
+  const comparison = recorded.getByRole("table", {name:"Weekly assignment comparison"});
+  const recent = comparison.getByRole("row").filter({hasText:"Last 7 days"});
+  await expect(recent).toContainText("Success 1");
+  await expect(recent).toContainText("1 of 1");
+  await expect(recent).toContainText(selected.Job + " MiB");
+  await expect(comparison.getByRole("row").filter({hasText:"Previous 7 days"})).toContainText("No observations");
+  await filters.getByRole("button",{name:"Clear filters"}).click();
+  await expect(table.getByRole("row")).toHaveCount(4);
   const sizing = page.getByRole("region", {name: "Runner sizing (advisory)"});
   await sizing.getByRole("button", {name: "Load sizing snapshot"}).click();
   const choices = sizing.getByRole("combobox", {name: "Comparable workflow cohort"});

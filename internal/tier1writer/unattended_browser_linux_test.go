@@ -121,9 +121,10 @@ func checkRetiredTurnoverHistory(t *testing.T, x *tier1writer.UnattendedFixture,
 	}
 	defer response.Body.Close()
 	type recordedJob struct {
-		Job    string                 `json:"job_id"`
-		Runner string                 `json:"runner_id"`
-		Usage  *cihealth.MeasuredWire `json:"measured_runner_allocation"`
+		Conclusion *string                `json:"conclusion"`
+		Job        string                 `json:"job_id"`
+		Runner     string                 `json:"runner_id"`
+		Usage      *cihealth.MeasuredWire `json:"measured_runner_allocation"`
 	}
 	var published struct {
 		History struct {
@@ -137,6 +138,9 @@ func checkRetiredTurnoverHistory(t *testing.T, x *tier1writer.UnattendedFixture,
 		i := slices.IndexFunc(published.History.Jobs, func(v recordedJob) bool { return v.Job == fmt.Sprint(j.JobID) })
 		if i < 0 || published.History.Jobs[i].Runner != fmt.Sprint(j.RunnerID) || published.History.Jobs[i].Usage == nil {
 			t.Fatalf("CI Health handler lost job %d attribution or usage", j.JobID)
+		}
+		if published.History.Jobs[i].Conclusion != nil {
+			t.Fatal("unexpected result without version negotiation")
 		}
 		disk := published.History.Jobs[i].Usage.Disk
 		if disk.State != cihealth.VerifiedUsageVerified || disk.Version != cihealth.DiskWireVersion ||

@@ -200,7 +200,7 @@ function validRecordedJobs(view, observed, scopes, handles) {
   for (const j of view.jobs) {
     const ids = ["repository_id", "workflow_id", "run_id", "attempt", "job_id", "runner_id"];
     if (!exactKeys(j, ["source", ...ids, "observed_at", "started_at", "server", "allocated_millicpu", "allocated_ram_mib", "allocated_disk_mib"],
-        ["completed_at", "execution", "profile", "revision", "run_link_handle", "job_link_handle", "measured_runner_allocation", "first_sample_at", "last_sample_at"]) ||
+        ["completed_at", "conclusion", "execution", "profile", "revision", "run_link_handle", "job_link_handle", "measured_runner_allocation", "first_sample_at", "last_sample_at"]) ||
         !ids.every(k => decimal(j[k])) || !scopes.has([j.source, j.repository_id, j.workflow_id].join(":")) ||
         typeof j.server !== "string" || !j.server.length || j.server.length > 256 || /[\u0000-\u001f\u007f]/.test(j.server) ||
         !["allocated_millicpu", "allocated_ram_mib", "allocated_disk_mib"].every(k => decimal(j[k], true)) ||
@@ -209,6 +209,7 @@ function validRecordedJobs(view, observed, scopes, handles) {
     const at = timestamp(j.observed_at), start = timestamp(j.started_at);
     if (!at || !start || start.exact > at.exact || at.exact > observed.exact ||
         ns(observed) - ns(at) > 30n * 86400n * 1_000_000_000n) return false;
+    if (Object.hasOwn(j, "conclusion") && (!j.completed_at || !terminalConclusions.includes(j.conclusion))) return false;
     if (Object.hasOwn(j, "completed_at") !== Object.hasOwn(j, "execution")) return false;
     if (Object.hasOwn(j, "completed_at")) {
       const end = timestamp(j.completed_at);

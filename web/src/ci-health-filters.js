@@ -1,7 +1,7 @@
 import {ciJobKey} from "./ci-health-client.js";
 import {ciWorkflowKey} from "./ci-health-counts.js";
 
-export const emptyWorkflowFilter = {repo: "", workflow: "", server: "", profile: "", from: "", to: ""};
+export const emptyWorkflowFilter = {run: "", attempt: "", job: "", runner: "", repo: "", workflow: "", server: "", profile: "", from: "", to: ""};
 export const repositoryKey = a => a.source + ":" + a.repository_id;
 
 // Inputs have already passed their independent display leases. Match an exact
@@ -18,16 +18,25 @@ export function matchesWorkflow(a, filter) {
     (!filter.workflow || ciWorkflowKey(a) === filter.workflow);
 }
 
+export function matchesAttempt(a, filter) {
+  const day = a.observed_at.slice(0, 10);
+  return matchesWorkflow(a, filter) && (!filter.run || filter.run === a.run_id) &&
+    (!filter.attempt || filter.attempt === a.attempt) &&
+    (!filter.from || day >= filter.from) && (!filter.to || day <= filter.to);
+}
+
+export function matchesJob(id, placement, filter) {
+  return (!filter.job || filter.job === id) &&
+    (!filter.runner || filter.runner === placement?.runner_id) &&
+    (!filter.server || filter.server === placement?.server) &&
+    (!filter.profile || filter.profile === placement?.profile);
+}
+
 export function filterAttempts(attempts, filter) {
   return attempts.flatMap(a => {
-    const day = a.observed_at.slice(0, 10);
-    if (!matchesWorkflow(a, filter) || filter.from && day < filter.from || filter.to && day > filter.to) return [];
-    if (!filter.server && !filter.profile) return [a];
-    const jobs = a.jobs.filter(j => {
-      const placement = j.executionPlacement ?? j.resource_usage?.measured?.placement;
-      return placement && (!filter.server || placement.server === filter.server) &&
-        (!filter.profile || placement.profile === filter.profile);
-    });
+    if (!matchesAttempt(a, filter)) return [];
+    if (!filter.server && !filter.profile && !filter.job && !filter.runner) return [a];
+    const jobs = a.jobs.filter(j => matchesJob(j.id, j.executionPlacement ?? j.resource_usage?.measured?.placement, filter));
     return jobs.length ? [{...a, jobs}] : [];
   });
 }
@@ -40,6 +49,7 @@ export function withRecordedPlacements(attempts, rows = []) {
   return attempts.map(a => ({...a, jobs:a.jobs.map(j => {
     const r = jobs.get(ciJobKey(a, j.id));
     if (!r || (j.status === "running" ? !!r.completed_at : j.status === "completed" ? !r.completed_at : true) ||
+        j.conclusion && r.conclusion && j.conclusion !== r.conclusion ||
         j.execution && j.execution.nanoseconds !== r.execution?.nanoseconds) return j;
     return {...j, executionPlacement:r};
   })}));

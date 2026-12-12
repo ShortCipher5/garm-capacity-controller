@@ -560,3 +560,50 @@ test("advisory runner sizing loads comparable cohorts and handles unavailable an
   await sizing.getByRole("button",{name:"Load sizing snapshot"}).click();
   await expect(sizing).toContainText("Advisory runner sizing is unavailable.");
 });
+
+test("weekly assignment comparison follows exact job filters and preserves missing measurements", async ({page}) => {
+  const now = Date.now();
+  const at = ms => new Date(now + ms).toISOString();
+  const payload = timing(at(0));
+  payload.coverage = "observed_subset";
+  const a = payload.timing.attempts[0];
+  const row = {source:a.source, repository_id:a.repository_id, workflow_id:a.workflow_id, run_id:a.run_id,
+    attempt:a.attempt, job_id:a.jobs[1].id, runner_id:"9007199254741019", server:"east", profile:"build", revision:"17",
+    started_at:at(-202000), completed_at:at(-2000), observed_at:at(-1000), conclusion:"failure",
+    execution:{basis:"observed_endpoints",nanoseconds:"200000000000"}, allocated_millicpu:"2000", allocated_ram_mib:"1024", allocated_disk_mib:"4096"};
+  const previous = -8 * 86400000;
+  payload.recorded_jobs = {expires_at:at(110000), jobs:[row, {...row, run_id:"9007199254740994", job_id:"9007199254740999",
+    runner_id:"9007199254741018", started_at:at(previous-202000), completed_at:at(previous-2000), observed_at:at(previous-1000), conclusion:"success",
+    first_sample_at:at(previous-201000),last_sample_at:at(previous-11000),
+    measured_runner_allocation:{samples:8,window_ns:"200000000000",
+      cpu:{covered_ns:"190000000000",complete:false,average_millicpu:"1800",peak_interval_millicpu:"1980"},
+      ram:{covered_ns:"190000000000",complete:false,mean_bytes:"524288000",sample_peak_bytes:"536870912",gauge_samples:8},
+      disk:{state:"verified",version:"disk-measured/v2",read:{bytes:"0",covered_ns:"180000000000",complete:false}}}}]};
+  await page.route(overviewRoute,route=>route.fulfill({json:{...overview,ci_health_available:true}}));
+  await page.route(timingRoute,route=>{
+    expect(route.request().headers()["x-garm-ci-recorded-results"]).toBe("leased-v1");
+    return route.fulfill({json:payload});
+  });
+  await page.goto("/");
+  await login(page);
+  await page.getByRole("button",{name:"Load timing snapshot"}).click();
+  const assignments = page.getByRole("region",{name:"Recorded runner assignments"});
+  await expect(assignments).toContainText("Completed · Failure");
+  await assignments.getByText("Compare weekly runner usage").click();
+  await assignments.getByLabel("Assignment metric").selectOption("read");
+  const rows = assignments.getByRole("table",{name:"Weekly assignment comparison"}).getByRole("row");
+  const recent = rows.filter({hasText:"Last 7 days"});
+  const prior = rows.filter({hasText:"Previous 7 days"});
+  await expect(recent).toContainText("Failure 1");
+  await expect(recent).toContainText("0 of 1");
+  await expect(recent.getByText("Unavailable",{exact:true})).toHaveCount(3);
+  await expect(prior).toContainText("Success 1");
+  await expect(prior.getByText("0 B",{exact:true})).toHaveCount(3);
+  const filters = page.getByRole("group",{name:"Filter workflow history"});
+  await filters.getByLabel("Job ID",{exact:true}).fill(row.job_id);
+  await expect(prior).toContainText("No observations");
+  await filters.getByLabel("Runner registration ID").fill("9007199254741018");
+  await expect(assignments).toContainText("No recorded assignments match");
+  await filters.getByRole("button",{name:"Clear filters"}).click();
+  await expect(assignments).toContainText("Completed · Success");
+});

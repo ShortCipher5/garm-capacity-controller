@@ -295,7 +295,9 @@ export function CIHealthTiming({snapshot, now = Date.now(), canNavigate, showHis
   const archived = retainedAttempts(historyVisible ? snapshot.history : null, retainedUsage);
   const attempts = filterAttempts(safeLive, filter);
   const saved = filterAttempts(archived, filter);
-  const showTrends = historyVisible && !filter.from && !filter.to && !filter.server && !filter.profile;
+  const wholeWorkflow = !filter.from && !filter.to && !filter.server && !filter.profile &&
+    !filter.run && !filter.attempt && !filter.job && !filter.runner;
+  const showTrends = historyVisible && wholeWorkflow;
   const scopedGroups = groups.filter(g => matchesWorkflow(g, filter));
   const history = showTrends ? {...snapshot.history, workflows: snapshot.history.workflows.filter(w => matchesWorkflow(w, filter))} : null;
   const active = attempts.filter(activeAttempt);
@@ -339,13 +341,13 @@ export function CIHealthTiming({snapshot, now = Date.now(), canNavigate, showHis
         <h3>Other observed attempts</h3>
         {other.length ? other.map((a) => <AttemptRow key={ciAttemptKey(a)} attempt={a} jobId={jobId} stepId={stepId} openJob={openJob} openRun={openRun} showUsage={usageVisible} />) : <p>No other attempts in this snapshot.</p>}
       </>}
-      {snapshot.recorded_jobs && <RecordedJobs view={snapshot.recorded_jobs} filter={filter} durationText={displayDuration} openJob={openJob} openRun={openRun} />}
-      {scopedGroups.length > 0 && !filter.from && !filter.to && !filter.server && !filter.profile && <WorkflowCounts groups={scopedGroups} />}
+      {snapshot.recorded_jobs && <RecordedJobs results={results} asOf={snapshot.observed_at} view={snapshot.recorded_jobs} filter={filter} durationText={displayDuration} openJob={openJob} openRun={openRun} />}
+      {scopedGroups.length > 0 && wholeWorkflow && <WorkflowCounts groups={scopedGroups} />}
       {history && <>
         <RetainedWorkflowCoverage groups={scopedGroups} history={history} />
         <CIHealthHistory history={history} durationText={displayDuration} retainedUsage={retainedUsage} />
       </>}
-      {historyVisible && !showTrends && <p className="muted">Weekly trends cover whole workflows. Clear the date, server and size filters to see them.</p>}
+      {historyVisible && !showTrends && <p className="muted">Weekly trends cover whole workflows. Clear date, ID, attempt, server and size filters to see them.</p>}
       {historyVisible && archived.length > 0 && <section aria-label="Retained completed attempts">
         <h3>Retained completed attempts</h3>
         <p className="muted">Each attempt shows the most recent retained job observations.</p>

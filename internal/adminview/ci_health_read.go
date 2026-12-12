@@ -15,9 +15,10 @@ const (
 )
 
 type ciUsageResponse struct {
-	expires time.Time
-	body    []byte
-	current func() bool
+	withResults []byte
+	expires     time.Time
+	body        []byte
+	current     func() bool
 }
 
 type ciTimingResponse struct {
@@ -226,9 +227,9 @@ func (s *CIHealthSnapshot) fenceLocked() {
 	}
 }
 
-func (s *CIHealthSnapshot) read() []byte { return s.timingResponse(false, false) }
+func (s *CIHealthSnapshot) read() []byte { return s.timingResponse(false, false, false) }
 
-func (s *CIHealthSnapshot) timingResponse(leasedUsage, leasedRetainedUsage bool) []byte {
+func (s *CIHealthSnapshot) timingResponse(leasedUsage, leasedRetainedUsage, recordedResults bool) []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now, stable := s.wallLocked()
@@ -240,6 +241,9 @@ func (s *CIHealthSnapshot) timingResponse(leasedUsage, leasedRetainedUsage bool)
 	}
 	if s.recorded.body != nil {
 		if len(s.body) > 0 && now.Before(s.recorded.expires) && s.recorded.current() {
+			if recordedResults && s.recorded.withResults != nil {
+				return s.recorded.withResults
+			}
 			return s.recorded.body
 		}
 		s.recorded = ciUsageResponse{}
@@ -309,7 +313,7 @@ func (h *Handler) serveCIHealth(w http.ResponseWriter, r *http.Request, source *
 		versions := r.Header.Values(header)
 		return local && len(versions) == 1 && versions[0] == "leased-v1"
 	}
-	body := source.timingResponse(requested("X-GARM-CI-Usage"), requested("X-GARM-CI-Retained-Usage"))
+	body := source.timingResponse(requested("X-GARM-CI-Usage"), requested("X-GARM-CI-Retained-Usage"), requested("X-GARM-CI-Recorded-Results"))
 	if body == nil {
 		_, _ = w.Write([]byte("{\"state\":\"unavailable\",\"timing\":{\"attempts\":[]}}\n"))
 		return

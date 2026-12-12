@@ -14,6 +14,7 @@ import (
 )
 
 type ciRecordedJob struct {
+	Conclusion      cihealth.Conclusion    `json:"conclusion,omitempty"`
 	Source          string                 `json:"source"`
 	Repository      string                 `json:"repository_id"`
 	Workflow        string                 `json:"workflow_id"`
@@ -106,6 +107,7 @@ func (s *CIHealthSnapshot) PublishDirFleetTiming(ctx context.Context, cycle cihe
 				job.Revision = ciInt(row.Revision)
 			}
 			if !row.CompletedAt.IsZero() {
+				job.Conclusion = cihealthsource.SourceConclusion(row.Conclusion)
 				job.Execution = ciSpan(cihealth.Span{Basis: cihealth.ObservedEndpoints, Duration: row.CompletedAt.Sub(row.StartedAt)})
 			}
 			link, err := source.EnrolledRunLink(ctx, key.RepositoryID, key.RunID)
@@ -142,6 +144,15 @@ func (s *CIHealthSnapshot) PublishDirFleetTiming(ctx context.Context, cycle cihe
 	if len(view.Jobs) == 0 || ctx.Err() != nil {
 		return nil
 	}
+	// Older dashboards validate an exact schema. Both representations share
+	// the same permissions, handles and display deadline.
+	withResults, err := json.Marshal(view)
+	if err != nil {
+		return err
+	}
+	for i := range view.Jobs {
+		view.Jobs[i].Conclusion = cihealth.ConclusionUnknown
+	}
 	bytes, err := json.Marshal(view)
 	if err != nil {
 		return err
@@ -154,11 +165,16 @@ func (s *CIHealthSnapshot) PublishDirFleetTiming(ctx context.Context, cycle cihe
 	if !stable || !s.latest.Equal(at) || len(s.body) == 0 || len(s.body)+len(bytes)+len(field) > maxCIResponseBytes || !now.Before(view.Expires) || !valid() {
 		return nil
 	}
-	body := append([]byte{}, s.body[:len(s.body)-1]...)
-	body = append(body, field...)
-	body = append(body, bytes...)
-	body = append(body, '}')
-	s.recorded = ciUsageResponse{body: body, expires: view.Expires, current: valid}
+	join := func(bytes []byte) []byte {
+		if len(s.body)+len(bytes)+len(field) > maxCIResponseBytes {
+			return nil
+		}
+		body := append([]byte{}, s.body[:len(s.body)-1]...)
+		body = append(body, field...)
+		body = append(body, bytes...)
+		return append(body, '}')
+	}
+	s.recorded = ciUsageResponse{body: join(bytes), withResults: join(withResults), expires: view.Expires, current: valid}
 	for k, v := range jobs {
 		s.jobLinks[k] = v
 	}

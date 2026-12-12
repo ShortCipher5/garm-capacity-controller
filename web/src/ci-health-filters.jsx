@@ -30,9 +30,11 @@ export function WorkflowFilters({attempts, recorded = [], filter, setFilter}) {
         {Array.from(options[key]).sort((a, b) => a[1].localeCompare(b[1])).map(([id, name]) =>
           <option key={id} value={id}>{name}</option>)}
       </select></label>)}
+    {[["run", "Run ID"], ["attempt", "Attempt number"], ["job", "Job ID"], ["runner", "Runner registration ID"]].map(([key, label]) =>
+      <label key={key}>{label} <input inputMode="numeric" value={filter[key]} onChange={e => change(key, e.target.value)} /></label>)}
     <label>Observed from (UTC) <input type="date" value={filter.from} max={filter.to || undefined} onChange={e => change("from", e.target.value)} /></label>
     <label>Observed through (UTC) <input type="date" value={filter.to} min={filter.from || undefined} onChange={e => change("to", e.target.value)} /></label>
     <button type="button" disabled={Object.values(filter).every(v => !v)} onClick={() => setFilter(emptyWorkflowFilter)}>Clear filters</button>
-    <p className="muted">Dates use the last attempt observation. Server and size filters include jobs with a verified execution placement.</p>
+    <p className="muted">Enter exact IDs. Dates use the last observation of each attempt or recorded assignment. Runner, server and size filters include jobs with a verified execution placement.</p>
   </fieldset>;
 }

@@ -17,3 +17,17 @@ test("workflow filters use complete identities, UTC observation dates and each j
   assert.equal(filterAttempts(archived,{...emptyWorkflowFilter,server:"b"}).length,0);
   assert.equal(retainedAttempts(null,usage).length,0);
 });
+
+test("exact run, attempt, job and runner filters preserve large IDs and require verified placements", () => {
+  const job = "9007199254740993", runner = "9007199254740995", run = "9007199254740997";
+  const a = {run_id:run, attempt:"2", observed_at:"2026-12-04T00:00:00Z", jobs:[
+    {id:job, executionPlacement:{runner_id:runner}},
+    {id:"9007199254740992"},
+  ]};
+  const filter = {...emptyWorkflowFilter, run, attempt:"2", job, runner};
+  assert.deepEqual(filterAttempts([a],filter)[0].jobs,[a.jobs[0]]);
+  for (const change of [{run:"9007199254740996"},{attempt:"02"},{job:"9007199254740992"},{runner:"9007199254740996"}]) {
+    assert.deepEqual(filterAttempts([a],{...filter,...change}),[]);
+  }
+  assert.deepEqual(filterAttempts([a],{...emptyWorkflowFilter,job:a.jobs[1].id})[0].jobs,[a.jobs[1]]);
+});
