@@ -25,6 +25,19 @@ func (c mismatchedGuardedStockInventory) Instances(context.Context) ([]gateway.G
 		Name: "foreign", RowID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", SourcePreparationPending: true}}, nil
 }
 
+func TestGuardedInventoryIntervalRespectsLaneFreshness(t *testing.T) {
+	for _, tc := range []struct{ policy, want time.Duration }{
+		{0, 0},
+		{4 * time.Second, 2 * time.Second},
+		{time.Minute, 30 * time.Second},
+		{time.Hour, 30 * time.Second},
+	} {
+		if got := guardedInventoryInterval(tc.policy); got != tc.want {
+			t.Fatalf("inventory policy %s schedules refresh after %s, want %s", tc.policy, got, tc.want)
+		}
+	}
+}
+
 func TestGuardedDirInventoryExpiryAndColdRecovery(t *testing.T) {
 	const maximumAge = 4 * time.Second
 	ctx := t.Context()

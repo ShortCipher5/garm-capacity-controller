@@ -162,6 +162,12 @@ func (c *GuardedDirInventoryReconciler) refresh(ctx context.Context, fence admis
 	return nil
 }
 
+// Lane planning rejects observations older than one minute even when the
+// ledger policy allows longer. Leave half the shorter window for collection.
+func guardedInventoryInterval(maxAge time.Duration) time.Duration {
+	return min(maxAge, time.Minute) / 2
+}
+
 // Start closes any old readiness before exposing active admission on startup.
 // The writer keeps serving diagnostics while waiting for its first bounded read.
 func (c *GuardedDirInventoryReconciler) Start(ctx context.Context) (func(), error) {
@@ -178,23 +184,28 @@ func (c *GuardedDirInventoryReconciler) Start(ctx context.Context) (func(), erro
 	}
 	run, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	// Keep normal policy windows intact, including short configured windows.
-	interval := min(state.Config.MaxObservationAge/2, 2*time.Minute)
+	interval := guardedInventoryInterval(state.Config.MaxObservationAge)
 	if interval <= 0 {
 		cancel()
 		return nil, admission.ErrReconciliation
 	}
 	go func() {
 		defer close(done)
-		tick := time.NewTicker(interval)
-		defer tick.Stop()
 		_ = c.refresh(run, fence)
+		// Give readers a planning window even after a slow collection.
+		// Never queue another barrier while the current one is in flight.
+		timer := time.NewTimer(interval)
+		defer timer.Stop()
 		for {
 			select {
 			case <-run.Done():
 				return
-			case <-tick.C:
+			case <-timer.C:
+				if run.Err() != nil {
+					return
+				}
 				_ = c.Refresh(run)
+				timer.Reset(interval)
 			}
 		}
 	}()
