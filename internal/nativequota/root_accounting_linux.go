@@ -4,7 +4,6 @@ package nativequota
 
 import (
 	"context"
-	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -37,7 +36,7 @@ func parseRootAccounting(raw []byte, want FilesystemIdentity) (RootAccounting, e
 	values := map[string]string{}
 	for _, line := range strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n") {
 		f := strings.Split(line, "\t")
-		if len(f) != 3 || f[0] != want.dataset || values[f[1]] != "" {
+		if len(f) != 3 || f[0] != want.dataset || f[2] == "" || values[f[1]] != "" {
 			return RootAccounting{}, ErrQuota
 		}
 		values[f[1]] = f[2]
@@ -87,11 +86,9 @@ func (r *Reader) readRootAccounting(ctx context.Context, root FilesystemIdentity
 	cmd := exec.CommandContext(ctx, "/proc/self/fd/4", "--root-accounting", root.dataset)
 	cmd.ExtraFiles = []*os.File{binary, helper}
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
-	var out limitedBuffer
-	cmd.Stdout = &out
-	cmd.Stderr = io.Discard
-	if cmd.Run() != nil || ctx.Err() != nil {
-		return RootAccounting{}, ErrQuota
+	out, err := readCommand(ctx, cmd, 4096)
+	if err != nil {
+		return RootAccounting{}, err
 	}
-	return parseRootAccounting(out.Bytes(), root)
+	return parseRootAccounting(out, root)
 }

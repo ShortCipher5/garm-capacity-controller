@@ -4,8 +4,9 @@ package nativeapi
 
 import (
 	"context"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/nativequota"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativequota"
 )
 
 // StorageReclamationTracker owns an actual before-START storage lifetime and
@@ -48,4 +49,20 @@ func (c *Client) ObserveStorageReclamation(ctx context.Context, p Prepared, t St
 		return StorageReclamationObservation{}, ErrNative
 	}
 	return StorageReclamationObservation{o, t.domain, t.policy, t.name, t.resource}, nil
+}
+
+// ConfirmReclaimedDatasetAbsence joins the independent pre-START lifetime
+// and reclamation captures for the same original guest.
+func (c *Client) ConfirmReclaimedDatasetAbsence(ctx context.Context, p Prepared, l DatasetLifetime, t StorageReclamationTracker) (DatasetAbsenceObservation, error) {
+	if c == nil || ctx == nil || ctx.Err() != nil || t.client != c || l.client != c ||
+		t.domain != c.policy.DomainID() || t.policy != c.policy.Digest() || t.name != p.name || !uuid(t.resource) ||
+		l.domain != t.domain || l.policy != t.policy || l.name != t.name || l.resource != t.resource ||
+		!c.matches(p) || c.CheckBoundary(ctx) != nil {
+		return DatasetAbsenceObservation{}, ErrNative
+	}
+	o, err := t.tracker.ConfirmIdentityAbsence(ctx, l.life)
+	if err != nil || c.CheckBoundary(ctx) != nil || ctx.Err() != nil {
+		return DatasetAbsenceObservation{}, ErrNative
+	}
+	return DatasetAbsenceObservation{o, l.domain, l.policy, l.name, l.resource}, nil
 }

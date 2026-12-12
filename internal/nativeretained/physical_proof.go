@@ -161,67 +161,38 @@ func ValidatePhysicalProofDescriptor(d PhysicalProofDescriptor) error {
 			return ErrPhysicalProof
 		}
 	}
-	if d.RootQuotaBytes == 0 || d.PoolSizeBytes == 0 {
+	if d.RootQuotaBytes == 0 || d.PoolSizeBytes == 0 ||
+		d.PoolAllocatedBytes > d.PoolSizeBytes || d.PoolFreeBytes > d.PoolSizeBytes-d.PoolAllocatedBytes {
 		return ErrPhysicalProof
 	}
+	// The owner takes these samples in order under one challenge. Fresh
+	// timestamps from separately collected or reordered reads do not suffice.
+	prior := d.IssuedAt
 	for _, ts := range [...]time.Time{
-		d.IssuedAt, d.CgroupObservedAt, d.NamespaceObservedAt,
-		d.InstanceObservedAt, d.DatasetObservedAt, d.StorageObservedAt,
+		d.StorageObservedAt, d.NamespaceObservedAt, d.InstanceObservedAt,
+		d.CgroupObservedAt, d.DatasetObservedAt,
 	} {
-		if ts.IsZero() {
+		if prior.IsZero() || ts.Before(prior) || ts.Sub(d.IssuedAt) > 5*time.Second {
 			return ErrPhysicalProof
 		}
+		prior = ts
 	}
 	return nil
 }
 
-var physicalProofFields = []string{
-	"version", "challenge", "issued_at",
-	"owner_incarnation", "owner_scope_sha256",
-	"owner", "original", "delete", "storage_backend",
-	"cgroup_inode", "cgroup_removed", "cgroup_observed_at",
-	"namespace_inode", "namespace_terminated", "namespace_observed_at",
-	"instance_absent", "instance_observed_at",
-	"dataset_identity_absent", "dataset_observed_at",
-	"storage_observed_at",
-	"root_guid", "root_quota_bytes", "root_used_bytes", "root_available_bytes",
-	"pool_guid", "pool_load_guid", "pool_freeing_bytes",
-	"pool_allocated_bytes", "pool_free_bytes", "pool_size_bytes",
-}
-
 func strictPhysicalProofJSON(data []byte, target *PhysicalProofDescriptor) error {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	tok, err := dec.Token()
-	if err != nil || tok != json.Delim('{') {
+	// Match the pinned owner's encoding, including nested owner, original
+	// and DELETE records. A top-level field check alone accepts duplicate
+	// and case-folded nested identities.
+	var d PhysicalProofDescriptor
+	if json.Unmarshal(data, &d) != nil {
 		return ErrPhysicalProof
 	}
-	allowed := make(map[string]bool, len(physicalProofFields))
-	for _, f := range physicalProofFields {
-		allowed[f] = true
-	}
-	seen := make(map[string]bool, len(physicalProofFields))
-	for dec.More() {
-		tok, err = dec.Token()
-		k, ok := tok.(string)
-		if err != nil || !ok || !allowed[k] || seen[k] {
-			return ErrPhysicalProof
-		}
-		seen[k] = true
-		var raw json.RawMessage
-		if dec.Decode(&raw) != nil || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-			return ErrPhysicalProof
-		}
-	}
-	tok, err = dec.Token()
-	if err != nil || tok != json.Delim('}') || len(seen) != len(allowed) {
+	canonical, err := json.Marshal(d)
+	if err != nil || !bytes.Equal(bytes.TrimSpace(data), canonical) {
 		return ErrPhysicalProof
 	}
-	if _, err = dec.Token(); err != io.EOF {
-		return ErrPhysicalProof
-	}
-	if json.Unmarshal(data, target) != nil {
-		return ErrPhysicalProof
-	}
+	*target = d
 	return nil
 }
 
@@ -328,7 +299,7 @@ func ObservePhysicalProof(ctx context.Context, c PhysicalProofConfiguration) (Ph
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16385))
 	ended := time.Now()
-	if err != nil || len(raw) > 16384 || ended.Sub(began) > 5*time.Second {
+	if err != nil || reqCtx.Err() != nil || len(raw) > 16384 || ended.Sub(began) > 5*time.Second {
 		return PhysicalProofObservation{}, ErrPhysicalProof
 	}
 	var d PhysicalProofDescriptor

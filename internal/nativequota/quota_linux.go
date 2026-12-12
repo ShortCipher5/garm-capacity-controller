@@ -87,7 +87,7 @@ func (r *Reader) ReadFilesystem(ctx context.Context, dataset string) (Filesystem
 	return parseFilesystem(raw, dataset)
 }
 func parseFilesystem(raw []byte, dataset string) (FilesystemIdentity, error) {
-	if !validDataset(dataset) || len(raw) > 4096 {
+	if !validDataset(dataset) || len(raw) == 0 || len(raw) > 4096 || raw[len(raw)-1] != '\n' {
 		return FilesystemIdentity{}, ErrQuota
 	}
 	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
@@ -114,7 +114,7 @@ func parseFilesystem(raw []byte, dataset string) (FilesystemIdentity, error) {
 }
 
 func (r *Reader) readRaw(ctx context.Context, dataset string) ([]byte, error) {
-	if r == nil || os.Geteuid() != 0 || !validDataset(dataset) {
+	if r == nil || ctx == nil || os.Geteuid() != 0 || !validDataset(dataset) {
 		return nil, ErrQuota
 	}
 	binary, e := pinned(r.config.Binary, r.config.BinarySHA256)
@@ -132,23 +132,33 @@ func (r *Reader) readRaw(ctx context.Context, dataset string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "/proc/self/fd/4", dataset)
 	cmd.ExtraFiles = []*os.File{binary, helper}
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
-	var output limitedBuffer
-	cmd.Stdout = &output
-	cmd.Stderr = io.Discard
-	if cmd.Run() != nil || ctx.Err() != nil {
-		return nil, ErrQuota
-	}
-	return output.Bytes(), nil
+	return readCommand(ctx, cmd, 4096)
 }
 
-type limitedBuffer struct{ bytes.Buffer }
+// Keep bytes.Buffer private. Promoting its ReadFrom method would let
+// io.Copy from the command pipe bypass the Write limit.
+type quotaOutput struct {
+	data  bytes.Buffer
+	limit int
+}
 
-func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if b.Len()+len(p) > 4096 {
+func (b *quotaOutput) Write(p []byte) (int, error) {
+	if len(p) > b.limit-b.data.Len() {
 		return 0, ErrQuota
 	}
-	return b.Buffer.Write(p)
+	return b.data.Write(p)
 }
+
+func readCommand(ctx context.Context, cmd *exec.Cmd, limit int) ([]byte, error) {
+	out := quotaOutput{limit: limit}
+	var diagnostic inventoryDiagnostic
+	cmd.Stdout, cmd.Stderr = &out, &diagnostic
+	if cmd.Run() != nil || ctx.Err() != nil || diagnostic.seen {
+		return nil, ErrQuota
+	}
+	return out.data.Bytes(), nil
+}
+
 func validDataset(s string) bool {
 	if len(s) == 0 || len(s) > 255 {
 		return false
@@ -170,7 +180,7 @@ func validDataset(s string) bool {
 	return true
 }
 func parse(raw []byte, dataset string, want int64, at time.Time) (Observation, error) {
-	if !validDataset(dataset) || want <= 0 || at.IsZero() || len(raw) > 4096 {
+	if !validDataset(dataset) || want <= 0 || at.IsZero() || len(raw) == 0 || len(raw) > 4096 || raw[len(raw)-1] != '\n' {
 		return Observation{}, ErrQuota
 	}
 	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")

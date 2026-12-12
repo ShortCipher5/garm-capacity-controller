@@ -125,6 +125,14 @@ func TestPhysicalRetirementRequiresZFSKernelAndStorageAbsenceAndReleasesOnce(t *
 		{"instance-still-present", func(d *nativeretained.PhysicalProofDescriptor) { d.InstanceAbsent = false }},
 		{"dataset-still-present", func(d *nativeretained.PhysicalProofDescriptor) { d.DatasetIdentityAbsent = false }},
 		{"pool-still-freeing", func(d *nativeretained.PhysicalProofDescriptor) { d.PoolFreeingBytes = 4096 }},
+		{"pre-challenge-storage", func(d *nativeretained.PhysicalProofDescriptor) {
+			d.StorageObservedAt = d.IssuedAt.Add(-time.Millisecond)
+		}},
+		{"old-dataset-absence", func(d *nativeretained.PhysicalProofDescriptor) {
+			d.CgroupObservedAt = d.DatasetObservedAt.Add(time.Millisecond)
+		}},
+		{"pool-overflow", func(d *nativeretained.PhysicalProofDescriptor) { d.PoolAllocatedBytes = ^uint64(0) }},
+		{"impossible-free-space", func(d *nativeretained.PhysicalProofDescriptor) { d.PoolFreeBytes = d.PoolSizeBytes }},
 		{"wrong-generation", func(d *nativeretained.PhysicalProofDescriptor) {
 			d.Original.Generation = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 		}},
