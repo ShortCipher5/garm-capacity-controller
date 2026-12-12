@@ -102,6 +102,12 @@ func (f *activeWriterFixture) commissionFirstScopes(t *testing.T, store *admissi
 			t.Fatal(err)
 		}
 		profile := "small"
+		if layout.concurrent && route.PoolID == f.poolB {
+			if err := store.ProfileUpsert(t.Context(), "medium", 2000, 2048, 6144); err != nil {
+				t.Fatal(err)
+			}
+			profile = "medium"
+		}
 		if layout.concurrent && route.PoolID == fourRoutePoolD {
 			profile = "heavy"
 		}

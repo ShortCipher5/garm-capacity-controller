@@ -414,7 +414,7 @@ func (s *Server) laneReplenishmentReady(ctx context.Context, act admission.Tier1
 		if err != nil {
 			return false
 		}
-		var held int64
+		held := status.PreparationCounts[group]
 		for _, r := range rows {
 			if r.State == "released" {
 				continue
