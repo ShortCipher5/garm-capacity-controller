@@ -55,4 +55,4 @@ Run `./rollback-dir-scaling.sh --operator-config /etc/garm-dir/writer-operator.j
 1. Immediately pause new grants/placements (`capacity-tier1-writer pause`).
 2. Capture current writer status, charges, and held originals (`capacity-tier1-writer status`).
 3. Leave occupied/ambiguous charges, running guests, and all journals untouched.
-4. Optionally export offline v32 ledger snapshots only via `capacity-ledger backup` (never copy a raw live WAL `.db` file alone).
+4. Use `capacity-ledger backup` for supported v32 and active v33 ledgers. Follow [upgrade and rollback](OPERATOR_RUNBOOK.md#upgrade-recovery-rehearsal-and-rollback) for the fenced rehearsal and read-only charge assessment.

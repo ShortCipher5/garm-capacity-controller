@@ -2,10 +2,6 @@
 
 # Consistent SQLite backup and fail-closed restore
 
-For the proposed next broker-policy receipt migration, see the
-[draft schema ownership and rollback plan](broker-policy-receipt-rollout.md).
-It does not change this offline tooling or authorize runtime recovery.
-
 This is a **local offline recovery primitive**, not a live production recovery
 workflow or a backup service. It does not connect to Garm or Incus, stop old
 writers, schedule backups, manage encryption keys, or resume a gateway. No live
@@ -284,3 +280,25 @@ migration, and stored terminal observations are not release or fencing authority
 The offline file exporter accepts owned schemas from version 1 through the
 running build's `sqliteCurrentVersion`. It inspects sources read-only and migrates
 only the new exported artifact.
+
+
+## Loss of the canonical writer
+
+A recoverable service interruption and permanent loss of the authoritative
+ledger have different recovery procedures. For an interruption, recover the
+original durable database including its WAL under the original ownership,
+verify the independent writer generation and original custody heads, and
+follow the [operator runbook](../deploy/guarded-dir/OPERATOR_RUNBOOK.md#upgrade-recovery-rehearsal-and-rollback).
+Acquire a new reconciliation barrier before collecting the complete bounded
+inventory. Preserve uncertain operations and keep their charges.
+
+If only an older archive survives, keep admission and external replay fenced.
+An inventory alone cannot reconstruct later claims, accepted requests, one-use
+registrations or releases. Keep the assessment and all newer independent
+records. Escalate permanent loss to the site authority. The supported route
+is to recover the original state from independently retained storage.
+A future design that issues a replacement writer from a restore would need
+an independently durable post-snapshot operation log, proven revocation of
+all old writers and credentials, a complete identity-preserving replay
+contract and an approved failover drill. No existing CLI flag supplies that
+authority. An empty replacement ledger cannot inherit charged capacity.

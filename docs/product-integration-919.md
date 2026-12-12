@@ -11,7 +11,7 @@ contains main at `090d2d95`, the four-route writer, the dashboard and adoption
 branches, and the previously local active enrollment work at `324efec8`.
 The Dockerfile conflict was resolved against the hash of the actual file.
 
-| Draft | Reviewed head | Disposition |
+| PR | Reviewed head | Disposition |
 | --- | --- | --- |
 | #917 | `20a67338` | Ancestor through #920. Preserve no-prestage turnover, first-birth commissioning and the deployment renderer. |
 | #920 | `53da607a` | Integrated base with separate original custody for each stock pool. |
@@ -26,8 +26,7 @@ The Dockerfile conflict was resolved against the hash of the actual file.
 | #814 | `11fbf054` | Dormant pressure review issuer. Excluded from the active authority path. |
 
 Land the combined revision through its consolidated pull request. Preserve
-the original heads and review threads as evidence. The separate or deferred
-items remain tracked in their original drafts.
+the original heads and review threads as evidence. The following closeout dispositions supersede the original draft statuses.
 
 ## Behavior and evidence
 
@@ -68,7 +67,7 @@ rehearse restore under a fenced former writer. Reconcile a complete fresh
 inventory after the durable barrier. Never discard unknown originals,
 reformat a host, or restore over a newer live generation to undo an upgrade.
 
-Hosted qualification remains deferred. Review the exact combined SHA,
+All 20 checks on #926 and the three workflows on the merged main revision passed. For subsequent changes review the exact combined SHA,
 required checks, stock compatibility, operator browser journeys and separate
 installed DIR and ZFS evidence before any release decision.
 
@@ -126,3 +125,35 @@ The table traces the operator behavior through the combined source.
 - #893, #904, #894 and #919 track the installed operator and measurement
   journeys. Production activation requires separate authorization after
   installed qualification. See the operator runbook for rollback.
+
+
+## Engineering closeout after #926
+
+Main integrated #926 at `0b0dafc910179371bc4787905afeaa8df2255fb1`. The
+eight overlapping PRs closed with their review threads preserved. The
+remaining source review led to these dispositions.
+
+- #477 contributed the inert workflow and bounded, reviewed case and
+  attempt correlation to the [paired collector](../deploy/runtime/trusted-job-recovery/README.md#collect-exact-paired-job-observations).
+  The original single-project dispatch driver assumes a different topology.
+  Operator dispatch and independent physical evidence remain site responsibilities.
+- #483 belongs to the deferred test analytics scope in #268. Preserve
+  independent producer enrollment, revocation, exact job and archive binding,
+  and publication-time revalidation before considering that path.
+- #814 targets a dormant issuer. The active gateway already validates the
+  pressure public key with `ed25519key.ValidPublicKey`. Any new issuer needs
+  separate role, evidence and revocation review.
+
+Use one independently commissioned pool for each concurrent slot. The stock
+pool ID selects the exact approved route and custody scope. The admin console
+can stage multiple pools and reuse their returned IDs. Sharing one commissioned
+identity between simultaneous originals would require a new identity and
+recovery contract. Existing host adoption verifies a signed monitoring receipt.
+Legacy resources without durable ownership records require reconciliation by
+the original owner before new capacity can be commissioned.
+
+Use [the active monitoring roster](admin-ui.md#update-active-writer-os-monitoring)
+when adding hosts, [the idle policy](stock-idle-eligibility.md) for registered
+and prepared minimums, and [the recovery procedure](backup-restore.md) for
+offline archive assessment. Record the reviewed source and exact binaries
+again for each installed trial.
