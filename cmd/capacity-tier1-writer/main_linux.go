@@ -210,6 +210,14 @@ func validateServeConfig(cfg writerServeConfig) error {
 		}
 	}
 
+	if d := cfg.FleetDashboard; d != nil && d.EnrollmentApprovalsFile != "" {
+		if cfg.GuardedDirJobs == nil || d.WriteToken == "" || cfg.GuardedDirRollout == nil || !cfg.GuardedDirRollout.CommissionedLiveReady() {
+			return errConfig
+		}
+		if _, err := loadFleetJobApprovals(d); err != nil {
+			return err
+		}
+	}
 	if cfg.fleetDashboardEnabled != (cfg.FleetDashboard != nil) || cfg.FleetDashboard != nil && !cfg.FleetDashboard.Listener.valid() {
 		return errConfig
 	}
@@ -439,15 +447,19 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 			return err
 		}
 		for _, scope := range active.Spec.Scopes {
-			if !active.Spec.GuardsDirPool(scope.PoolID) {
+			if !active.Spec.IsPoolDetached(scope.PoolID) && !active.Spec.GuardsDirPool(scope.PoolID) {
 				return errWriterJobLifecycle
 			}
 		}
 	}
 
-	var guardedDirSource *demandobserver.CIHealthSource
+	var guardedDirSource *demandobserver.FleetJobSources
 	if cfg.GuardedDirJobs != nil {
-		guardedDirSource, err = openWriterLifecycleSource(*cfg.GuardedDirJobs)
+		demand, loadErr := demandobserver.Load(cfg.GuardedDirJobs.GitHubConfig)
+		if loadErr != nil {
+			return errWriterJobLifecycle
+		}
+		guardedDirSource, err = demandobserver.NewFleetJobSources(demand, demandobserver.CIHealthInput{Enabled: true, Repositories: cfg.GuardedDirJobs.Repositories})
 		if err != nil {
 			return err
 		}
@@ -466,7 +478,7 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 		defer stopInventory()
 	}
 	if cfg.GuardedDirJobs != nil {
-		stopJobs, err := startWriterGuardedDirJobs(ctx, srv, cfg.GuardedDir, *cfg.GuardedDirJobs, guardedDirSource)
+		stopJobs, err := startWriterGuardedDirJobs(ctx, srv, cfg, guardedDirSource)
 		if err != nil {
 			return err
 		}

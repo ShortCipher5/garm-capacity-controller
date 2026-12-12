@@ -79,16 +79,15 @@ func TestActiveFleetExpansionBrowser(t *testing.T) {
 	if assetPath == "" {
 		t.Skip("set GARM_EXPANSION_BROWSER_ASSETS to the built console assets")
 	}
-	t.Run("existing-group", func(t *testing.T) { runActiveFleetExpansionBrowser(t, assetPath, false) })
-	t.Run("new-group", func(t *testing.T) { runActiveFleetExpansionBrowser(t, assetPath, true) })
+	t.Run("existing-group", func(t *testing.T) { runActiveFleetExpansion(t, assetPath, false) })
+	t.Run("new-group", func(t *testing.T) { runActiveFleetExpansion(t, assetPath, true) })
 }
 
-func runActiveFleetExpansionBrowser(t *testing.T, assetPath string, createGroup bool) {
-	assets, err := os.OpenRoot(assetPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer assets.Close()
+func TestActiveFleetExpansionJobRestart(t *testing.T) {
+	runActiveFleetExpansion(t, "", false)
+}
+
+func runActiveFleetExpansion(t *testing.T, assetPath string, createGroup bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
 	defer cancel()
 
@@ -448,21 +447,118 @@ func runActiveFleetExpansionBrowser(t *testing.T, assetPath string, createGroup 
 		Enabled: true, IntervalSeconds: 60, MaxBackoffSeconds: 60, InitialFrom: time.Now().UTC().Add(-time.Hour),
 		CheckpointPath: "unused", GitHubEndpoint: githubAPI.URL, GitHubAuthority: "github.example", GitHubCAFile: githubCA, GitHubTokenFile: githubToken,
 	}
+	// Neither the startup source nor its rollout knows the new host/repository.
+	cfg.FleetDashboard.EnrollmentApprovalsFile = filepath.Join(credDir, "approvals.json")
+	approval := fleetJobApproval{PoolID: poolC, Repository: demandobserver.CIHealthRepositoryPin{GarmID: repoC, GitHubID: 32}, GitHubURL: "https://github.example/example/repo-c", Rollout: *cfg.GuardedDirRollout}
+	approval.Rollout.AllowedRepositoryIDs = []int64{32}
+	approval.Rollout.AllowedWorkflowIDs = []int64{42}
+	data, err := json.Marshal([]fleetJobApproval{approval})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.FleetDashboard.EnrollmentApprovalsFile, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.GuardedDirRollout.AllowedRepositoryIDs = []int64{30, 31}
+	cfg.GuardedDirRollout.AllowedWorkflowIDs = []int64{40, 41}
+	cfg.GuardedDirRollout.AdmittedHosts = map[string]tier1writer.GuardedDirHostAdmission{"host-a": {Host: "host-a", HostMode: "dedicated_host", OnboardingConfigSHA256: strings.Repeat("1", 64), Eligible: true, Commissioned: true}}
 	var ghInput demandobserver.CIHealthInput
 	ghInput.Enabled = true
 	for _, item := range []struct {
 		repo, owner, name string
 		id                int64
-	}{{repoA, "example", "repo-a", 30}, {repoB, "example", "repo-b", 31}, {repoC, "example", "repo-c", 32}} {
+	}{{repoA, "example", "repo-a", 30}, {repoB, "example", "repo-b", 31}} {
 		ghCfg.Repositories = append(ghCfg.Repositories, demandrepair.Repository{GarmID: item.repo, Host: "github.example", Owner: item.owner, Name: item.name})
 		ghInput.Repositories = append(ghInput.Repositories, demandobserver.CIHealthRepositoryPin{GarmID: item.repo, GitHubID: item.id})
 	}
-	jobsSource, err := demandobserver.NewCIHealthSource(ghCfg, ghInput)
+	jobsSource, err := demandobserver.NewFleetJobSources(ghCfg, ghInput)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer jobsSource.Close()
 
+	if assetPath == "" {
+		stopReconcile()
+		<-reconcileDone
+		m := newFleetEnrollmentManager(srv, cfg, reconciler, jobsSource, nil)
+		defer m.Close()
+		if err := m.Load(ctx); err != nil {
+			t.Fatal(err)
+		}
+		recipe, ok := m.currentRecipe("host-c-pool-c")
+		if !ok || jobsSource.Reader(repoC) != nil {
+			t.Fatal("preview should not install a reader")
+		}
+		hostObs, err := recipe.FirstBirth.Host.Observe(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stockObs, err := stockidentity.Observe(ctx, recipe.Transport)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := recipe.Request
+		req.SizeProfile = "small"
+		req.ExpectedResources = recipe.AllowedSizes["small"]
+		birth := admission.NewProspectiveBirthScope(lineageID, hostObs, stockObs, req, req.ExpectedResources)
+		in := admission.ActiveScopeEnrollment{Host: hC.host, PoolID: poolC, GroupID: groupID, RepositoryID: repoC, HostBudget: budget, PoolBudget: budget, RepositoryWeight: 1, Birth: &birth, Reason: "extend commissioned fleet"}
+		review, err := srv.Store().ReviewActiveScopeEnrollment(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in.Review = review.Review
+		_, auth, err := srv.Store().LookupTier1Activation(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env := admission.Tier1WriterEnvelope{Generation: auth.Generation, OperationID: strings.Repeat("8", 64), Role: admission.Tier1RoleOperator, CallerFingerprint: operatorFP}
+		if _, _, _, err := srv.Store().EnrollActiveScope(ctx, env, in, hostObs, stockObs, hC.policy); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Load(ctx); err != nil {
+			t.Fatal(err)
+		}
+		reader := jobsSource.Reader(repoC)
+		if reader == nil || !m.templates[hC.host+"\x00"+poolC] {
+			t.Fatal("missing committed template or reader")
+		}
+		if err := os.WriteFile(cfg.FleetDashboard.EnrollmentApprovalsFile, []byte("[]"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := m.currentRecipe("host-c-pool-c"); ok {
+			t.Fatal("removed approval enabled new enrollment")
+		}
+		if jobsSource.Reader(repoC) != reader || !reader.LifetimeActive() {
+			t.Fatal("running reader lost")
+		}
+		if err := os.WriteFile(cfg.FleetDashboard.EnrollmentApprovalsFile, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		m.Close()
+		jobsSource.Close()
+		if err := srv.Close(); err != nil {
+			t.Fatal(err)
+		}
+		restored, err := tier1writer.NewServer(ctx, tier1writer.ServerConfig{Database: db, IdentityFile: id, ServerTLS: writerTLS})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer restored.Close()
+		jobs, err := demandobserver.NewFleetJobSources(ghCfg, ghInput)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer jobs.Close()
+		next := newFleetEnrollmentManager(restored, cfg, &tier1writer.GuardedDirInventoryReconciler{Store: restored.Store(), Hosts: map[string]tier1writer.GuardedDirHostInventory{}}, jobs, nil)
+		defer next.Close()
+		if err := next.Load(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !next.templates[hC.host+"\x00"+poolC] || !exactJobReader(jobs.Reader(repoC), bundle["lane_template"].(writerGuardedDirConfig)) {
+			t.Fatal("restart lost dynamic jobs or template")
+		}
+		return
+	}
 	stop, err := startWriterFleetDashboard(ctx, srv, cfg, nil, reconciler, jobsSource)
 	if err != nil {
 		t.Fatal(err)

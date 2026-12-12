@@ -175,3 +175,75 @@ older saved target. For independently commissioned routes that accept ordinary
 spare runners, the active grant cycle accounts for the observed stock minimum
 and saved warm target, subject to the stock maximum and all ledger ceilings.
 Stock GARM still owns creation and retirement of those runners.
+
+## Adding a repository to an active guarded writer
+
+Keep the writer's GitHub API endpoint, authority, CA and rotating token path in
+the protected configuration selected by `guarded_dir_jobs.github_config`.
+The startup repository pins continue to work with previously approved hosts
+and workflows. To authorize new repositories or hosts without restarting,
+configure `fleet_dashboard.enrollment_approvals_file` at commissioning time.
+Use an absolute path to a private file owned by the writer, outside
+`fleet_dashboard.enrollment_dir`. Restrict publishing access to the rollout
+authority independently of the team staging bundles. Start with an empty JSON
+array and replace the file atomically when approving a scope.
+
+When this file is configured, each staged lane template requires its own
+approval. Keep at most 128 entries and 100 distinct active GitHub repositories.
+Each entry contains the following fields.
+
+| Field | Required match |
+| --- | --- |
+| `pool_id` | The commissioned GARM pool ID. Each pool appears once. |
+| `repository` | The exact `garm_id` and numeric `github_id` pair. Both must match the lane and commissioning scope. |
+| `github_url` | The provider's exact HTTPS repository URL on the startup GitHub authority. |
+| `rollout` | A complete `guarded_dir_rollout` policy with one eligible commissioned host, its onboarding digest, one numeric repository ID, and the template's sorted list of workflow IDs. |
+
+The writer must already be in commissioned live mode. A new approval cannot
+override a disabled host or change the original host's identity. Use the
+[active enrollment flow](admin-ui.md) to review and enroll the staged scope.
+The writer checks approval during review and confirmation. It installs the
+reader only for an enrolled scope. Readers share the existing GitHub transport
+and throttle. A new reader cannot change another repository's authorization.
+
+Keep approved files and bundles available through drain and retirement so
+a restart can reconstruct the original readers and lane templates. Removing
+a file does not revoke a running reader, drain a pool or release any charge.
+Pause and drain through the active writer, verify detachment, then withdraw
+the corresponding approval and bundle. Detached pools are skipped on restart.
+
+### Refresh gateway and host demand without a restart
+
+Configure these optional paths during initial commissioning. Each file must
+be an absolute path to an owner-only regular file under the control of the
+respective service operator. Publish by atomic replacement. Keep each
+service's existing TLS and credential configuration. These files have no
+endpoint, key or credential fields.
+
+* On the stateless gateway, use
+  `active_tier1_writer.additional_lanes_file` only when all startup scopes
+  are guarded lane pools. Start with `{"lanes":[]}`. For each new pool add
+  one object with `repository_id` (GARM UUID) and `scope`. The scope has
+  the same `controller`, `pool_id`, `provider_name` and
+  `client_fingerprint` fields as a startup stock provider scope.
+  Obtain the provider leaf fingerprint independently. Pool IDs and client
+  leaves must be unique across all scopes. A staged change cannot replace
+  an original startup route. The allocator loads this input once per cycle
+  and checks its digest again before granting. Invalid input blocks new
+  grant cycles and added routes. Startup leaves retain their recovery path.
+* On **every** participating provisioner, use
+  `demand_garm.additional_demand_file` with the managed stock reader.
+  Start with `{"providers":[],"repositories":[]}`. List additional stock
+  provider names and additional repository objects containing `garm_id`,
+  `github_id` (positive numeric ID), `owner` and `name`. Include each
+  repository once across startup and added lists, with at most 100 total.
+  The provisioner reads this input on each poll to compare competing work.
+  It still needs its own commissioned pool, local host and workflow approvals
+  to reserve capacity. A new pool requires a separately commissioned
+  provisioner. Invalid observation input holds new demand.
+
+Stage the observation and gateway additions **before** committing writer
+enrollment. The planners require a complete observation of every active
+pool. Keep the gateway and demand entries through exact retirement and
+detachment. If a reader fails, restore its last approved file and verify
+reconciliation before retrying. Removing an entry does not release capacity.

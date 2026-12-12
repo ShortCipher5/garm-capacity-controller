@@ -23,6 +23,7 @@ import (
 type writerFleetDashboardConfig struct {
 	CommissioningConsoleOrigin string                         `json:"commissioning_console_origin,omitempty"`
 	BrokerProfileRecipesFile   string                         `json:"broker_profile_recipes_file,omitempty"`
+	EnrollmentApprovalsFile    string                         `json:"enrollment_approvals_file,omitempty"`
 	EnrollmentDir              string                         `json:"enrollment_dir,omitempty"`
 	Listener                   writerJobUsageDashboardConfig  `json:"listener"`
 	WriteToken                 string                         `json:"write_token_file,omitempty"`
@@ -31,7 +32,7 @@ type writerFleetDashboardConfig struct {
 
 // The fleet credential is separately commissioned. A narrowly scoped job-usage
 // credential may never acquire fleet inventory or ledger access by enabling this view.
-func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg writerServeConfig, usage *writerJobUsage, reconciler *tier1writer.GuardedDirInventoryReconciler, jobs *demandobserver.CIHealthSource) (func(), error) {
+func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg writerServeConfig, usage *writerJobUsage, reconciler *tier1writer.GuardedDirInventoryReconciler, jobs *demandobserver.FleetJobSources) (func(), error) {
 	store := srv.Store()
 	activation, authority, err := store.LookupTier1Activation(ctx)
 	if err != nil || authority.Status != "active" || authority.AuthorityID != srv.AuthorityID() {
@@ -118,6 +119,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			}
 			manager := newFleetEnrollmentManager(srv, cfg, reconciler, jobs, handler)
 			if err := manager.Load(ctx); err != nil {
+				manager.Close()
 				return nil, err
 			}
 			writer.reviewEnroll = func(call context.Context, draft adminview.ActiveScopeEnrollmentDraft) (admission.ActiveScopeReview, error) {
@@ -136,6 +138,8 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			}
 			writer.reviewDetach = handler.ReviewActiveScopeDetachment
 			writer.detach = func(call context.Context, env admission.Tier1WriterEnvelope, change admission.ActiveScopeDetachment) (admission.ActiveScopeReceipt, bool, int64, error) {
+				manager.mu.Lock()
+				defer manager.mu.Unlock()
 				receipt, replay, seq, err := handler.DetachActiveScope(call, env, change)
 				if err == nil && !replay {
 					srv.RemoveDirLaneTemplate(change.Host, change.PoolID)

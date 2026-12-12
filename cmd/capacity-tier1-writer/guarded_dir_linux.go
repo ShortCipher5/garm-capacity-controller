@@ -67,15 +67,27 @@ type writerGuardedDirConfig struct {
 	CreateSeed           string                           `json:"create_seed_file,omitempty"`
 }
 
-func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, configs []writerGuardedDirConfig, rollout *tier1writer.GuardedDirRolloutPolicy, garm writerGarmConfig, controller string, registerLanes bool, jobs *demandobserver.CIHealthSource) error {
+func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, configs []writerGuardedDirConfig, rollout *tier1writer.GuardedDirRolloutPolicy, garm writerGarmConfig, controller string, registerLanes bool, jobs *demandobserver.FleetJobSources) error {
 	trust, err := securefiles.LoadTLS(garm.TLS)
 	if err != nil {
 		return err
 	}
 	var templates []tier1writer.GuardedDirWriterEnrollment
 	entries := make([]tier1writer.GuardedDirWriterEnrollment, 0, len(configs))
+	active, _, err := server.Store().LookupTier1Activation(ctx)
+	if err != nil {
+		return err
+	}
 	for _, config := range configs {
-		entry, err := buildGuardedDirWriterEnrollment(ctx, server.Store(), trust, config, rollout, garm, controller, jobs)
+		a := config.Route.Allocation
+		if active.Spec.IsPoolDetached(a.GARMPoolID) {
+			continue
+		}
+		reader := jobs.Reader(a.RepositoryID)
+		if jobs != nil && !config.RetainedOnly && (config.LaneTemplateOnly || a.Staged()) && !exactJobReader(reader, config) {
+			return errWriterJobLifecycle
+		}
+		entry, err := buildGuardedDirWriterEnrollment(ctx, server.Store(), trust, config, rollout, garm, controller, reader)
 		if err != nil {
 			return err
 		}
@@ -316,34 +328,42 @@ func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLit
 	return entry, nil
 }
 
-func startWriterGuardedDirJobs(parent context.Context, server *tier1writer.Server, configs []writerGuardedDirConfig, config writerJobLifecycleConfig, source *demandobserver.CIHealthSource) (func(), error) {
+func startWriterGuardedDirJobs(parent context.Context, server *tier1writer.Server, cfg writerServeConfig, sources *demandobserver.FleetJobSources) (func(), error) {
 	store := server.Store()
 	active, authority, err := store.LookupTier1Activation(parent)
 	if err != nil || authority.Status != "active" {
 		return nil, errWriterJobLifecycle
 	}
-	var routes []admission.GuardedDirRoute
-	covered := map[string]bool{}
-	for _, entry := range configs {
-		a := entry.Route.Allocation
-		if entry.LaneTemplateOnly {
-			covered[a.RepositoryID] = true
-			continue
-		}
-		if !a.Staged() {
-			continue
-		}
-		if _, ok := entry.Route.ActivatedOwner(active); !ok {
-			return nil, errWriterJobLifecycle
-		}
-		covered[a.RepositoryID] = true
-		routes = append(routes, entry.Route)
-	}
-	if len(covered) == 0 || len(covered) != len(config.Repositories) {
+	if cfg.GuardedDirJobs == nil || sources == nil {
 		return nil, errWriterJobLifecycle
 	}
-	for _, repo := range config.Repositories {
-		if !covered[repo.GarmID] {
+	covered := map[string]bool{}
+	for _, entry := range cfg.GuardedDir {
+		a := entry.Route.Allocation
+		if !entry.LaneTemplateOnly && !a.Staged() {
+			continue
+		}
+		if !active.Spec.IsPoolDetached(a.GARMPoolID) && !entry.LaneTemplateOnly {
+			if _, ok := entry.Route.ActivatedOwner(active); !ok {
+				return nil, errWriterJobLifecycle
+			}
+		}
+		covered[a.RepositoryID] = true
+	}
+	// A pre-approved repository can be staged in a protected bundle instead
+	// of the startup template list. It still needs an exact locator and pin.
+	if len(covered) < len(cfg.GuardedDirJobs.Repositories) {
+		for _, b := range loadFleetEnrollmentBundles(cfg.FleetDashboard) {
+			if entry := b.LaneTemplate; entry != nil && entry.LaneTemplateOnly && entry.Provider != nil && entry.Route.Allocation.Controller == cfg.Controller && exactJobReader(sources.Reader(entry.Route.Allocation.RepositoryID), *entry) {
+				covered[entry.Route.Allocation.RepositoryID] = true
+			}
+		}
+	}
+	if len(covered) == 0 || len(covered) != len(cfg.GuardedDirJobs.Repositories) {
+		return nil, errWriterJobLifecycle
+	}
+	for _, pin := range cfg.GuardedDirJobs.Repositories {
+		if !covered[pin.GarmID] {
 			return nil, errWriterJobLifecycle
 		}
 	}
@@ -360,13 +380,18 @@ func startWriterGuardedDirJobs(parent context.Context, server *tier1writer.Serve
 				return
 			case <-timer.C:
 			}
-			routes = server.GuardedDirRoutes()
+			routes := server.GuardedDirRoutes()
 			if len(routes) == 0 {
 				timer.Reset(writerJobLifecycleInterval)
 				continue
 			}
 			route := routes[i%len(routes)]
 			key := route.Allocation.RequestKey
+			source := sources.Reader(route.Allocation.RepositoryID)
+			if source == nil {
+				timer.Reset(writerJobLifecycleInterval)
+				continue
+			}
 			cycle, stop := context.WithTimeout(life, 45*time.Second)
 			cursor, _ := source.ObserveGuardedDirJobs(cycle, store, authority.Generation, route, cursors[key], writerJobLifecycleLookback)
 			stop()

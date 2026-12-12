@@ -232,3 +232,8 @@ qualified evidence source in this diagnostic, so its verdict conveys no release
 authority. The endpoint returns the complete bounded result or HTTP 503.
 Released history is excluded. For guarded dir, use the hold counts and next
 action in the [Tier 1 writer's status](guarded-dir-scaling.md).
+
+For a new repository or provider, also complete the [independent writer,
+gateway and provisioner approvals](guarded-dir-scaling.md#refresh-gateway-and-host-demand-without-a-restart).
+A saved fleet entry alone does not authorize provider requests or extend
+the provisioner's local workflow list.

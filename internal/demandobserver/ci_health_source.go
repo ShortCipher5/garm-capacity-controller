@@ -34,6 +34,10 @@ type CIHealthSource struct {
 }
 
 func NewCIHealthSource(c Config, in CIHealthInput) (*CIHealthSource, error) {
+	return newCIHealthSource(c, in, nil)
+}
+
+func newCIHealthSource(c Config, in CIHealthInput, fleet *FleetJobSources) (*CIHealthSource, error) {
 	if !in.Enabled {
 		return nil, nil
 	}
@@ -76,7 +80,7 @@ func NewCIHealthSource(c Config, in CIHealthInput) (*CIHealthSource, error) {
 	}()
 	const ref = "ci-health-existing-demand-observer"
 	path := c.GitHubTokenFile // Frozen, not a caller-supplied per-query operand.
-	client, err := demandrepair.NewCIHealthGitHub(c.GitHubEndpoint, c.GitHubAuthority, ref, func(ctx context.Context, received string) (string, error) {
+	resolve := func(ctx context.Context, received string) (string, error) {
 		if received != ref || ctx == nil || ctx.Err() != nil || life.Err() != nil {
 			return "", ErrObserver
 		}
@@ -85,7 +89,13 @@ func NewCIHealthSource(c Config, in CIHealthInput) (*CIHealthSource, error) {
 			return "", ErrObserver
 		}
 		return secret, nil
-	}, roots, allowed)
+	}
+	var client *demandrepair.GitHubClient
+	if fleet != nil {
+		client, fleet.open, err = demandrepair.NewFleetJobGitHub(c.GitHubEndpoint, c.GitHubAuthority, ref, resolve, roots, allowed)
+	} else {
+		client, err = demandrepair.NewCIHealthGitHub(c.GitHubEndpoint, c.GitHubAuthority, ref, resolve, roots, allowed)
+	}
 	if err != nil {
 		return nil, ErrObserver
 	}

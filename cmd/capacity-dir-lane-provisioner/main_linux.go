@@ -60,13 +60,14 @@ type configuration struct {
 }
 
 type garmDemandConfig struct {
-	Endpoint          string               `json:"endpoint"`
-	Token             string               `json:"token_file,omitempty"`
-	ManagedProxy      bool                 `json:"managed_proxy,omitempty"`
-	ProxyServerKeyPin string               `json:"proxy_server_key_pin,omitempty"`
-	TLS               securefiles.TLSFiles `json:"tls"`
-	Providers         []string             `json:"providers"`
-	RepositoryIDs     []string             `json:"repository_ids"`
+	AdditionalDemandFile string               `json:"additional_demand_file,omitempty"`
+	Endpoint             string               `json:"endpoint"`
+	Token                string               `json:"token_file,omitempty"`
+	ManagedProxy         bool                 `json:"managed_proxy,omitempty"`
+	ProxyServerKeyPin    string               `json:"proxy_server_key_pin,omitempty"`
+	TLS                  securefiles.TLSFiles `json:"tls"`
+	Providers            []string             `json:"providers"`
+	RepositoryIDs        []string             `json:"repository_ids"`
 	// GroupID is the approved shared-cap group this daemon serves; it must
 	// be present in lane.allowed_repositories.
 	GroupID string `json:"group_id"`
@@ -124,6 +125,9 @@ func (c configuration) validateWiring() error {
 	}
 	if gd := c.DemandGarm; gd != nil {
 		gh := gd.GitHub
+		if path := gd.AdditionalDemandFile; path != "" && (!gd.ManagedProxy || !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/") {
+			return errConfig
+		}
 		if gh == nil || gd.ManagedProxy != (gd.Token == "") || gd.ManagedProxy != (gd.ProxyServerKeyPin != "") || gd.Endpoint == "" || len(gd.Providers) == 0 || len(gd.RepositoryIDs) == 0 ||
 			len(c.Lane.AllowedRepositories[gd.GroupID]) == 0 || gh.Authority == "" || gh.Endpoint == "" || gh.Reference == "" || gh.TokenFile == "" ||
 			len(gh.Repositories) != len(gd.RepositoryIDs) {
@@ -230,13 +234,20 @@ func run(ctx context.Context, cfg configuration, checkOnly bool) error {
 			}
 			repos = append(repos, demandrepair.Repository{GarmID: r.GarmID, Host: gh.Authority, Owner: r.Owner, Name: r.Name})
 		}
-		ghClient, err := demandrepair.NewGitHub(gh.Endpoint, gh.Authority, gh.Reference, func(ctx context.Context, ref string) (string, error) {
+		resolve := func(ctx context.Context, ref string) (string, error) {
 			raw, err := securefiles.Read(gh.TokenFile, 4096)
 			if err != nil {
 				return "", err
 			}
 			return strings.TrimSpace(string(raw)), nil
-		}, ghTLS, repos)
+		}
+		var ghClient *demandrepair.GitHubClient
+		var extend func(demandrepair.Repository) (*demandrepair.GitHubClient, error)
+		if gd.AdditionalDemandFile != "" {
+			ghClient, extend, err = demandrepair.NewFleetJobGitHub(gh.Endpoint, gh.Authority, gh.Reference, resolve, ghTLS, repos)
+		} else {
+			ghClient, err = demandrepair.NewGitHub(gh.Endpoint, gh.Authority, gh.Reference, resolve, ghTLS, repos)
+		}
 		if err != nil {
 			return err
 		}
@@ -248,7 +259,7 @@ func run(ctx context.Context, cfg configuration, checkOnly bool) error {
 			}
 			clear(token)
 		}
-		demand = laneprovision.GarmDemandSource{
+		baseDemand := laneprovision.GarmDemandSource{
 			Demand: garmDemand, Planning: writer, Status: writer, Select: brokerinput.SelectStockLane,
 			GroupID: gd.GroupID, NumericByGarmRepo: numericByGarm,
 			Definitions: func(ctx context.Context, garmID string, job int64) (int64, error) {
@@ -260,6 +271,14 @@ func run(ctx context.Context, cfg configuration, checkOnly bool) error {
 				}
 				return provisioner.ReadyLaneBindings(ctx)
 			},
+		}
+		demand = baseDemand
+		if extend != nil {
+			fleet := fleetDemand{baseDemand, gd, garmDemand, extend}
+			if _, err := fleet.current(); err != nil {
+				return err
+			}
+			demand = fleet
 		}
 	}
 	effects, err := laneprovision.NewProductionEffects(cfg.Lane, writer, demand, func(ctx context.Context, spec dircustody.AllocateSpec) (dircustody.AllocationResult, error) {

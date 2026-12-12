@@ -89,14 +89,14 @@ type fleetEnrollmentManager struct {
 	srv        *tier1writer.Server
 	cfg        writerServeConfig
 	reconciler *tier1writer.GuardedDirInventoryReconciler
-	jobs       *demandobserver.CIHealthSource
+	jobs       *demandobserver.FleetJobSources
 	handler    *adminview.Handler
 	hosts      map[string]func()
 	templates  map[string]bool
 	closes     []func()
 }
 
-func newFleetEnrollmentManager(srv *tier1writer.Server, cfg writerServeConfig, reconciler *tier1writer.GuardedDirInventoryReconciler, jobs *demandobserver.CIHealthSource, handler *adminview.Handler) *fleetEnrollmentManager {
+func newFleetEnrollmentManager(srv *tier1writer.Server, cfg writerServeConfig, reconciler *tier1writer.GuardedDirInventoryReconciler, jobs *demandobserver.FleetJobSources, handler *adminview.Handler) *fleetEnrollmentManager {
 	return &fleetEnrollmentManager{
 		srv: srv, cfg: cfg, reconciler: reconciler, jobs: jobs, handler: handler,
 		hosts: map[string]func(){}, templates: map[string]bool{},
@@ -119,12 +119,32 @@ func (m *fleetEnrollmentManager) currentRecipe(id string) (adminview.BrokerProfi
 			}
 		}
 	}
-	for _, bundle := range loadFleetEnrollmentBundles(dash) {
+	bundles := loadFleetEnrollmentBundles(dash)
+	for _, bundle := range bundles {
 		if r := bundle.parsedRecipe; r != nil && r.ID == id {
 			if found.ID != "" {
 				return adminview.BrokerProfileRecipe{}, false
 			}
 			found = *r
+		}
+	}
+	if found.FirstBirth != nil {
+		scope := found.FirstBirth.Host.Scope
+		for _, b := range bundles {
+			cfg := b.LaneTemplate
+			if cfg == nil || cfg.Route.Allocation.GARMPoolID != scope.PoolID {
+				continue
+			}
+			if cfg.InitialCommissioning == nil || cfg.InitialCommissioning.Scope != scope || cfg.InitialCommissioning.ServerSPKI != found.FirstBirth.Host.ServerSPKI {
+				return adminview.BrokerProfileRecipe{}, false
+			}
+			approvals, err := loadFleetJobApprovals(dash)
+			if err != nil {
+				return adminview.BrokerProfileRecipe{}, false
+			}
+			if _, _, err := m.laneAuthority(*cfg, approvals, false); err != nil {
+				return adminview.BrokerProfileRecipe{}, false
+			}
 		}
 	}
 	return found, found.ID != ""
@@ -145,8 +165,25 @@ func (m *fleetEnrollmentManager) Load(ctx context.Context) error {
 			return errConfig
 		}
 	}
+	approvals, err := loadFleetJobApprovals(m.cfg.FleetDashboard)
+	if err != nil {
+		return err
+	}
+	pools := map[string]bool{}
 	var recipes []adminview.BrokerProfileRecipe
+	for _, static := range m.cfg.GuardedDir {
+		if static.LaneTemplateOnly {
+			pools[static.Route.Allocation.GARMPoolID] = true
+		}
+	}
 	for _, b := range bundles {
+		if b.LaneTemplate != nil {
+			pool := b.LaneTemplate.Route.Allocation.GARMPoolID
+			if pool == "" || pools[pool] {
+				return errConfig
+			}
+			pools[pool] = true
+		}
 		if b.parsedRecipe != nil {
 			recipes = append(recipes, *b.parsedRecipe)
 		}
@@ -197,9 +234,31 @@ func (m *fleetEnrollmentManager) Load(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
+			if !act.Spec.GuardsDirPool(a.GARMPoolID) {
+				continue
+			}
 			peer := act.Spec.LaneProvisionerPeer(a.Host, a.GARMPoolID)
 			if peer == "" {
-				continue
+				return errConfig
+			}
+			if birth, ok := act.Spec.CommissionedBirthScope(a.GARMPoolID); ok {
+				if cfg.InitialCommissioning == nil || cfg.InitialCommissioning.Scope != birth.Scope || cfg.InitialCommissioning.ServerSPKI != birth.CommissionerSPKI {
+					return errConfig
+				}
+			} else {
+				matched := false
+				for _, sc := range act.Spec.Scopes {
+					if sc.Host == a.Host && sc.RepositoryID == a.RepositoryID && sc.GroupID == a.GroupID && sc.PoolID == a.GARMPoolID && act.Spec.GuardsDirPool(sc.PoolID) {
+						matched = true
+					}
+				}
+				if !matched {
+					return errConfig
+				}
+			}
+			policy, jobs, err := m.laneAuthority(cfg, approvals, true)
+			if err != nil {
+				return err
 			}
 			if trust == nil {
 				trust, err = securefiles.LoadTLS(m.cfg.Garm.TLS)
@@ -207,19 +266,15 @@ func (m *fleetEnrollmentManager) Load(ctx context.Context) error {
 					return err
 				}
 			}
-			tpl, err := buildGuardedDirWriterEnrollment(ctx, m.srv.Store(), trust, cfg, m.cfg.GuardedDirRollout, m.cfg.Garm, m.cfg.Controller, m.jobs)
+			tpl, err := buildGuardedDirWriterEnrollment(ctx, m.srv.Store(), trust, cfg, policy, m.cfg.Garm, m.cfg.Controller, jobs)
 			if err != nil {
 				return err
 			}
-			if m.cfg.GuardedDirRollout != nil {
-				if err := m.cfg.GuardedDirRollout.AuthorizeAdmission(a.Host, tpl.RepositoryNumericID, tpl.AllowedWorkflowIDs); err != nil {
-					return err
-				}
-			}
-			if err := m.srv.RegisterDirLaneProvisioner(peer); err != nil {
+			if err := m.srv.RegisterDirLaneTemplate(a.Host, tpl); err != nil {
 				return err
 			}
-			if err := m.srv.RegisterDirLaneTemplate(a.Host, tpl); err != nil && !errors.Is(err, tier1writer.ErrConflict) {
+			if err := m.srv.RegisterDirLaneProvisioner(peer); err != nil {
+				m.srv.RemoveDirLaneTemplate(a.Host, a.GARMPoolID)
 				return err
 			}
 			m.templates[key] = true
