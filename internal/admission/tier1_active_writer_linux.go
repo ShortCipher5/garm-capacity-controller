@@ -679,6 +679,9 @@ func (s *SQLiteStore) PrepareActiveTier1Handover(ctx context.Context, env Tier1W
 				return nil, ErrTier1UnresolvedHandover
 			}
 		}
+		if preparations, e := readDirPreparations(tx); e != nil || len(preparations) > 0 {
+			return nil, ErrTier1UnresolvedHandover
+		}
 		if pendingOps > 0 || unresolvedCreates > 0 || unresolvedDispatches > 0 || unresolvedRetirements > 0 {
 			return nil, ErrTier1UnresolvedHandover
 		}
@@ -744,6 +747,9 @@ func (s *SQLiteStore) CommitActiveTier1Handover(ctx context.Context, env Tier1Wr
 			if live {
 				return nil, ErrTier1UnresolvedHandover
 			}
+		}
+		if preparations, e := readDirPreparations(tx); e != nil || len(preparations) > 0 {
+			return nil, ErrTier1UnresolvedHandover
 		}
 		if pendingOps > 0 || unresolvedCreates > 0 || unresolvedDispatches > 0 || unresolvedRetirements > 0 {
 			return nil, ErrTier1UnresolvedHandover

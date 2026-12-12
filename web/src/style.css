@@ -290,6 +290,7 @@ progress::-moz-progress-bar {
   margin-bottom: 30px;
 }
 .host {
+  min-width: 0;
   padding: 20px;
 }
 .host-heading {
@@ -766,7 +767,8 @@ td {
 .fleet-observation-panel summary { cursor: pointer; font-weight: 600; }
 .fleet-observation-panel section { margin-top: 12px; }
 .usage-history-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
-.usage-history-controls input[type="date"] { padding: 5px 8px; max-width: 100%; }
+.usage-history-controls label { min-width: 0; max-width: 100%; }
+.usage-history-controls input[type="date"], .usage-history-controls input[type="datetime-local"] { padding: 5px 8px; max-width: 100%; }
 .server-runner-counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(90px, 1fr)); gap: 10px; margin: 8px 0; }
 .server-runner-counts dt { color: #aab3c6; font-size: 12px; }
 .server-runner-counts dd { margin: 3px 0 0; font-variant-numeric: tabular-nums; }
@@ -832,7 +834,7 @@ td {
 .fleet-summary dt { color: #aeb6c8; }
 .fleet-summary dd { font-size: 20px; font-weight: 600; margin: 0; }
 .fleet-summary details { margin-top: 12px; }
-.fleet-summary code { overflow-wrap: anywhere; }
+.fleet-summary li, .fleet-summary code { overflow-wrap: anywhere; }
 .overview-monitor { display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; align-items: center; margin-bottom: 1rem; }
 .overview-monitor p { flex-basis: 100%; margin: 0; }
 .overview-monitor label { display: inline-flex; align-items: center; gap: .5rem; }

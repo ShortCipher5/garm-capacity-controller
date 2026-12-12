@@ -39,6 +39,7 @@ type Platform struct {
 	Spec                dircustody.HostGenerationSpec
 	RepositoryNumericID int64
 	Prepare             func(context.Context, dircustody.HostGenerationSpec) (dircustody.AllocationResult, error)
+	PrepareFromBacking  func(context.Context, dircustody.HostGenerationSpec, string, string) (dircustody.AllocationResult, error)
 }
 
 func (p Platform) reservation(ctx context.Context, generation uint64, key, state string) (admission.DirLaneReservation, error) {
@@ -56,6 +57,49 @@ func (p Platform) reservation(ctx context.Context, generation uint64, key, state
 		return admission.DirLaneReservation{}, ErrHeld
 	}
 	return row, nil
+}
+
+// generationSpec requires the immediately preceding writer release and the
+// same allocation at the independent fence. Only a real reservation can
+// publish the release handoff or replay an already promoted generation.
+func (p Platform) generationSpec(ctx context.Context, generation uint64, key string, epoch uint64, publish func(string, writeranchor.GenerationTerminal) error) (dircustody.HostGenerationSpec, string, error) {
+	var zero dircustody.HostGenerationSpec
+	spec := p.Spec
+	spec.Storage.AllocationID = key
+	spec.Epoch = epoch
+	spec.PreviousSHA256 = ""
+	if epoch == 1 {
+		return spec, "", nil
+	}
+	if epoch == 0 || p.Fence == nil {
+		return zero, "", ErrHeld
+	}
+	cfg := spec.Storage
+	prev := laneprovision.LaneKey{Controller: cfg.Controller, GroupID: cfg.GroupID, Host: cfg.Host, Epoch: epoch - 1}
+	if p.PoolScoped {
+		prev.Pool = cfg.GARMPoolID
+	}
+	previousKey := prev.AllocationID()
+	if _, err := p.reservation(ctx, generation, previousKey, "released"); err != nil {
+		return zero, "", ErrHeld
+	}
+	current, err := p.Fence.Current(ctx)
+	if err != nil || !current.Valid() {
+		return zero, "", ErrHeld
+	}
+	switch {
+	case current.Allocation.RequestKey == previousKey && current.Epoch == epoch-1:
+		spec.PreviousSHA256 = current.AllocationSHA256
+	case publish != nil && current.Allocation.RequestKey == key && current.Epoch == epoch:
+		spec.PreviousSHA256 = current.PreviousAllocationSHA
+	default:
+		return zero, "", ErrHeld
+	}
+	proof, err := p.Writer.ReadDirLaneTerminal(ctx, tier1writer.GuardedDirLaneTerminalRequest{Generation: generation, Allocation: spec.PreviousSHA256})
+	if err != nil || !proof.VerifyIdentity(epoch-1, previousKey, spec.PreviousSHA256, p.WriterPublicKey) || publish != nil && publish(spec.HandoffDirectory, proof) != nil {
+		return zero, "", ErrHeld
+	}
+	return spec, previousKey, nil
 }
 
 // Birth returns only public allocation evidence. Destructive fence promotion
@@ -77,37 +121,19 @@ func (p Platform) birth(ctx context.Context, key string, publish func(string, wr
 	if err != nil {
 		return zero, err
 	}
-	spec := p.Spec
-	spec.Storage.AllocationID = key
-	spec.Epoch = row.Epoch
-	var previousKey string
-	if row.Epoch > 1 {
-		prev := laneprovision.LaneKey{Controller: row.Controller, GroupID: row.GroupID, Host: row.Host, Epoch: row.Epoch - 1}
-		if p.PoolScoped {
-			prev.Pool = row.Pool
-		}
-		previousKey = prev.AllocationID()
-		if _, err := p.reservation(ctx, status.Generation, previousKey, "released"); err != nil {
-			return zero, ErrHeld
-		}
-		current, err := p.Fence.Current(ctx)
-		if err != nil || !current.Valid() {
-			return zero, ErrHeld
-		}
-		switch {
-		case current.Allocation.RequestKey == previousKey && current.Epoch == row.Epoch-1:
-			spec.PreviousSHA256 = current.AllocationSHA256
-		case current.Allocation.RequestKey == key && current.Epoch == row.Epoch:
-			spec.PreviousSHA256 = current.PreviousAllocationSHA
-		default:
-			return zero, ErrHeld
-		}
-		proof, err := p.Writer.ReadDirLaneTerminal(ctx, tier1writer.GuardedDirLaneTerminalRequest{Generation: status.Generation, Allocation: spec.PreviousSHA256})
-		if err != nil || !proof.VerifyIdentity(row.Epoch-1, previousKey, spec.PreviousSHA256, p.WriterPublicKey) || publish(spec.HandoffDirectory, proof) != nil {
-			return zero, ErrHeld
-		}
+	spec, previousKey, err := p.generationSpec(ctx, status.Generation, key, row.Epoch, publish)
+	if err != nil {
+		return zero, err
 	}
-	result, err := p.Prepare(ctx, spec)
+	var result dircustody.AllocationResult
+	if row.PreparationID != "" || row.BackingDigest != "" {
+		if !p.PoolScoped || p.PrepareFromBacking == nil || !validDigest(row.PreparationID) || !validDigest(row.BackingDigest) {
+			return zero, ErrHeld
+		}
+		result, err = p.PrepareFromBacking(ctx, spec, row.PreparationID, row.BackingDigest)
+	} else {
+		result, err = p.Prepare(ctx, spec)
+	}
 	if err != nil {
 		return zero, err
 	}
@@ -122,7 +148,7 @@ func (p Platform) birth(ctx context.Context, key string, publish func(string, wr
 	if err != nil || latest.Generation != status.Generation || latest.ControllerID != status.ControllerID || latest.LineageID != status.LineageID || !latest.Provisioning {
 		return zero, ErrHeld
 	}
-	if _, err := p.reservation(ctx, status.Generation, key, "reserved"); err != nil {
+	if check, err := p.reservation(ctx, status.Generation, key, "reserved"); err != nil || check != row {
 		return zero, ErrHeld
 	}
 	current, err := p.Fence.Current(ctx)

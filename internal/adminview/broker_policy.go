@@ -57,7 +57,7 @@ func (h *Handler) serveBrokerPolicy(w http.ResponseWriter, r *http.Request) {
 			profiles = append(profiles, name)
 		}
 		sort.Strings(profiles)
-		var workflowBound []string
+		var workflowBound, preparationEligible []string
 		concurrent := false
 		if h.fleetPolicyGeneration > 0 {
 			act, authority, err := h.store.LookupTier1Activation(r.Context())
@@ -70,13 +70,16 @@ func (h *Handler) serveBrokerPolicy(w http.ResponseWriter, r *http.Request) {
 			// Use the same predicate as the writer when displaying idle policy.
 			for _, repo := range state.Policy.Repositories {
 				for _, pool := range repo.Pools {
+					if act.Spec.CanPrepareDirPool(pool.ID) {
+						preparationEligible = append(preparationEligible, pool.ID)
+					}
 					if act.Spec.GuardsDirPool(pool.ID) {
 						workflowBound = append(workflowBound, pool.ID)
 					}
 				}
 			}
 		}
-		raw, err := json.Marshal(map[string]any{"concurrent_dir_pools": concurrent, "pool_sizes": poolSizes, "workflow_bound_pools": workflowBound, "eligible_profiles": profiles, "eligible_hosts": hosts, "group_charges": charged, "policy": state.Policy, "status": projectBrokerStatus(state, time.Now()), "advisory_only": true, "writes_enabled": h.management || h.fleetPolicyGeneration > 0})
+		raw, err := json.Marshal(map[string]any{"preparation_eligible_pools": preparationEligible, "concurrent_dir_pools": concurrent, "pool_sizes": poolSizes, "workflow_bound_pools": workflowBound, "eligible_profiles": profiles, "eligible_hosts": hosts, "group_charges": charged, "policy": state.Policy, "status": projectBrokerStatus(state, time.Now()), "advisory_only": true, "writes_enabled": h.management || h.fleetPolicyGeneration > 0})
 		if err != nil || len(raw) > 2<<20 {
 			fail(503, "policy comparison unavailable")
 			return

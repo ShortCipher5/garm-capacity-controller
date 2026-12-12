@@ -29,6 +29,8 @@ var ErrDirLaneCapacityHeld = errors.New("guarded dir lane capacity held by anoth
 // enrollment or attach runs, and it transfers to the placement charge
 // without double-counting when the lane's grant is issued.
 type DirLaneReservation struct {
+	PreparationID string `json:"preparation_id,omitempty"`
+	BackingDigest string `json:"backing_digest,omitempty"`
 	// FrozenDiskMiB comes from the recorded resource charge on an authenticated
 	// status read. The host platform verifies it before preparing storage.
 	FrozenDiskMiB        int64  `json:"frozen_disk_mib,omitempty"`
@@ -200,7 +202,7 @@ type DirLanePlanFence struct {
 // another eligible job only when its full profile fits all shared budgets.
 func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelope, in DirLaneReservation, plans ...DirLanePlanFence) (DirLaneReservation, bool, int64, error) {
 	var out DirLaneReservation
-	if (env.Role != Tier1RoleOwner && env.Role != Tier1RoleBirth) || !in.Valid() || in.FrozenDiskMiB != 0 {
+	if (env.Role != Tier1RoleOwner && env.Role != Tier1RoleBirth) || !in.Valid() || in.FrozenDiskMiB != 0 || in.PreparationID != "" || in.BackingDigest != "" {
 		return out, false, 0, fmt.Errorf("lane reserve invalid input (role=%s valid=%v): %w", env.Role, in.Valid(), ErrGuardedDirLifecycle)
 	}
 	env.OpKind = "reserve_guarded_dir_lane"
@@ -259,7 +261,7 @@ func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelop
 		}
 		if len(plans) > 0 && plans[0].WaitOnly {
 			var size Resources
-			if err := s.checkDirLaneCapacity(tx, act, auth, env.CallerFingerprint, in, s.now(), &size); err != nil {
+			if err := s.checkDirLaneCapacity(tx, act, auth, env.CallerFingerprint, in, s.now(), &size, ""); err != nil {
 				return nil, err
 			}
 			if err := checkBacking(size); err != nil {
@@ -284,12 +286,29 @@ func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelop
 		case !errors.Is(err, sql.ErrNoRows):
 			return nil, fmt.Errorf("lane reserve scan: %w", err)
 		}
+		// Reprice the exact prepared original under the same writer lock.
+		// Any failed check rolls the transfer back with the reservation.
+		prep, err := activePreparation(tx, in.Pool)
+		if err != nil {
+			return nil, err
+		}
+		if prep.ID != "" {
+			if prep.State != "prepared" || !prep.matches(act, auth, b) || prep.RequestKey != in.RequestKey {
+				return nil, ErrDirLaneCapacityHeld
+			}
+			if err := prep.advance(tx, "transferred", nil, s.now()); err != nil {
+				return nil, err
+			}
+		}
 		var size Resources
-		if err := s.checkDirLaneCapacity(tx, act, auth, env.CallerFingerprint, in, s.now(), &size); err != nil {
+		if err := s.checkDirLaneCapacity(tx, act, auth, env.CallerFingerprint, in, s.now(), &size, prep.Profile); err != nil {
 			return nil, err
 		}
 		if err := checkBacking(size); err != nil {
 			return nil, err
+		}
+		if prep.ID != "" && size != prep.Size {
+			return nil, ErrDenied
 		}
 		// Reject skipped epochs before recording a charge or allowing any
 		// host effect. The exact previous generation must have retired.
@@ -353,7 +372,7 @@ func (s *SQLiteStore) ReleaseDirLane(ctx context.Context, env Tier1WriterEnvelop
 	return replay, seq, err
 }
 
-func (s *SQLiteStore) checkDirLaneCapacity(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState, peer string, r DirLaneReservation, now time.Time, size *Resources) error {
+func (s *SQLiteStore) checkDirLaneCapacity(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState, peer string, r DirLaneReservation, now time.Time, size *Resources, requiredProfile string) error {
 	if auth.GrantsPaused || auth.Status != "active" || r.Controller != act.Spec.ControllerID || !act.Spec.AuthorizesLanePeer(r.Host, r.Pool, peer) {
 		return ErrGuardedDirLifecycle
 	}
@@ -433,7 +452,11 @@ func (s *SQLiteStore) checkDirLaneCapacity(tx *sql.Tx, act Tier1ActivationRecord
 	if duplicate {
 		return ErrDirLaneCapacityHeld
 	}
-	*size = shared.accounting(r.Pool).Resources
+	profile := shared.accounting(r.Pool)
+	if requiredProfile != "" && profile.SizeProfile != requiredProfile {
+		return ErrDenied
+	}
+	*size = profile.Resources
 	return nil
 }
 
@@ -541,6 +564,9 @@ func (s *SQLiteStore) LookupDirLaneReservation(ctx context.Context, requestKey s
 			if err := verifyDirLaneUpgrade(tx); err != nil {
 				return err
 			}
+			if err := lookupTransferredPreparation(tx, &row); err != nil {
+				return err
+			}
 			return tx.QueryRow("SELECT disk FROM guarded_dir_lane_resources WHERE lane_id=?", row.LaneID).Scan(&row.FrozenDiskMiB)
 		}
 		return err
@@ -608,6 +634,15 @@ func (s *SQLiteStore) DirLaneForGrant(ctx context.Context, batchID, host, pool s
 // Grant redemption changes the lane to consumed before accounting the grant in
 // the same transaction. A predecessor missing its charge data fails closed.
 func addReservedDirLaneCharges(tx *sql.Tx, a *Allocations) error {
+	preps, err := readDirPreparations(tx)
+	if err != nil {
+		return err
+	}
+	for _, p := range preps {
+		if !a.addPoolCharge(p.Host, p.Pool, p.Size) {
+			return ErrDenied
+		}
+	}
 	exists, err := dirLaneTableExists(tx)
 	if err != nil || !exists {
 		return err

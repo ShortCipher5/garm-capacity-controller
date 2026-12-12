@@ -238,6 +238,7 @@ func fixedStockGrantPolicy(policy admission.BrokerPolicy, observation garmapi.De
 			if observed := maximum[pool.ID]; pool.MaxRunners > 0 && observed < uint64(pool.MaxRunners) {
 				pool.MaxRunners = int64(observed)
 				pool.WarmIdle = min(pool.WarmIdle, pool.MaxRunners)
+				pool.MinPrepared = min(pool.MinPrepared, pool.MaxRunners)
 			}
 		}
 	}

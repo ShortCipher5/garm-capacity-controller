@@ -53,11 +53,11 @@ func activeGrantCycleCore(
 	veto ActivePlacementVeto,
 	expectedOwnerEpochs ...map[string]string,
 ) (GrantCycleResult, int64, error) {
-	return activeGrantCycleWithIssuer(ctx, writer, source, opt, ttl, veto, nil, expectedOwnerEpochs...)
+	return activeGrantCycleWithIssuer(ctx, writer, source, opt, ttl, veto, nil, nil, expectedOwnerEpochs...)
 }
 
 func activeGrantCycleWithIssuer(ctx context.Context, writer *tier1writer.Client, source *garmapi.DemandClient, opt capacitybroker.Options,
-	ttl time.Duration, veto ActivePlacementVeto, issuer ActiveGrantIssuer, expectedOwnerEpochs ...map[string]string) (GrantCycleResult, int64, error) {
+	ttl time.Duration, veto ActivePlacementVeto, issuer ActiveGrantIssuer, guard PreparationGuard, expectedOwnerEpochs ...map[string]string) (GrantCycleResult, int64, error) {
 	if ctx == nil || ctx.Err() != nil || writer == nil || source == nil || ttl < time.Minute || ttl > time.Hour || len(expectedOwnerEpochs) > 1 {
 		return GrantCycleResult{}, 0, capacitybroker.ErrSnapshot
 	}
@@ -107,6 +107,9 @@ func activeGrantCycleWithIssuer(ctx context.Context, writer *tier1writer.Client,
 		return GrantCycleResult{}, 0, err
 	}
 	if len(batch.Grants) == 0 {
+		if err := planDirPreparation(ctx, writer, planState, observation, opt, veto, guard); err != nil {
+			return GrantCycleResult{}, 0, err
+		}
 		return GrantCycleResult{Plan: plan}, planState.State.Sequence, nil
 	}
 	if veto != nil {
@@ -239,7 +242,7 @@ func activeGrantCycleWithSharedCapEvidence(
 // ActiveService runs one sequential fixed-pool allocator loop against the
 // separately operated Tier 1 writer RPC (no local writable ledger handle).
 type ActiveService struct {
-	fleet    func() (*garmapi.DemandClient, ActiveGrantIssuer, error)
+	fleet    func() (*garmapi.DemandClient, ActiveGrantIssuer, PreparationGuard, error)
 	writer   *tier1writer.Client
 	source   *garmapi.DemandClient
 	opt      capacitybroker.Options
@@ -290,7 +293,7 @@ func (s *ActiveService) AttachGrantIssuer(issuer ActiveGrantIssuer) error {
 // AttachFleetResolver pins the demand reader and the matching dispatcher
 // together for a complete cycle. Invalid configuration never falls back to
 // ordinary issuance for a guarded pool.
-func (s *ActiveService) AttachFleetResolver(resolve func() (*garmapi.DemandClient, ActiveGrantIssuer, error)) error {
+func (s *ActiveService) AttachFleetResolver(resolve func() (*garmapi.DemandClient, ActiveGrantIssuer, PreparationGuard, error)) error {
 	if s == nil || resolve == nil {
 		return capacitybroker.ErrSnapshot
 	}
@@ -305,14 +308,15 @@ func (s *ActiveService) AttachFleetResolver(resolve func() (*garmapi.DemandClien
 
 func (s *ActiveService) runCycle(ctx context.Context) (GrantCycleResult, int64, error) {
 	source, issuer := s.source, s.issuer
+	var guard PreparationGuard
 	if s.fleet != nil {
 		var err error
-		source, issuer, err = s.fleet()
-		if err != nil || source == nil || issuer == nil {
+		source, issuer, guard, err = s.fleet()
+		if err != nil || source == nil || issuer == nil || guard == nil {
 			return GrantCycleResult{}, 0, ErrRuntimeAuthority
 		}
 	}
-	return activeGrantCycleWithIssuer(ctx, s.writer, source, s.opt, s.ttl, s.veto, issuer)
+	return activeGrantCycleWithIssuer(ctx, s.writer, source, s.opt, s.ttl, s.veto, issuer, guard)
 }
 
 // Snapshot returns the current process-local allocator loop status.

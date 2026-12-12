@@ -258,10 +258,28 @@ func ReadHostGeneration(path string, epoch uint64) (HostGenerationEvidence, erro
 // An ambiguous allocation resumes its immutable intent. It never overwrites
 // native state or exposes the native private key in its public result.
 func PrepareHostGeneration(ctx context.Context, in HostGenerationSpec) (AllocationResult, error) {
-	var zero AllocationResult
-	if ctx == nil || ctx.Err() != nil || os.Geteuid() != 0 || ValidateAllocateSpec(in.Storage) != nil || !in.Onboarding.CoversBacking(in.Storage) ||
+	return prepareHostGeneration(ctx, in, "", "")
+}
+
+// PrepareHostGenerationFromBacking is the approved-job entry point. It
+// consumes only the original prepared image, with normal native generation,
+// predecessor and independent commissioning checks after the handoff.
+func PrepareHostGenerationFromBacking(ctx context.Context, in HostGenerationSpec, preparationID, backingDigest string) (AllocationResult, error) {
+	if !validHash(preparationID) || !validHash(backingDigest) {
+		return AllocationResult{}, ErrHeld
+	}
+	return prepareHostGeneration(ctx, in, preparationID, backingDigest)
+}
+
+func validGenerationInput(ctx context.Context, in HostGenerationSpec) bool {
+	return !(ctx == nil || ctx.Err() != nil || os.Geteuid() != 0 || ValidateAllocateSpec(in.Storage) != nil || !in.Onboarding.CoversBacking(in.Storage) ||
 		in.Storage.StorageLayout != nativeidentity.DirCapsuleLayout || filepath.Clean(in.StateDirectory) != in.StateDirectory ||
-		in.StateDirectory == in.Storage.ReservationDir || in.StateDirectory == in.HandoffDirectory || in.HandoffDirectory == in.Storage.ReservationDir {
+		in.StateDirectory == in.Storage.ReservationDir || in.StateDirectory == in.HandoffDirectory || in.HandoffDirectory == in.Storage.ReservationDir)
+}
+
+func prepareHostGeneration(ctx context.Context, in HostGenerationSpec, id, digest string) (AllocationResult, error) {
+	var zero AllocationResult
+	if !validGenerationInput(ctx, in) {
 		return zero, ErrHeld
 	}
 	parent, err := lockDirectory(in.StateDirectory)
@@ -269,6 +287,15 @@ func PrepareHostGeneration(ctx context.Context, in HostGenerationSpec) (Allocati
 		return zero, err
 	}
 	defer parent.Close()
+	var prepared *idleReady
+	if id != "" {
+		_, prepared, err = idleLocked(ctx, parent, in, id, digest, idleTransfer, productionIdleEffects())
+		if err != nil || prepared == nil {
+			return zero, ErrHeld
+		}
+	} else if !idleAbsent(parent, idleActive(in.Storage.AllocationID)) {
+		return zero, ErrHeld
+	}
 	dir, err := birthStateDirectory(parent, in.Storage.AllocationID)
 	if err != nil {
 		return zero, err
@@ -284,7 +311,7 @@ func PrepareHostGeneration(ctx context.Context, in HostGenerationSpec) (Allocati
 		return zero, err
 	}
 	defer clear(material.Key)
-	result, err := allocateLaneStorage(ctx, spec, in.Onboarding.MinFreeBytes)
+	result, err := allocateLaneStorageWithBacking(ctx, spec, in.Onboarding.MinFreeBytes, productionAllocEffects(), prepared)
 	if err != nil {
 		return zero, err
 	}

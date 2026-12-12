@@ -46,6 +46,21 @@ func defaultBackingStatxFD(fd int, st *unix.Statx_t) error {
 		requiredBackingStatxMask, st)
 }
 
+// VerifyUnusedBackingReferences checks host processes and this process's
+// own descriptors and mappings. ownedFD is the caller's sole pinned descriptor
+// during withdrawal, or -1 after its final close. The independent exclusion
+// boundary and the backing write lease must remain in force during unlink.
+func VerifyUnusedBackingReferences(want nativeidentity.DirMount, ownedFD int) error {
+	self := os.Getpid()
+	if err := verifyNoSurvivingBackingReferences(defaultProcRoot, self, want); err != nil {
+		return err
+	}
+	if err := scanPIDBackingReferencesExcept(defaultProcRoot, self, want, defaultBackingStatxFD, ownedFD); err != nil {
+		return err
+	}
+	return scanPIDBackingMappings(defaultProcRoot, self, want)
+}
+
 func verifyNoSurvivingBackingReferences(procRoot string, selfPID int, want nativeidentity.DirMount) error {
 	return verifyNoSurvivingBackingReferencesWith(procRoot, selfPID, want, defaultBackingStatxFD)
 }
@@ -86,6 +101,11 @@ func verifyNoSurvivingBackingReferencesWith(procRoot string, selfPID int, want n
 
 func scanPIDBackingReferences(procRoot string, pid int, want nativeidentity.DirMount,
 	statxFn func(fd int, st *unix.Statx_t) error) error {
+	return scanPIDBackingReferencesExcept(procRoot, pid, want, statxFn, -1)
+}
+
+func scanPIDBackingReferencesExcept(procRoot string, pid int, want nativeidentity.DirMount,
+	statxFn func(fd int, st *unix.Statx_t) error, ownedFD int) error {
 	fdDir, err := os.Open(fmt.Sprintf("%s/%d/fd", procRoot, pid))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH) {
@@ -109,7 +129,7 @@ func scanPIDBackingReferences(procRoot string, pid int, want nativeidentity.DirM
 		return ErrGuardedDirObservation
 	}
 	for _, name := range names {
-		if _, err := strconv.Atoi(name); err != nil {
+		if n, err := strconv.Atoi(name); err != nil || n == ownedFD {
 			continue
 		}
 		// /proc/<pid>/fd/<n> is a magic link: it must resolve to the target

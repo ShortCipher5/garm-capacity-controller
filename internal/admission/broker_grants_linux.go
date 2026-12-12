@@ -75,6 +75,7 @@ func (v BrokerGrantState) PoolBinding(pool, host string) (HostBinding, bool) {
 }
 
 type BrokerGrantState struct {
+	DirPreparations    []DirPreparation               `json:"dir_preparations,omitempty"`
 	PoolHostBindings   map[string]HostBinding         `json:",omitempty"`
 	PoolNativeDomains  map[string]NativeDomainBinding `json:",omitempty"`
 	PendingBirthPools  map[string]PendingBirthPool    `json:",omitempty"`
@@ -344,6 +345,9 @@ func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Prof
 	var v BrokerGrantState
 	e := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		var e error
+		if v.DirPreparations, e = readDirPreparations(tx); e != nil {
+			return e
+		}
 		v.Config, v.Ready, v.Epoch, _, e = sqliteMetadata(tx)
 		if e != nil {
 			return e

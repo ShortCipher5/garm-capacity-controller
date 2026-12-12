@@ -30,6 +30,10 @@ type ScalingLimitBudget struct {
 // immutable pool size profile mapping, and effective upstream Stock GARM
 // settings side-by-side without conflating them.
 type ScalingPoolSummary struct {
+	ControllerMinPrepared        int64                `json:"controller_min_prepared"`
+	PreparationState             string               `json:"preparation_state,omitempty"`
+	PreparationSize              *admission.Resources `json:"preparation_size,omitempty"`
+	CommissionedSize             bool                 `json:"commissioned_size,omitempty"`
 	PoolID                       string               `json:"pool_id"`
 	RepositoryID                 string               `json:"repository_id"`
 	ControllerMaxRunners         int64                `json:"controller_max_runners"`
@@ -142,6 +146,10 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 		profiles = []admission.Profile{}
 	}
 	mappings := snap.PoolProfiles
+	preparations := map[string]admission.DirPreparation{}
+	for _, p := range snap.DirPreparations {
+		preparations[p.Pool] = p
+	}
 	repoCharges, incompleteCharges, unassigned := scalingRepositoryCharges(snap)
 
 	upstreamRepos := map[string]garmapi.ManagedRepository{}
@@ -264,11 +272,16 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 				RepositoryID:                 repo.ID,
 				ControllerMaxRunners:         pool.MaxRunners,
 				ControllerWarmIdle:           pool.WarmIdle,
+				ControllerMinPrepared:        pool.MinPrepared,
 				LiveAllocatedRunners:         allocRunners,
 				LedgerCharged:                charged,
 				UpstreamState:                "unavailable",
 				PlacementHold:                scalingRunnerCapHold(pool.MaxRunners, allocRunners),
 				OverLimitNewPlacementsPaused: allocRunners > pool.MaxRunners,
+			}
+			if p, ok := preparations[pool.ID]; ok {
+				pSum.PreparationState = p.State
+				pSum.PreparationSize = &p.Size
 			}
 			if configured, ok := snap.Config.Pools[pool.ID]; ok {
 				budget := configured.Budget
@@ -284,6 +297,8 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 				pSum.SizeProfile = mapping.SizeProfile
 				pSum.SizeProfileSequence = mapping.Sequence
 				pSum.SizeProfileResources = &res
+			} else if pending, ok := snap.PendingBirthPools[pool.ID]; ok && pending.Repository == repo.ID && !snap.PoolOwnerConflicts[pool.ID] {
+				pSum.SizeProfile, pSum.SizeProfileResources, pSum.CommissionedSize = pending.SizeProfile, &pending.Resources, true
 			} else if pSum.PlacementHold == "" {
 				pSum.PlacementHold = "pool_profile_unverified"
 			}
@@ -369,14 +384,21 @@ func scalingRepositoryCharges(snap admission.BrokerGrantState) (map[string]int64
 			configured[pool.ID] = repo.ID
 		}
 	}
-	owners := map[string]admission.BrokerPoolProfile{}
+	type source struct{ identity, controller string }
+	owners := map[string]source{}
 	incomplete := map[string]bool{}
 	conflictingRepositories := map[string]bool{}
-	for _, profile := range snap.PoolProfiles {
-		if previous, exists := owners[profile.Repository]; exists && (previous.SourceIdentity != profile.SourceIdentity || previous.Authority.Controller != profile.Authority.Controller) {
-			conflictingRepositories[profile.Repository] = true
+	record := func(repo string, origin source) {
+		if previous, exists := owners[repo]; exists && previous != origin {
+			conflictingRepositories[repo] = true
 		}
-		owners[profile.Repository] = profile
+		owners[repo] = origin
+	}
+	for _, profile := range snap.PoolProfiles {
+		record(profile.Repository, source{profile.SourceIdentity, profile.Authority.Controller})
+	}
+	for _, pending := range snap.PendingBirthPools {
+		record(pending.Repository, source{pending.SourceIdentity, pending.Controller})
 	}
 	byRepo := map[string]int64{}
 	var unassigned int64
@@ -386,11 +408,16 @@ func scalingRepositoryCharges(snap admission.BrokerGrantState) (map[string]int64
 		}
 		profile, mapped := snap.PoolProfiles[poolID]
 		repoID := configured[poolID]
+		owner := profile.Repository
+		pending, prospective := snap.PendingBirthPools[poolID]
+		if prospective {
+			owner = pending.Repository
+		}
 		switch {
-		case snap.PoolOwnerConflicts[poolID] || conflictingRepositories[profile.Repository] || (mapped && repoID != "" && profile.Repository != repoID):
+		case (prospective && mapped) || snap.PoolOwnerConflicts[poolID] || conflictingRepositories[owner] || ((mapped || prospective) && repoID != "" && owner != repoID):
 			unassigned += charged.Runners
-		case mapped:
-			byRepo[profile.Repository] += charged.Runners
+		case mapped || prospective:
+			byRepo[owner] += charged.Runners
 		case repoID != "":
 			incomplete[repoID] = true
 			byRepo[repoID] += charged.Runners

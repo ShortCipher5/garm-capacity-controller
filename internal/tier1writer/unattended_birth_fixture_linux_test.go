@@ -20,12 +20,13 @@ import (
 )
 
 type fixtureLayout struct {
-	concurrent    bool
-	inventoryAge  time.Duration
-	poolKey       func(controller, group, host, pool string) string
-	shared        bool
-	firstKey      func(controller, group, host string) string
-	thirdRepoHost string
+	preparationKey string
+	concurrent     bool
+	inventoryAge   time.Duration
+	poolKey        func(controller, group, host, pool string) string
+	shared         bool
+	firstKey       func(controller, group, host string) string
+	thirdRepoHost  string
 }
 
 type prospectiveHostFixture struct {
@@ -75,6 +76,9 @@ func (h *prospectiveHostFixture) commission(t *testing.T, scope dircommission.Sc
 func (f *activeWriterFixture) commissionFirstScopes(t *testing.T, store *admission.SQLiteStore, spec *admission.Tier1ActivationSpec, layout fixtureLayout) {
 	t.Helper()
 	spec.ConcurrentDirPools = layout.concurrent
+	if layout.preparationKey != "" {
+		spec.DirPreparationKeys = map[string]string{f.poolA: layout.preparationKey}
+	}
 	routes := f.unattendedRoutes(layout.shared)
 	for idx, route := range spec.Scopes {
 		r := routes[idx]

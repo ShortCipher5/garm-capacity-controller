@@ -22,6 +22,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
@@ -35,10 +36,11 @@ import (
 )
 
 type writerConfig struct {
-	PublicKey string               `json:"public_key"`
-	Endpoint  string               `json:"endpoint"`
-	Pin       string               `json:"server_leaf_fingerprint"`
-	TLS       securefiles.TLSFiles `json:"tls"`
+	ExpectedLineageID string               `json:"expected_lineage_id,omitempty"`
+	PublicKey         string               `json:"public_key"`
+	Endpoint          string               `json:"endpoint"`
+	Pin               string               `json:"server_leaf_fingerprint"`
+	TLS               securefiles.TLSFiles `json:"tls"`
 }
 type fenceConfig struct {
 	Endpoint string               `json:"endpoint"`
@@ -46,6 +48,7 @@ type fenceConfig struct {
 	TLS      securefiles.TLSFiles `json:"tls"`
 }
 type config struct {
+	PreparationSeedFile string                    `json:"preparation_seed_file,omitempty"`
 	Commissioning       *commissioningConfig      `json:"initial_commissioning,omitempty"`
 	HandoffDirectory    string                    `json:"handoff_directory"`
 	PoolScoped          bool                      `json:"pool_scoped,omitempty"`
@@ -176,7 +179,25 @@ func run(ctx context.Context, mode, path string) error {
 	if bytes.Equal(writerLeaf.RawSubjectPublicKeyInfo, fenceLeaf.RawSubjectPublicKeyInfo) || bytes.Equal(leaf.RawSubjectPublicKeyInfo, fenceLeaf.RawSubjectPublicKeyInfo) || bytes.Equal(leaf.RawSubjectPublicKeyInfo, writerLeaf.RawSubjectPublicKeyInfo) {
 		return errors.New("host roles require independent key pairs")
 	}
-	w, err := tier1writer.NewClient(tier1writer.ClientConfig{Endpoint: c.Writer.Endpoint, ServerLeafFingerprint: c.Writer.Pin}, wt)
+	if c.Writer.ExpectedLineageID != "" && !validLineage(c.Writer.ExpectedLineageID) {
+		return lanebirth.ErrHeld
+	}
+	var prepKey ed25519.PrivateKey
+	if c.PreparationSeedFile != "" {
+		if commission == nil {
+			return lanebirth.ErrHeld
+		}
+		commissionLeaf, err := x509.ParseCertificate(commission.server.TLSConfig.Certificates[0].Certificate[0])
+		if err != nil {
+			return lanebirth.ErrHeld
+		}
+		prepKey, err = loadPreparationKey(c, live, terminalKey, leaf, writerLeaf, fenceLeaf, commissionLeaf)
+		if err != nil {
+			return err
+		}
+		defer clear(prepKey)
+	}
+	w, err := tier1writer.NewClient(tier1writer.ClientConfig{Endpoint: c.Writer.Endpoint, ServerLeafFingerprint: c.Writer.Pin, ExpectedLineageID: c.Writer.ExpectedLineageID}, wt)
 	if err != nil {
 		return err
 	}
@@ -218,9 +239,13 @@ func run(ctx context.Context, mode, path string) error {
 	}
 	platform := lanebirth.Platform{WriterPublicKey: terminalKey, PoolScoped: c.PoolScoped, Writer: w, Fence: f, RepositoryNumericID: c.RepositoryNumericID, Spec: dircustody.HostGenerationSpec{Onboarding: onboard, HandoffDirectory: c.HandoffDirectory, Platform: c.Platform, DeviceRegistry: c.DeviceRegistry, DevicePinRoot: c.DevicePinRoot, StateDirectory: c.StateDirectory, Storage: c.Storage, Policy: c.Policy, BaseCertificate: cert, BaseKey: key}, Prepare: dircustody.PrepareHostGeneration}
 	observe, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() { defer close(done); platform.ObserveReleases(observe) }()
-	defer func() { cancel(); <-done }()
+	var observers sync.WaitGroup
+	if prepKey != nil {
+		platform.PrepareFromBacking = dircustody.PrepareHostGenerationFromBacking
+		observers.Go(func() { platform.ObservePreparations(observe, prepKey, ready) })
+	}
+	observers.Go(func() { platform.ObserveReleases(observe) })
+	defer func() { cancel(); observers.Wait() }()
 	return lanebirth.Serve(ctx, l, c.PeerUID, ready, platform.Birth)
 }
 

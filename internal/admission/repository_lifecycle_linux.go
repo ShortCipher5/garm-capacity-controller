@@ -93,11 +93,11 @@ func checkManagedPoolDetachment(ctx context.Context, tx *sql.Tx, old, next Broke
 		}
 	}
 	if len(removed) > 0 {
-		grants, err := repositoryUnusedGrants(tx, removed)
+		grants, preparations, err := repositoryOutstandingCharges(tx, removed)
 		if err != nil {
 			return err
 		}
-		if grants > 0 {
+		if grants > 0 || preparations > 0 {
 			return ErrRepositoryUnlinkBlocked
 		}
 	}
@@ -131,6 +131,7 @@ func pausedRepositoryPolicy(repo BrokerRepositoryPolicy) BrokerRepositoryPolicy 
 	for i := range repo.Pools {
 		repo.Pools[i].MaxRunners = 0
 		repo.Pools[i].WarmIdle = 0
+		repo.Pools[i].MinPrepared = 0
 	}
 	return repo
 }
@@ -162,6 +163,7 @@ type RepositoryLifecycleSummary struct {
 	UnknownReservations int                     `json:"unknown_reservations"`
 	InventoryCount      int                     `json:"inventory_count"`
 	UnusedGrants        int                     `json:"unused_grants"`
+ Preparations int `json:"preparations,omitempty"`
 	UnlinkRecorded      bool                    `json:"unlink_recorded"`
 	UnlinkBlockers      []string                `json:"unlink_blockers"`
 	UnlinkReady         bool                    `json:"unlink_ready"`
@@ -278,7 +280,7 @@ func (s *SQLiteStore) ReadRepositoryLifecycle(ctx context.Context, repoID string
 			out.InventoryCount += inv
 		}
 
-		out.UnusedGrants, err = repositoryUnusedGrants(tx, poolSet)
+		out.UnusedGrants, out.Preparations, err = repositoryOutstandingCharges(tx, poolSet)
 		if err != nil {
 			return err
 		}
@@ -306,7 +308,10 @@ func computeRepositoryUnlinkBlockers(s RepositoryLifecycleSummary) []string {
 	if s.InventoryCount > 0 {
 		blockers = append(blockers, fmt.Sprintf("%d live inventory resource(s) are still observed on linked pool(s).", s.InventoryCount))
 	}
-	if s.UnusedGrants > 0 {
+	if s.Preparations > 0 {
+ blockers=append(blockers,fmt.Sprintf("%d unregistered preparation(s) remain charged pending verified withdrawal.",s.Preparations))
+ }
+ if s.UnusedGrants > 0 {
 		blockers = append(blockers, fmt.Sprintf("%d unused broker grant(s) remain charged until durable settlement.", s.UnusedGrants))
 	}
 	if len(s.Groups) > 0 {
@@ -376,6 +381,26 @@ func (s *SQLiteStore) changeRepositoryClaimsTx(ctx context.Context, tx *sql.Tx, 
 		}
 		if saved == nil || !sameRepositoryPolicy(current, pausedRepositoryPolicy(*saved)) {
 			return ErrRepositoryResumeUnavailable
+		}
+		var activation *Tier1ActivationSpec
+		for _, pool := range saved.Pools {
+			if pool.MinPrepared == 0 {
+				continue
+			}
+			if !s.ActiveTier1WriterBound() {
+				return ErrDenied
+			}
+			if activation == nil {
+				act, _, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, true)
+				if err != nil {
+					return err
+				}
+				activation = &act.Spec
+			}
+			birth, ok := activation.CommissionedBirthScope(pool.ID)
+			if !ok || birth.Scope.RepositoryID != repoID || !activation.CanPrepareDirPool(pool.ID) {
+				return ErrDenied
+			}
 		}
 		old.Repositories[i] = *saved
 		action = "repository_claims_resumed"
@@ -478,11 +503,11 @@ func (s *SQLiteStore) UnlinkRepository(ctx context.Context, revision int64, repo
 			}
 		}
 
-		grants, err := repositoryUnusedGrants(tx, poolSet)
+		grants, preparations, err := repositoryOutstandingCharges(tx, poolSet)
 		if err != nil {
 			return err
 		}
-		if grants != 0 {
+		if grants != 0 || preparations != 0 {
 			return ErrRepositoryUnlinkBlocked
 		}
 
@@ -526,16 +551,18 @@ func (s *SQLiteStore) UnlinkRepository(ctx context.Context, revision int64, repo
 	return nextRev, err
 }
 
-func repositoryUnusedGrants(tx *sql.Tx, pools map[string]bool) (int, error) {
+func repositoryOutstandingCharges(tx *sql.Tx, pools map[string]bool) (unused, preparations int, err error) {
 	grants, err := sqliteBrokerGrants(tx)
 	if err != nil {
-		return 0, err
-	}
-	var count int
-	for _, grant := range grants {
+		return 0,0,err
+ }
+ rows,err:=readDirPreparations(tx)
+ if err!=nil{return 0,0,err}
+ for _,row:=range rows{if pools[row.Pool]{preparations++}}
+ for _,grant:=range grants{
 		if grant.State == "unused" && pools[grant.Spec.Authority.PoolID] {
-			count++
+			unused++
 		}
 	}
-	return count, nil
+	return unused,preparations,nil
 }

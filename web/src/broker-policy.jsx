@@ -59,6 +59,17 @@ export function BrokerPolicy({ fleetGeneration, fleetConsole, verifiedNativeLink
           <label>GARM pool UUID<input required readOnly={fixedAssignments} value={p.id} onChange={e=>pool(i,j,'id',e.target.value)}/></label>
           <label>Pool runner cap<input type="number" min="0" max={r.max_runners===''?undefined:r.max_runners} required value={p.max_runners} onChange={e=>pool(i,j,'max_runners',e.target.value===''?'':Number(e.target.value))}/></label>
           {view.workflow_bound_pools?.includes(p.id) && <p>Workflow-bound pool. New runners need an approved queued job. A job-free warm idle target cannot be fulfilled. Effective warm idle is 0. {view.pool_sizes?.[p.id] && <>Commissioned size {view.pool_sizes[p.id]}. </>}{view.concurrent_dir_pools ? "Each independently commissioned pool can hold one live allocation within the shared server budget." : "This server can hold one live allocation across its pools."} {p.warm_idle>0 && <button type="button" onClick={()=>pool(i,j,"warm_idle",0)}>Clear saved warm target</button>}</p>}
+          {view.workflow_bound_pools?.includes(p.id) && <>
+            <label>Prepared minimum<input type="number" required min="0" max={p.max_runners > 0 ? 1 : 0}
+              disabled={!view.preparation_eligible_pools?.includes(p.id) || p.warm_idle !== 0}
+              value={p.min_prepared ?? 0} onChange={e=>pool(i,j,'min_prepared',e.target.value===''?'':Number(e.target.value))}/></label>
+            {!view.preparation_eligible_pools?.includes(p.id)
+              ? <p>Preparation unavailable. This pool requires independent commissioning and an approved preparation signing key.</p>
+              : p.warm_idle !== 0 ? <p>Clear the warm idle target before requesting preparation.</p>
+              : <p>Choose 0 or 1 unregistered slot within the pool cap. Prepared slots use the full runner budget. Setting zero requests withdrawal. Charges remain until verified removal.</p>}
+            {(p.min_prepared > 0 && (!view.preparation_eligible_pools?.includes(p.id) || p.max_runners === 0)) &&
+              <button type="button" onClick={()=>pool(i,j,"min_prepared",0)}>Clear prepared minimum</button>}
+          </>}
           <label>Warm idle target<input disabled={view.workflow_bound_pools?.includes(p.id)} type="number" min="0" max={p.max_runners===''?undefined:p.max_runners} required value={p.warm_idle} onChange={e=>pool(i,j,'warm_idle',e.target.value===''?'':Number(e.target.value))}/></label>
           <button type="button" disabled={fixedAssignments} onClick={()=>repo(i,'pools',r.pools.filter((_,x)=>x!==j))}>Remove pool from draft policy</button>
         </div>)}

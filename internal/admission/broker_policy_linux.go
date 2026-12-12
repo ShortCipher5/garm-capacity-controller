@@ -19,9 +19,10 @@ type BrokerRepositoryPolicy struct {
 	Pools      []BrokerPoolPolicy `json:"pools"`
 }
 type BrokerPoolPolicy struct {
-	ID         string `json:"id"`
-	MaxRunners int64  `json:"max_runners"`
-	WarmIdle   int64  `json:"warm_idle"`
+	ID          string `json:"id"`
+	MaxRunners  int64  `json:"max_runners"`
+	WarmIdle    int64  `json:"warm_idle"`
+	MinPrepared int64  `json:"min_prepared,omitempty"`
 }
 type BrokerPolicy struct {
 	Groups       []ServerGroup            `json:"groups,omitempty"`
@@ -55,7 +56,8 @@ func ValidateBrokerPolicy(p BrokerPolicy) error {
 		}
 		repos[r.ID] = true
 		for _, pool := range r.Pools {
-			if !routeUUID(pool.ID) || pools[pool.ID] || pool.MaxRunners < 0 || pool.MaxRunners > r.MaxRunners || pool.WarmIdle < 0 || pool.WarmIdle > pool.MaxRunners {
+			if !routeUUID(pool.ID) || pools[pool.ID] || pool.MaxRunners < 0 || pool.MaxRunners > r.MaxRunners || pool.WarmIdle < 0 || pool.WarmIdle > pool.MaxRunners ||
+				pool.MinPrepared < 0 || pool.MinPrepared > 1 || pool.MinPrepared > pool.MaxRunners || (pool.MinPrepared > 0 && pool.WarmIdle != 0) {
 				return ErrDenied
 			}
 			pools[pool.ID] = true
@@ -154,6 +156,13 @@ func (s *SQLiteStore) replaceBrokerPolicyTx(ctx context.Context, tx *sql.Tx, p B
 	if err = ValidateBrokerPolicy(p); err != nil {
 		return err
 	}
+	for _, r := range p.Repositories {
+		for _, pool := range r.Pools {
+			if pool.MinPrepared > 0 && (activation == nil || !activation.CanPrepareDirPool(pool.ID)) {
+				return ErrDenied
+			}
+		}
+	}
 	if activation != nil {
 		previousWarm := map[string]int64{}
 		for _, r := range old.Repositories {
@@ -205,4 +214,11 @@ func (s *SQLiteStore) replaceBrokerPolicyTx(ctx context.Context, tx *sql.Tx, p B
 		return ErrBrokerConflict
 	}
 	return sqliteAudit(tx, "advisory_broker_policy_replaced", "", s.now())
+}
+
+// CanPrepareDirPool reports commissioning eligibility only. Each actual
+// preparation still requires fresh evidence and an atomic budget decision.
+func (a Tier1ActivationSpec) CanPrepareDirPool(pool string) bool {
+	_, commissioned := a.CommissionedBirthScope(pool)
+	return commissioned && a.ConcurrentDirPools && nonZeroDigest(a.DirPreparationKeys[pool])
 }

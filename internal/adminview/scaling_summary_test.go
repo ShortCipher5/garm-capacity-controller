@@ -293,3 +293,21 @@ func TestScalingRepositoryChargesIncludesHistoricalSiblingsAndWithholdsAmbiguous
 		t.Fatalf("combined incompatible scopes: charges=%v incomplete=%v unassigned=%d", totals, incomplete, unassigned)
 	}
 }
+
+func TestScalingSummaryIncludesPendingPreparationsWithoutReassigningHistory(t *testing.T) {
+	state := admission.BrokerGrantState{
+		Policy:            admission.BrokerPolicy{Repositories: []admission.BrokerRepositoryPolicy{{ID: "repo", Pools: []admission.BrokerPoolPolicy{{ID: "pending"}}}}},
+		PoolProfiles:      map[string]admission.BrokerPoolProfile{"prior": {Repository: "repo", SourceIdentity: "source"}},
+		PendingBirthPools: map[string]admission.PendingBirthPool{"pending": {Repository: "repo", SourceIdentity: "source"}},
+		Allocated:         admission.Allocations{Pools: map[string]admission.Resources{"pending": {Runners: 1}, "prior": {Runners: 1}}},
+	}
+	totals, incomplete, unassigned := scalingRepositoryCharges(state)
+	if totals["repo"] != 2 || incomplete["repo"] || unassigned != 0 {
+		t.Fatalf("pending original omitted: %v %v %v", totals, incomplete, unassigned)
+	}
+	state.PendingBirthPools["pending"] = admission.PendingBirthPool{Repository: "repo", SourceIdentity: "other"}
+	totals, _, unassigned = scalingRepositoryCharges(state)
+	if totals["repo"] != 0 || unassigned != 2 {
+		t.Fatalf("merged unrelated authorities: %v %v", totals, unassigned)
+	}
+}

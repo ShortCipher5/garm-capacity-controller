@@ -84,9 +84,12 @@ func TestActiveFleetProtectedGatewayRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(second)
-	view, issue, err := f.resolve()
+	view, issue, guard, err := f.resolve()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if guard(poolB) != nil || guard("other") == nil {
+		t.Fatal("preparation route not pinned")
 	}
 	obs, err := view.Observe(t.Context())
 	if err != nil || len(obs.Pools) != 1 || obs.Pools[0].ID != poolB || source.SourceIdentity() == "" || source.SourceIdentity() != view.SourceIdentity() {
@@ -101,6 +104,9 @@ func TestActiveFleetProtectedGatewayRefresh(t *testing.T) {
 		t.Fatal("repository substitution accepted")
 	}
 	write()
+	if !errors.Is(guard(poolB), tier1writer.ErrFenced) {
+		t.Fatal("stale preparation allowed")
+	}
 	if _, err = issue(t.Context(), 1, admission.BrokerGrantBatch{}); !errors.Is(err, tier1writer.ErrFenced) {
 		t.Fatal("stale grant dispatcher", err)
 	}

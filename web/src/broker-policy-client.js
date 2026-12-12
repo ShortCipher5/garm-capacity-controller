@@ -20,6 +20,8 @@ export function validateBrokerPolicy(p) {
       if (pools.has(pool.id)) throw new Error(`${poolAt}: pool UUID is already used in this draft.`);
       if (!count(pool.max_runners) || pool.max_runners > r.max_runners) throw new Error(`${poolAt}: runner cap must be a whole number from zero to the repository cap.`);
       if (!count(pool.warm_idle) || pool.warm_idle > pool.max_runners) throw new Error(`${poolAt}: warm idle target must be a whole number from zero to the pool cap.`);
+      const prepared = pool.min_prepared === undefined ? 0 : pool.min_prepared;
+      if (!count(prepared) || prepared > 1 || prepared > pool.max_runners || (prepared && pool.warm_idle)) throw new Error(`${poolAt}: prepared minimum must be 0 or 1 within the pool cap and requires zero warm idle.`);
       pools.add(pool.id);
       if (pools.size > 1000) throw new Error('Too many pools.');
     }
@@ -53,7 +55,14 @@ export function validateBrokerPolicy(p) {
 }
 export function validateBrokerView(v) {
   if (!v || v.advisory_only !== true || typeof v.writes_enabled !== 'boolean') throw new Error('Unsupported advisory policy response.');
-  validateBrokerPolicy(v.policy); if(v.status!==undefined)validateBrokerStatus(v.status,v.policy); return v;
+  validateBrokerPolicy(v.policy);
+  const eligible = v.preparation_eligible_pools ?? [];
+  const bound = v.workflow_bound_pools ?? [];
+  const ids = new Set(v.policy.repositories.flatMap(repo => repo.pools.map(pool => pool.id)));
+  if (!Array.isArray(bound) || !Array.isArray(eligible) || eligible.some(id =>
+    v.concurrent_dir_pools !== true || !ids.has(id) || !bound.includes(id))) throw new Error('Invalid preparation eligibility.');
+  if (v.status !== undefined) validateBrokerStatus(v.status, v.policy);
+  return v;
 }
 export function validateBrokerSaveInput(token, policy) {
   validateBrokerPolicy(policy);

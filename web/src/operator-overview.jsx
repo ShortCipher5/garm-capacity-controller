@@ -134,13 +134,43 @@ const waitReason = {
   repository_or_pool_limit: "The repository or pool could not accept another runner of this size. Review the configured runner limits.",
 };
 
-function describeWait(reason) {
+function describeWait(reason, subject = "The job") {
   if (Object.hasOwn(waitReason, reason)) return waitReason[reason];
   const match = /^(global|host|pool|group|repository|profile)_(cpu|ram|disk|runners)$/.exec(reason);
   if (!match) return "Review the placement decision.";
   const scope = { global: "fleet", host: "server", pool: "pool", group: "shared group", repository: "repository", profile: "size profile" }[match[1]];
   const resource = { cpu: "CPU", ram: "RAM", disk: "disk", runners: "runner count" }[match[2]];
-  return `The job would exceed the ${scope} ${resource} limit. Review reservations and held runners against this limit.`;
+  return `${subject} would exceed the ${scope} ${resource} limit. Review reservations and held runners against this limit.`;
+}
+
+const preparationReason = {
+  unknown: "The original no longer matches its commissioning evidence. Capacity remains charged.",
+  uncommissioned: "Only independently commissioned pools with approved preparation keys can prepare a slot.",
+  target_zero: "The target is zero. Any charged original still requires verified withdrawal.",
+  disabled: "This server is disabled.",
+  draining: "This server is draining.",
+  evidence_unavailable: "Health, inventory or accounting evidence is unavailable. Preparation is blocked.",
+  profile_mismatch: "The commissioned route or size no longer matches the original.",
+  awaiting_preparation: "Waiting for preparation. Approved queued work takes priority.",
+  preparing: "Preparation is unconfirmed. Capacity remains charged.",
+  withdrawing: "Withdrawal is unconfirmed. Capacity remains charged.",
+  prepared: "Preparation confirmed. Registration still requires an approved queued job.",
+};
+
+function PreparationSummary({rows}) {
+  if (!Array.isArray(rows) || !rows.length) return null;
+  return <section aria-label="Unregistered prepared capacity">
+    <h3>Unregistered prepared capacity</h3>
+    <p>These slots are included in reserved capacity. They cannot accept jobs. The effective target reflects recorded policy, health and limits. Each new preparation requires a fresh admission decision.</p>
+    <ul>{rows.map(row => <li key={row.pool}>
+      <strong>{row.host || "Workflow-bound pool"} · {row.pool}</strong>
+      {row.profile && <p>{row.profile} · {originalSize(row.size)}</p>}
+      <p>Prepared minimum · desired {row.desired} · effective {row.effective} · confirmed {row.confirmed} · held {row.held}</p>
+      <p>Registered idle · desired {row.desired_registered_idle} · effective {row.effective_registered_idle}. Registration requires a job.</p>
+      <p>{Object.hasOwn(preparationReason,row.reason) ? preparationReason[row.reason] : describeWait(row.reason,"Preparation")}</p>
+      {row.held > 0 && row.reason !== row.state && <p>{preparationReason[row.state]}</p>}
+    </li>)}</ul>
+  </section>;
 }
 
 const laneStatus = {
@@ -174,6 +204,7 @@ export function FleetSummary({ data, historyAvailable, activity }) {
     {!covered && <p className="muted">Fleet runner-state counts are unavailable. Check individual servers for recorded slots.</p>}
     {covered && <p>Runner slots · {counts.map(k => [k, data.hosts.reduce((sum,h) => sum+h.runner_states[k],0)])
       .filter(([k,n]) => k !== "other" || n > 0).map(([k,n]) => `${n} ${k}`).join(" · ")}</p>}
+    <PreparationSummary rows={summary?.dir_preparations}/>
     {summary?.recent_waits?.length > 0 && <section aria-label="Recent placement refusals">
       <h3>Waiting for placement</h3>
       <p className="muted">These were the writer's decisions at the times shown. A job may have since been cancelled upstream.</p>

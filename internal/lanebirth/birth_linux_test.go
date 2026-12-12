@@ -50,6 +50,14 @@ func (f *lostAckFence) Promote(ctx context.Context, previous string, next native
 	return dirfence.GenerationRecord{}, errors.New("lost acknowledgement")
 }
 func TestHostBirthRequiresExactReleaseAndRecoversCommittedFence(t *testing.T) {
+	testHostBirth(t, false)
+}
+
+func TestHostBirthTransfersPreparedBackingWithoutFallback(t *testing.T) {
+	testHostBirth(t, true)
+}
+
+func testHostBirth(t *testing.T, prepared bool) {
 	ctx := context.Background()
 	root := os.Getenv("GARM_TEST_PROTECTED_DIR")
 	if root == "" {
@@ -73,6 +81,9 @@ func TestHostBirthRequiresExactReleaseAndRecoversCommittedFence(t *testing.T) {
 	next := first
 	next.Epoch = 2
 	pool := "33333333-3333-4333-8333-333333333333"
+	if prepared {
+		first.Pool, next.Pool = pool, pool
+	}
 	hash := func(s string) string { return strings.Repeat(s, 64) }
 	a := nativeidentity.DirAllocation{Version: nativeidentity.DirStagedAllocationVersion, StorageBackend: nativeidentity.DirStorageBackend, ID: first.AllocationID(), RequestKey: first.AllocationID(), Controller: first.Controller, Host: first.Host, GroupID: first.GroupID, RepositoryID: "11111111-1111-4111-8111-111111111111", GARMPoolID: pool, NativeProject: "default", NativePool: "guarded", NativeServerKey: hash("a"), NativeOrigin: hash("b"), NativeScope: hash("c"), DomainID: hash("d"), PolicyDigest: hash("e"), OwnerIncarnation: hash("f"), OwnerScopeSHA256: hash("2"), BootID: "44444444-4444-4444-8444-444444444444", KernelRelease: "6.12.1-fixture", MountNamespaceInode: 1, BackingDirectory: nativeidentity.DirMount{MountID: 19, Inode: 80, DeviceMajor: 253}, BackingFile: nativeidentity.DirMount{MountID: 19, Inode: 82, DeviceMajor: 253}, SourceDirectory: nativeidentity.DirMount{MountID: 20, Inode: 2, DeviceMajor: 7, DeviceMinor: 9}, FilesystemUUID: "55555555-5555-4555-8555-555555555555", LoopIndex: 9, DiskSequence: 33, AllocatedBytes: 1 << 30}
 	b := a
@@ -135,6 +146,20 @@ func TestHostBirthRequiresExactReleaseAndRecoversCommittedFence(t *testing.T) {
 			}
 			return dircustody.AllocationResult{Allocation: b}, nil
 		}}
+	if prepared {
+		p.PoolScoped = true
+		prepare := p.Prepare
+		p.Prepare = func(context.Context, dircustody.HostGenerationSpec) (dircustody.AllocationResult, error) {
+			t.Fatal("transferred reservation allocated ordinary storage")
+			return dircustody.AllocationResult{}, ErrHeld
+		}
+		p.PrepareFromBacking = func(ctx context.Context, s dircustody.HostGenerationSpec, id, digest string) (dircustody.AllocationResult, error) {
+			if id != hash("7") || digest != hash("8") {
+				t.Fatal("wrong preparation or backing")
+			}
+			return prepare(ctx, s)
+		}
+	}
 	stale := row(next, "reserved")
 	stale.Generation--
 	w.rows[next.AllocationID()] = stale
@@ -177,6 +202,21 @@ func TestHostBirthRequiresExactReleaseAndRecoversCommittedFence(t *testing.T) {
 	w.proof = original
 	if _, err := p.birth(ctx, b.ID, func(string, writeranchor.GenerationTerminal) error { return ErrHeld }); err == nil || effects != 0 {
 		t.Fatal("failed original publication permitted successor preparations")
+	}
+	if prepared {
+		r := row(next, "reserved")
+		r.PreparationID = hash("7")
+		w.rows[b.ID] = r
+		if _, err := p.birth(ctx, b.ID, publish); err == nil || effects != 0 {
+			t.Fatal("incomplete transfer accepted")
+		}
+		r.BackingDigest = hash("8")
+		w.rows[b.ID] = r
+		disabled := p
+		disabled.PrepareFromBacking = nil
+		if _, err := disabled.birth(ctx, b.ID, publish); err == nil || effects != 0 {
+			t.Fatal("disabled host fell back to ordinary birth")
+		}
 	}
 	for i := 0; i < 2; i++ {
 		got, err := p.birth(ctx, b.ID, publish)

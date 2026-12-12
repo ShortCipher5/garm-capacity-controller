@@ -80,7 +80,7 @@ func SelectStockLane(view tier1writer.PlanningStateResponse, obs garmapi.DemandO
 	for _, repo := range policy.Repositories {
 		for i := range repo.Pools {
 			pool := &repo.Pools[i]
-			pool.WarmIdle = 0
+			pool.WarmIdle, pool.MinPrepared = 0, 0
 			// Each commissioned pool+host template can start one physical
 			// lane at a time, even if the stock pool has a higher cap.
 			ceiling := state.Allocated.Pools[pool.ID].Runners
@@ -90,10 +90,15 @@ func SelectStockLane(view tier1writer.PlanningStateResponse, obs garmapi.DemandO
 			pool.MaxRunners = min(pool.MaxRunners, ceiling)
 		}
 	}
+	transfers, err := matchPrepared(view, snap, policy, &obs)
+	if err != nil {
+		return capacitybroker.JobPlan{}, time.Time{}, err
+	}
 	plan, err := stockPlanWithClaims(snap, policy, obs, opt, false, false, occupiedPools)
 	if err != nil {
 		return capacitybroker.JobPlan{}, time.Time{}, err
 	}
+	plan.Assignments = append(transfers, plan.Assignments...)
 	expires := plan.ObservedAt.Add(opt.MaxAge)
 	if !now.Before(expires) {
 		return capacitybroker.JobPlan{}, time.Time{}, capacitybroker.ErrSnapshot

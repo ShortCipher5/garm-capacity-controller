@@ -103,15 +103,21 @@ func (f gatewayFleet) load() (*fleetView, error) {
 
 // Recheck the same protected input at dispatch. The writer still checks the
 // current generation, policy revision and exact job in its own transaction.
-func (f gatewayFleet) resolve() (*garmapi.DemandClient, brokerinput.ActiveGrantIssuer, error) {
+func (f gatewayFleet) resolve() (*garmapi.DemandClient, brokerinput.ActiveGrantIssuer, brokerinput.PreparationGuard, error) {
 	view, err := f.load()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	issue := guardedDirAllocator(f.allocator, f.config.ActiveTier1Writer.GuardedDirIntents, view.lanes)
-	return view.reader, func(ctx context.Context, generation uint64, batch admission.BrokerGrantBatch) (brokerinput.GrantCycleResult, error) {
+	guard := func(pool string) error {
 		raw, err := securefiles.Read(f.config.ActiveTier1Writer.AdditionalLanesFile, gatewayrpc.MaximumRequestBytes)
-		if err != nil || sha256.Sum256(raw) != view.digest {
+		if err != nil || sha256.Sum256(raw) != view.digest || pool != "" && !slices.Contains(view.lanes, pool) {
+			return tier1writer.ErrFenced
+		}
+		return nil
+	}
+	return view.reader, func(ctx context.Context, generation uint64, batch admission.BrokerGrantBatch) (brokerinput.GrantCycleResult, error) {
+		if guard("") != nil {
 			return brokerinput.GrantCycleResult{}, tier1writer.ErrFenced
 		}
 		for _, g := range batch.Grants {
@@ -120,7 +126,7 @@ func (f gatewayFleet) resolve() (*garmapi.DemandClient, brokerinput.ActiveGrantI
 			}
 		}
 		return issue(ctx, generation, batch)
-	}, nil
+	}, guard, nil
 }
 
 func (f gatewayFleet) handler(base http.Handler) http.Handler {

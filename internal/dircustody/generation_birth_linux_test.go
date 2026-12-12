@@ -16,8 +16,8 @@ import (
 	"testing"
 )
 
-func TestNativeGenerationMaterialOriginalOnly(t *testing.T) {
-	root := t.TempDir()
+func testHostGeneration(t *testing.T, root string) HostGenerationSpec {
+	t.Helper()
 	mkfs, sha := mkfsFixture(t, root)
 	spec := makeAllocSpec(t, root, "native", mkfs, sha)
 	h := func(s string) string { return strings.Repeat(s, 64) }
@@ -42,6 +42,13 @@ func TestNativeGenerationMaterialOriginalOnly(t *testing.T) {
 	}
 	pin := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
 	spec.NativeServerKey = hex.EncodeToString(pin[:])
+	return HostGenerationSpec{Storage: spec, Policy: policy, Epoch: 1, BaseCertificate: cert, BaseKey: key}
+}
+
+func TestNativeGenerationMaterialOriginalOnly(t *testing.T) {
+	base := testHostGeneration(t, t.TempDir())
+	spec := base.Storage
+	h := func(s string) string { return strings.Repeat(s, 64) }
 	open := func() *os.File {
 		f, err := os.Open(t.TempDir())
 		if err != nil {
@@ -51,7 +58,6 @@ func TestNativeGenerationMaterialOriginalOnly(t *testing.T) {
 		return f
 	}
 	firstDir := open()
-	base := HostGenerationSpec{Storage: spec, Policy: policy, Epoch: 1, BaseCertificate: cert, BaseKey: key}
 	original, _, err := nativeBirthSpec(firstDir, base)
 	if err != nil {
 		t.Fatal(err)

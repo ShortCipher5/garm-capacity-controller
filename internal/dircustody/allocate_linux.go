@@ -637,6 +637,10 @@ func probeLoopBinding(index uint32, rec backingRecord) (bound bool, diskseq uint
 		return false, 0, ErrHeld
 	}
 	if !loopStatusMatchesBacking(info, rec, index) {
+		// Even a partial or offset binding still pins the original inode.
+		if info.Inode == rec.BackingFile.Inode && unix.Major(info.Device) == rec.BackingFile.DeviceMajor && unix.Minor(info.Device) == rec.BackingFile.DeviceMinor {
+			return false, 0, ErrHeld
+		}
 		return false, 0, nil
 	}
 	var seq uint64
@@ -695,6 +699,10 @@ var ErrSuccessorOwnerUnavailable = errors.New("fresh guarded-dir owner generatio
 // allocation beneath the host's protected reservation root. A partial
 // earlier allocation is never renamed, erased or adopted by a new epoch.
 func allocateLaneStorage(ctx context.Context, spec AllocateSpec, minFreeBytes uint64) (AllocationResult, error) {
+	return allocateLaneStorageWithBacking(ctx, spec, minFreeBytes, productionAllocEffects(), nil)
+}
+
+func allocateLaneStorageWithBacking(ctx context.Context, spec AllocateSpec, minFreeBytes uint64, fx allocEffects, prepared *idleReady) (AllocationResult, error) {
 	if ctx == nil || ctx.Err() != nil || minFreeBytes == 0 || ValidateAllocateSpec(spec) != nil || os.Geteuid() != 0 {
 		return AllocationResult{}, ErrHeld
 	}
@@ -712,11 +720,14 @@ func allocateLaneStorage(ctx context.Context, spec AllocateSpec, minFreeBytes ui
 			return AllocationResult{}, ErrHeld
 		}
 		if old.Spec.AllocationID == spec.AllocationID {
+			if prepared != nil {
+				return AllocationResult{}, ErrHeld
+			}
 			// AllocateStorage takes the same directory lock.
 			if err := unix.Flock(int(parent.Fd()), unix.LOCK_UN); err != nil {
 				return AllocationResult{}, ErrHeld
 			}
-			return allocateStorageWithFloor(ctx, spec, productionAllocEffects(), minFreeBytes)
+			return allocateStorageWithFloor(ctx, spec, fx, minFreeBytes)
 		}
 		if old.Spec.OwnerIncarnation == spec.OwnerIncarnation {
 			return AllocationResult{}, ErrSuccessorOwnerUnavailable
@@ -755,7 +766,7 @@ func allocateLaneStorage(ctx context.Context, spec AllocateSpec, minFreeBytes ui
 	} else if !errors.Is(readErr, errRecordAbsent) {
 		return AllocationResult{}, readErr
 	}
-	return allocateStorageWithFloor(ctx, spec, productionAllocEffects(), minFreeBytes)
+	return allocateStorageFromBacking(ctx, spec, fx, minFreeBytes, prepared)
 }
 
 func allocateStorage(ctx context.Context, spec AllocateSpec, fx allocEffects) (AllocationResult, error) {
@@ -763,6 +774,10 @@ func allocateStorage(ctx context.Context, spec AllocateSpec, fx allocEffects) (A
 }
 
 func allocateStorageWithFloor(ctx context.Context, spec AllocateSpec, fx allocEffects, minFreeBytes uint64) (AllocationResult, error) {
+	return allocateStorageFromBacking(ctx, spec, fx, minFreeBytes, nil)
+}
+
+func allocateStorageFromBacking(ctx context.Context, spec AllocateSpec, fx allocEffects, minFreeBytes uint64, prepared *idleReady) (AllocationResult, error) {
 	var zero AllocationResult
 	if ctx == nil || ctx.Err() != nil || os.Geteuid() != 0 || ValidateAllocateSpec(spec) != nil {
 		return zero, ErrHeld
@@ -783,12 +798,18 @@ func allocateStorageWithFloor(ctx context.Context, spec AllocateSpec, fx allocEf
 	}
 	defer resDir.Close()
 
+	if prepared != nil {
+		if prepared.Intent.Boot != boot || prepared.Intent.Kernel != kernelRelease || prepared.Intent.Namespace != mntNSInode || prepared.Intent.Request != spec.AllocationID || prepared.Intent.Size != spec.AllocatedBytes || prepared.seed(resDir, spec) != nil {
+			return zero, ErrHeld
+		}
+	}
 	// Committed result: recover the original allocation by re-verifying the
 	// full recorded identity, or hold explicitly.
 	if raw, err := readRecord(resDir, "reservation.json"); err == nil {
 		var res AllocationResult
 		if json.Unmarshal(raw, &res) != nil || !bytes.Equal(raw, canonical(res)) ||
 			res.Allocation.ID != spec.AllocationID || !res.Allocation.Valid() ||
+			prepared != nil && (res.Allocation.BackingFile != prepared.File || res.Allocation.FilesystemUUID != prepared.Intent.UUID || res.Allocation.BackingDirectory != prepared.Intent.Directory) ||
 			res.Allocation.Controller != spec.Controller || res.Allocation.Host != spec.Host ||
 			res.Allocation.RepositoryID != spec.RepositoryID || res.Allocation.GroupID != spec.GroupID ||
 			res.Allocation.GARMPoolID != spec.GARMPoolID || res.Allocation.PolicyDigest != spec.PolicyDigest ||
@@ -830,8 +851,8 @@ func allocateStorageWithFloor(ctx context.Context, spec AllocateSpec, fx allocEf
 		return zero, ErrHeld
 	}
 	backingDirMount, err := statxDirMount(outerFD, unix.S_IFDIR)
-	if err != nil {
-		return zero, err
+	if err != nil || prepared != nil && backingDirMount != prepared.Intent.Directory {
+		return zero, ErrHeld
 	}
 
 	committed := false
@@ -898,6 +919,9 @@ func allocateStorageWithFloor(ctx context.Context, spec AllocateSpec, fx allocEf
 		}
 		backingRec, backingFD, backingRecorded = rec, fd, true
 	case errors.Is(err, errRecordAbsent):
+		if prepared != nil {
+			return zero, ErrHeld
+		}
 		fd, mount, createErr := prepareBacking(ctx, outerFD, spec, fsUUID, fx, minFreeBytes)
 		if createErr != nil {
 			recordAllocHold(resDir, spec, classifyAllocError(createErr))

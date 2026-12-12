@@ -98,3 +98,10 @@ func NewConcurrentBirthFixture(t *testing.T, firstKey func(controller, group, ho
 	t.Helper()
 	return newUnattendedFixture(t, fixtureLayout{poolKey: firstKey, concurrent: true}, admission.Profile{Name: "heavy", CPUMillis: 3000, RAMMiB: 4096, DiskMiB: 8192})
 }
+
+func NewPreparedBirthFixture(t *testing.T, pub string) *UnattendedFixture {
+	t.Helper()
+	return newUnattendedFixture(t, fixtureLayout{preparationKey: pub, concurrent: true, poolKey: func(controller, group, host, pool string) string {
+		return (admission.DirLaneIdentity{Controller: controller, GroupID: group, Host: host, Pool: pool, Epoch: 1}).AllocationID()
+	}}, admission.Profile{Name: "heavy", CPUMillis: 3000, RAMMiB: 4096, DiskMiB: 8192})
+}

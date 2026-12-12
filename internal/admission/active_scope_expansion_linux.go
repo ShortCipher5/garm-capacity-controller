@@ -387,6 +387,7 @@ func applyActiveScopeExpansions(tx *sql.Tx, spec *Tier1ActivationSpec) error {
 				return ErrTier1NotActivated
 			}
 			detached[pool] = true
+			delete(spec.DirPreparationKeys, pool)
 			spec.Detached = append(spec.Detached, FleetScopeIdentity{Host: d.Host, GroupID: d.GroupID, RepositoryID: d.RepositoryID, PoolID: pool})
 		default:
 			return ErrTier1NotActivated
@@ -826,6 +827,11 @@ func checkActiveScopeDetachmentTx(tx *sql.Tx, act Tier1ActivationRecord, auth Ti
 	}
 	if grants > 0 {
 		out.Blockers = append(out.Blockers, fmt.Sprintf("%d unused grant(s) remain charged on this pool.", grants))
+	}
+	if prep, err := activePreparation(tx, in.PoolID); err != nil {
+		return out, false, false, err
+	} else if prep.ID != "" {
+		out.Blockers = append(out.Blockers, "An unregistered preparation remains charged. Confirm signed withdrawal before detaching this pool.")
 	}
 	liveLane, err := dirLaneLiveForPoolTx(tx, in.PoolID)
 	if err != nil {

@@ -17,13 +17,43 @@ creation. A pool match cannot prove which workflow GitHub will assign.
 An idle observation cannot prove that the runner is withdrawn, or that no
 job can reach it during retirement.
 
-The compatibility decision is pending owner confirmation. Positive registered
-spares on guarded DIR would require independent pre-assignment eligibility
-and positive withdrawal authority for a runner with no job. No such authority
-has been qualified. A possible separate optimization is unregistered storage
-preparation. It would require its own reviewed durable charge before any
-effect, an atomic transfer to a freshly checked real job, and independent
-retirement proof even if no job ever arrives. No such mode is enabled.
+The owner selected option 2 in [#924](https://github.com/ShortCipher5/garm-capacity-controller/issues/924).
+Compatible stock routes may keep registered idle runners. Guarded DIR
+registration still requires an approved queued workflow. A separately
+reviewed optimization can prepare storage before a job arrives.
+
+## Unregistered DIR preparation
+
+This capability defaults to off and awaits independent site qualification.
+One independently commissioned concurrent pool can request zero or one
+prepared original. Multiple pools on a host share its physical limits.
+The immutable activation pins a separate Ed25519 public key for each
+eligible pool in `dir_preparation_keys`. The pool-scoped birth process
+requires initial commissioning, the expected writer lineage and a protected
+`preparation_seed_file`. Keep that seed local to the host. Never include
+private keys in the activation, review evidence or backups of UI settings.
+
+After approved enrollment, use the pool editor to set `min_prepared`.
+The allocator prioritizes queued work. Before allocating a file the writer
+charges the full CPU, RAM, disk and runner slot to the pool, host, repository,
+group and global budgets. The host allocates and formats the backing file
+without attaching a loop device, mounting it, starting a guest or
+registering a runner. A signed host receipt establishes readiness. Prepared
+originals contribute no registered idle supply.
+
+A new lane requires the usual fresh job, workflow and placement checks.
+The writer transfers the exact charge in the reservation transaction. The
+host must adopt the same backing image under its original custody record.
+A failed transfer leaves capacity held. Recovery uses the exact request
+key, generation and original receipt.
+
+Set the target to zero before drain. Keep the writer and commissioned host
+available until a signed withdrawal closes the unused original. An interrupted
+preparation stays charged. A pause can prevent an unstarted preparation
+from finishing. Inspect the original, restore its authorized host process and
+resume only when safe to finish preparation and withdrawal. A timeout,
+restart, missing file or empty runner list cannot free capacity. Check
+outstanding charges before detachment or writer handover.
 
 ## Ordinary stock routes
 

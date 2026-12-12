@@ -240,6 +240,8 @@ func (a Tier1ActivationSpec) GuardsDirPool(pool string) bool {
 // identities, native owners, ledger lineage, host/pool/repo scopes, and
 // installed qualification ID. Missing or mismatched inputs remain blocked.
 type Tier1ActivationSpec struct {
+	// DirPreparationKeys pins the Ed25519 host receipt key by commissioned pool.
+	DirPreparationKeys map[string]string `json:"dir_preparation_keys,omitempty"`
 	// ConcurrentDirPools opts a new, independently commissioned fleet into
 	// one live allocation per pool. Legacy owner domains are host-wide.
 	ConcurrentDirPools  bool                      `json:"concurrent_dir_pools,omitempty"`
@@ -300,6 +302,13 @@ func canonicalTier1ActivationPayload(spec Tier1ActivationSpec) (string, string, 
 // ValidateTier1ActivationSpec enforces strict role separation, non-zero
 // cryptographic bindings, and non-empty owner/scope sets.
 func ValidateTier1ActivationSpec(spec Tier1ActivationSpec) error {
+	keys := map[string]bool{}
+	for pool, key := range spec.DirPreparationKeys {
+		if !spec.CanPrepareDirPool(pool) || keys[key] {
+			return ErrTier1NotActivated
+		}
+		keys[key] = true
+	}
 	if spec.Version != Tier1ActiveActivationVersion ||
 		!nonZeroDigest(spec.LineageID) ||
 		!nonZeroDigest(spec.WriterAuthorityID) ||
@@ -952,6 +961,11 @@ func ActivateTier1ActiveLedger(ctx context.Context, path, identityPath string, s
 				return ErrTier1NotActivated
 			}
 		}
+		if len(spec.DirPreparationKeys) > 0 {
+			if _, err := prepCatalog.check(tx, true); err != nil {
+				return err
+			}
+		}
 		now := store.now().UTC()
 		if err := sqliteAudit(tx, tier1ActiveActivationAudit, spec.QualificationID, now); err != nil {
 			return err
@@ -999,6 +1013,11 @@ func (s *SQLiteStore) loadActiveTier1ActivationAndAuthorityTx(tx *sql.Tx, requir
 	var spec Tier1ActivationSpec
 	if json.Unmarshal([]byte(rawPayload), &spec) != nil || ValidateTier1ActivationSpec(spec) != nil {
 		return Tier1ActivationRecord{}, Tier1WriterAuthorityState{}, ErrTier1NotActivated
+	}
+	if len(spec.DirPreparationKeys) > 0 {
+		if ok, e := prepCatalog.check(tx, false); e != nil || !ok {
+			return Tier1ActivationRecord{}, Tier1WriterAuthorityState{}, ErrTier1NotActivated
+		}
 	}
 	canonicalRaw, canonicalHash, err := canonicalTier1ActivationPayload(spec)
 	if err != nil || canonicalRaw != rawPayload || canonicalHash != payloadHash ||

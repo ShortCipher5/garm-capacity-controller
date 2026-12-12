@@ -315,3 +315,31 @@ func TestVerifyNoSurvivingBackingReferences(t *testing.T) {
 		}
 	})
 }
+
+func TestIdleBackingExcludesOnlyOwnedDescriptor(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "image")
+	if err := os.WriteFile(target, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	want := statxDirMountForTest(t, target)
+	dir := filepath.Join(root, "75", "fd")
+	if os.MkdirAll(dir, 0700) != nil || os.Symlink(target, filepath.Join(dir, "3")) != nil {
+		t.Fatal("fixture descriptor")
+	}
+	check := func(owned int) error {
+		return scanPIDBackingReferencesExcept(root, 75, want, defaultBackingStatxFD, owned)
+	}
+	if err := check(3); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(check(-1), ErrGuardedDirBusy) {
+		t.Fatal("surviving descriptor ignored after close")
+	}
+	if err := os.Symlink(target, filepath.Join(dir, "4")); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(check(3), ErrGuardedDirBusy) {
+		t.Fatal("extra descriptor ignored")
+	}
+}

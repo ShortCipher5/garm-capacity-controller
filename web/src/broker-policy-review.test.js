@@ -31,3 +31,13 @@ test('soft pool target sum preserves invalid and blank draft values as unavailab
  assert.equal(warmIdleDraftTotal([{warm_idle:2,max_runners:3},{warm_idle:1,max_runners:1}]),3);
  for(const invalid of ['',-1,0.5,4,undefined])assert.equal(warmIdleDraftTotal([{warm_idle:invalid,max_runners:3}]),null);
 });
+
+test('omitted prepared minimum means zero in the draft comparison',()=>{
+ const saved=policy();
+ saved.repositories[0].pools[0].warm_idle=0;
+ const draft=structuredClone(saved);
+ draft.repositories[0].pools[0].min_prepared=0;
+ assert.equal(brokerPolicyDraftReview(saved,draft,false).state,'unchanged');
+ draft.repositories[0].pools[0].min_prepared=1;
+ assert.deepEqual(brokerPolicyDraftReview(saved,draft,false).rows,[{repository:repo,pool,fields:[{label:'Prepared minimum',before:0,after:1}]}]);
+});

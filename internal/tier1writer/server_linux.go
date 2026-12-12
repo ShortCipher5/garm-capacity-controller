@@ -370,7 +370,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if role == admission.Tier1RoleBirth {
 		switch r.URL.Path {
-		case RoutePlanningState, RouteGuardedDirLaneAuthority, RouteGuardedDirLaneStatus, RouteGuardedDirLaneReserve, RouteGuardedDirLaneAttach, RouteGuardedDirLaneRelease, RouteGuardedDirLaneTerminal:
+		case RouteReadPreparation, RouteReportPreparation, RoutePlanningState, RouteGuardedDirLaneAuthority, RouteGuardedDirLaneStatus, RouteGuardedDirLaneReserve, RouteGuardedDirLaneAttach, RouteGuardedDirLaneRelease, RouteGuardedDirLaneTerminal:
 		default:
 			writeError(w, http.StatusForbidden, "role_forbidden", "lane provisioner route required")
 			return
@@ -387,6 +387,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch r.URL.Path {
+	case RouteReadPreparation, RouteReportPreparation, RoutePlanPreparation:
+		s.servePreparation(w, r, role, peerFP, act)
 	case RouteSiteAssignments:
 		s.serveSiteAssignments(w, r, role, auth)
 	case RouteGuardedDirLaneAuthority:
@@ -483,7 +485,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				workflowBound[b.Scope.PoolID] = true
 			}
 		}
-		writeJSON(w, http.StatusOK, PlanningStateResponse{ReadyDirJobs: readyJobs, ConcurrentDirPools: act.Spec.ConcurrentDirPools, Generation: auth.Generation, State: state, Charges: charges, LaneWork: work, LaneRoutes: routes, WorkflowBoundPools: workflowBound})
+		prepPools := map[string]string{}
+		for _, b := range act.Spec.BirthScopes {
+			if act.Spec.CanPrepareDirPool(b.Scope.PoolID) {
+				prepPools[b.Scope.PoolID] = b.Scope.Host
+			}
+		}
+		writeJSON(w, http.StatusOK, PlanningStateResponse{PreparationPools: prepPools, ReadyDirJobs: readyJobs, ConcurrentDirPools: act.Spec.ConcurrentDirPools, Generation: auth.Generation, State: state, Charges: charges, LaneWork: work, LaneRoutes: routes, WorkflowBoundPools: workflowBound})
 
 	case RouteGrantState:
 		if r.Method != http.MethodGet {

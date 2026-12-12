@@ -5,7 +5,7 @@ function changes(before,after,fields){
   .map(([key,label])=>({label,before:before?.[key],after:after?.[key]}));
 }
 const repoFields=[['priority','Scheduling priority'],['weight','Fairness weight'],['max_runners','Repository runner cap']];
-const poolFields=[['max_runners','Pool runner cap'],['warm_idle','Warm idle target']];
+const poolFields=[['max_runners','Pool runner cap'],['warm_idle','Warm idle target'],['min_prepared','Prepared minimum']];
 
 function byID(before,after){
  const previous=new Map(before.map(row=>[row.id,row])),next=new Map(after.map(row=>[row.id,row]));
@@ -20,7 +20,8 @@ export function brokerPolicyDraftReview(saved,draft,stale){
   const repoChanges=changes(before,after,repoFields);
   if(repoChanges.length)rows.push({repository,fields:repoChanges});
   for(const [pool,oldPool,newPool] of byID(before?.pools||[],after?.pools||[])){
-   const poolChanges=changes(oldPool,newPool,poolFields);
+   const targets = p => p && ({min_prepared:0,...p});
+   const poolChanges=changes(targets(oldPool),targets(newPool),poolFields);
    if(poolChanges.length)rows.push({repository,pool,fields:poolChanges});
   }
  }

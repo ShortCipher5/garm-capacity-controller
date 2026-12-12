@@ -60,14 +60,20 @@ func prepareBacking(ctx context.Context, outerFD int, spec AllocateSpec, fsUUID 
 		return -1, zero, err
 	}
 	defer unix.Flock(outerFD, unix.LOCK_UN)
+	return prepareBackingLocked(ctx, outerFD, spec, fsUUID, fx, floor, false)
+}
 
+// Callers already hold the shared backing-directory lock. Idle preparations
+// can only create an exclusive file, never adopt an unrecorded path.
+func prepareBackingLocked(ctx context.Context, outerFD int, spec AllocateSpec, fsUUID string, fx allocEffects, floor uint64, exclusive bool) (int, nativeidentity.DirMount, error) {
+	var zero nativeidentity.DirMount
 	effect := fx.createFile
 	need := spec.AllocatedBytes
 	var st unix.Stat_t
 	err := unix.Fstatat(outerFD, spec.BackingFileName, &st, unix.AT_SYMLINK_NOFOLLOW)
 	switch {
 	case err == nil:
-		if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		if exclusive || st.Mode&unix.S_IFMT != unix.S_IFREG {
 			return -1, zero, errExists
 		}
 		effect = fx.adoptFile

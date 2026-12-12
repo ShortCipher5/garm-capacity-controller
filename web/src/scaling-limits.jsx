@@ -199,9 +199,10 @@ export function ScalingLimitsSummary({ read, initialView = null, overview = unde
                         <tr key={pool.pool_id}>
                           <td>
                             ↳ Pool <code>{pool.pool_id}</code>
-                            {pool.size_profile && <div className="muted">Size profile: <code>{pool.size_profile}</code> (rev {pool.size_profile_sequence})</div>}
+                            {pool.size_profile && <div className="muted">Size profile: <code>{pool.size_profile}</code> {pool.commissioned_size ? "(commissioned before first birth)" : `(rev ${pool.size_profile_sequence})`}</div>}
                           </td>
                           <td>Cap {pool.controller_max_runners} · Warm idle {pool.controller_warm_idle}
+                            {pool.controller_min_prepared !== undefined && <div>Unregistered prepared minimum {pool.controller_min_prepared}</div>}
                             {pool.ledger_budget && <div>Ledger budget {resources(pool.ledger_budget)}</div>}
                           </td>
                           <td>
@@ -210,7 +211,9 @@ export function ScalingLimitsSummary({ read, initialView = null, overview = unde
                               : upstreamPoolStatus[pool.upstream_state] || "Upstream GARM settings unavailable"}
                             {pool.upstream_differs_from_controller && <div className="drain-warning">Differs from controller policy</div>}
                           </td>
-                          <td>{pool.ledger_charged ? resources(pool.ledger_charged) : pool.live_allocated_runners}</td>
+                          <td>{pool.ledger_charged ? resources(pool.ledger_charged) : pool.live_allocated_runners}
+                            {pool.preparation_state && <div>Includes one {pool.preparation_state === "prepared" ? "confirmed preparation" : "held preparation"} ({pool.preparation_state}){pool.preparation_size && <> · {resources(pool.preparation_size)}</>}</div>}
+                          </td>
                           <td>
                             <PlacementStatus entry={pool} withinLimit="Within pool cap"
                               upstreamVerified={pool.upstream_state === "observed" && Boolean(pool.upstream_garm)} />

@@ -76,6 +76,12 @@ func (s *SQLiteStore) readBrokerPlanningState(ctx context.Context, lanes *[]Lane
 	if !reflect.DeepEqual(total, state.Allocated) {
 		return BrokerGrantState{}, nil, errors.New("transactional planning accounting mismatch")
 	}
+	for _, p := range state.DirPreparations {
+		if !state.Allocated.addPoolCharge(p.Host, p.Pool, p.Size) {
+			return BrokerGrantState{}, nil, ErrDenied
+		}
+		charges = append(charges, BrokerPlanningCharge{"preparation:" + p.ID, p.Host, p.Pool, p.Size})
+	}
 	return state, charges, nil
 }
 
