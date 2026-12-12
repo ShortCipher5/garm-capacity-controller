@@ -15,22 +15,23 @@ import (
 // DirPreparation is an independently charged, unregistered original. No
 // workflow, guest or stock identity exists until an exact lane consumes it.
 type DirPreparation struct {
-	ID            string    `json:"id"`
-	Pool          string    `json:"pool"`
-	Host          string    `json:"host"`
-	Repository    string    `json:"repository"`
-	GroupID       string    `json:"group_id"`
-	State         string    `json:"state"`
-	Profile       string    `json:"profile"`
-	BackingDigest string    `json:"backing_digest,omitempty"`
-	RequestKey    string    `json:"request_key"`
-	Controller    string    `json:"controller"`
-	LineageID     string    `json:"lineage_id"`
-	PublicKey     string    `json:"public_key"`
-	Epoch         uint64    `json:"epoch"`
-	Generation    uint64    `json:"generation"`
-	Size          Resources `json:"size"`
-	Sequence      int64     `json:"sequence"`
+	ID                string    `json:"id"`
+	Pool              string    `json:"pool"`
+	Host              string    `json:"host"`
+	Repository        string    `json:"repository"`
+	GroupID           string    `json:"group_id"`
+	State             string    `json:"state"`
+	Profile           string    `json:"profile"`
+	CancelUnconfirmed bool      `json:"cancel_unconfirmed,omitempty"`
+	BackingDigest     string    `json:"backing_digest,omitempty"`
+	RequestKey        string    `json:"request_key"`
+	Controller        string    `json:"controller"`
+	LineageID         string    `json:"lineage_id"`
+	PublicKey         string    `json:"public_key"`
+	Epoch             uint64    `json:"epoch"`
+	Generation        uint64    `json:"generation"`
+	Size              Resources `json:"size"`
+	Sequence          int64     `json:"sequence"`
 }
 
 type DirPreparationReceipt struct {
@@ -70,7 +71,7 @@ var prepCatalog = observationCatalog{table: "dir_preparations", ddl: []string{
 	`CREATE UNIQUE INDEX dir_preparation_pool ON dir_preparations(pool) WHERE state IN ('preparing','prepared','withdrawing')`,
 	`CREATE UNIQUE INDEX dir_preparation_transfer ON dir_preparations(request_key) WHERE state='transferred'`,
 	`CREATE TRIGGER dir_preparation_permanent BEFORE DELETE ON dir_preparations BEGIN SELECT RAISE(ABORT,'permanent preparation'); END`,
-	`CREATE TRIGGER dir_preparation_transition BEFORE UPDATE ON dir_preparations WHEN NEW.id!=OLD.id OR NEW.pool!=OLD.pool OR NEW.request_key!=OLD.request_key OR NEW.seq<=OLD.seq OR NOT ((OLD.state='preparing' AND NEW.state='prepared') OR (OLD.state='prepared' AND NEW.state IN ('transferred','withdrawing')) OR (OLD.state='withdrawing' AND NEW.state='released')) BEGIN SELECT RAISE(ABORT,'invalid preparation transition'); END`,
+	`CREATE TRIGGER dir_preparation_transition BEFORE UPDATE ON dir_preparations WHEN NEW.id!=OLD.id OR NEW.pool!=OLD.pool OR NEW.request_key!=OLD.request_key OR NEW.seq<=OLD.seq OR NOT ((OLD.state='preparing' AND NEW.state IN ('prepared','withdrawing')) OR (OLD.state='prepared' AND NEW.state IN ('transferred','withdrawing')) OR (OLD.state='withdrawing' AND NEW.state='released')) BEGIN SELECT RAISE(ABORT,'invalid preparation transition'); END`,
 }}
 
 func readDirPreparations(tx *sql.Tx) ([]DirPreparation, error) {
@@ -92,12 +93,22 @@ func readDirPreparations(tx *sql.Tx) ([]DirPreparation, error) {
 		if err := rows.Scan(&id, &pool, &request, &state, &seq, &data, &digest, &raw); err != nil {
 			return nil, err
 		}
-		if !nativeAuditMatches(tx, seq, "dir_preparation_"+state, id) || len(result) >= 1000 || evidenceDigest(data) != digest || json.Unmarshal(data, &p) != nil || p.ID != id || p.Pool != pool || p.RequestKey != request || p.State != state || p.Sequence != seq || p.Size.Runners != 1 || p.Size.CPU <= 0 || p.Size.RAM <= 0 || p.Size.Disk <= 0 || !nonZeroDigest(p.ID) || !nonZeroDigest(p.PublicKey) || (p.State != "preparing" && !validBacking(p, raw)) {
+		if !nativeAuditMatches(tx, seq, "dir_preparation_"+state, id) || len(result) >= 1000 || evidenceDigest(data) != digest || json.Unmarshal(data, &p) != nil || p.ID != id || p.Pool != pool || p.RequestKey != request || p.State != state || p.Sequence != seq || p.Size.Runners != 1 || p.Size.CPU <= 0 || p.Size.RAM <= 0 || p.Size.Disk <= 0 || !nonZeroDigest(p.ID) || !nonZeroDigest(p.PublicKey) || !p.validEvidence(raw) {
 			return nil, ErrDenied
 		}
 		result = append(result, p)
 	}
 	return result, rows.Err()
+}
+
+func (p DirPreparation) validEvidence(raw []byte) bool {
+	if p.CancelUnconfirmed && p.State != "withdrawing" {
+		return false
+	}
+	if p.State == "preparing" || p.CancelUnconfirmed {
+		return len(raw) == 0 && p.BackingDigest == ""
+	}
+	return validBacking(p, raw)
 }
 
 func (p DirPreparation) matches(act Tier1ActivationRecord, auth Tier1WriterAuthorityState, b Tier1BirthScope) bool {
@@ -168,9 +179,10 @@ func (s *SQLiteStore) PlanDirPreparation(ctx context.Context, env Tier1WriterEnv
 		}
 		now := s.now()
 		if withdrawID != "" {
-			if current.ID != withdrawID || current.State != "prepared" || !current.matches(act, auth, b) {
+			if current.ID != withdrawID || (current.State != "prepared" && current.State != "preparing") || !current.matches(act, auth, b) {
 				return nil, ErrDenied
 			}
+			current.CancelUnconfirmed = current.State == "preparing"
 			return nil, current.advance(tx, "withdrawing", nil, now)
 		}
 		if current.ID != "" || !b.matchesStock(fence.PendingOwnership) || !freshBirth(now, fence.PendingOwnership.ObservedAt()) {

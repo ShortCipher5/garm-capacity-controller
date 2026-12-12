@@ -19,6 +19,29 @@ try {
   const data = await response.json();
   const fleet = page.getByRole("region", { name: "Fleet inventory" });
   const summary = data.fleet_summary;
+  if (["prepared", "withdrawing"].includes(fixture.phase)) {
+    const ready = fixture.phase === "prepared";
+    expect(data.global.allocated).toEqual({ cpu_millis: 1000, ram_mib: 1024, disk_mib: 4096, runners: 1 });
+    expect(summary.live_lane_sizes).toEqual([]);
+    const slots = summary.dir_preparations.filter(row => row.state !== "none");
+    expect(slots).toHaveLength(1);
+    expect(slots[0]).toMatchObject({
+      host: "host-a", state: fixture.phase, desired: +ready, effective: +ready,
+      confirmed: +ready, held: +!ready, desired_registered_idle: 0, effective_registered_idle: 0,
+    });
+    const group = fleet.getByRole("region", { name: "Unregistered prepared capacity" });
+    const row = group.getByRole("listitem").filter({hasText: slots[0].pool});
+    await expect(row).toContainText(`Prepared minimum · desired ${+ready} · effective ${+ready} · confirmed ${+ready} · held ${+!ready}`);
+    await expect(row).toContainText("Registered idle · desired 0 · effective 0");
+    await expect(row).toContainText(ready ? "Preparation confirmed" : "Withdrawal is unconfirmed");
+  } else {
+    await checkLanes(data, summary, fleet);
+  }
+} finally {
+  await browser.close();
+}
+
+async function checkLanes(data, summary, fleet) {
   const released = fixture.phase === "released";
   const reserved = fixture.phase === "reserved";
   expect(data.global.allocated).toEqual(released
@@ -45,6 +68,4 @@ try {
     await expect(row).toContainText(id === 92 ? "3 CPU · 4096 MiB RAM · 8192 MiB disk" : "1 CPU · 1024 MiB RAM · 4096 MiB disk");
     if (released) await expect(row).toContainText("View retirement receipt");
   }
-} finally {
-  await browser.close();
 }

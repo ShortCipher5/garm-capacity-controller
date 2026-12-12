@@ -387,6 +387,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch r.URL.Path {
+	case routePreparationEligibility:
+		s.servePreparationEligibility(w, r, role, act, auth)
 	case RouteReadPreparation, RouteReportPreparation, RoutePlanPreparation:
 		s.servePreparation(w, r, role, peerFP, act)
 	case RouteSiteAssignments:

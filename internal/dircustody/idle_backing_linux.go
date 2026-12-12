@@ -49,6 +49,7 @@ const (
 	idleRecover
 	idleWithdraw
 	idleTransfer
+	idleCancel
 )
 
 type idleEffects struct {
@@ -77,6 +78,13 @@ func RecoverIdleBacking(ctx context.Context, in HostGenerationSpec, preparationI
 // an attempted operation, even when the filesystem path has disappeared.
 func WithdrawIdleBacking(ctx context.Context, in HostGenerationSpec, preparationID, backingDigest string) (string, error) {
 	return runIdle(ctx, in, preparationID, backingDigest, idleWithdraw, productionIdleEffects())
+}
+
+// CancelIdleBacking seals an unacknowledged preparation under the same
+// locks as formatting. If preparation won the race, only its complete,
+// independently revalidated journal can supply the missing digest.
+func CancelIdleBacking(ctx context.Context, in HostGenerationSpec, id string) (string, error) {
+	return runIdle(ctx, in, id, "", idleCancel, productionIdleEffects())
 }
 
 func runIdle(ctx context.Context, in HostGenerationSpec, id, digest string, action idleAction, fx idleEffects) (string, error) {
@@ -163,6 +171,19 @@ func idleLocked(ctx context.Context, parent *os.File, in HostGenerationSpec, id,
 	owner := idleActive(spec.AllocationID)
 	scope := idleScope(in)
 	want := idleIntent{Operation: id, Scope: scope, Request: spec.AllocationID, Kernel: kernel, Boot: boot, Epoch: in.Epoch, Namespace: ns, Size: spec.AllocatedBytes, Directory: directory}
+	if action == idleCancel {
+		if digest != "" {
+			return "", nil, ErrHeld
+		}
+		if !idleAbsent(parent, intent) {
+			r, err := loadIdleReady(parent, ready, intent, want)
+			if err != nil {
+				return "", nil, ErrHeld
+			}
+			digest = r.digest()
+		}
+		action = idleWithdraw
+	}
 	receipt := idleSpent{Operation: id, Scope: scope, Request: spec.AllocationID, Boot: boot, Backing: digest, Directory: directory}
 	owns := exactIdleRecord(parent, owner, id)
 	// A receipt is durable before the lane may be reused. An old replay

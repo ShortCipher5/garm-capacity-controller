@@ -345,3 +345,35 @@ func TestIdleBackingCrashAtClaimAndAfterRename(t *testing.T) {
 		t.Fatal("missing prepared image fell back to new allocation")
 	}
 }
+
+func TestCancellationSealsPreparationBeforeOrAfterLostReceipt(t *testing.T) {
+	for _, started := range []bool{true, false} {
+		in, id, fx, _ := idleFixture(t)
+		ctx := t.Context()
+		if started {
+			if _, err := runIdle(ctx, in, id, "", idlePrepare, fx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		receipt, err := runIdle(ctx, in, id, "", idleCancel, fx)
+		if err != nil || !validHash(receipt) {
+			t.Fatal("cancellation", err)
+		}
+		if repeated, err := runIdle(ctx, in, id, "", idleCancel, fx); err != nil || repeated != receipt {
+			t.Fatal("replay", err)
+		}
+		if _, err := runIdle(ctx, in, id, "", idlePrepare, fx); err == nil {
+			t.Fatal("late prepare after cancellation")
+		}
+	}
+	in, id, fx, _ := idleFixture(t)
+	if _, err := runIdle(t.Context(), in, id, "", idlePrepare, fx); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(in.Storage.BackingDirectory, "idle-"+id+".img")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runIdle(t.Context(), in, id, "", idleCancel, fx); err == nil {
+		t.Fatal("missing file released charge")
+	}
+}

@@ -188,6 +188,17 @@ Each pool has one live lane, even when the configured stock maximum is higher.
 Use separate pools for simultaneous jobs. The writer retains all shared
 limits, including group and size limits, across these pools.
 
+For separately reviewed [unregistered preparation](../../docs/stock-idle-eligibility.md),
+pin each eligible pool’s dedicated host public key in the activation and
+its matching seed file in that pool’s birth service. Require a pinned
+writer lineage. Run the birth service with its socket available before
+the first poll. Socket activation on the first job alone delays preparation.
+Only raise the prepared minimum after verifying the enrolled scope,
+storage floor and matching host process. Keep stock minimum idle at zero.
+Before rollback or detach, set the prepared minimum to zero and retain
+the original writer, allocator, birth service and journals through signed
+withdrawal. An unconfirmed preparation still uses a slot.
+
 In **Fleet inventory**, compare the original dimensions of reserved lanes
 and lanes already transferred to grants or runners. These charges do not
 measure usage. Check the original request and retirement receipt on each

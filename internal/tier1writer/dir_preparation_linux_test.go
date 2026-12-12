@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -25,26 +26,30 @@ func TestPreparedOriginalRequiresPositiveProofAndExactDemand(t *testing.T) {
 	restrictToSiblingPools(t, x)
 	h := x.Hosts[0]
 	pool := h.Spec.GARMPoolID
-	store := x.Server.Store()
-	act, auth, err := store.LookupTier1Activation(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	policy, err := store.BrokerPolicy(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, repo := range policy.Repositories {
-		for j, p := range repo.Pools {
-			if p.ID == pool {
-				repo.Pools[j].MinPrepared = 1
+	setMinimum := func(minimum int64) {
+		t.Helper()
+		store := x.Server.Store()
+		act, auth, err := store.LookupTier1Activation(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy, err := store.BrokerPolicy(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, repo := range policy.Repositories {
+			for j, p := range repo.Pools {
+				if p.ID == pool {
+					repo.Pools[j].MinPrepared = minimum
+				}
 			}
 		}
+		env := admission.Tier1WriterEnvelope{Generation: auth.Generation, Role: admission.Tier1RoleOperator, CallerFingerprint: act.Spec.OperatorClientLeaf, OperationID: tier1writer.DeterministicOperationID("preparation", pool+"-"+strconv.FormatInt(policy.Revision, 10))}
+		if _, _, err = store.ReplaceActiveBrokerPolicy(ctx, env, policy); err != nil {
+			t.Fatal(err)
+		}
 	}
-	env := admission.Tier1WriterEnvelope{Generation: auth.Generation, Role: admission.Tier1RoleOperator, CallerFingerprint: act.Spec.OperatorClientLeaf, OperationID: tier1writer.DeterministicOperationID("preparation", pool)}
-	if _, _, err = store.ReplaceActiveBrokerPolicy(ctx, env, policy); err != nil {
-		t.Fatal(err)
-	}
+	setMinimum(1)
 	plan := func(withdraw string) {
 		t.Helper()
 		view, err := x.Allocator.ReadPlanningState(ctx)
@@ -112,11 +117,31 @@ func TestPreparedOriginalRequiresPositiveProofAndExactDemand(t *testing.T) {
 		t.Fatal("lost charge")
 	}
 	prove(original)
-	spare := check("prepared")
-	plan(spare.ID)
+	check("prepared")
+	checkConcurrentBrowser(t, x, "prepared")
+	setMinimum(0)
+	result, err = brokerinput.ActiveGrantCycle(ctx, x.Allocator, x.Demand, capacitybroker.Options{MaxAge: time.Minute, MaxAssignments: 100}, time.Minute)
+	if err != nil || len(result.Grants) != 0 {
+		t.Fatal("reduce target", result, err)
+	}
+	checkConcurrentBrowser(t, x, "withdrawing")
 	withdrawal := check("withdrawing")
 	x.Restart()
 	prove(withdrawal)
+	check("")
+	setMinimum(1)
+	plan("")
+	interrupted := check("preparing")
+	plan(interrupted.ID)
+	cancel := check("withdrawing")
+	if !cancel.CancelUnconfirmed || cancel.BackingDigest != "" {
+		t.Fatal("missing explicit cancellation fence")
+	}
+	late, err := admission.SignDirPreparation(interrupted, strings.Repeat("a", 64), key)
+	if err != nil || h.Client.ReportDirPreparation(ctx, late) == nil {
+		t.Fatal("accepted late materialization after cancellation")
+	}
+	prove(cancel)
 	check("")
 	plan("")
 	next := check("preparing")
@@ -147,5 +172,29 @@ func TestPreparedOriginalRequiresPositiveProofAndExactDemand(t *testing.T) {
 	current, err = x.Server.Store().ReadBrokerGrantState(ctx)
 	if err != nil || current.Allocated.Global != (admission.Resources{}) {
 		t.Fatal("retirement", current.Allocated, err)
+	}
+
+	x.Queue(0, 0)
+	d.drive(t)
+	result, err = brokerinput.ActiveGrantCycle(ctx, x.Allocator, x.Demand, capacitybroker.Options{MaxAge: time.Minute, MaxAssignments: 100}, time.Minute)
+	if err != nil || len(result.Grants) != 0 {
+		t.Fatal("replenishment", result, err)
+	}
+	successor, err := h.Client.ReadDirPreparation(ctx, pool)
+	if err != nil || successor.State != "preparing" || successor.Epoch != ready.Epoch+1 || successor.RequestKey == ready.RequestKey || successor.Size != ready.Size || h.AllocationCount() != 1 {
+		t.Fatal("successor identity", successor, err)
+	}
+	plan(successor.ID)
+	closed, err := h.Client.ReadDirPreparation(ctx, pool)
+	if err != nil || !closed.CancelUnconfirmed {
+		t.Fatal("successor withdrawal", closed, err)
+	}
+	proof, err := admission.SignDirPreparation(closed, strings.Repeat("6", 64), key)
+	if err != nil || h.Client.ReportDirPreparation(ctx, proof) != nil {
+		t.Fatal("successor proof", err)
+	}
+	current, err = x.Server.Store().ReadBrokerGrantState(ctx)
+	if err != nil || current.Allocated.Global != (admission.Resources{}) {
+		t.Fatal("successor balance", current.Allocated, err)
 	}
 }

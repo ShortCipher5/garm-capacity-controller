@@ -18,6 +18,7 @@ import (
 type PreparationGuard func(pool string) error
 
 type preparationPlanner interface {
+	ReadDirPreparationEligibility(context.Context, uint64, string, int64) (bool, error)
 	PlanDirPreparation(context.Context, uint64, int64, string, string, time.Time) error
 }
 
@@ -81,7 +82,14 @@ func matchPrepared(v tier1writer.PlanningStateResponse, s capacitybroker.Snapsho
 		return nil, nil
 	}
 	var jobs []capacitybroker.DemandJob
+	// Matched jobs leave the subsequent Stock input. Preserve the same
+	// identity, uniqueness and timestamp checks for them here.
+	seen := map[string]bool{}
 	for _, j := range obs.Jobs {
+		if j.WorkflowJobID <= 0 || seen[queuedKey(j)] || j.CreatedAt.IsZero() || j.CreatedAt.After(obs.FinishedAt) {
+			return nil, capacitybroker.ErrSnapshot
+		}
+		seen[queuedKey(j)] = true
 		candidates := slices.DeleteFunc(slices.Clone(j.CandidatePoolIDs), func(id string) bool { return slots[id] == 0 || originals[id].Repository != j.RepositoryID })
 		if len(candidates) > 0 {
 			jobs = append(jobs, capacitybroker.DemandJob{ID: queuedKey(j), Candidates: candidates})
@@ -122,11 +130,16 @@ func planDirPreparation(ctx context.Context, w preparationPlanner, v tier1writer
 		return err
 	}
 	policy := fixedStockGrantPolicy(state.Policy, obs)
+	// A locked job cannot authorize a new lane. It also cannot justify
+	// withdrawing an unrelated charged image.
+	hadDemand := len(obs.Jobs) > 0
+	obs.Jobs = slices.DeleteFunc(slices.Clone(obs.Jobs), func(j garmapi.QueuedJob) bool { return j.Locked })
 	enabled := map[string]bool{}
 	for _, r := range obs.Pools {
 		enabled[r.ID] = r.Enabled && r.MinIdleRunners == 0
 	}
 	wanted := map[string]bool{}
+	candidates := map[string]bool{}
 	for _, r := range policy.Repositories {
 		for i := range r.Pools {
 			target := &r.Pools[i]
@@ -140,9 +153,12 @@ func planDirPreparation(ctx context.Context, w preparationPlanner, v tier1writer
 			target.MinPrepared, target.WarmIdle = 0, 0
 			if state.Allocated.Pools[id].Runners != 0 || v.ReadyDirJobs[id] != 0 || originals[id].ID != "" {
 				p.Hosts = nil
-			} else if wanted[id] {
-				target.WarmIdle = 1
-				p.Hosts = []string{host}
+			} else {
+				candidates[id] = target.MaxRunners > 0 && enabled[id] && slices.ContainsFunc(p.Hosts, func(host string) bool { return snap.Hosts[host].AcceptNew })
+				if wanted[id] {
+					target.WarmIdle = 1
+					p.Hosts = []string{host}
+				}
 			}
 			snap.Pools[id] = p
 		}
@@ -166,7 +182,7 @@ func planDirPreparation(ctx context.Context, w preparationPlanner, v tier1writer
 	// On target reduction or a stopped route ask the host to withdraw the
 	// exact unused image. Preparing and withdrawing originals remain charged.
 	for _, p := range state.DirPreparations {
-		if p.State == "prepared" && !wanted[p.Pool] {
+		if (p.State == "preparing" || p.State == "prepared") && !wanted[p.Pool] {
 			return dispatch(p.Pool, p.ID)
 		}
 	}
@@ -180,29 +196,65 @@ func planDirPreparation(ctx context.Context, w preparationPlanner, v tier1writer
 	// planner. Request at most one withdrawal per fresh revision.
 	matching := map[string]bool{}
 	waiting := false
+	canCompete := false
 	for _, j := range plan.RemainingJobs {
-		for _, pool := range j.Candidates {
-			if originals[pool].ID != "" {
-				matching[pool] = true
+		if slices.ContainsFunc(j.Candidates, func(pool string) bool { return candidates[pool] }) {
+			canCompete = true
+			break
+		}
+	}
+	if len(originals) > 0 && canCompete {
+		for _, p := range state.DirPreparations {
+			if p.State == "withdrawing" {
+				return nil
 			}
-			if snap.Pools[pool].MaxRunners > 0 && len(snap.Pools[pool].Hosts) > 0 {
+		}
+		if deadline := time.Now().Add(15 * time.Second); deadline.Before(until) {
+			until = deadline
+		}
+		jobs := make(map[string]int64, len(obs.Jobs))
+		for _, j := range obs.Jobs {
+			jobs[queuedKey(j)] = j.WorkflowJobID
+		}
+		// Label matches can span pools with disjoint workflow allowlists.
+		// Unknown evidence holds the original. A verified exclusion on a
+		// prepared pool must not starve an admitted job on a different one.
+		sample, cancel := context.WithDeadline(ctx, until)
+		defer cancel()
+		for _, j := range plan.RemainingJobs {
+			canUseOriginal, hasEmptyRoute := false, false
+			for _, pool := range j.Candidates {
+				existing := originals[pool].ID != "" && wanted[pool]
+				if !existing && (!candidates[pool] || waiting || canUseOriginal || hasEmptyRoute) {
+					continue
+				}
+				eligible, err := w.ReadDirPreparationEligibility(sample, v.Generation, pool, jobs[j.ID])
+				if err != nil {
+					return err
+				}
+				if !eligible {
+					continue
+				}
+				if existing {
+					matching[pool] = true
+					canUseOriginal = true
+				} else {
+					hasEmptyRoute = true
+				}
+			}
+			if hasEmptyRoute && !canUseOriginal {
 				waiting = true
 			}
 		}
 	}
 	if waiting {
 		for _, p := range state.DirPreparations {
-			if p.State == "withdrawing" {
-				return nil
-			}
-		}
-		for _, p := range state.DirPreparations {
-			if p.State == "prepared" && !matching[p.Pool] {
+			if (p.State == "preparing" || p.State == "prepared") && !matching[p.Pool] {
 				return dispatch(p.Pool, p.ID)
 			}
 		}
 	}
-	if len(obs.Jobs) != 0 || len(plan.Assignments) == 0 {
+	if hadDemand || len(plan.Assignments) == 0 {
 		return nil
 	}
 	a := plan.Assignments[0]

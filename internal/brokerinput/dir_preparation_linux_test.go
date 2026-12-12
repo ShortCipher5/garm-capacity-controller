@@ -23,6 +23,19 @@ type preparationCall struct {
 	until      time.Time
 }
 
+func (c *preparationCall) ReadDirPreparationEligibility(_ context.Context, _ uint64, id string, job int64) (bool, error) {
+	if job <= 0 {
+		return false, capacitybroker.ErrSnapshot
+	}
+	return id != pool, nil
+}
+
+type unavailableEligibility struct{ *preparationCall }
+
+func (unavailableEligibility) ReadDirPreparationEligibility(context.Context, uint64, string, int64) (bool, error) {
+	return false, tier1writer.ErrConflict
+}
+
 func (c *preparationCall) PlanDirPreparation(_ context.Context, g uint64, seq int64, p, id string, until time.Time) error {
 	*c = preparationCall{c.count + 1, g, seq, p, id, until}
 	return nil
@@ -86,11 +99,12 @@ func TestPreparationPlanOnlyAfterDemandWithPressureAndScopeFence(t *testing.T) {
 	}
 	v.State.Policy.Repositories[0].Pools[0].MinPrepared = 0
 	v.State.DirPreparations[0].State = "preparing"
-	if err := run(nil, nil); err != nil || c.count != 1 {
-		t.Fatal("withdrew uncertain original")
+	v.State.DirPreparations[0].BackingDigest = ""
+	if err := run(nil, nil); err != nil || c.count != 2 || c.id != p.ID || v.State.Allocated.Global != scSize {
+		t.Fatal("cancellation request lost its original charge")
 	}
-	v.State.DirPreparations[0].State = "prepared"
-	if err := run(denied, nil); err != nil || c.count != 2 || c.id != p.ID || v.State.Allocated.Global != scSize {
+	v.State.DirPreparations[0] = p
+	if err := run(denied, nil); err != nil || c.count != 3 || c.id != p.ID || v.State.Allocated.Global != scSize {
 		t.Fatalf("exact withdrawal not requested %+v %v", c, err)
 	}
 }
@@ -121,15 +135,31 @@ func TestPreparationTransferUsesApprovedJobAtFullCapacity(t *testing.T) {
 	if len(obs.Jobs) != 1 || v.State.Allocated.Global != scSize {
 		t.Fatal("planning altered caller")
 	}
+	obs.Jobs[0].CreatedAt = opt.Now.Add(time.Minute)
+	if _, _, err := SelectStockLane(v, obs, map[string]int64{job: 42}, opt.Now); err == nil {
+		t.Fatal("matched future job before stock validation")
+	}
+	obs.Jobs[0].CreatedAt = obs.StartedAt
 	v.Charges = nil
 	if _, _, err := SelectStockLane(v, obs, map[string]int64{job: 42}, opt.Now); err == nil {
 		t.Fatal("matched uncharged preparation")
 	}
 }
 
+type allPreparationEligible struct{ *preparationCall }
+
+func (allPreparationEligible) ReadDirPreparationEligibility(context.Context, uint64, string, int64) (bool, error) {
+	return true, nil
+}
+
 func TestPreparationCompetingDemandRequestsPositiveWithdrawal(t *testing.T) {
+	t.Run("overlapping labels", func(t *testing.T) { testPreparationCompetitor(t, repo) })
+	t.Run("other repository with locked local job", func(t *testing.T) { testPreparationCompetitor(t, scRepoB) })
+}
+
+func testPreparationCompetitor(t *testing.T, otherRepo string) {
 	v, _, opt := preparationView(t)
-	_, _, source := scStock(t, []scPool{{pool, repo, false}, {scPoolB, scRepoB, false}}, []string{scPoolB}, nil)
+	_, _, source := scStock(t, []scPool{{pool, repo, false}, {scPoolB, otherRepo, false}}, []string{scPoolB}, nil, "linux")
 	obs, err := source.Observe(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -140,12 +170,45 @@ func TestPreparationCompetingDemandRequestsPositiveWithdrawal(t *testing.T) {
 		v.State.PendingBirthPools[remote.ID] = admission.PendingBirthPool{Host: "host", Repository: remote.RepositoryID, SourceIdentity: obs.SourceIdentity(), PoolFingerprint: remote.OwnershipFingerprint, SizeProfile: "small", Resources: scSize}
 	}
 	v.State.PoolProfiles = nil
-	v.State.Policy.Repositories = append(v.State.Policy.Repositories, admission.BrokerRepositoryPolicy{ID: scRepoB, Weight: 1, MaxRunners: 1, Pools: []admission.BrokerPoolPolicy{{ID: scPoolB, MaxRunners: 1}}})
+	competitor := admission.BrokerPoolPolicy{ID: scPoolB, MaxRunners: 1}
+	var target *admission.BrokerPoolPolicy
+	if otherRepo == repo {
+		v.State.Policy.Repositories[0].Pools = append(v.State.Policy.Repositories[0].Pools, competitor)
+		target = &v.State.Policy.Repositories[0].Pools[1]
+		if len(obs.Jobs) != 1 || len(obs.Jobs[0].CandidatePoolIDs) != 2 {
+			t.Fatal("expected overlapping labels")
+		}
+	} else {
+		v.State.Policy.Repositories = append(v.State.Policy.Repositories, admission.BrokerRepositoryPolicy{ID: otherRepo, Weight: 1, MaxRunners: 1, Pools: []admission.BrokerPoolPolicy{competitor}})
+		target = &v.State.Policy.Repositories[1].Pools[0]
+	}
 	v.WorkflowBoundPools[scPoolB] = true
 	opt.Now = time.Now()
 	var c preparationCall
 	p := retainPreparation(&v)
-	if err := planDirPreparation(t.Context(), &c, v, obs, opt, nil, nil); err != nil || c.count != 1 || c.id != p.ID || c.pool != pool {
+	obs.Jobs[0].Locked = true
+	if err := planDirPreparation(t.Context(), &c, v, obs, opt, nil, nil); err != nil || c.count != 0 {
+		t.Fatal("stock lock triggered withdrawal")
+	}
+	obs.Jobs[0].Locked = false
+	target.MaxRunners = 0
+	if err := planDirPreparation(t.Context(), &c, v, obs, opt, nil, nil); err != nil || c.count != 0 {
+		t.Fatal("paused competitor triggered withdrawal")
+	}
+	target.MaxRunners = 1
+	if err := planDirPreparation(t.Context(), unavailableEligibility{&c}, v, obs, opt, nil, nil); !errors.Is(err, tier1writer.ErrConflict) || c.count != 0 {
+		t.Fatal("unknown eligibility triggered withdrawal")
+	}
+	var planner preparationPlanner = &c
+	if otherRepo == repo {
+		if err := planDirPreparation(t.Context(), allPreparationEligible{&c}, v, obs, opt, nil, nil); err != nil || c.count != 0 {
+			t.Fatalf("matching image withdrawn %v", err)
+		}
+	} else {
+		obs.Jobs = append(obs.Jobs, garmapi.QueuedJob{RepositoryID: repo, WorkflowJobID: 2, Locked: true, CreatedAt: obs.StartedAt, CandidatePoolIDs: []string{pool}})
+		planner = allPreparationEligible{&c}
+	}
+	if err := planDirPreparation(t.Context(), planner, v, obs, opt, nil, nil); err != nil || c.count != 1 || c.id != p.ID || c.pool != pool {
 		t.Fatalf("competing job blocked %+v %v", c, err)
 	}
 }

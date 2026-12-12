@@ -24,9 +24,9 @@ type preparationWriter interface {
 var _ preparationWriter = (*tier1writer.Client)(nil)
 
 type preparationOps struct {
-	ready            func(context.Context) error
-	prepare, recover func(context.Context, dircustody.HostGenerationSpec, string) (string, error)
-	withdraw         func(context.Context, dircustody.HostGenerationSpec, string, string) (string, error)
+	ready                    func(context.Context) error
+	prepare, recover, cancel func(context.Context, dircustody.HostGenerationSpec, string) (string, error)
+	withdraw                 func(context.Context, dircustody.HostGenerationSpec, string, string) (string, error)
 }
 
 func validDigest(s string) bool {
@@ -41,7 +41,7 @@ func validDigest(s string) bool {
 // cannot request idle work, select an image, withdraw it or sign a result.
 // A failed poll leaves the writer's original charge in place for retry.
 func (p Platform) ObservePreparations(ctx context.Context, key ed25519.PrivateKey, ready func(context.Context) error) {
-	ops := preparationOps{ready: ready, prepare: dircustody.PrepareIdleBacking, recover: dircustody.RecoverIdleBacking, withdraw: dircustody.WithdrawIdleBacking}
+	ops := preparationOps{ready: ready, cancel: dircustody.CancelIdleBacking, prepare: dircustody.PrepareIdleBacking, recover: dircustody.RecoverIdleBacking, withdraw: dircustody.WithdrawIdleBacking}
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -79,11 +79,11 @@ func (p Platform) pollPreparation(ctx context.Context, key ed25519.PrivateKey, o
 	}
 	switch row.State {
 	case "preparing":
-		if row.BackingDigest != "" {
+		if row.BackingDigest != "" || row.CancelUnconfirmed {
 			return ErrHeld
 		}
 	case "withdrawing":
-		if !validDigest(row.BackingDigest) {
+		if row.CancelUnconfirmed && (row.BackingDigest != "" || ops.cancel == nil) || !row.CancelUnconfirmed && !validDigest(row.BackingDigest) {
 			return ErrHeld
 		}
 	default:
@@ -116,6 +116,8 @@ func (p Platform) pollPreparation(ctx context.Context, key ed25519.PrivateKey, o
 	}
 	var digest string
 	switch {
+	case row.CancelUnconfirmed:
+		digest, err = ops.cancel(ctx, spec, row.ID)
 	case row.State == "withdrawing":
 		digest, err = ops.withdraw(ctx, spec, row.ID, row.BackingDigest)
 	case authority.Provisioning && before.Provisioning:

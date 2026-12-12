@@ -49,9 +49,10 @@ key, generation and original receipt.
 
 Set the target to zero before drain. Keep the writer and commissioned host
 available until a signed withdrawal closes the unused original. An interrupted
-preparation stays charged. A pause can prevent an unstarted preparation
-from finishing. Inspect the original, restore its authorized host process and
-resume only when safe to finish preparation and withdrawal. A timeout,
+preparation stays charged. The host can seal an unstarted operation under
+the original lock. If formatting finished before cancellation, the host
+must verify its journal and remove the exact unused image. A partial or
+inconsistent journal requires independent reconciliation. A timeout,
 restart, missing file or empty runner list cannot free capacity. Check
 outstanding charges before detachment or writer handover.
 
@@ -82,6 +83,7 @@ Run from a Linux checkout with CGO enabled.
 go test -race -count=1 ./integration/offlinestack -run '^TestTier1ActiveStockWarmIdleAndQueuedPriority$'
 go test -race -count=1 ./internal/brokerinput -run 'TestActiveStockIdleFloor|TestExclusiveJob'
 (cd web && npm ci && npm run typecheck && npm run build)
+GARM_TURNOVER_BROWSER_ASSETS="$PWD/web/dist" go test -race -count=1 ./internal/tier1writer -run '^TestPreparedOriginalRequiresPositiveProofAndExactDemand$'
 GARM_EXPANSION_BROWSER_ASSETS="$PWD/web/dist" go test -race -count=1 ./cmd/capacity-tier1-writer -run '^TestActiveFleetExpansionBrowser$'
 ```
 
@@ -92,3 +94,17 @@ uses the existing idle supply. A different repository waits under a shared
 cap of one, then wins ahead of further warm capacity after exact retirement.
 The browser checks a newly commissioned workflow-bound pool in an existing
 and a new group. Installed acceptance remains separate for each backend.
+
+For an isolated storage measurement on Linux with an ext4 test directory
+and root-owned `/usr/sbin/mke2fs`, run the following separate test.
+
+```sh
+go test -race -tags disposable_ext4 ./internal/dircustody -run '^TestDisposableExt4Preparation$' -count=3 -v
+```
+
+The test creates a private 64 MiB regular file. It invokes the formatter on
+the exclusive file descriptor and verifies the same inode at handoff.
+Three local runs moved 36–111 ms of allocation, formatting and sync before
+demand. Handoff took 31–51 ms with zero further formatter calls. Device
+and host effects were fixtures. Measure full job startup independently on
+an authorized installation with the intended sizes and storage.

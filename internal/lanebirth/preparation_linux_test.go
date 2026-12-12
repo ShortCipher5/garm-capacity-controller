@@ -136,13 +136,30 @@ func TestPreparationRequiresDurableMatchingScopeAndRecoversPaused(t *testing.T) 
 	if err != nil || w.reports[2] != want {
 		t.Fatal("unbound withdrawal")
 	}
+	w.row.CancelUnconfirmed = true
+	w.row.BackingDigest = ""
+	w.row.Sequence++
+	ops.cancel = func(_ context.Context, s dircustody.HostGenerationSpec, id string) (string, error) {
+		if id != row.ID || s.Storage.AllocationID != row.RequestKey {
+			t.Fatal("cancel identity")
+		}
+		return hash("e"), nil
+	}
+	if err := poll(); err != nil || len(w.reports) != 4 || w.reports[3].Digest != hash("e") {
+		t.Fatal("unacknowledged cancellation", err)
+	}
+	w.row = row
+	w.row.CancelUnconfirmed = true
+	if poll() == nil {
+		t.Fatal("preparing original accepted cancellation")
+	}
 	w.row = row
 	w.status.Provisioning = true
 	ops.prepare = func(context.Context, dircustody.HostGenerationSpec, string) (string, error) {
 		w.status.Generation++
 		return hash("b"), nil
 	}
-	if poll() == nil || len(w.reports) != 3 {
+	if poll() == nil || len(w.reports) != 4 {
 		t.Fatal("reported after writer cutover")
 	}
 }
