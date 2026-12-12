@@ -74,3 +74,41 @@ Record this result with repository validation. Installed acceptance additionally
 ## Operator Rollback
 
 Use `deploy/guarded-dir/rollback-dir-scaling.sh` to pause new placements first without erasing charges or journals.
+
+## Independently witnessed three-job turnover
+
+For the dedicated cap-one A/B/A run, retain a private standalone v33 online
+backup after the third release. Protect it from concurrent modification.
+The independent reviewer must obtain the exact build revision from release
+records, the expected original bindings from the commissioning and custody
+records, and the completed jobs and assigned runners from the authorized
+source. Establish the reviewer's Ed25519 public key out of band, separately
+from both hosts' owner and storage keys. Never take that key from a submitted
+bundle. Use the [single release binding](../../deploy/guarded-dir/OPERATOR_RUNBOOK.md)
+for each original.
+
+The signed JSON contains `revision` (40 lowercase hex digits),
+`snapshot_sha256` (lowercase digest of the entire standalone database) and
+`jobs` in completion order. Each job has `binding` (the independent binding
+object), `source` (the CI Health source identifier), and positive integers
+`repository_id`, `workflow_id`, `run_id`, `attempt`, `job_id` and `runner_id`.
+Use compact UTF-8 JSON with sorted object keys at every level, Go
+`encoding/json` string escaping and no final newline. Sign the ASCII string
+`guarded-dir-turnover/v1` followed by one NUL byte and those exact JSON
+bytes. Keep the private signing key outside the controller and review tool.
+
+```sh
+go run ./qualification/guardeddir/checkrelease --turnover \
+  "$REVIEW_LEDGER" "$WITNESS_FILE" "$REVIEWED_REVISION" \
+  "$PINNED_REVIEWER_PUBLIC_HEX" "$DETACHED_SIGNATURE_HEX"
+```
+
+The verifier checks exactly three reservations, successive epochs 1/1/2,
+the shared group and generation, distinct job and runner assignments,
+successful completions, both retirement signatures and one release audit
+before the next reservation. It reports the receipt digests and sequence
+numbers only after the entire review passes. This establishes agreement
+between historical records. Installed acceptance still requires independent
+checks of the running build, host effects, intake closure, wait behavior,
+failure injections and approvals. The tool cannot authorize admission or
+release resources.

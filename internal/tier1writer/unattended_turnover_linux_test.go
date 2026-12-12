@@ -185,14 +185,15 @@ func TestFirstCommissionedTwoHostThreeJobTurnover(t *testing.T) {
 			t.Fatalf("pre-existing host allocation on %s: routes=%d allocations=%d err=%v", h.Spec.Host, len(routes), h.AllocationCount(), err)
 		}
 	}
-	exerciseTwoHostThreeJobTurnover(t, x)
+	receipts := exerciseTwoHostThreeJobTurnover(t, x)
 	promoted, _, err := x.Server.Store().LookupTier1Activation(t.Context())
 	if err != nil || promoted.PayloadHash != original.PayloadHash || len(promoted.Spec.Owners) != 2 || len(promoted.Spec.Scopes) != 2 {
 		t.Fatalf("expected two promoted hosts with original activation, owners=%d scopes=%d err=%v", len(promoted.Spec.Owners), len(promoted.Spec.Scopes), err)
 	}
+	checkTurnoverWitness(t, x, receipts)
 }
 
-func exerciseTwoHostThreeJobTurnover(t *testing.T, x *tier1writer.UnattendedFixture) {
+func exerciseTwoHostThreeJobTurnover(t *testing.T, x *tier1writer.UnattendedFixture) []tier1writer.GatewayDeleteResponse {
 	t.Helper()
 	roots := []string{t.TempDir(), t.TempDir()}
 	daemons := make([]unattendedDaemon, 2)
@@ -319,6 +320,7 @@ func exerciseTwoHostThreeJobTurnover(t *testing.T, x *tier1writer.UnattendedFixt
 		t.Fatalf("unexpected final balance %+v %v", state.Allocated, err)
 	}
 	checkRetiredTurnoverHistory(t, x, receipts)
+	return receipts
 }
 
 // Both physical hosts are eligible for distinct queued jobs. The production

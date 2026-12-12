@@ -101,7 +101,7 @@ func read(path string, limit int64) ([]byte, error) {
 
 // Check an independently secured standalone copy, with SQLite change detection
 // disabled so inspecting it cannot create a journal or shared-memory sidecar.
-func review(path string, b binding) error {
+func withSnapshot(path string, run func(*sql.DB) error) error {
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return err
@@ -122,10 +122,23 @@ func review(path string, b binding) error {
 		db.QueryRow("PRAGMA user_version").Scan(&schema) != nil || schema != 33 {
 		return errors.New("expected an isolated v33 controller ledger snapshot")
 	}
+	return run(db)
+}
+
+func review(path string, b binding) error {
+	return withSnapshot(path, func(db *sql.DB) error {
+		return inspect(db, b, func(_ releaseRecord, digest, at string, seq int64) error {
+			fmt.Printf("historical_retirement_receipts_verified request=%s original=%s release=%s at=%s audit_sequence=%d\n", b.RequestKey, b.OriginalSHA, digest, at, seq)
+			return nil
+		})
+	})
+}
+
+func inspect(db *sql.DB, b binding, result func(releaseRecord, string, string, int64) error) error {
 	var raw []byte
 	var digest, at, auditAt string
 	var count, seq int64
-	err = db.QueryRow(`SELECT record,absence_digest,released_at FROM releases
+	err := db.QueryRow(`SELECT record,absence_digest,released_at FROM releases
 	    WHERE request_key=? AND length(record) BETWEEN 1 AND 16384
             AND (SELECT count(*) FROM releases WHERE request_key=?)=1`, b.RequestKey, b.RequestKey).Scan(&raw, &digest, &at)
 	if err != nil {
@@ -143,12 +156,17 @@ func review(path string, b binding) error {
 	if err := verify(raw, b, digest, releasedAt); err != nil {
 		return err
 	}
-	fmt.Printf("historical_retirement_receipts_verified request=%s original=%s release=%s at=%s audit_sequence=%d\n",
-		b.RequestKey, b.OriginalSHA, digest, at, seq)
-	return nil
+	var record releaseRecord
+	if err := json.Unmarshal(raw, &record); err != nil {
+		return err
+	}
+	return result(record, digest, at, seq)
 }
 
 func check(args []string) error {
+	if len(args) > 0 && args[0] == "--turnover" {
+		return verifyTurnover(args[1:])
+	}
 	if len(args) != 2 {
 		return errors.New("usage: checkrelease ISOLATED-SNAPSHOT.db INDEPENDENT-BINDING.json")
 	}
