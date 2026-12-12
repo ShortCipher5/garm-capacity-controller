@@ -137,8 +137,13 @@ func SummarizeObservedAllocationWindow(scope JobResourceScope, series Allocation
 		}
 		// Cumulative counters include runner boot. Only increases between
 		// fully bracketed readings belong to this job's observed interval.
-		if len(samples) == 0 {
-			baseline = p
+		// Missing initial counters prevent a clean risk assessment. Later
+		// readings can still prove an increase within the job.
+		if !baseline.ThrottledNanos.Known {
+			baseline.ThrottledNanos = p.ThrottledNanos
+		}
+		if !baseline.OOMKills.Known {
+			baseline.OOMKills = p.OOMKills
 		}
 		if baseline.ThrottledNanos.Known && p.ThrottledNanos.Known && p.ThrottledNanos.Value > baseline.ThrottledNanos.Value {
 			risks |= JobSizingThrottled

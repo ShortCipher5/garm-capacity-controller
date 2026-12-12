@@ -162,3 +162,22 @@ test("accepted lease expires on the first wall or monotonic deadline", () => {
   assert.equal(ciSizingLeaseRemaining(view, null, observed, 300), 0);
   assert.equal(ciSizingLease(view, observed - 1, 300), null);
 });
+
+test("sizing review time and primary freshness stay bound to the exact observation", () => {
+  const sample = snapshot();
+  const fresh = sample.sizing.freshness;
+  const reject = (value) => assert.throws(() => validateCISizingSnapshot(value), /CI sizing response unavailable/);
+  reject({...sample, observed_at: "2026-01-01T00:00:00.000000001Z"});
+  reject(snapshot({freshness: {...fresh, age_ns: "3599999999999"}}));
+  reject(snapshot({freshness: {...fresh, fresh: false}}));
+  reject(snapshot({freshness: {...fresh, latest_primary_completion: "2026-01-01T00:00:00.000000001Z", age_ns: "0"}}));
+  const stale = {latest_primary_completion: "2025-12-31T22:59:59.999999999Z", age_ns: "3600000000001", fresh: false};
+  reject(snapshot({freshness: {...stale, fresh: true}}));
+  reject(snapshot({freshness: stale}));
+  reject(snapshot({coverage: "partial"}));
+  reject(snapshot({samples: {...sample.sizing.samples, unknown: 1}}));
+  reject(snapshot({samples: {...sample.sizing.samples, oom: 1}}));
+  reject(snapshot({disk: {...sample.sizing.disk, state: "observed", peak_bytes: "10", samples: 21}}));
+  const exact = {...sample, observed_at: "2026-01-01T00:00:00.000Z"};
+  assert.equal(validateCISizingSnapshot(exact).sizing.freshness.fresh, true);
+});

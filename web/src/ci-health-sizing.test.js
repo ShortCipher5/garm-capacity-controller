@@ -79,6 +79,8 @@ test("advisory runner sizing renders only qualified advice and never an apply ac
     assert.match(html, /a sampled peak is not a complete upper bound/);
     assert.match(html, /CPU<\/dt>\s*<dd>\s*<strong>Increase advised<\/strong> — suggested <code>1125<\/code> millicores/);
     assert.match(html, /Memory<\/dt>\s*<dd>\s*<strong>No change advised<\/strong>/);
+    assert.match(html, /Profile at execution/);
+    assert.match(html, /Check disk capacity separately/);
     assert.match(html, /Caller-supplied display context for host <code>host-a<\/code>/);
     assert.match(html, /One additional runner.*fits the supplied host headroom\. No existing runner is assumed to be freed\./);
     assert.match(html, /Sustained CPU pressure/);
@@ -120,6 +122,16 @@ test("advisory runner sizing renders only qualified advice and never an apply ac
     assert.match(neutral, /Too few independent primary attempts\./);
     assert.match(neutral, /Unknown \(no qualifying measurement\)/);
     assert.match(neutral, /Host budget and headroom context unavailable; fit cannot be assessed\./);
+
+    const risky = render(sizingSnapshot({
+      outcome: "needs_risk_or_outcome_review",
+      samples: {eligible: 3, primary: 3, retried: 0, successful: 0, at_risk: 2, unknown: 1, unsuccessful: 0,
+        throttled: 1, oom: 1, disk_full: 1, external_builder: 0, qualifying_cpu: 0, qualifying_ram: 0},
+    }));
+    assert.match(risky, /2 at risk, 1 with unknown outcome or risk/);
+    assert.match(risky, /1 throttled, 1 out of memory, 1 disk full/);
+    assert.match(risky, /No successful primary attempts with verified risk checks/);
+    assert.doesNotMatch(risky, /CPU 0\/0/);
 
     const lowUsage = render(sizingSnapshot({
       outcome: "unchanged",

@@ -101,7 +101,7 @@ function Dimension({label, dimension, unit}) {
 // or allocations, and suggestions are kept separate from saved settings.
 export function CISizingAdvisory({snapshot}) {
   const sizing = snapshot.sizing;
-  const freshness = sizing.freshness;
+  const {freshness, samples} = sizing;
   const additionalRunnerFit = sizing.advisory_version === "job-sizing-advisory/v2";
   const warnings = additionalRunnerFit ? sizing.warnings : sizing.warnings.filter((warning) => warning !== "insufficient_spare_capacity");
   const rejectedByReason = {};
@@ -123,11 +123,21 @@ export function CISizingAdvisory({snapshot}) {
       <dl className="ci-health-facts">
         <div><dt>Outcome</dt><dd><strong>{stateText[sizing.outcome] ?? "Unknown"}</strong></dd></div>
         <div><dt>Eligible samples</dt><dd>{sizing.samples.eligible} ({sizing.samples.successful} successful primary, {sizing.samples.retried} retried)</dd></div>
-        <div><dt>Metric coverage</dt><dd>CPU {sizing.samples.qualifying_cpu}/{sizing.samples.successful}, memory {sizing.samples.qualifying_ram}/{sizing.samples.successful} qualifying</dd></div>
+        {(samples.at_risk + samples.unknown + samples.unsuccessful > 0) && <div>
+          <dt>Primary attempts requiring review</dt>
+          <dd>{samples.at_risk} at risk, {samples.unknown} with unknown outcome or risk, {samples.unsuccessful} otherwise unsuccessful</dd>
+        </div>}
+        {samples.at_risk > 0 && <div>
+          <dt>Risk signals</dt>
+          <dd>{samples.throttled} throttled, {samples.oom} out of memory, {samples.disk_full} disk full, {samples.external_builder} external build. One attempt can have several signals.</dd>
+        </div>}
+        <div><dt>Metric coverage</dt><dd>{samples.successful > 0
+          ? <>CPU {samples.qualifying_cpu}/{samples.successful}, memory {samples.qualifying_ram}/{samples.successful} qualifying</>
+          : <span className="muted">No successful primary attempts with verified risk checks.</span>}</dd></div>
         <div><dt>Observed CPU peak</dt><dd>{sizing.observed.cpu_peak_milli === null ? <span className="muted">Unknown (no qualifying measurement)</span> : <><code>{sizing.observed.cpu_peak_milli}</code> millicores ({sizing.observed.cpu_saturated} near-saturated samples)</>}</dd></div>
         <div><dt>Observed memory peak</dt><dd>{sizing.observed.ram_peak_bytes === null ? <span className="muted">Unknown (no qualifying measurement)</span> : <><code>{sizing.observed.ram_peak_bytes}</code> bytes ({sizing.observed.ram_saturated} near-saturated samples)</>}</dd></div>
-        <div><dt>Current runner profile</dt><dd>{sizing.installed.cpu_milli === "0" && sizing.installed.ram_bytes === "0" ? <span className="muted">Unknown</span> : <><code>{sizing.installed.cpu_milli}</code> millicores, <code>{sizing.installed.ram_bytes}</code> bytes</>}</dd></div>
-        <div><dt>Freshness</dt><dd>{freshness.latest_primary_completion === null ? <span className="muted">No confirmed primary completion</span> : <><At value={freshness.latest_primary_completion} /> ({displayAge(freshness.age_ns)} old{freshness.fresh ? ", fresh" : ", stale"})</>}</dd></div>
+        <div><dt>Profile at execution</dt><dd>{sizing.installed.cpu_milli === "0" && sizing.installed.ram_bytes === "0" ? <span className="muted">Unknown</span> : <><code>{sizing.installed.cpu_milli}</code> millicores, <code>{sizing.installed.ram_bytes}</code> bytes</>}</dd></div>
+        <div><dt>Freshness</dt><dd>{freshness.latest_primary_completion === null ? <span className="muted">No primary completion in the eligible samples</span> : <><At value={freshness.latest_primary_completion} /> ({displayAge(freshness.age_ns)} old at review{freshness.fresh ? ", fresh" : ", stale"})</>}</dd></div>
         <div><dt>Confidence</dt><dd><strong>{confidenceText[sizing.confidence] ?? "Insufficient confidence"}</strong> <span className="muted">— {confidenceReasonText[sizing.confidence_reason] ?? sizing.confidence_reason}</span></dd></div>
         <div><dt>CPU p50 / p95</dt><dd>{sizing.percentiles.cpu_p95_milli === null ? <span className="muted">Unknown (no qualifying measurement)</span> : <><code>{sizing.percentiles.cpu_p50_milli}</code> / <code>{sizing.percentiles.cpu_p95_milli}</code> millicores (nearest-rank over qualifying primary runs)</>}</dd></div>
         <div><dt>Memory p50 / p95</dt><dd>{sizing.percentiles.ram_p95_bytes === null ? <span className="muted">Unknown (no qualifying measurement)</span> : <><code>{sizing.percentiles.ram_p50_bytes}</code> / <code>{sizing.percentiles.ram_p95_bytes}</code> bytes (sampled peaks)</>}</dd></div>
@@ -162,7 +172,7 @@ export function CISizingAdvisory({snapshot}) {
         {additionalRunnerFit && sizing.host.fit === "does_not_fit"
           ? <p role="alert" className="ci-sizing-fit-failure"><strong>One additional runner does not fit the supplied host headroom.</strong> This includes any advised increase and assumes no existing runner is freed.</p>
           : additionalRunnerFit && sizing.host.fit === "fits"
-            ? <p className="muted">One additional runner at the reviewed size, including any advised increase, fits the supplied host headroom. No existing runner is assumed to be freed.</p>
+            ? <p className="muted">One additional runner at the reviewed size, including any advised increase, fits the supplied host headroom. No existing runner is assumed to be freed. This comparison covers CPU and memory only. Check disk capacity separately.</p>
             : <p className="muted">Fit for one additional runner cannot be assessed.</p>}
       </> : <p className="muted">Host budget and headroom context unavailable; fit cannot be assessed.</p>}
       {warnings.length > 0 && <>
@@ -273,11 +283,11 @@ export function CISizingPanel({enabled, read}) {
         <h2 id="ci-health-sizing-heading">Runner sizing (advisory)</h2>
         <button type="button" disabled={state === "loading"} onClick={refresh}>{snapshot ? "Refresh sizing snapshot" : "Load sizing snapshot"}</button>
       </div>
-      <p className="muted">Read-only advisory runner-size recommendations aggregated from comparable, exactly attributable completed workflow executions. Advisory only: this view leaves every scaling setting unchanged, has no apply action, and never routes jobs or resizes runners automatically.</p>
-      <p className="muted">Loading reads the latest snapshot. Each group covers one workflow and profile revision. Where verified matrix identities exist, each leg is shown separately.</p>
+      <p className="muted">Read-only advisory runner-size recommendations based on measured jobs grouped by workflow and profile revision. Advisory only: this view leaves every scaling setting unchanged, has no apply action, and never routes jobs or resizes runners automatically.</p>
+      <p className="muted">The fleet snapshot shows up to 16 recently observed groups. Where verified matrix identities exist, each leg is shown separately.</p>
       <div role="status">
         {state === "loading" && "Reading advisory runner sizing…"}
-        {state === "unavailable" && "Advisory runner sizing is unavailable. Verified job resource and outcome history are not published."}
+        {state === "unavailable" && "Advisory runner sizing is unavailable. Snapshots expire after two minutes and can be unavailable between polls. Retry after the next collection and check for recorded jobs with measured usage."}
         {state === "expired" && "The sizing snapshot expired. Load a new snapshot to view it."}
       </div>
       {activeSnapshot && cohorts.length > 1 && (

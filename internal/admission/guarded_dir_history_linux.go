@@ -27,6 +27,12 @@ type DirJobHistoryRow struct {
 	Usage                              *cihealth.ObservedAllocationUsage
 }
 
+// Immutable GitHub receipts use UTC RFC3339Nano. Strip the trailing Z before
+// comparing them so whole seconds and shorter fractional prefixes sort first.
+func dirHistoryTime(at time.Time) string {
+	return strings.TrimSuffix(at.UTC().Format(time.RFC3339Nano), "Z")
+}
+
 // GuardedDirHistoricalScopes lists distinct enrolled source/repository/workflow
 // scopes with an original guarded-dir assignment in [since, through]. It lets
 // advisory readers include workflows that were idle during the latest poll.
@@ -40,13 +46,13 @@ func (s *SQLiteStore) GuardedDirHistoricalScopes(ctx context.Context, sourceID s
 		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='guarded_dir_job_events')").Scan(&installed); err != nil || !installed {
 			return err
 		}
-		query := `SELECT DISTINCT json_extract(e.payload,'$.job.Attempt.RepositoryID'), json_extract(e.payload,'$.job.Attempt.WorkflowID')
+		query := `SELECT json_extract(e.payload,'$.job.Attempt.RepositoryID'), json_extract(e.payload,'$.job.Attempt.WorkflowID')
 FROM guarded_dir_job_events e WHERE e.kind='assigned' AND json_extract(e.payload,'$.job.Attempt.Source')=?
-  AND json_extract(e.payload,'$.observed_at')>=? AND json_extract(e.payload,'$.observed_at')<=?
+  AND rtrim(json_extract(e.payload,'$.observed_at'),'Z') BETWEEN ? AND ?
   AND json_extract(e.payload,'$.job.Attempt.RepositoryID') IN (` + strings.TrimSuffix(strings.Repeat("?,", len(githubRepoIDs)), ",") + `)
-ORDER BY 1,2 LIMIT ?`
+GROUP BY 1,2 ORDER BY max(rtrim(json_extract(e.payload,'$.observed_at'),'Z')) DESC,1,2 LIMIT ?`
 		args := make([]any, 0, len(githubRepoIDs)+4)
-		args = append(args, sourceID, since.UTC().Format(time.RFC3339Nano), through.UTC().Format(time.RFC3339Nano))
+		args = append(args, sourceID, dirHistoryTime(since), dirHistoryTime(through))
 		for _, id := range githubRepoIDs {
 			if id <= 0 {
 				return ErrGuardedDirLifecycle
@@ -90,42 +96,11 @@ func (s *SQLiteStore) GuardedDirJobHistory(ctx context.Context, scope cihealth.T
 		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='guarded_dir_job_events')").Scan(&installed); err != nil || !installed {
 			return err
 		}
-		// Only the original assigned event identifies membership. Take completion
-		// from its own event, under the same SQLite read snapshot.
-		rows, err := tx.QueryContext(ctx, `WITH unique_jobs AS (
-  SELECT min(request_key) AS request_key, max(rowid) AS assigned_order
-  FROM guarded_dir_job_events
-  WHERE kind='assigned' AND json_extract(payload,'$.job.Attempt.Source')=?
-    AND json_extract(payload,'$.job.Attempt.RepositoryID')=? AND json_extract(payload,'$.job.Attempt.WorkflowID')=?
-  GROUP BY json_extract(payload,'$.job') HAVING count(*)=1
-)
-SELECT u.request_key FROM unique_jobs u JOIN guarded_dir_charges c ON u.request_key=c.request_key
-WHERE json_extract(c.payload,'$.repository_id')=? AND NOT EXISTS (
- SELECT 1 FROM guarded_dir_job_events x WHERE x.request_key=u.request_key AND x.kind='conflict'
-) ORDER BY u.assigned_order DESC LIMIT ?`, scope.Source, scope.RepositoryID, scope.WorkflowID, repo.GarmID, limit+1)
+		keys, incomplete, err := dirHistoryKeys(ctx, tx, scope, repo.GarmID, through, limit)
 		if err != nil {
 			return err
 		}
-		var keys []string
-		for rows.Next() {
-			var key string
-			if err := rows.Scan(&key); err != nil {
-				rows.Close()
-				return err
-			}
-			keys = append(keys, key)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		if len(keys) > limit {
-			limited = true
-			keys = keys[:limit]
-		}
+		limited = incomplete
 		var countersInstalled bool
 		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='guarded_dir_counter_points')").Scan(&countersInstalled); err != nil {
 			return err
@@ -147,7 +122,7 @@ WHERE json_extract(c.payload,'$.repository_id')=? AND NOT EXISTS (
 				}
 				fact = completed
 			}
-			if fact.ObservedAt.After(through) || fact.ObservedAt.Before(through.Add(-30*24*time.Hour)) {
+			if fact.ObservedAt.After(through) || fact.ObservedAt.Before(through.Add(-cihealth.MaxJobSizingReviewWindow)) {
 				continue
 			}
 			id := fact.Job.Attempt
@@ -208,4 +183,44 @@ WHERE json_extract(c.payload,'$.repository_id')=? AND NOT EXISTS (
 		return nil, false, err
 	}
 	return out, limited, nil
+}
+
+// Check uniqueness across the entire journal before selecting the latest
+// observations. The display cap applies only within the history window.
+// Conflicting originals cannot supply measurements or imply complete coverage.
+func dirHistoryKeys(ctx context.Context, tx *sql.Tx, scope cihealth.TrendScope, repository string, through time.Time, limit int) ([]string, bool, error) {
+	rows, err := tx.QueryContext(ctx, `WITH assignments AS (
+  SELECT request_key, rowid AS assigned_order, payload,
+    count(*) OVER (PARTITION BY json_extract(payload,'$.job')) AS originals
+  FROM guarded_dir_job_events
+  WHERE kind='assigned' AND json_extract(payload,'$.job.Attempt.Source')=?
+    AND json_extract(payload,'$.job.Attempt.RepositoryID')=? AND json_extract(payload,'$.job.Attempt.WorkflowID')=?
+)
+SELECT a.request_key, a.originals != 1 OR EXISTS (
+ SELECT 1 FROM guarded_dir_job_events x WHERE x.request_key=a.request_key AND x.kind='conflict'
+) FROM assignments a JOIN guarded_dir_charges c ON a.request_key=c.request_key
+LEFT JOIN guarded_dir_job_events d ON d.request_key=a.request_key AND d.kind='completed'
+WHERE json_extract(c.payload,'$.repository_id')=?
+  AND rtrim(json_extract(coalesce(d.payload,a.payload),'$.observed_at'),'Z') BETWEEN ? AND ?
+ORDER BY a.assigned_order DESC LIMIT ?`, scope.Source, scope.RepositoryID, scope.WorkflowID, repository,
+		dirHistoryTime(through.Add(-cihealth.MaxJobSizingReviewWindow)), dirHistoryTime(through), limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var keys []string
+	limited := false
+	for rows.Next() {
+		var key string
+		var conflict bool
+		if err := rows.Scan(&key, &conflict); err != nil {
+			return nil, false, err
+		}
+		if conflict || len(keys) >= limit {
+			limited = true
+			continue
+		}
+		keys = append(keys, key)
+	}
+	return keys, limited, rows.Err()
 }

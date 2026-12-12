@@ -64,7 +64,7 @@ export function RecordedJobs({asOf, results, view, filter, durationText, openJob
     <p className="muted">Includes assignments observed by this writer in the past 30 days for workflows confirmed in the current read.
       The server, runner registration and resource reservation belong to the original job.
       CPU, memory and disk readings include runner overhead. Disk I/O and occupied volume appear only when bound to the original runner allocation; unsupported or unmeasured disk is never shown as zero.</p>
-    {view.selection_limited && <p className="muted">Additional assignments exceeded the display limit.</p>}
+    {view.selection_limited && <p className="muted">Some assignments were omitted because the display limit was reached or their runner records conflict.</p>}
     {!rows.length ? <p role="status">No recorded assignments match these filters.</p> :
       <div className="table-wrap"><table><thead><tr>{["Workflow and repository", "Run and attempt", "Job", "Last observed (UTC)", "Last recorded status",
         "Server and runner", "Runner size", "Reserved resources", "Measured resources", "Execution", "GitHub"].map(s => <th key={s} scope="col">{s}</th>)}</tr></thead>

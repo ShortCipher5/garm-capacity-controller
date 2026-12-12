@@ -31,7 +31,7 @@ function timestamp(value) {
   const seconds = Date.parse(m[1] + "Z");
   if (!Number.isFinite(seconds) || new Date(seconds).toISOString().slice(0, 19) !== m[1]) return null;
   const fraction = (m[2] ?? "").padEnd(9, "0");
-  return { exact: m[1] + "." + fraction, milliseconds: seconds + Number(fraction.slice(0, 3)) };
+  return BigInt(seconds) * 1_000_000n + BigInt(fraction);
 }
 const count = (n, max) => Number.isSafeInteger(n) && n >= 0 && n <= max;
 const nullableDecimal = (value) => value === null || decimal(value, true);
@@ -39,7 +39,7 @@ const nullableDecimal = (value) => value === null || decimal(value, true);
 // validateCISizingSnapshot accepts only the exact reviewed-advisory wire.
 // Missing facts are null, never zero; unknown fields and relaxed enums reject
 // the whole response so a degraded server cannot show a confident advice.
-function validateSizingCohort(s, fail) {
+function validateSizingCohort(s, observed, fail) {
   if (!exactKeys(s, ["policy_version", "advisory_version", "outcome", "scope", "identity", "window", "freshness", "coverage", "samples", "observed", "installed", "cpu", "ram", "uncertainty", "host", "warnings", "disk", "confidence", "confidence_reason", "percentiles", "runner_size", "right_sizing_review", "rejected", "incomparable", "unverifiable", "foreign"]) ||
       typeof s.policy_version !== "string" || !s.policy_version ||
       typeof s.advisory_version !== "string" || !s.advisory_version ||
@@ -51,21 +51,26 @@ function validateSizingCohort(s, fail) {
       !decimal(s.scope.repository_id) || !decimal(s.scope.workflow_id)) fail();
   if (!exactKeys(s.identity, ["matrix", "profile", "revision"]) ||
       ![s.identity.matrix, s.identity.profile, s.identity.revision].every((label) => typeof label === "string" && label.length <= 128)) fail();
-  const from = timestamp(s.window.from), asOf = timestamp(s.window.as_of);
   if (!exactKeys(s.window, ["from", "as_of", "latest_completion_max_age_ns"]) ||
-      !from || !asOf || !(asOf.milliseconds > from.milliseconds) ||
       !decimal(s.window.latest_completion_max_age_ns)) fail();
+  const from = timestamp(s.window.from), asOf = timestamp(s.window.as_of);
+  const maxAge = BigInt(s.window.latest_completion_max_age_ns);
+  if (from === null || asOf === null || asOf !== observed || asOf - from < maxAge ||
+      asOf - from > 30n * 86400n * 1_000_000_000n) fail();
   if (!exactKeys(s.freshness, ["latest_primary_completion", "age_ns", "fresh"]) ||
       typeof s.freshness.fresh !== "boolean" || !decimal(s.freshness.age_ns, true)) fail();
   const latest = s.freshness.latest_primary_completion === null ? null : timestamp(s.freshness.latest_primary_completion);
+  const age = BigInt(s.freshness.age_ns);
   if ((latest === null) !== (s.freshness.latest_primary_completion === null) ||
-      (s.freshness.fresh && latest === null) ||
-      (latest !== null && latest.milliseconds > asOf.milliseconds)) fail();
+      (latest === null ? age !== 0n : latest < from || asOf - latest !== age) ||
+      s.freshness.fresh !== (latest !== null && age <= maxAge) ||
+      (["increase_advised", "unchanged"].includes(s.outcome) && (!s.freshness.fresh || s.coverage !== "complete"))) fail();
   if (!exactKeys(s.samples, ["eligible", "primary", "retried", "successful", "at_risk", "unknown", "unsuccessful", "throttled", "oom", "disk_full", "external_builder", "qualifying_cpu", "qualifying_ram"]) ||
       !Object.values(s.samples).every((n) => count(n, 1000)) ||
       s.samples.primary + s.samples.retried !== s.samples.eligible ||
       s.samples.qualifying_cpu > s.samples.successful || s.samples.qualifying_ram > s.samples.successful ||
-      s.samples.at_risk + s.samples.unknown + s.samples.unsuccessful > s.samples.eligible) fail();
+      s.samples.successful + s.samples.at_risk + s.samples.unknown + s.samples.unsuccessful !== s.samples.primary ||
+      [s.samples.throttled, s.samples.oom, s.samples.disk_full, s.samples.external_builder].some(n => n > s.samples.at_risk)) fail();
   if (!exactKeys(s.observed, ["cpu_peak_milli", "ram_peak_bytes", "cpu_saturated", "ram_saturated"]) ||
       !nullableDecimal(s.observed.cpu_peak_milli) || !nullableDecimal(s.observed.ram_peak_bytes) ||
       !count(s.observed.cpu_saturated, 1000) || !count(s.observed.ram_saturated, 1000) ||
@@ -101,7 +106,9 @@ function validateSizingCohort(s, fail) {
       (s.disk.peak_bytes !== null && !decimal(s.disk.peak_bytes, true)) ||
       !nullableDecimal(s.disk.suggested_bytes) ||
       (s.disk.suggested_bytes !== null && (s.disk.state !== "observed" || BigInt(s.disk.suggested_bytes) <= BigInt(s.disk.peak_bytes))) ||
-      !count(s.disk.samples, 1000) || !count(s.disk.qualified, 1000)) fail();
+      !count(s.disk.samples, 1000) || !count(s.disk.qualified, 1000) ||
+      s.disk.samples > s.disk.qualified || s.disk.qualified > s.samples.successful ||
+      (s.disk.state === "observed") !== (s.disk.samples > 0)) fail();
   if (!confidenceLevels.includes(s.confidence) || typeof s.confidence_reason !== "string" || s.confidence_reason.length > 128 ||
       (s.confidence === "insufficient") !== (s.outcome !== "increase_advised" && s.outcome !== "unchanged")) fail();
   if (!exactKeys(s.percentiles, ["cpu_p50_milli", "cpu_p95_milli", "ram_p50_bytes", "ram_p95_bytes", "disk_p95_bytes"]) ||
@@ -144,14 +151,13 @@ export function validateCISizingSnapshot(value) {
     return value;
   }
   const observed = timestamp(value.observed_at);
-  if (value.state !== "observed" || !observed || !object(value.sizing)) fail();
-  validateSizingCohort(value.sizing, fail);
+  if (value.state !== "observed" || observed === null || !object(value.sizing)) fail();
+  validateSizingCohort(value.sizing, observed, fail);
   if (Object.hasOwn(value, "cohorts")) {
     if (!Array.isArray(value.cohorts) || value.cohorts.length < 1 || value.cohorts.length > 16) fail();
     const seen = new Set();
     for (const cohort of value.cohorts) {
-      validateSizingCohort(cohort, fail);
-      if (cohort.window.as_of !== value.sizing.window.as_of) fail();
+      validateSizingCohort(cohort, observed, fail);
       const key = [cohort.scope.source, cohort.scope.repository_id, cohort.scope.workflow_id, cohort.identity.matrix, cohort.identity.profile, cohort.identity.revision].join(":");
       if (seen.has(key)) fail();
       seen.add(key);

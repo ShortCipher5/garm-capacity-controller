@@ -131,4 +131,9 @@ func TestObservedRiskOnlyUsesFullyBracketedJobReadings(t *testing.T) {
 	points[2].DiskAvailableBytes = ResourceValue{Known: true}
 	points[3].ThrottledNanos.Value = 2
 	check(true, JobSizingOOM|JobSizingThrottled|JobSizingDiskFull)
+	points[1].OOMKills, points[1].ThrottledNanos = ResourceValue{}, ResourceValue{}
+	points[2].DiskAvailableBytes.Value = 1024
+	check(false, JobSizingOOM|JobSizingThrottled)
+	points[3].OOMKills.Value, points[3].ThrottledNanos.Value = 1, 1
+	check(false, 0) // A pre-job counter cannot supply either baseline.
 }

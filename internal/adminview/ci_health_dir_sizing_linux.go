@@ -100,27 +100,8 @@ func BuildDirFleetSizingAdvisories(ctx context.Context, ledger *admission.SQLite
 		}
 	}
 
-	keys := make([]dirSizingCohortKey, 0, len(groups))
-	for key := range groups {
-		keys = append(keys, key)
-	}
-	slices.SortFunc(keys, func(a, b dirSizingCohortKey) int {
-		if c := cmp.Compare(a.scope.Source, b.scope.Source); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.scope.RepositoryID, b.scope.RepositoryID); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.scope.WorkflowID, b.scope.WorkflowID); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.profile, b.profile); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.revision, b.revision)
-	})
-
-	out := make([]cihealth.JobSizingAdvisory, 0, min(len(keys), maxDirSizingCohorts))
+	keys := recentDirSizingCohorts(latestSeen)
+	out := make([]cihealth.JobSizingAdvisory, 0, len(keys))
 	for _, key := range keys {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -198,9 +179,6 @@ func BuildDirFleetSizingAdvisories(ctx context.Context, ledger *admission.SQLite
 			return nil, err
 		}
 		out = append(out, advisory)
-		if len(out) == maxDirSizingCohorts {
-			break
-		}
 	}
 	return out, nil
 }
@@ -222,4 +200,33 @@ func dirSizingHostContext(accounting admission.BrokerGrantState, hostID string) 
 		CPUBudgetMilli: uint64(host.Budget.CPU), CPUAllocatedMilli: uint64(used.CPU),
 		RAMBudgetBytes: uint64(host.Budget.RAM) * 1048576, RAMAllocatedBytes: uint64(used.RAM) * 1048576,
 	}
+}
+
+// A bounded snapshot must not permanently hide recently used workflows or
+// revisions behind lower-numbered historical identities.
+func recentDirSizingCohorts(latestSeen map[dirSizingCohortKey]time.Time) []dirSizingCohortKey {
+	keys := make([]dirSizingCohortKey, 0, len(latestSeen))
+	for key := range latestSeen {
+		keys = append(keys, key)
+	}
+	slices.SortFunc(keys, func(a, b dirSizingCohortKey) int {
+		if c := latestSeen[b].Compare(latestSeen[a]); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.scope.Source, b.scope.Source); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.scope.RepositoryID, b.scope.RepositoryID); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.scope.WorkflowID, b.scope.WorkflowID); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.profile, b.profile); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.revision, b.revision)
+	})
+
+	return keys[:min(len(keys), maxDirSizingCohorts)]
 }
