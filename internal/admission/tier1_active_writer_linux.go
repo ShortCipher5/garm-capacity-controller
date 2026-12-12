@@ -653,6 +653,46 @@ func countUnresolvedMutationsTx(tx *sql.Tx) (pendingOps, unresolvedCreates, unre
 	return
 }
 
+// Fixed and pre-concurrency DIR placements can have no lane reservation.
+// Their immutable charge still pins the writer generation needed for retirement.
+// Both phases of handover must see the matching release in this transaction.
+func checkDirHandover(tx *sql.Tx) error {
+	if exists, err := dirLaneTableExists(tx); err != nil {
+		return err
+	} else if exists {
+		var live bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM guarded_dir_lane_reservations WHERE state!='released')").Scan(&live); err != nil {
+			return err
+		}
+		if live {
+			return ErrTier1UnresolvedHandover
+		}
+	}
+	if preparations, e := readDirPreparations(tx); e != nil || len(preparations) > 0 {
+		return ErrTier1UnresolvedHandover
+	}
+
+	var installed bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+        WHERE tbl_name IN ('guarded_dir_charges','guarded_dir_identity_events','guarded_dir_grant_links'))`).Scan(&installed); err != nil || !installed {
+		return err
+	}
+	if err := initGuardedDirCatalog(tx); err != nil {
+		return err
+	}
+	var held bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM guarded_dir_charges c
+      WHERE NOT EXISTS (SELECT 1 FROM releases r JOIN guarded_dir_identity_events e ON e.request_key=r.request_key
+      WHERE r.request_key=c.request_key AND e.event='release' AND e.payload_sha=r.absence_digest
+        AND e.payload=CAST(r.record AS TEXT)))`).Scan(&held); err != nil {
+		return err
+	}
+	if held {
+		return ErrTier1UnresolvedHandover
+	}
+	return nil
+}
+
 // PrepareActiveTier1Handover prepares a durable single-hold generation handover
 // (fromGen -> fromGen+1). It NEVER uses elapsed time to drop unresolved work:
 // any pending operation, unresolved CREATE intent, in-flight dispatch, or
@@ -670,19 +710,8 @@ func (s *SQLiteStore) PrepareActiveTier1Handover(ctx context.Context, env Tier1W
 		if err != nil {
 			return nil, err
 		}
-		if exists, err := dirLaneTableExists(tx); err != nil {
+		if err := checkDirHandover(tx); err != nil {
 			return nil, err
-		} else if exists {
-			var live bool
-			if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM guarded_dir_lane_reservations WHERE state!='released')").Scan(&live); err != nil {
-				return nil, err
-			}
-			if live {
-				return nil, ErrTier1UnresolvedHandover
-			}
-		}
-		if preparations, e := readDirPreparations(tx); e != nil || len(preparations) > 0 {
-			return nil, ErrTier1UnresolvedHandover
 		}
 		if pendingOps > 0 || unresolvedCreates > 0 || unresolvedDispatches > 0 || unresolvedRetirements > 0 {
 			return nil, ErrTier1UnresolvedHandover
@@ -739,19 +768,8 @@ func (s *SQLiteStore) CommitActiveTier1Handover(ctx context.Context, env Tier1Wr
 		if err != nil {
 			return nil, err
 		}
-		if exists, err := dirLaneTableExists(tx); err != nil {
+		if err := checkDirHandover(tx); err != nil {
 			return nil, err
-		} else if exists {
-			var live bool
-			if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM guarded_dir_lane_reservations WHERE state!='released')").Scan(&live); err != nil {
-				return nil, err
-			}
-			if live {
-				return nil, ErrTier1UnresolvedHandover
-			}
-		}
-		if preparations, e := readDirPreparations(tx); e != nil || len(preparations) > 0 {
-			return nil, ErrTier1UnresolvedHandover
 		}
 		if pendingOps > 0 || unresolvedCreates > 0 || unresolvedDispatches > 0 || unresolvedRetirements > 0 {
 			return nil, ErrTier1UnresolvedHandover

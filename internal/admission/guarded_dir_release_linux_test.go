@@ -144,10 +144,16 @@ func TestDirAtomicReleaseKeepsOneSharedSlotUntilExactProof(t *testing.T) {
 		}
 	}
 	assertHeldOriginals(GuardedDirHeldOriginals{ReleaseProofPending: 1})
+	if err := s.readTransaction(t.Context(), checkDirHandover); !errors.Is(err, ErrTier1UnresolvedHandover) {
+		t.Fatal("handover passed before signed release", err)
+	}
 	if err := release(storage, head); err != nil {
 		t.Fatal(err)
 	}
 	assertHeldOriginals(GuardedDirHeldOriginals{})
+	if err := s.readTransaction(t.Context(), checkDirHandover); err != nil {
+		t.Fatal("handover blocked after signed release", err)
+	}
 	if _, err := s.Admit(t.Context(), br); err != nil {
 		t.Fatal("successor remained blocked after durable release", err)
 	}
