@@ -19,6 +19,7 @@ import (
 // DemandClient is a read-only, repository-scoped stock-GARM observation adapter.
 // It has no settings writer, grant API or provider admission capability.
 type DemandClient struct {
+	fleetPools        map[string]FleetPoolPin
 	discovery         *PoolDiscoveryClient
 	repositories      map[string]bool
 	registrationOwner *runningRegistrationOwner // managed-report lifetime only
@@ -278,6 +279,13 @@ func (c *DemandClient) observeScoped(ctx context.Context, assessIdle bool, regis
 	last, e := c.discovery.DiscoverPools(ctx)
 	if e != nil || ctx.Err() != nil {
 		return DemandObservation{}, ErrManagement
+	}
+	for _, pools := range [][]DiscoveredPool{first.Pools, last.Pools} {
+		for _, pool := range pools {
+			if pin, ok := c.fleetPools[pool.ID]; ok && (pool.OwnerKind != "repository" || pool.OwnerID != pin.Repository || pool.ProviderName != pin.Provider) {
+				return DemandObservation{}, ErrManagement
+			}
+		}
 	}
 	before := scopedPools(first, c.repositories)
 	after := scopedPools(last, c.repositories)

@@ -239,6 +239,7 @@ func activeGrantCycleWithSharedCapEvidence(
 // ActiveService runs one sequential fixed-pool allocator loop against the
 // separately operated Tier 1 writer RPC (no local writable ledger handle).
 type ActiveService struct {
+	fleet    func() (*garmapi.DemandClient, ActiveGrantIssuer, error)
 	writer   *tier1writer.Client
 	source   *garmapi.DemandClient
 	opt      capacitybroker.Options
@@ -279,11 +280,39 @@ func (s *ActiveService) AttachGrantIssuer(issuer ActiveGrantIssuer) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.running || s.issuer != nil {
+	if s.running || s.issuer != nil || s.fleet != nil {
 		return ErrServiceRunning
 	}
 	s.issuer = issuer
 	return nil
+}
+
+// AttachFleetResolver pins the demand reader and the matching dispatcher
+// together for a complete cycle. Invalid configuration never falls back to
+// ordinary issuance for a guarded pool.
+func (s *ActiveService) AttachFleetResolver(resolve func() (*garmapi.DemandClient, ActiveGrantIssuer, error)) error {
+	if s == nil || resolve == nil {
+		return capacitybroker.ErrSnapshot
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running || s.issuer != nil || s.fleet != nil {
+		return ErrServiceRunning
+	}
+	s.fleet = resolve
+	return nil
+}
+
+func (s *ActiveService) runCycle(ctx context.Context) (GrantCycleResult, int64, error) {
+	source, issuer := s.source, s.issuer
+	if s.fleet != nil {
+		var err error
+		source, issuer, err = s.fleet()
+		if err != nil || source == nil || issuer == nil {
+			return GrantCycleResult{}, 0, ErrRuntimeAuthority
+		}
+	}
+	return activeGrantCycleWithIssuer(ctx, s.writer, source, s.opt, s.ttl, s.veto, issuer)
 }
 
 // Snapshot returns the current process-local allocator loop status.
@@ -347,7 +376,7 @@ func (s *ActiveService) Run(ctx context.Context) error {
 		child, cancel := context.WithTimeout(ctx, 90*time.Second)
 		// The writer derives fresh owner evidence from its attached custody.
 		// The allocator sends intent and demand, not expected owner authority.
-		result, _, err := activeGrantCycleWithIssuer(child, s.writer, s.source, s.opt, s.ttl, s.veto, s.issuer)
+		result, _, err := s.runCycle(child)
 		cancel()
 
 		s.mu.Lock()
