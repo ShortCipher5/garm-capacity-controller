@@ -197,3 +197,45 @@ func TestBrokerPreparedSummaryChargesAreNotNewDemand(t *testing.T) {
 	row.State = "unknown"
 	check("unknown", 0, 0, 1)
 }
+
+func TestBrokerPreparedUnconfirmedOriginalBlocksUnlink(t *testing.T) {
+	ctx := context.Background()
+	const repo = "11111111-1111-4111-8111-111111111111"
+	const pool = "22222222-2222-4222-8222-222222222222"
+	s := sqliteFixtureStore(t, fixture(time.Now()), true)
+	p := BrokerPolicy{Repositories: []BrokerRepositoryPolicy{{ID: repo, Weight: 1, Pools: []BrokerPoolPolicy{{ID: pool}}}}}
+	if err := s.ReplaceBrokerPolicy(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.transaction(ctx, func(tx *sql.Tx) error {
+		if _, err := prepCatalog.check(tx, true); err != nil {
+			return err
+		}
+		row := DirPreparation{ID: strings.Repeat("a", 64), Pool: pool, Repository: repo, Host: "a", PublicKey: strings.Repeat("b", 64), State: "preparing", RequestKey: strings.Repeat("c", 64), Size: Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1}}
+		seq, err := nativeAuditSequence(tx, "dir_preparation_preparing", row.ID, s.now())
+		if err != nil {
+			return err
+		}
+		row.Sequence = seq
+		raw, err := json.Marshal(row)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec("INSERT INTO dir_preparations(id,pool,request_key,state,seq,payload,digest) VALUES(?,?,?,?,?,?,?)", row.ID, pool, row.RequestKey, row.State, seq, raw, evidenceDigest(raw))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	life, err := s.ReadRepositoryLifecycle(ctx, repo)
+	if err != nil || life.UnlinkReady || life.Preparations != 1 || life.UnusedGrants != 0 {
+		t.Fatalf("unconfirmed preparation hidden: %+v %v", life, err)
+	}
+	if _, err := s.UnlinkRepository(ctx, 1, repo, "remove paused"); !errors.Is(err, ErrRepositoryUnlinkBlocked) {
+		t.Fatalf("unlink: %v", err)
+	}
+	p.Revision = 1
+	p.Repositories[0].Pools = []BrokerPoolPolicy{}
+	if err := s.ReplaceBrokerPolicyForHandoff(ctx, p, ""); !errors.Is(err, ErrRepositoryUnlinkBlocked) {
+		t.Fatalf("pool detachment: %v", err)
+	}
+}

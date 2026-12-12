@@ -163,7 +163,7 @@ type RepositoryLifecycleSummary struct {
 	UnknownReservations int                     `json:"unknown_reservations"`
 	InventoryCount      int                     `json:"inventory_count"`
 	UnusedGrants        int                     `json:"unused_grants"`
- Preparations int `json:"preparations,omitempty"`
+	Preparations        int                     `json:"preparations,omitempty"`
 	UnlinkRecorded      bool                    `json:"unlink_recorded"`
 	UnlinkBlockers      []string                `json:"unlink_blockers"`
 	UnlinkReady         bool                    `json:"unlink_ready"`
@@ -309,9 +309,9 @@ func computeRepositoryUnlinkBlockers(s RepositoryLifecycleSummary) []string {
 		blockers = append(blockers, fmt.Sprintf("%d live inventory resource(s) are still observed on linked pool(s).", s.InventoryCount))
 	}
 	if s.Preparations > 0 {
- blockers=append(blockers,fmt.Sprintf("%d unregistered preparation(s) remain charged pending verified withdrawal.",s.Preparations))
- }
- if s.UnusedGrants > 0 {
+		blockers = append(blockers, fmt.Sprintf("%d unregistered preparation(s) remain charged pending verified withdrawal.", s.Preparations))
+	}
+	if s.UnusedGrants > 0 {
 		blockers = append(blockers, fmt.Sprintf("%d unused broker grant(s) remain charged until durable settlement.", s.UnusedGrants))
 	}
 	if len(s.Groups) > 0 {
@@ -554,15 +554,21 @@ func (s *SQLiteStore) UnlinkRepository(ctx context.Context, revision int64, repo
 func repositoryOutstandingCharges(tx *sql.Tx, pools map[string]bool) (unused, preparations int, err error) {
 	grants, err := sqliteBrokerGrants(tx)
 	if err != nil {
-		return 0,0,err
- }
- rows,err:=readDirPreparations(tx)
- if err!=nil{return 0,0,err}
- for _,row:=range rows{if pools[row.Pool]{preparations++}}
- for _,grant:=range grants{
+		return 0, 0, err
+	}
+	rows, err := readDirPreparations(tx)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, row := range rows {
+		if pools[row.Pool] {
+			preparations++
+		}
+	}
+	for _, grant := range grants {
 		if grant.State == "unused" && pools[grant.Spec.Authority.PoolID] {
 			unused++
 		}
 	}
-	return unused,preparations,nil
+	return unused, preparations, nil
 }

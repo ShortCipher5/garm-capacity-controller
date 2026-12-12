@@ -183,7 +183,7 @@ export function Management({ data, refresh, hostRequest, readHostLifecycle }) {
         </select></label>}
       </>}
       {current && ["host_mode","host_decommission"].includes(action) && <dl aria-label="Verified server lifecycle">
-        <dt>Controller charges</dt><dd>{current.active_reservations} active, {current.unknown_reservations} unknown or failed, {current.unused_grants} unused grant(s)</dd>
+        <dt>Controller charges</dt><dd>{current.active_reservations} active, {current.unknown_reservations} unknown or failed, {current.unused_grants} unused grant(s){current.preparations>0&&`, ${current.preparations} charged preparation(s)`}</dd>
         <dt>Observed inventory</dt><dd>{current.inventory_count}</dd>
         <dt>Ledger pools</dt><dd>{current.pools.join(", ") || "None"}</dd>
         <dt>Server groups</dt><dd>{current.groups.join(", ") || "None"}</dd>

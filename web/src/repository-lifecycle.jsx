@@ -150,7 +150,7 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
             <dt>Repository UUID</dt><dd><code>{view.repository_id}</code></dd>
             <dt>Upstream GARM settings</dt><dd>{view.upstream_owner ? <><code>{view.upstream_owner}/{view.upstream_name}</code> ({view.upstream_enabled_pool_count} enabled pool(s))</> : "Unavailable for this registration"}</dd>
             <dt>Controller policy link</dt><dd>{view.in_broker_policy ? `Linked (max_runners=${view.max_runners}, ${view.pools.length} pool(s), claims ${view.claims_paused ? "paused" : "active"})` : "Not linked in controller policy"}</dd>
-            <dt>Active charges &amp; inventory</dt><dd>{view.active_reservations} active reservation(s), {view.unknown_reservations} unknown/failed, {view.inventory_count} observed inventory item(s){view.unused_grants>0&&`, ${view.unused_grants} charged unused grant(s)`}</dd>
+            <dt>Active charges &amp; inventory</dt><dd>{view.active_reservations} active reservation(s), {view.unknown_reservations} unknown/failed, {view.inventory_count} observed inventory item(s){view.preparations>0&&`, ${view.preparations} charged preparation(s)`}{view.unused_grants>0&&`, ${view.unused_grants} charged unused grant(s)`}</dd>
             <dt>Server group references</dt><dd>{view.groups.length > 0 ? <code>{view.groups.join(", ")}</code> : "None"}</dd>
             <dt>GitHub repository safety</dt><dd>GitHub repositories are never deleted by this controller.</dd>
           </dl>
@@ -237,7 +237,7 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
               </div>}
               {confirmAction === "resume" && view.resume_limits && <div>
                 <p>Repository maximum after resume: {view.resume_limits.max_runners} runners.</p>
-                <ul>{view.resume_limits.pools.map(pool => <li key={pool.id}><code>{pool.id}</code> · {pool.max_runners} maximum · {pool.warm_idle} minimum idle</li>)}</ul>
+                <ul>{view.resume_limits.pools.map(pool => <li key={pool.id}><code>{pool.id}</code> · {pool.max_runners} maximum · {pool.warm_idle} minimum idle · {pool.min_prepared ?? 0} minimum prepared</li>)}</ul>
               </div>}
               {confirmAction!=="verify-removal" && <label>
                 Audit reason
