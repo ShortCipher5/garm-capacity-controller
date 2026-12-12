@@ -514,6 +514,18 @@ func evaluateActiveScopeEnrollmentTx(tx *sql.Tx, act Tier1ActivationRecord, auth
 		}
 		out.Impact.RepositoryWeight = repo.Weight
 		out.Impact.RepositoryPriority = repo.Priority
+		// A repository selection also owns future pools. Enrollment may
+		// extend its commissioned outer group, never an operator's subgroup.
+		for _, g := range policy.Groups {
+			if !slices.Contains(g.Repositories, in.RepositoryID) {
+				continue
+			}
+			if g.ParentID == "" && g.ID != in.GroupID {
+				out.Blockers = append(out.Blockers, fmt.Sprintf("Commissioned group %q owns every pool in this repository. Request a recipe for that group.", g.Name))
+			} else if g.ParentID != "" && (g.ParentID != in.GroupID || !slices.Contains(g.Hosts, in.Host)) {
+				out.Blockers = append(out.Blockers, fmt.Sprintf("Scaling group %q selects this whole repository and cannot place the new pool. In Shared server groups, select the existing pools individually instead of the repository. Save the policy and review enrollment again.", g.Name))
+			}
+		}
 	}
 	if in.Birth != nil {
 		b := *in.Birth
@@ -576,6 +588,9 @@ func (s *SQLiteStore) EnrollActiveScope(ctx context.Context, env Tier1WriterEnve
 		}
 		if review.Review != in.Review {
 			return nil, ErrActiveScopeConflict
+		}
+		if len(review.Blockers) > 0 {
+			return nil, ErrActiveScopeBlocked
 		}
 		if in.Birth != nil {
 			b := *in.Birth

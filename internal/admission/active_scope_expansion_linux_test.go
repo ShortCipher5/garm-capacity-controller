@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 )
 
 func TestDetachedScopeGroupsPreserveSharedHostAndOtherLimits(t *testing.T) {
@@ -142,5 +144,79 @@ func TestDetachLastRouteInOneOfTwoSharedGroups(t *testing.T) {
 	}
 	if r := review(); len(r.Blockers) != 1 || !strings.Contains(r.Blockers[0], "retained charges") {
 		t.Fatalf("review missed shared-host charge %+v", r)
+	}
+}
+
+func TestActiveScopeEnrollmentChecksInheritedGroups(t *testing.T) {
+	ctx := t.Context()
+	s, env := openDirLaneReservationStore(t)
+	act, _, err := s.LookupTier1Activation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := act.Spec.Scopes[0]
+	env.Role, env.CallerFingerprint = Tier1RoleOperator, act.Spec.OperatorClientLeaf
+	readPolicy := func() BrokerPolicy {
+		t.Helper()
+		p, err := s.BrokerPolicy(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	p := readPolicy()
+	p.Groups = append(p.Groups, ServerGroup{ID: "99999999-9999-4999-8999-999999999999", Name: "subset", ParentID: sc.GroupID, Hosts: []string{sc.Host}, Repositories: []string{sc.RepositoryID}, Pools: []string{}, Limit: p.Groups[0].Limit})
+	if _, _, err := s.ReplaceActiveBrokerPolicy(ctx, env, p); err != nil {
+		t.Fatal(err)
+	}
+	before := readPolicy()
+	const pool = "33333333-3333-4333-8333-333333333333"
+	budget := Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1}
+	in := ActiveScopeEnrollment{Host: "b", GroupID: sc.GroupID, RepositoryID: sc.RepositoryID, PoolID: pool, HostBudget: budget, PoolBudget: budget, Reason: "add second pool",
+		Fixed: &ActiveFixedScope{Owner: Tier1OwnerIdentityPin{Host: "b"}, Authority: StockProviderAuthority{Controller: act.Spec.ControllerID, PoolID: pool, ClientFingerprint: strings.Repeat("a", 64)}}}
+	review := func(in ActiveScopeEnrollment) ActiveScopeReview {
+		t.Helper()
+		r, err := s.ReviewActiveScopeEnrollment(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	r := review(in)
+	if len(r.Blockers) != 1 || !strings.Contains(r.Blockers[0], "subset") || !strings.Contains(r.Blockers[0], "individually") {
+		t.Fatalf("missing guidance %+v", r)
+	}
+	in.Review = r.Review
+	env.OperationID = strings.Repeat("d", 64)
+	if _, _, _, err := s.EnrollActiveScope(ctx, env, in, dircommission.Observation{}, stockidentity.Observation{}, nativeapi.Policy{}); !errors.Is(err, ErrActiveScopeBlocked) {
+		t.Fatalf("commit returned %v", err)
+	}
+	if !reflect.DeepEqual(readPolicy(), before) {
+		t.Fatal("blocked enrollment changed policy")
+	}
+	other := in
+	other.GroupID = "77777777-7777-4777-8777-777777777777"
+	other.NewGroup = &ServerGroup{ID: other.GroupID, Name: "other"}
+	if r := review(other); !slices.ContainsFunc(r.Blockers, func(b string) bool { return strings.Contains(b, "Commissioned group") }) {
+		t.Fatalf("missed conflicting outer group %+v", r)
+	}
+	in.Host, in.Fixed.Owner.Host = sc.Host, sc.Host
+	if r := review(in); len(r.Blockers) != 0 {
+		t.Fatalf("compatible server blocked %+v", r)
+	}
+	in.Host, in.Fixed.Owner.Host = "b", "b"
+	p = readPolicy()
+	for i, g := range p.Groups {
+		if g.ParentID != "" {
+			p.Groups[i].Repositories = []string{}
+			p.Groups[i].Pools = []string{sc.PoolID}
+		}
+	}
+	env.OperationID = strings.Repeat("e", 64)
+	if _, _, err := s.ReplaceActiveBrokerPolicy(ctx, env, p); err != nil {
+		t.Fatal(err)
+	}
+	if after := review(in); len(after.Blockers) != 0 || after.Review == r.Review {
+		t.Fatalf("new placement review %+v", after)
 	}
 }
