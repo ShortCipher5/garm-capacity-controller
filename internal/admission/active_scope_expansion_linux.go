@@ -501,6 +501,15 @@ func evaluateActiveScopeEnrollmentTx(tx *sql.Tx, act Tier1ActivationRecord, auth
 	} else if in.NewGroup != nil || group.ParentID != "" {
 		return out, ErrActiveScopeConflict
 	}
+	if !out.Impact.NewHost && (!groupExists || !slices.Contains(group.Hosts, in.Host)) {
+		allocated, err := groupEditAllocations(tx, config)
+		if err != nil {
+			return out, err
+		}
+		if allocated.Hosts[in.Host] != (Resources{}) {
+			out.Blockers = append(out.Blockers, "This server has retained charges. Drain it and confirm authoritative release before joining another group.")
+		}
+	}
 	out.Impact.GroupLimits = group.Limit
 	repoIdx := slices.IndexFunc(policy.Repositories, func(r BrokerRepositoryPolicy) bool { return r.ID == in.RepositoryID })
 	if repoIdx < 0 {

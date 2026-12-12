@@ -219,4 +219,14 @@ func TestActiveScopeEnrollmentChecksInheritedGroups(t *testing.T) {
 	if after := review(in); len(after.Blockers) != 0 || after.Review == r.Review {
 		t.Fatalf("new placement review %+v", after)
 	}
+	other.Host, other.Fixed.Owner.Host = sc.Host, sc.Host
+	if err := s.transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO reservations(request_key,pool,host,cpu,ram,disk,runners,state,created_at,accounting_version) VALUES('held',?,?,1000,1024,4096,1,'unknown',?,27)`, sc.PoolID, sc.Host, time.Now().UTC().Format(time.RFC3339Nano))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if r := review(other); !slices.ContainsFunc(r.Blockers, func(b string) bool { return strings.Contains(b, "retained charges") }) {
+		t.Fatalf("review missed group change on charged host %+v", r)
+	}
 }
