@@ -271,13 +271,18 @@ func (s *Server) authenticate(ctx context.Context, r *http.Request) (admission.T
 		return admission.Tier1RoleOperator, peerFP, act, auth, http.StatusOK
 	default:
 		for _, b := range act.Spec.BirthScopes {
-			if equalDigest(peerFP, b.BirthClientLeaf) {
+			if equalDigest(peerFP, b.BirthClientLeaf) && !act.Spec.IsPoolDetached(b.Scope.PoolID) {
 				return admission.Tier1RoleBirth, peerFP, act, auth, http.StatusOK
 			}
 		}
 		for _, owner := range act.Spec.Owners {
-			if equalDigest(peerFP, owner.OwnerClientLeaf) {
-				return admission.Tier1RoleOwner, peerFP, act, auth, http.StatusOK
+			if !equalDigest(peerFP, owner.OwnerClientLeaf) {
+				continue
+			}
+			for _, scope := range act.Spec.Scopes {
+				if scope.Host == owner.Host && (owner.PoolID == "" || owner.PoolID == scope.PoolID) && !act.Spec.IsPoolDetached(scope.PoolID) {
+					return admission.Tier1RoleOwner, peerFP, act, auth, http.StatusOK
+				}
 			}
 		}
 		return "", "", admission.Tier1ActivationRecord{}, admission.Tier1WriterAuthorityState{}, http.StatusForbidden
@@ -365,7 +370,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if role == admission.Tier1RoleBirth {
 		switch r.URL.Path {
-		case RoutePlanningState, RouteGuardedDirLaneStatus, RouteGuardedDirLaneReserve, RouteGuardedDirLaneAttach, RouteGuardedDirLaneRelease, RouteGuardedDirLaneTerminal:
+		case RoutePlanningState, RouteGuardedDirLaneAuthority, RouteGuardedDirLaneStatus, RouteGuardedDirLaneReserve, RouteGuardedDirLaneAttach, RouteGuardedDirLaneRelease, RouteGuardedDirLaneTerminal:
 		default:
 			writeError(w, http.StatusForbidden, "role_forbidden", "lane provisioner route required")
 			return
@@ -384,6 +389,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case RouteSiteAssignments:
 		s.serveSiteAssignments(w, r, role, auth)
+	case RouteGuardedDirLaneAuthority:
+		if r.Method != http.MethodGet || r.ContentLength != 0 || !s.isDirLaneProvisioner(peerFP) ||
+			!hasActiveLaneScope(act.Spec, role, peerFP) {
+			writeError(w, http.StatusForbidden, "role_forbidden", "enrolled lane provisioner required")
+			return
+		}
+		if auth.Status != "active" {
+			writeError(w, http.StatusConflict, "dir_held", "lane authority unavailable")
+			return
+		}
+		writeJSON(w, http.StatusOK, DirLaneAuthority{Generation: auth.Generation, ControllerID: act.Spec.ControllerID,
+			LineageID: act.Spec.LineageID, Provisioning: !auth.GrantsPaused})
+
 	case RouteStatus:
 		if r.Method != http.MethodGet {
 			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")

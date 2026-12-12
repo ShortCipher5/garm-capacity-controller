@@ -85,6 +85,21 @@ type UnattendedHost struct {
 	fx                *UnattendedFixture
 }
 
+// The first-birth platform checks the independent fixture fence after preparation.
+func (h *UnattendedHost) Current(ctx context.Context) (dirfence.GenerationRecord, error) {
+	if r := h.fence.Load(); r != nil {
+		return r.Current(ctx)
+	}
+	return dirfence.GenerationRecord{}, ErrUnavailable
+}
+
+func (h *UnattendedHost) Promote(ctx context.Context, previous string, a nativeidentity.DirAllocation) (dirfence.GenerationRecord, error) {
+	if h.promoter == nil {
+		return dirfence.GenerationRecord{}, ErrUnavailable
+	}
+	return h.promoter.Promote(ctx, previous, a)
+}
+
 func (h *UnattendedHost) VerifyCurrent(ctx context.Context, a nativeidentity.DirAllocation) error {
 	r := h.fence.Load()
 	if r == nil {

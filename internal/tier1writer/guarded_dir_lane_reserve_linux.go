@@ -17,9 +17,10 @@ import (
 // attach; Release frees it from the verified writer release path. Both are
 // refused to any caller that is not a config-pinned provisioner identity.
 const (
-	RouteGuardedDirLaneStatus  = "/v1/tier1/dir/lane-status"
-	RouteGuardedDirLaneReserve = "/v1/tier1/dir/lane-reserve"
-	RouteGuardedDirLaneRelease = "/v1/tier1/dir/lane-release"
+	RouteGuardedDirLaneAuthority = "/v1/tier1/dir/lane-authority"
+	RouteGuardedDirLaneStatus    = "/v1/tier1/dir/lane-status"
+	RouteGuardedDirLaneReserve   = "/v1/tier1/dir/lane-reserve"
+	RouteGuardedDirLaneRelease   = "/v1/tier1/dir/lane-release"
 )
 
 type GuardedDirLaneReserveRequest struct {
@@ -177,6 +178,38 @@ func (c *Client) ReleaseDirLane(ctx context.Context, request GuardedDirLaneRelea
 	var out MutationReceipt
 	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirLaneRelease, request, &out)
 	return out, err
+}
+
+// DirLaneAuthority exposes only the active writer identity and provisioning
+// gate. A pause still permits publication of an exact prior release.
+type DirLaneAuthority struct {
+	Generation   uint64 `json:"generation"`
+	ControllerID string `json:"controller_id"`
+	LineageID    string `json:"lineage_id"`
+	Provisioning bool   `json:"provisioning"`
+}
+
+func hasActiveLaneScope(spec admission.Tier1ActivationSpec, role admission.Tier1WriterRole, peer string) bool {
+	if role == admission.Tier1RoleBirth {
+		return slices.ContainsFunc(spec.BirthScopes, func(b admission.Tier1BirthScope) bool {
+			return b.BirthClientLeaf == peer && !spec.IsPoolDetached(b.Scope.PoolID)
+		})
+	}
+	return role == admission.Tier1RoleOwner && !spec.ConcurrentDirPools && slices.ContainsFunc(spec.Scopes, func(sc admission.Tier1ScopePin) bool {
+		return spec.GuardsDirPool(sc.PoolID) && spec.AuthorizesLanePeer(sc.Host, sc.PoolID, peer)
+	})
+}
+
+func (c *Client) ReadDirLaneAuthority(ctx context.Context) (DirLaneAuthority, error) {
+	var out DirLaneAuthority
+	if err := c.doJSON(ctx, http.MethodGet, RouteGuardedDirLaneAuthority, nil, &out); err != nil {
+		return DirLaneAuthority{}, err
+	}
+	if out.Generation == 0 || !c.matchesGeneration(out.Generation) || out.ControllerID == "" ||
+		out.LineageID == "" || c.lineage != "" && out.LineageID != c.lineage {
+		return DirLaneAuthority{}, ErrConflict
+	}
+	return out, nil
 }
 
 type GuardedDirLaneStatusRequest struct {

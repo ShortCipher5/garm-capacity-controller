@@ -33,6 +33,11 @@ func (store *SQLiteStore) birthPoolsForState(tx *sql.Tx, state *BrokerGrantState
 	var pending map[string]PendingBirthPool
 	for _, b := range act.Spec.BirthScopes {
 		sc := b.Scope
+		// Detachment retains historical receipts. An unpromoted scope
+		// has no native binding and a promoted one must not be routable.
+		if act.Spec.IsPoolDetached(sc.PoolID) {
+			continue
+		}
 		if _, ok := act.Spec.PendingBirthScope(sc.PoolID); !ok {
 			if state != nil {
 				binding, err := birthRouteHostBindingTx(tx, sc.PoolID, sc.Host)

@@ -314,10 +314,16 @@ func (s *Server) verifyInstalledGuardedDirCustody(ctx context.Context, act admis
 	}
 	covered := make(map[string]bool, len(act.Spec.Scopes))
 	for _, scope := range act.Spec.Scopes {
+		if act.Spec.IsPoolDetached(scope.PoolID) {
+			continue
+		}
 		if scope.StorageBackend != nativeidentity.DirStorageBackend {
 			return false
 		}
 		covered[scope.PoolID] = false
+	}
+	if len(covered) == 0 {
+		return false
 	}
 	for _, lane := range lanes {
 		a := lane.Route.Allocation

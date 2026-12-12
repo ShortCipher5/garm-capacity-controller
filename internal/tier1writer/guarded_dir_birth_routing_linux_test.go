@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/lanebirth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/laneprovision"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
@@ -92,8 +94,34 @@ func TestFirstBirthWriterChecksActualParentWorkflowAndReplays(t *testing.T) {
 	if err != nil || first.Replayed || first.Reservation.WorkflowJobID != 91 {
 		t.Fatalf("corrected original did not reserve %+v %v", first, err)
 	}
+	// Exercise the host platform with the actual provisioner certificate
+	// and writer client. Only the physical storage effect is simulated.
+	if _, err := x.Allocator.ReadDirLaneAuthority(ctx); err == nil {
+		t.Fatal("allocator read lane-only authority")
+	}
+	if _, err := h.Client.InstalledStatus(ctx); err == nil {
+		t.Fatal("birth certificate read operator status")
+	}
+	platform := lanebirth.Platform{Writer: h.Client, Fence: h, RepositoryNumericID: h.Numeric,
+		Spec: dircustody.HostGenerationSpec{Storage: h.Spec},
+		Prepare: func(ctx context.Context, spec dircustody.HostGenerationSpec) (dircustody.AllocationResult, error) {
+			if a := h.ActiveAllocation(); a != nil && a.ID == spec.Storage.AllocationID {
+				return dircustody.AllocationResult{Allocation: *a}, nil
+			}
+			return h.Allocate(ctx, spec.Storage)
+		},
+	}
+	initial, err := platform.Birth(ctx, key.AllocationID())
+	if err != nil || h.AllocationCount() != 1 {
+		t.Fatalf("provisioner failed first birth: %v", err)
+	}
 	x.SetQueuedRunMetadata(0, 91, other.Numeric, other.Workflow)
 	x.Restart()
+	platform.Writer = h.Client
+	recovered, err := platform.Birth(ctx, key.AllocationID())
+	if err != nil || recovered.Allocation != initial.Allocation || h.AllocationCount() != 1 {
+		t.Fatalf("lost exact first generation after restart: %v", err)
+	}
 	replayed, err := h.Client.ReserveDirLane(ctx, req)
 	if err != nil || !replayed.Replayed || replayed.Reservation != first.Reservation || replayed.AuditSequence != first.AuditSequence {
 		t.Fatalf("lost original receipt after workflow change %+v %v", replayed, err)

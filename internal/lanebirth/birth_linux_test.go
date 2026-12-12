@@ -22,10 +22,10 @@ import (
 type fixtureWriter struct {
 	proof  writeranchor.GenerationTerminal
 	rows   map[string]admission.DirLaneReservation
-	status tier1writer.StatusReport
+	status tier1writer.DirLaneAuthority
 }
 
-func (w fixtureWriter) InstalledStatus(context.Context) (tier1writer.StatusReport, error) {
+func (w fixtureWriter) ReadDirLaneAuthority(context.Context) (tier1writer.DirLaneAuthority, error) {
 	return w.status, nil
 }
 func (w fixtureWriter) ReadDirLaneStatus(_ context.Context, req tier1writer.GuardedDirLaneStatusRequest) (admission.DirLaneReservation, error) {
@@ -98,11 +98,11 @@ func TestHostBirthRequiresExactReleaseAndRecoversCommittedFence(t *testing.T) {
 	defer service.Close()
 	fence := &lostAckFence{Service: service}
 	w := fixtureWriter{rows: map[string]admission.DirLaneReservation{}}
-	w.status.Activated = true
+	w.status.Provisioning = true
 	w.status.ControllerID = first.Controller
 	w.status.Generation = 7
 	row := func(key laneprovision.LaneKey, state string) admission.DirLaneReservation {
-		return admission.DirLaneReservation{FrozenDiskMiB: int64(a.AllocatedBytes >> 20), LaneID: key.ReservationID(), RequestKey: key.AllocationID(), Host: key.Host, GroupID: key.GroupID, Controller: key.Controller, Epoch: key.Epoch, Pool: pool, State: state, RepositoryNumericID: 101, WorkflowDefinitionID: 200, WorkflowJobID: int64(key.Epoch) + 300}
+		return admission.DirLaneReservation{Generation: w.status.Generation, FrozenDiskMiB: int64(a.AllocatedBytes >> 20), LaneID: key.ReservationID(), RequestKey: key.AllocationID(), Host: key.Host, GroupID: key.GroupID, Controller: key.Controller, Epoch: key.Epoch, Pool: pool, State: state, RepositoryNumericID: 101, WorkflowDefinitionID: 200, WorkflowJobID: int64(key.Epoch) + 300}
 	}
 	w.rows[next.AllocationID()] = row(next, "reserved")
 	w.rows[first.AllocationID()] = row(first, "consumed")
@@ -135,6 +135,13 @@ func TestHostBirthRequiresExactReleaseAndRecoversCommittedFence(t *testing.T) {
 			}
 			return dircustody.AllocationResult{Allocation: b}, nil
 		}}
+	stale := row(next, "reserved")
+	stale.Generation--
+	w.rows[next.AllocationID()] = stale
+	if _, err := p.reservation(ctx, 7, next.AllocationID(), "reserved"); !errors.Is(err, ErrHeld) {
+		t.Fatalf("accepted stale reservation generation: %v", err)
+	}
+	w.rows[next.AllocationID()] = row(next, "reserved")
 	undersized := w.rows[next.AllocationID()]
 	undersized.FrozenDiskMiB--
 	w.rows[next.AllocationID()] = undersized
@@ -146,11 +153,11 @@ func TestHostBirthRequiresExactReleaseAndRecoversCommittedFence(t *testing.T) {
 		t.Fatal("unreleased predecessor allowed")
 	}
 	w.rows[first.AllocationID()] = row(first, "released")
-	w.status.GrantsPaused = true
+	w.status.Provisioning = false
 	if _, err := p.birth(ctx, b.ID, publish); err == nil || effects != 0 {
 		t.Fatal("pause allowed staging")
 	}
-	w.status.GrantsPaused = false
+	w.status.Provisioning = true
 	foreign := row(next, "reserved")
 	foreign.Pool = "44444444-4444-4444-8444-444444444444"
 	w.rows[b.ID] = foreign

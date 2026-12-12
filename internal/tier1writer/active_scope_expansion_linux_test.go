@@ -268,6 +268,13 @@ func TestActiveFleetExpansionAddsThirdHostAndRepoAndDetachesDrainedScope(t *test
 		t.Fatalf("remaining controller did not recover readiness: %+v %v", finalSnap, err)
 	}
 
+	x.Server.RemoveDirLaneTemplate(enrollment.Host, enrollment.PoolID)
+	status, err := x.Allocator.InstalledStatus(ctx)
+	if err != nil || !status.LaneReplenishmentReady {
+		t.Fatalf("detached template blocked surviving lanes: %+v %v", status, err)
+	}
+	checkDetachedPlanning(t, store, enrollment.PoolID)
+
 	// The two original repositories continue processing work after contraction.
 	x.Queue(1, 97)
 	daemonB := openUnattendedDaemon(t, x, x.Hosts[1], roots[1])
@@ -356,6 +363,10 @@ func testSiblingExpansion(t *testing.T, busy bool) {
 	if err := reconciler.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
+	x.RegisterExpandedHost(2)
+	if _, err := x.Hosts[2].Client.ReadPlanningState(ctx); err != nil {
+		t.Fatalf("enrolled sibling could not read planning state: %v", err)
+	}
 	policyAfter, err := store.BrokerPolicy(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -373,10 +384,43 @@ func testSiblingExpansion(t *testing.T, busy bool) {
 	if err := reconciler.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := x.Hosts[2].Client.ReadPlanningState(ctx); err == nil {
+		t.Fatal("detached birth peer retained planning access")
+	}
+	if _, err := x.Hosts[2].Client.ReadDirLaneAuthority(ctx); err == nil {
+		t.Fatal("detached birth peer retained provisioning access")
+	}
+	if _, err := x.Hosts[0].Client.ReadDirLaneAuthority(ctx); err != nil {
+		t.Fatalf("surviving sibling lost authority: %v", err)
+	}
+	checkDetachedPlanning(t, store, in.PoolID)
 	scopes, err := store.ReadFleetScopes(ctx)
 	if err != nil || len(scopes.Scopes) != 2 {
 		t.Fatalf("surviving routes orphaned: %+v %v", scopes, err)
 	}
+}
+
+func checkDetachedPlanning(t *testing.T, store *admission.SQLiteStore, pool string) {
+	t.Helper()
+	ctx := t.Context()
+	check := func(name string, state admission.BrokerGrantState, err error) {
+		t.Helper()
+		if err != nil || !state.Ready || state.Allocated.Global != (admission.Resources{}) {
+			t.Fatalf("%s unavailable after detachment: ready=%t allocated=%+v err=%v", name, state.Ready, state.Allocated.Global, err)
+		}
+		_, pending := state.PendingBirthPools[pool]
+		_, bound := state.PoolHostBindings[pool]
+		_, native := state.PoolNativeDomains[pool]
+		if pending || bound || native || len(state.PoolHostBindings)+len(state.PendingBirthPools) != 2 {
+			t.Fatalf("%s returned stale or missing routes after detachment", name)
+		}
+	}
+	state, err := store.ReadBrokerGrantState(ctx)
+	check("grants", state, err)
+	state, _, _, err = store.ReadNewLanePlanningState(ctx)
+	check("lane planning", state, err)
+	state, _, _, err = store.ReadConcurrentDirGrantPlan(ctx, nil)
+	check("concurrent grants", state, err)
 }
 
 func expansionReconciler(t *testing.T, x *tier1writer.UnattendedFixture) *tier1writer.GuardedDirInventoryReconciler {

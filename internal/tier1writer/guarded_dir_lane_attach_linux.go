@@ -397,11 +397,17 @@ func (s *Server) laneReplenishmentReady(ctx context.Context, act admission.Tier1
 		}
 	}
 	for _, scope := range act.Spec.Scopes {
+		if act.Spec.IsPoolDetached(scope.PoolID) {
+			continue
+		}
 		tpl, ok := templates[laneTemplateKey{scope.Host, scope.PoolID}]
 		if !ok || scope.StorageBackend != nativeidentity.DirStorageBackend || tpl.Route.Allocation.RepositoryID != scope.RepositoryID || tpl.Route.Allocation.GroupID != scope.GroupID || tpl.Fence == nil {
 			return false
 		}
 		groups[scope.GroupID] = true
+	}
+	if len(groups) == 0 {
+		return false
 	}
 	for group := range groups {
 		rows, err := s.store.ReadDirLaneReservations(ctx, group)

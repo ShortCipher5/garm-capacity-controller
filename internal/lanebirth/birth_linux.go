@@ -24,7 +24,7 @@ var ErrHeld = errors.New("host generation unavailable; retain reservation")
 
 type Writer interface {
 	ReadDirLaneTerminal(context.Context, tier1writer.GuardedDirLaneTerminalRequest) (writeranchor.GenerationTerminal, error)
-	InstalledStatus(context.Context) (tier1writer.StatusReport, error)
+	ReadDirLaneAuthority(context.Context) (tier1writer.DirLaneAuthority, error)
 	ReadDirLaneStatus(context.Context, tier1writer.GuardedDirLaneStatusRequest) (admission.DirLaneReservation, error)
 }
 type Fence interface {
@@ -48,7 +48,7 @@ func (p Platform) reservation(ctx context.Context, generation uint64, key, state
 	if p.PoolScoped {
 		lane.Pool = cfg.GARMPoolID
 	}
-	if state == "reserved" && !admission.DiskChargeCoversBacking(row.FrozenDiskMiB, cfg.AllocatedBytes) {
+	if state == "reserved" && (row.Generation != generation || !admission.DiskChargeCoversBacking(row.FrozenDiskMiB, cfg.AllocatedBytes)) {
 		return admission.DirLaneReservation{}, ErrHeld
 	}
 	if err != nil || !row.Valid() || row.LaneID != lane.ReservationID() || row.State != state || row.RequestKey != key || lane.AllocationID() != key ||
@@ -69,8 +69,8 @@ func (p Platform) birth(ctx context.Context, key string, publish func(string, wr
 	if ctx == nil || ctx.Err() != nil || p.Writer == nil || p.Fence == nil || p.Prepare == nil {
 		return zero, ErrHeld
 	}
-	status, err := p.Writer.InstalledStatus(ctx)
-	if err != nil || !status.Activated || status.Fenced || status.GrantsPaused || status.HandoverPending || status.ControllerID != p.Spec.Storage.Controller {
+	status, err := p.Writer.ReadDirLaneAuthority(ctx)
+	if err != nil || !status.Provisioning || status.ControllerID != p.Spec.Storage.Controller {
 		return zero, ErrHeld
 	}
 	row, err := p.reservation(ctx, status.Generation, key, "reserved")
@@ -118,8 +118,8 @@ func (p Platform) birth(ctx context.Context, key string, publish func(string, wr
 	}
 	// Recheck authority after physical work. Loss of the external gate never
 	// grants permission to replace an independently fenced generation.
-	latest, err := p.Writer.InstalledStatus(ctx)
-	if err != nil || latest.Generation != status.Generation || latest.ControllerID != status.ControllerID || !latest.Activated || latest.Fenced || latest.GrantsPaused || latest.HandoverPending {
+	latest, err := p.Writer.ReadDirLaneAuthority(ctx)
+	if err != nil || latest.Generation != status.Generation || latest.ControllerID != status.ControllerID || latest.LineageID != status.LineageID || !latest.Provisioning {
 		return zero, ErrHeld
 	}
 	if _, err := p.reservation(ctx, status.Generation, key, "reserved"); err != nil {
@@ -169,8 +169,8 @@ func (p Platform) observeRelease(ctx context.Context) {
 	if !errors.Is(err, os.ErrNotExist) {
 		return
 	}
-	status, err := p.Writer.InstalledStatus(ctx)
-	if err != nil || !status.Activated || status.Fenced || status.ControllerID != a.Controller {
+	status, err := p.Writer.ReadDirLaneAuthority(ctx)
+	if err != nil || status.ControllerID != a.Controller {
 		return
 	}
 	row, err := p.reservation(ctx, status.Generation, a.RequestKey, "released")
