@@ -82,7 +82,8 @@ installed DIR and ZFS evidence before any release decision.
 * Two spare pools can exceed a lowered shared ceiling. The allocator
   now requests signed withdrawal of an exact excess original. The low
   headroom exception applies only to withdrawal with the original seal.
-  The operator must retain approval keys and verify the physical backing
+  The same limit check counts attached originals in full even when grant
+  matching credits their existing charges. The operator must retain approval keys and verify the physical backing
   floor for each host. Never count a prepared image as a registered runner.
 * The first combined turnover check failed on sizing text after the
   freshness change. Chromium now verifies the selected cohort, exact
@@ -96,6 +97,9 @@ installed DIR and ZFS evidence before any release decision.
   original stock registrations, assigned jobs and release order. Local
   tests use disposable keys. Site reviewers must independently witness
   the installed run, including failure injections and original custody.
+* Handover checks both phases for charged originals, including historical
+  DIR allocations without lane rows. The old writer generation remains
+  pinned until the exact release event and charge agree.
 * Release reviewers own the hosted exact-revision matrix and branch
   approval. Site owners separately authorize commissioning and installed
   DIR and ZFS trials. Keep rollout disabled until both reviews pass.

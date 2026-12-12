@@ -154,7 +154,12 @@ charged request, deletion claim, signatures and retained process terminal
 against the recorded release time. Guarded ZFS release records must match the
 physical binding and active release journal. A legacy fixed DIR retirement
 whose verification keys only existed in external configuration cannot be
-verified from this ledger and blocks export. Archive checks establish
+verified from this ledger and blocks export. Historical offline stock
+release formats without the active release journal also remain unsupported.
+If export refuses a ledger, keep the original, WAL and journals protected
+together. Use a consistent SQLite snapshot or a clean closed, checkpointed
+database for independent forensic review. Never rewrite receipts to make
+an archive pass validation. Archive checks establish
 historical consistency. Independent checkpoint and lineage evidence is still
 needed to assess rollback or prove a live installation.
 
