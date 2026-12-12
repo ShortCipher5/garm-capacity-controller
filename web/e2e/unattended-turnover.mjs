@@ -82,10 +82,19 @@ try {
     const label = `repo ${Repository} · workflow ${Workflow} · workflow-wide · ${Profile} rev ${Revision} (`;
     const option = choices.getByRole("option").filter({hasText: label});
     await choices.selectOption(await option.getAttribute("value"));
-    await expect(sizing).toContainText("Workflow-wide aggregate");
-    await expect(sizing).toContainText("No confirmed primary completion");
-    await expect(sizing).toContainText("0 successful primary");
-    await expect(sizing).not.toContainText("Switch review target");
+    const advisory = sizing.locator("[data-ci-sizing-advisory]");
+    const retries = fixture.jobs.filter(j => j.Workflow === Workflow && j.Repository === Repository &&
+      j.Profile === Profile && j.Revision === Revision && j.Attempt > 1).length;
+    expect(retries).toBeGreaterThan(0);
+    await expect(advisory).toContainText(`Workflow ${Workflow}, repository ${Repository},`);
+    await expect(advisory).toContainText(`profile ${Profile}, revision ${Revision}.`);
+    await expect(advisory).toContainText("Workflow-wide aggregate");
+    await expect(advisory).toContainText("No confirmed primary completion");
+    await expect(advisory.getByText("Eligible samples", {exact:true}).locator("..").locator("dd"))
+      .toHaveText(`${retries} (0 successful primary, ${retries} retried)`);
+    await expect(advisory).toContainText("Insufficient confidence");
+    await expect(advisory).not.toContainText("Switch review target");
+    await expect(advisory).not.toContainText("Suggested volume floor");
   }
   console.log("Verified three retired jobs, CPU, RAM and per-job disk samples, retry exclusion, three original retirement receipts and zero charged resources.");
 } finally {
