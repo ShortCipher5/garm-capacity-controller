@@ -386,6 +386,8 @@ func (s *Server) laneReplenishmentReady(ctx context.Context, act admission.Tier1
 	if len(templates) == 0 {
 		return false
 	}
+	suspended := s.SuspendedDirPools()
+	eligible := false
 	groups := map[string]bool{}
 	for _, b := range act.Spec.BirthScopes {
 		if _, pending := act.Spec.PendingBirthScope(b.Scope.PoolID); pending {
@@ -394,6 +396,7 @@ func (s *Server) laneReplenishmentReady(ctx context.Context, act admission.Tier1
 				return false
 			}
 			groups[b.Scope.GroupID] = true
+			eligible = eligible || !suspended[b.Scope.PoolID]
 		}
 	}
 	for _, scope := range act.Spec.Scopes {
@@ -405,8 +408,9 @@ func (s *Server) laneReplenishmentReady(ctx context.Context, act admission.Tier1
 			return false
 		}
 		groups[scope.GroupID] = true
+		eligible = eligible || !suspended[scope.PoolID]
 	}
-	if len(groups) == 0 {
+	if !eligible {
 		return false
 	}
 	for group := range groups {

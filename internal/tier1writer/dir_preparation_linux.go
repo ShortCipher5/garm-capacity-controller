@@ -114,7 +114,9 @@ func (s *Server) servePreparation(w http.ResponseWriter, r *http.Request, role a
 				return
 			}
 			out, err := s.store.ReadDirPreparation(ctx, peer, q.Pool)
-			if err != nil {
+			// The host re-reads before formatting. A suspended template
+			// may still confirm cancellation or withdrawal of its charge.
+			if err != nil || out.State == "preparing" && s.SuspendedDirPools()[q.Pool] {
 				fail()
 				return
 			}

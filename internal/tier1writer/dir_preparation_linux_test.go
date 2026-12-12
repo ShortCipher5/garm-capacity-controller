@@ -136,7 +136,20 @@ func TestPreparedOriginalRequiresPositiveProofAndExactDemand(t *testing.T) {
 	setMinimum(1)
 	plan("")
 	interrupted := check("preparing")
-	x.Server.SetDirLaneSuspended(pool, true)
+	for _, host := range x.Hosts {
+		x.Server.SetDirLaneSuspended(host.Spec.GARMPoolID, true)
+	}
+	if _, err := h.Client.ReadDirPreparation(ctx, pool); err == nil {
+		t.Fatal("suspended route could still prepare a backing")
+	}
+	if status, err := x.Allocator.InstalledStatus(ctx); err != nil || status.LaneReplenishmentReady || status.GroupCharged[x.Group] != interrupted.Size.Runners {
+		t.Fatal("all approvals suspended", status.LaneReplenishmentReady, err)
+	}
+	for _, host := range x.Hosts {
+		if host.Spec.GARMPoolID != pool {
+			x.Server.SetDirLaneSuspended(host.Spec.GARMPoolID, false)
+		}
+	}
 	plan(interrupted.ID)
 	cancel := check("withdrawing")
 	if !cancel.CancelUnconfirmed || cancel.BackingDigest != "" {
