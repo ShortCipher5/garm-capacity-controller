@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
+	"maps"
 	"net"
 	"path/filepath"
 	"strconv"
@@ -74,6 +75,17 @@ func (c FleetConfiguration) sources() (map[string]fleetOSReader, error) {
 // StartFleetObservations records host metrics separately from the Incus guest
 // project collector. An empty roster still retains the ledger's runner states.
 func StartFleetObservations(ctx context.Context, config FleetConfiguration, store *admission.SQLiteStore, generation uint64, log func(string)) (func(), error) {
+	return StartFleetObservationsWithRoster(ctx, config, store, generation, log, nil)
+}
+
+// FleetRoster reads independently approved OS probes. Key file aliases and
+// retention stay fixed at startup. Only the active writer supports reload.
+type FleetRoster func() (map[string]FleetOSSource, error)
+
+func StartFleetObservationsWithRoster(ctx context.Context, config FleetConfiguration, store *admission.SQLiteStore, generation uint64, log func(string), roster FleetRoster) (func(), error) {
+	if roster != nil && (generation == 0 || len(config.Hosts) != 0) {
+		return nil, ErrConfiguration
+	}
 	sources, err := config.sources()
 	if err != nil || ctx == nil || store == nil {
 		return nil, ErrConfiguration
@@ -102,7 +114,16 @@ func StartFleetObservations(ctx context.Context, config FleetConfiguration, stor
 		defer ticker.Stop()
 		for run.Err() == nil {
 			poll, stop := context.WithTimeout(run, defaultSweepTimeout)
-			err := collectFleetObservations(poll, sources, store, generation, retention)
+			var current func() bool
+			if roster != nil {
+				// Each sweep joins all SSH reads before loading another roster.
+				// A rejected reload must never fall back to old pins.
+				sources, current, err = loadFleetSources(config, roster)
+				if err != nil && log != nil {
+					log("fleet OS roster unavailable")
+				}
+			}
+			err := collectFleetObservations(poll, sources, store, generation, retention, current)
 			stop()
 			if err != nil && log != nil && run.Err() == nil {
 				log("fleet history observation unavailable")
@@ -117,7 +138,23 @@ func StartFleetObservations(ctx context.Context, config FleetConfiguration, stor
 	return func() { cancel(); <-done }, nil
 }
 
-func collectFleetObservations(ctx context.Context, sources map[string]fleetOSReader, store *admission.SQLiteStore, generation uint64, retention time.Duration) error {
+func loadFleetSources(config FleetConfiguration, roster FleetRoster) (map[string]fleetOSReader, func() bool, error) {
+	hosts, err := roster()
+	if err != nil || hosts == nil {
+		return nil, nil, ErrConfiguration
+	}
+	config.Hosts = hosts
+	sources, err := config.sources()
+	if err != nil {
+		return nil, nil, err
+	}
+	return sources, func() bool {
+		latest, err := roster()
+		return err == nil && latest != nil && maps.Equal(hosts, latest)
+	}, nil
+}
+
+func collectFleetObservations(ctx context.Context, sources map[string]fleetOSReader, store *admission.SQLiteStore, generation uint64, retention time.Duration, current func() bool) error {
 	// Fence remote reads as well as persistence after active writer handover.
 	if generation != 0 {
 		_, auth, err := store.LookupTier1Activation(ctx)
@@ -156,8 +193,13 @@ func collectFleetObservations(ctx context.Context, sources map[string]fleetOSRea
 		})
 	}
 	pending.Wait()
+	revoked := current != nil && !current()
 	at := time.Now().UTC()
 	for host, point := range points {
+		if revoked {
+			point.OS = nil
+			point.OSBindingSequence = 0
+		}
 		point.ObservedAt = at
 		points[host] = point
 	}

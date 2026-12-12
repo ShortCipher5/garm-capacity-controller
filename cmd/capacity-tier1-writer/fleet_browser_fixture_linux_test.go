@@ -80,6 +80,19 @@ func TestServeFleetBrowserFixture(t *testing.T) {
 		CommissioningConsoleOrigin: commissioning.URL,
 		HostObservations:           startBrowserMetricsFixture(t, binding.Sequence),
 	}}
+	_, authority, err := srv.Store().LookupTier1Activation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roster, err := json.Marshal(map[string]any{"writer_generation": authority.Generation, "hosts": cfg.FleetDashboard.HostObservations.Hosts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.FleetDashboard.HostRosterFile = filepath.Join(t.TempDir(), "approved-hosts.json")
+	if err := os.WriteFile(cfg.FleetDashboard.HostRosterFile, roster, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.FleetDashboard.HostObservations.Hosts = nil
 	stop, err := startWriterFleetDashboard(ctx, srv, cfg, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)

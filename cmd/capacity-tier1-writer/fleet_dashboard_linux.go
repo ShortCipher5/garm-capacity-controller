@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -15,6 +16,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hostmetrics"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
@@ -27,7 +29,37 @@ type writerFleetDashboardConfig struct {
 	EnrollmentDir              string                         `json:"enrollment_dir,omitempty"`
 	Listener                   writerJobUsageDashboardConfig  `json:"listener"`
 	WriteToken                 string                         `json:"write_token_file,omitempty"`
+	HostRosterFile             string                         `json:"host_observation_roster_file,omitempty"`
 	HostObservations           hostmetrics.FleetConfiguration `json:"host_observations,omitempty"`
+}
+
+func (d writerFleetDashboardConfig) hostRoster(generation uint64) hostmetrics.FleetRoster {
+	path := d.HostRosterFile
+	if path == "" {
+		return nil
+	}
+	return func() (map[string]hostmetrics.FleetOSSource, error) {
+		if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+			return nil, errConfig
+		}
+		if d.EnrollmentDir != "" {
+			parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+			dir, dirErr := filepath.EvalSymlinks(d.EnrollmentDir)
+			if err != nil || dirErr != nil || parent == dir || strings.HasPrefix(parent, dir+"/") {
+				return nil, errConfig
+			}
+		}
+		raw, err := securefiles.Read(path, gatewayrpc.MaximumRequestBytes)
+		var roster struct {
+			Generation uint64                               `json:"writer_generation"`
+			Hosts      map[string]hostmetrics.FleetOSSource `json:"hosts"`
+		}
+		if err != nil || gatewayrpc.Decode(bytes.NewReader(raw), &roster) != nil ||
+			roster.Generation != generation || roster.Hosts == nil {
+			return nil, errConfig
+		}
+		return roster.Hosts, nil
+	}
 }
 
 // The fleet credential is separately commissioned. A narrowly scoped job-usage
@@ -171,7 +203,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		return nil, err
 	}
 	close(historyReady)
-	stopFleetHistory, err := hostmetrics.StartFleetObservations(ctx, cfg.FleetDashboard.HostObservations, store, authority.Generation, func(event string) { log.Print(event) })
+	stopFleetHistory, err := hostmetrics.StartFleetObservationsWithRoster(ctx, cfg.FleetDashboard.HostObservations, store, authority.Generation, func(event string) { log.Print(event) }, cfg.FleetDashboard.hostRoster(authority.Generation))
 	if err != nil {
 		stop()
 		stopHistory()
