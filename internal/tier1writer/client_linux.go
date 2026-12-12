@@ -42,7 +42,7 @@ func NewClient(cfg ClientConfig, tlsCfg *tls.Config) (*Client, error) {
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.RawQuery != "" ||
 		len(cfg.ServerLeafFingerprint) != 64 || tlsCfg == nil || tlsCfg.InsecureSkipVerify ||
 		tlsCfg.RootCAs == nil || len(tlsCfg.Certificates) != 1 ||
-		(cfg.ExpectedGeneration != 0 && !isHexLen(cfg.ExpectedLineageID, 32)) {
+		((cfg.ExpectedGeneration != 0 || cfg.ExpectedLineageID != "") && !isHexLen(cfg.ExpectedLineageID, 32)) {
 		return nil, ErrUnavailable
 	}
 	pinnedFP := cfg.ServerLeafFingerprint
@@ -88,7 +88,7 @@ func (c *Client) matchesGeneration(generation uint64) bool {
 }
 
 func (c *Client) addLineagePin(req *http.Request) {
-	if c.generation != 0 {
+	if c.lineage != "" {
 		req.Header.Set(expectedWriterLineageHeader, c.lineage)
 	}
 }

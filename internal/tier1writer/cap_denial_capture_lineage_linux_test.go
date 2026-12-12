@@ -51,6 +51,9 @@ func TestCapDenialCaptureRequiresCanonicalWriterLineageInRPC(t *testing.T) {
 	if wrong == f.lineageID {
 		wrong = strings.Repeat("d", 64)
 	}
+	if _, err := makeClient(wrong).ReadPlanningState(ctx); !errors.Is(err, ErrConflict) {
+		t.Fatalf("client following generation changes read a different lineage: %v", err)
+	}
 	if out, err := makeClient(wrong).CaptureSharedCapDenial(ctx, req, f.groupID); !errors.Is(err, ErrConflict) || out.Schema != "" {
 		t.Fatalf("same writer leaf disclosed evidence from a different ledger lineage: %+v %v", out, err)
 	}
