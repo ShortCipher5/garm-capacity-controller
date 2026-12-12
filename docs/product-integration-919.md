@@ -25,9 +25,9 @@ The Dockerfile conflict was resolved against the hash of the actual file.
 | #483 | `0d924157` | Defer optional deep JUnit producer and download work separately from measured history. |
 | #814 | `11fbf054` | Dormant pressure review issuer. Excluded from the active authority path. |
 
-Do not land older overlapping branches separately. Keep their review and
-regression evidence until the combined revision has independent acceptance.
-No remote pull request, main branch, workflow run or release was changed.
+Land the combined revision through its consolidated pull request. Preserve
+the original heads and review threads as evidence. The separate or deferred
+items remain tracked in their original drafts.
 
 ## Behavior and evidence
 
@@ -103,3 +103,26 @@ installed DIR and ZFS evidence before any release decision.
 * Release reviewers own the hosted exact-revision matrix and branch
   approval. Site owners separately authorize commissioning and installed
   DIR and ZFS trials. Keep rollout disabled until both reviews pass.
+
+
+## Integrated source and remaining acceptance
+
+The source validation baseline is `95552c82155894ef6c7d867947e4e2406e488c0b`.
+The table traces the operator behavior through the combined source.
+
+| Requirement | Integrated path |
+| --- | --- |
+| Multi-host placement and mixed sizes | `internal/brokerinput/lane_selection_linux.go` reads the writer planning snapshot. `internal/tier1writer/guarded_dir_lane_reserve_linux.go` routes placement to the canonical admission store. Shared physical limits apply across repository and group policy. |
+| Warm idle and prepared capacity | `internal/brokerinput/stock_idle_decision_linux.go` applies stock-route policy. `internal/admission/dir_preparation_linux.go` holds a full reservation for prepared storage. The workflow-bound lane still requires approved demand and transfers the exact charge. |
+| Onboarding and active fleet | `internal/adminview/active_scope_enrollment_linux.go` serves the reviewed operator flow. `internal/admission/active_scope_expansion_linux.go` commits scope changes and receipts. The writer inventory reconciler acquires a new barrier before collecting fresh evidence. |
+| Host and job resource history | `cmd/capacity-tier1-writer/dir_fleet_history_linux.go` and `internal/tier1writer/guarded_dir_counters_linux.go` read commissioned sources. `internal/adminview/ci_health_writer_history_linux.go` and the sizing handlers serve retained original attempts and comparable cohorts. |
+| Retirement and recovery | The canonical writer keeps uncertain originals charged. Retirement requires authenticated original operation history and physical evidence. The online SQLite exporter preserves charges and archives remain disabled for admission. |
+
+- Hosted CI must validate the exact consolidated head. Preserve the required
+  regression checks and trusted executor and reporter separation.
+- #907 owns independently witnessed installed DIR turnover, mixed-size
+  concurrency, preparation and safe active enrollment. #892 owns installed
+  ZFS evidence and recovery. Keep the existing requirements in both issues.
+- #893, #904, #894 and #919 track the installed operator and measurement
+  journeys. Production activation requires separate authorization after
+  installed qualification. See the operator runbook for rollback.

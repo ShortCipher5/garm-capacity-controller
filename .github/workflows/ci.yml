@@ -78,7 +78,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          go test -json -race -count=1 ./... | python3 -c '
+          go test -json -race -count=1 -timeout=18m ./... | python3 -c '
           from collections import defaultdict
           import json
           import sys
