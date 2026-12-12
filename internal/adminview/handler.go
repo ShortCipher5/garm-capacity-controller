@@ -52,6 +52,7 @@ type Host struct {
 	Mode                      string                `json:"mode"`
 	Healthy                   bool                  `json:"last_observed_healthy"`
 	Fresh                     bool                  `json:"observation_fresh"`
+	ObservationValidUntil     *time.Time            `json:"observation_valid_until,omitempty"`
 	ObservedAt                time.Time             `json:"observed_at"`
 	AdmissionPaused           bool                  `json:"new_claims_paused"`
 	CPUCapMillis              int64                 `json:"cpu_cap_millis,omitempty"`
@@ -554,6 +555,13 @@ func overview(state admission.SQLiteSnapshot, provision bool, now time.Time) (Ov
 		}
 		age := now.Sub(host.ObservedAt)
 		fresh := age >= 0 && age <= state.Config.MaxObservationAge
+		// A read-only client may age this observation out between reads. It
+		// cannot renew freshness or infer permission from this deadline.
+		var validUntil *time.Time
+		if fresh {
+			deadline := host.ObservedAt.UTC().Add(state.Config.MaxObservationAge)
+			validUntil = &deadline
+		}
 		bindingStatus := backendBindingStatus(state, id)
 		var monitorSequence int64
 		if bindingStatus == "bound_observation" {
@@ -563,7 +571,7 @@ func overview(state admission.SQLiteSnapshot, provision bool, now time.Time) (Ov
 		if counts, ok := state.HostRunnerStates[id]; ok {
 			runnerStates = &counts
 		}
-		result.Hosts = append(result.Hosts, Host{BackendBindingStatus: bindingStatus, MonitoringBindingSequence: monitorSequence, Drain: drain, ID: id, Mode: host.Mode, Healthy: host.Healthy, Fresh: fresh, ObservedAt: host.ObservedAt, AdmissionPaused: bindingStatus != "bound_observation" || !provision || !state.Ready || host.Mode != "enabled" || !host.Healthy || !fresh, CPUCapMillis: host.CPUCapMillis, Detected: host.Detected, Metadata: host.Metadata, RunnerStates: runnerStates, Allocation: Allocation{host.Budget, state.Allocated.Hosts[id]}})
+		result.Hosts = append(result.Hosts, Host{BackendBindingStatus: bindingStatus, MonitoringBindingSequence: monitorSequence, Drain: drain, ID: id, Mode: host.Mode, Healthy: host.Healthy, Fresh: fresh, ObservationValidUntil: validUntil, ObservedAt: host.ObservedAt, AdmissionPaused: bindingStatus != "bound_observation" || !provision || !state.Ready || host.Mode != "enabled" || !host.Healthy || !fresh, CPUCapMillis: host.CPUCapMillis, Detected: host.Detected, Metadata: host.Metadata, RunnerStates: runnerStates, Allocation: Allocation{host.Budget, state.Allocated.Hosts[id]}})
 	}
 	sort.Slice(result.Hosts, func(i, j int) bool { return result.Hosts[i].ID < result.Hosts[j].ID })
 	for id, pool := range state.Config.Pools {

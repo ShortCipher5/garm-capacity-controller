@@ -212,3 +212,24 @@ func TestSeparateTLSReadOnlySurfaceRejectsCookiesAndDuplicateAuth(t *testing.T) 
 		t.Fatal("duplicate auth accepted")
 	}
 }
+
+func TestOverviewPublishesOnlyCurrentObservationDeadline(t *testing.T) {
+	_, store, _ := fixture(t)
+	state, err := store.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := state.Config.Hosts["host-a"].ObservedAt
+	deadline := at.Add(state.Config.MaxObservationAge)
+	for _, now := range []time.Time{at.Add(-time.Second), at, deadline, deadline.Add(time.Nanosecond)} {
+		view, err := overview(state, true, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		host := view.Hosts[0]
+		fresh := !now.Before(at) && !now.After(deadline)
+		if host.Fresh != fresh || (host.ObservationValidUntil != nil) != fresh || fresh && !host.ObservationValidUntil.Equal(deadline) {
+			t.Fatalf("unexpected observation at %s: %+v", now, host)
+		}
+	}
+}

@@ -1,4 +1,5 @@
 import { FleetAttention, FleetNavigation, FleetSummary, SetupGuide, useWarningPreferences } from "./operator-overview.jsx";
+import {useOverviewMonitor} from "./overview-monitor.js";
 import {Overhead} from "./overhead.jsx";
 import {DemandObserverStatus} from "./demand-observer-status.jsx";
 import {MixPrefillProvider} from "./mix-prefill-context.jsx";
@@ -60,13 +61,14 @@ function Notice() {
   );
 }
 
-export function Dashboard({ data, busy, refresh, disconnect, readGarm, readFleetScopes, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle, readScalingSummary, readRepositoryCatalog, readOnboarding, readHostLifecycle, readEntityInventory, readProfiles, readMix, readUsage, readFleetHistory, readBrokerPolicy, readCapacityStates, readPoolMappings, readAllocatorStatus, readDemandObserverStatus, readAllocatorPlan, readOverheadRefresh, readNativeEnrollment, readRetirementStatus, ciHealthAvailable, readCIHealth, ciHealthSizingAvailable, readCISizing }) {
+export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, readFleetScopes, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle, readScalingSummary, readRepositoryCatalog, readOnboarding, readHostLifecycle, readEntityInventory, readProfiles, readMix, readUsage, readFleetHistory, readBrokerPolicy, readCapacityStates, readPoolMappings, readAllocatorStatus, readDemandObserverStatus, readAllocatorPlan, readOverheadRefresh, readNativeEnrollment, readRetirementStatus, ciHealthAvailable, readCIHealth, ciHealthSizingAvailable, readCISizing }) {
   const entityReaders = useMemo(() => typeof readEntityInventory === "function" ? createEntityInventoryReader(readEntityInventory) : {}, [readEntityInventory]);
   const [settings, setSettings] = useWarningPreferences();
   const [activity, setActivity] = useState(null);
   const [groupObservation, setGroupObservation] = useState(null);
   const [hostFilter, setHostFilter] = useState("all");
-  const visibleHosts = filterHosts(data.hosts, hostFilter);
+  const monitor = useOverviewMonitor(data, busy, poll);
+  const visibleHosts = filterHosts(monitor.hosts, hostFilter);
   // The authenticated overview must explicitly advertise an attached source;
   // do not probe the optional route when the marker is absent.
   const showCIHealth = ciHealthNavigationAvailable(ciHealthAvailable, readCIHealth);
@@ -106,13 +108,21 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readFleet
             {busy ? "Refreshing…" : "Refresh snapshot"}
           </button>
         </header>
+        <div className="overview-monitor">
+          <label><input type="checkbox" checked={monitor.enabled} onChange={e => monitor.toggle(e.target.checked)} /> Refresh overview every minute</label>
+          <span>Snapshot <time dateTime={data.observed_at}>{date(data.observed_at)}</time> · {monitor.age ? monitor.age + " min old" : "less than a minute old"}</span>
+          <p className="muted">While connected with this tab visible, refresh the ledger and any loaded scaling summary.
+            Workflow activity and measured history have separate controls.</p>
+          {monitor.interrupted && <p className="drain-warning" role="status">{monitor.paused || "Monitoring interrupted"}. Showing recorded values only.
+            {monitor.enabled ? " A new read is due when online and visible." : " Refresh the snapshot to check current status."}</p>}
+        </div>
         <Notice />
         <div className="metrics">
           <Usage allocation={data.global} metric />
         </div>
-        <FleetSummary data={data} historyAvailable={showCIHealth} activity={activity?.read === readCIHealth ? activity : null} />
+        <FleetSummary data={data} historyAvailable={showCIHealth} activity={!monitor.interrupted && activity?.read === readCIHealth ? activity : null} />
         <SetupGuide data={data} />
-        <FleetAttention groupReaderAvailable={typeof readScalingSummary === "function"} data={data} settings={settings} setSettings={setSettings} scaling={groupObservation?.overview === data ? groupObservation.summary : null} />
+        <FleetAttention hosts={monitor.hosts} groupReaderAvailable={typeof readScalingSummary === "function"} data={data} settings={settings} setSettings={setSettings} scaling={!monitor.interrupted && groupObservation?.overview === data ? groupObservation.summary : null} />
         {data.guarded_inventory_hold && <div className="notice" role="status"><strong>Admission paused for inventory</strong><span>{({
           guarded_inventory_source_missing: "The writer is missing an authenticated inventory reader for the complete fleet.",
           guarded_inventory_stock_incomplete: "The writer could not read the complete managed GARM inventory.",
@@ -137,9 +147,9 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readFleet
         {!data.fleet_console && <AllocatorStatus read={readAllocatorStatus} />}
         {showCIHealth && <CIHealthPanel enabled={ciHealthAvailable} read={readCIHealth} onActivity={setActivity} />}
         {showCISizing && <CISizingPanel enabled={ciHealthSizingAvailable} read={readCISizing} />}
-        <Lifecycle data={data} readRetirementStatus={data.fleet_console ? undefined : readRetirementStatus} />
+        <Lifecycle data={{...data, hosts:monitor.hosts}} readRetirementStatus={data.fleet_console ? undefined : readRetirementStatus} />
         {(data.garm_management_available || data.stock_repository_handoff_id || data.stock_repository_handoff_ids?.length || data.fleet_console || data.fleet_policy_generation) && <GarmManagement refresh={refresh} readFleetScopes={readFleetScopes} fleetConsole={data.fleet_console} fleetGeneration={data.fleet_policy_generation} readBrokerPolicy={readBrokerPolicy} readPoolMappings={readPoolMappings} readProfiles={readProfiles} read={readGarm} readRepositoryPreactivation={readRepositoryPreactivation} readDisabledPoolStage={readDisabledPoolStage} readRepositoryLifecycle={readRepositoryLifecycle} stockRepositoryID={data.stock_repository_handoff_id} stockRepositoryIDs={data.stock_repository_handoff_ids} {...entityReaders} />}
-        {typeof readScalingSummary === "function" && <ScalingLimitsSummary read={readScalingSummary} onObservation={summary => setGroupObservation({ overview: data, summary })} />}
+        {typeof readScalingSummary === "function" && <ScalingLimitsSummary overview={data} follow={monitor.enabled && !monitor.interrupted} read={readScalingSummary} onObservation={summary => setGroupObservation({ overview: data, summary })} />}
         {showRepositoryCatalog && <RepositoryCatalog read={readRepositoryCatalog} />}
         {data.onboarding_preflight_available && <OnboardingPreflight read={readOnboarding} />}
         <Overhead value={data.non_pool_overhead} />
@@ -180,22 +190,22 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readFleet
                       <span className="muted">Configured mode: {h.mode}</span>
                     </div>
                     <span
-                      className={`pill ${h.new_claims_paused ? "amber" : "green"}`}
+                      className={`pill ${h.new_claims_paused || !h.observation_fresh ? "amber" : "green"}`}
                     >
                       {h.new_claims_paused
                         ? "New claims paused"
-                        : "New claims allowed"}
+                        : "New claims allowed at snapshot"}
                     </span>
                   </div>
                   <BackendBinding status={h.backend_binding_status} />
                   <Usage allocation={h} />
                   <div className="host-footer">
                     <span>
-                      Observed{" "}
-                      {h.last_observed_healthy ? "healthy" : "unhealthy"} ·{" "}
-                      {h.observation_fresh ? "fresh" : "stale / unavailable"}
+                      {h.backend_binding_status !== "bound_observation" ? "Connection unverified" :
+                        !h.observation_fresh ? "Health unknown · stale / unavailable" :
+                        (h.last_observed_healthy ? "Healthy" : "Unhealthy") + (h.observation_valid_until ? " · fresh observation" : " at snapshot")}
                     </span>
-                    <time dateTime={h.observed_at}>{date(h.observed_at)}</time>
+                    {Date.parse(h.observed_at) > 0 ? <time dateTime={h.observed_at}>{date(h.observed_at)}</time> : "No observation recorded"}
                   </div>
                   {h.new_claims_paused && (
                     <p className="drain-warning">
@@ -255,7 +265,7 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readFleet
           </div>
           <PoolMappings fleetGeneration={data.fleet_policy_generation} readMappings={readPoolMappings} readProfiles={readProfiles} />
         </section>
-        <Servers data={data} readOnboarding={readOnboarding} readUsage={readUsage} readFleetHistory={readFleetHistory} readHostLifecycle={readHostLifecycle} refresh={refresh} readOverheadRefresh={readOverheadRefresh} readNativeEnrollment={readNativeEnrollment} />
+        <Servers displayHosts={monitor.hosts} data={data} readOnboarding={readOnboarding} readUsage={readUsage} readFleetHistory={readFleetHistory} readHostLifecycle={readHostLifecycle} refresh={refresh} readOverheadRefresh={readOverheadRefresh} readNativeEnrollment={readNativeEnrollment} />
         <Profiles fleetGeneration={data.fleet_policy_generation} managementEnabled={data.management_enabled === true} readProfiles={readProfiles} readMix={readMix} hosts={data.hosts} />
         {!data.fleet_console && <DemandObserverStatus read={readDemandObserverStatus} />}
         <BrokerPolicy fleetConsole={data.fleet_console} verifiedNativeLinks={Boolean(data.stock_repository_handoff_ids?.length)} readGarm={data.garm_management_available ? readGarm : undefined} fleetGeneration={data.fleet_policy_generation} readPolicy={readBrokerPolicy} readPlan={data.fleet_console ? undefined : readAllocatorPlan} />
@@ -275,6 +285,7 @@ export function App() {
   const session = useRef(new ReadSession());
   const generation = useRef(0);
   const input = useRef(null);
+  const [historyRevision, setHistoryRevision] = useState(0);
   const [data, setData] = useState(null),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
@@ -309,16 +320,16 @@ export function App() {
     }
     catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
   }, [disconnect]);
-  // Refresh measured history once per committed overview snapshot, not on busy
+  // Refresh measured history once per manual read, avoiding automatic fan-out on busy
   // transitions. Stable identity also prevents unrelated renders aborting reads.
   const readUsage = useCallback(async (host, options) => {
     try { return await session.current.usageHistory(host, options); }
     catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
-  }, [disconnect, data]);
+  }, [disconnect, historyRevision]);
   const readFleetHistory = useCallback(async (host, options) => {
     try { return await session.current.fleetHistory(host, options); }
     catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
-  }, [disconnect, data]);
+  }, [disconnect, historyRevision]);
   useEffect(() => {
     window.addEventListener("pagehide", disconnect);
     return () => {
@@ -326,15 +337,18 @@ export function App() {
       session.current.disconnect();
     };
   }, []);
-  async function load(token) {
+  const load = useCallback(async (token = undefined, signal = undefined) => {
     const request = ++generation.current;
     setBusy(true);
     setError("");
     try {
       const next = await (token === undefined
-        ? session.current.refresh()
+        ? session.current.refresh(signal)
         : session.current.connect(token));
-      if (request === generation.current) setData(next);
+      if (request === generation.current && !signal?.aborted) {
+        if (!signal) setHistoryRevision(n => n + 1);
+        setData(next);
+      }
     } catch (err) {
       if (request === generation.current && !(err instanceof SessionEnded)) {
         setData(null);
@@ -343,7 +357,8 @@ export function App() {
     } finally {
       if (request === generation.current) setBusy(false);
     }
-  }
+  }, []);
+  const poll = useCallback(signal => load(undefined, signal), [load]);
   if (data?.mode === "ci-health-only") {
     return (
       <>
@@ -368,6 +383,7 @@ export function App() {
         readCISizing={readCISizing}
         busy={busy}
         refresh={() => load()}
+        poll={poll}
         disconnect={disconnect}
         readOnboarding={async () => {
           try { return await session.current.onboardingSnapshot(); }

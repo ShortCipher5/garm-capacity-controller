@@ -408,7 +408,7 @@ export function CIHealthPanel({enabled, read, onActivity = undefined}) {
     if (!onActivity) return;
     if (available && snapshot && ciHealthLeaseRemaining(snapshot, lease) > 0) {
       const counts = observedActiveJobs(snapshot.timing.attempts);
-      onActivity({read, queued: counts.queued.observed, running: counts.running.observed});
+      onActivity({read, observed_at:snapshot.observed_at, queued: counts.queued.observed, running: counts.running.observed});
     } else {
       onActivity(null);
     }

@@ -833,3 +833,7 @@ td {
 .fleet-summary dd { font-size: 20px; font-weight: 600; margin: 0; }
 .fleet-summary details { margin-top: 12px; }
 .fleet-summary code { overflow-wrap: anywhere; }
+.overview-monitor { display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; align-items: center; margin-bottom: 1rem; }
+.overview-monitor p { flex-basis: 100%; margin: 0; }
+.overview-monitor label { display: inline-flex; align-items: center; gap: .5rem; }
+.overview-monitor input { width: auto; }

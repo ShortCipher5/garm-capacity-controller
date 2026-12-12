@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from "react";
 
+import {completeRunnerStates} from "./server-runner-states.jsx";
+
 const resources = [
   ["cpu_millis", "CPU"], ["ram_mib", "RAM"], ["disk_mib", "disk"], ["runners", "runner slots"],
 ];
@@ -19,32 +21,58 @@ function preferences() {
 
 function budgetMessage(limit, used, threshold) {
   if (!limit || !used) return "";
-  return resources.filter(([key]) => limit[key] > 0 && used[key] >= limit[key] * threshold / 100)
+  return resources.filter(([key]) => Number.isSafeInteger(limit[key]) && Number.isSafeInteger(used[key]) &&
+    limit[key] > 0 && BigInt(used[key]) * 100n >= BigInt(limit[key]) * BigInt(threshold))
     .map(([, label]) => label).join(", ");
 }
 
-export function FleetAttention({ data, scaling, settings, setSettings, groupReaderAvailable }) {
+export function FleetAttention({ data, hosts = data.hosts, scaling, settings, setSettings, groupReaderAvailable }) {
   const alerts = [];
-  for (const host of data.hosts) {
+  const fleet = budgetMessage(data.global?.budget, data.global?.allocated, settings.percent);
+  if (fleet) alerts.push(["Fleet", "At least " + settings.percent + "% of the declared budget is reserved (" + fleet + "). Review outstanding charges.", "lifecycle"]);
+  let healthy = 0, unhealthy = 0, storageUnknown = 0;
+  for (const host of hosts) {
+    const target = "server-" + encodeURIComponent(host.id);
+    if (host.backend_binding_status === "bound_observation" && host.observation_fresh) {
+      if (host.last_observed_healthy) healthy++;
+      else unhealthy++;
+    }
+    const rows = host.diskRows ?? [];
+    if (!rows.length || rows.some(row => row.state === "stale")) storageUnknown++;
+    for (const row of rows) {
+      if (row.state === "stale") {
+        if (settings.health) alerts.push([host.id, "Runner storage reading expired for " + row.pool + ". Check the filesystem monitor.", target]);
+        continue;
+      }
+      const high = (free, total) => (BigInt(total) - BigInt(free)) * 100n >= BigInt(total) * BigInt(settings.percent);
+      const pressure = [high(row.availableBytes,row.totalBytes) && "bytes", high(row.availableInodes,row.totalInodes) && "inodes"].filter(Boolean);
+      if (pressure.length) alerts.push([host.id, "At least " + settings.percent + "% of " + pressure.join(" and ") + " unavailable on runner pool " + row.pool + ". Inspect filesystem capacity.", target]);
+    }
     const dims = budgetMessage(host.budget, host.allocated, settings.percent);
-    if (dims) alerts.push([host.id, `At least ${settings.percent}% of declared capacity in use (${dims}).`, "servers"]);
-    if (settings.health && host.backend_binding_status === "unbound") alerts.push([host.id, "Connection unverified. Inspect enrollment before enabling placement.", "servers"]);
-    else if (settings.health && !host.observation_fresh) alerts.push([host.id, "Observation stale or unavailable. Check the server connection.", "servers"]);
-    else if (settings.health && !host.last_observed_healthy) alerts.push([host.id, "Last observation reported unhealthy. Inspect server health.", "servers"]);
-    if (settings.held && host.runner_states?.held > 0) alerts.push([host.id, `${host.runner_states.held} held. Inspect the original allocation before returning capacity.`, "lifecycle"]);
+    if (dims) alerts.push([host.id, `At least ${settings.percent}% of declared capacity reserved (${dims}).`, target]);
+    if (settings.health && host.backend_binding_status !== "bound_observation") alerts.push([host.id, "Connection unverified. Inspect enrollment before enabling placement.", target]);
+    else if (settings.health && !host.observation_fresh) alerts.push([host.id, "Observation stale or unavailable. Check the server connection.", target]);
+    else if (settings.health && !host.last_observed_healthy) alerts.push([host.id, "Last observation reported unhealthy. Inspect server health.", target]);
+    if (settings.held && completeRunnerStates(host) && host.runner_states.held > 0) alerts.push([host.id, `${host.runner_states.held} held. Inspect the original allocation before returning capacity.`, "lifecycle"]);
   }
   for (const group of scaling?.groups ?? []) {
+    const zero = resources.filter(([key]) => key !== "disk_mib" && group.limit?.[key] === 0).map(([,label]) => label);
+    if (zero.length) alerts.push([group.name || group.id, "Zero shared budget for " + zero.join(", ") + ". Review group limits.", "scaling-limits"]);
     const dims = budgetMessage(group.limit, group.charged, settings.percent);
     if (dims) alerts.push([group.name || group.id, `At least ${settings.percent}% of the group budget in use (${dims}).`, "scaling-limits"]);
   }
   return <section className="card fleet-attention" aria-labelledby="fleet-attention">
     <h2 id="fleet-attention">Needs attention <small>{alerts.length}</small></h2>
-    <div role="status">{alerts.length ? <ul>{alerts.map(([scope, reason, target]) =>
-      <li key={scope + reason}><a href={`#${target}`}><strong>{scope}</strong> · {reason}</a></li>)}</ul> :
+    {hosts.length > 0 && <p>Server observations · {healthy} healthy · {unhealthy} unhealthy · {hosts.length - healthy - unhealthy} stale or unverified.
+      {" "}Runner filesystem availability unknown or incomplete on {storageUnknown} of {hosts.length} servers.</p>}
+    <div role="status">{alerts.length ? <ul>{alerts.map(([scope, reason, target], index) =>
+      <li key={target + reason + index}><a href={`#${target}`}><strong>{scope}</strong> · {reason}</a></li>)}</ul> :
       <p>No warnings from the available observations at this threshold.</p>}</div>
     {scaling?.observed_at ? <p className="muted">Group usage observed {new Date(scaling.observed_at).toLocaleString()}.</p> :
       <p className="muted">{groupReaderAvailable ? <>Read the <a href="#scaling-limits">scaling summary</a> to include group usage.</> : "Group usage unavailable."}</p>}
     <details id="notification-settings"><summary>Notification settings</summary>
+      <p>Warnings appear here while connected. Preferences are saved locally in this browser when available. No background notifications are sent.
+        The threshold also applies to unavailable bytes and inodes on measured runner filesystems.</p>
       <label>Warn when a declared budget reaches
         <select value={settings.percent} onChange={e => setSettings({ ...settings, percent: Number(e.target.value) })}>
           {[70, 80, 90, 100].map(n => <option key={n} value={n}>{n}%</option>)}
@@ -52,6 +80,7 @@ export function FleetAttention({ data, scaling, settings, setSettings, groupRead
       </label>
       <label><input type="checkbox" checked={settings.health} onChange={e => setSettings({ ...settings, health: e.target.checked })} /> Warn about stale or unhealthy servers</label>
       <label><input type="checkbox" checked={settings.held} onChange={e => setSettings({ ...settings, held: e.target.checked })} /> Warn about held runners</label>
+      <button className="quiet" type="button" onClick={() => setSettings(defaults)}>Reset warning settings</button>
     </details>
   </section>;
 }
@@ -60,7 +89,7 @@ export function useWarningPreferences() {
   const [settings, set] = useState(preferences);
   function save(next) {
     set(next);
-    try { window.localStorage.setItem(preferenceKey, JSON.stringify(next)); } catch { /* Session remains usable. */ }
+    try { if (next === defaults) window.localStorage.removeItem(preferenceKey); else window.localStorage.setItem(preferenceKey, JSON.stringify(next)); } catch { /* Session remains usable. */ }
   }
   return [settings, save];
 }
@@ -134,15 +163,15 @@ export function FleetSummary({ data, historyAvailable, activity }) {
     ["Scaling groups", summary?.scaling_groups, "#broker-policy"],
   ];
   const counts = ["active", "idle", "provisioning", "retiring", "held", "reserved", "other"];
-  const covered = data.hosts.length > 0 && data.hosts.every(h => counts.every(k =>
-    Number.isSafeInteger(h.runner_states?.[k]) && h.runner_states[k] >= 0) &&
-    counts.reduce((sum,k) => sum + h.runner_states[k], 0) === h.allocated.runners);
+  const covered = data.hosts.length > 0 && data.hosts.every(completeRunnerStates);
   return <section className="card fleet-summary" aria-label="Fleet inventory">
     <dl>{sections.map(([label,value,href]) => <div key={label}><dt><a href={href} aria-label={`Inspect ${label.toLowerCase()}`}>{label}</a></dt>
       <dd>{Number.isSafeInteger(value) && value >= 0 ? value : "Unavailable"}</dd></div>)}</dl>
     {historyAvailable && (activity
-      ? <p>GitHub jobs observed · {activity.queued} queued · {activity.running} running. <a href="#ci-health">View included workflows</a></p>
+      ? <p>GitHub jobs observed · {activity.queued} queued · {activity.running} running. Selected workflows at <time dateTime={activity.observed_at}>{new Date(activity.observed_at).toLocaleString()}</time>. <a href="#ci-health">View included workflows</a></p>
       : <p><a href="#ci-health">Read workflow activity</a> to see observed queued and running jobs.</p>)}
+    {!historyAvailable && <p className="muted">Queued and running GitHub job counts are unavailable.</p>}
+    {!covered && <p className="muted">Fleet runner-state counts are unavailable. Check individual servers for recorded slots.</p>}
     {covered && <p>Runner slots · {counts.map(k => [k, data.hosts.reduce((sum,h) => sum+h.runner_states[k],0)])
       .filter(([k,n]) => k !== "other" || n > 0).map(([k,n]) => `${n} ${k}`).join(" · ")}</p>}
     {summary?.recent_waits?.length > 0 && <section aria-label="Recent placement refusals">

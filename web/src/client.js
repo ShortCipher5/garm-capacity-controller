@@ -879,13 +879,17 @@ export class ReadSession {
       throw new Error("Usage history could not be read. Refresh before reviewing measured utilization.");
     } finally { clearTimeout(timeout); signal?.removeEventListener("abort", abort); this.#usageInFlight.delete(controller); }
   }
-  async refresh() {
-    if (!this.#token) throw new SessionEnded();
-    this.#resetRepositoryCatalog();
+  async refresh(signal = undefined) {
+    if (!this.#token || signal?.aborted) throw new SessionEnded();
+    // Background reads must leave independent panels and pending reads
+    // intact. A manual refresh still supersedes earlier reads.
+    if (!signal) this.#resetRepositoryCatalog();
     this.#request?.abort();
-    const generation = ++this.#generation;
+    const generation = signal ? this.#generation : ++this.#generation;
     const controller = new AbortController();
     this.#request = controller;
+    const cancel = () => controller.abort();
+    signal?.addEventListener("abort", cancel, {once:true});
     const timeout = setTimeout(() => controller.abort(), 15000);
     try {
       const response = await this.fetcher(endpoint, {
@@ -899,7 +903,7 @@ export class ReadSession {
         redirect: "error",
         signal: controller.signal,
       });
-      if (generation !== this.#generation) throw new SessionEnded();
+      if (generation !== this.#generation || this.#request !== controller) throw new SessionEnded();
       if (controller.signal.aborted) throw new Error("Read observation expired.");
       if (response.status === 401)
         throw new Error(
@@ -910,12 +914,14 @@ export class ReadSession {
           "The admin overview is unavailable. Disconnected; try reconnecting.",
         );
       const data = validateOverview(await response.json());
-      if (generation !== this.#generation) throw new SessionEnded();
+      if (generation !== this.#generation || this.#request !== controller) throw new SessionEnded();
       if (controller.signal.aborted) throw new Error("Read observation expired.");
+      if (signal && data.repository_catalog_available !== true) this.#resetRepositoryCatalog();
       this.#repositoryCatalogAvailable = data.repository_catalog_available === true;
       return data;
     } catch (error) {
-      if (generation !== this.#generation) throw new SessionEnded();
+      if (generation !== this.#generation || this.#request !== controller) throw new SessionEnded();
+      if (signal?.aborted) throw new SessionEnded();
       this.disconnect();
       if (error instanceof SessionEnded) throw error;
       if (
@@ -927,6 +933,7 @@ export class ReadSession {
         "The admin connection failed. Disconnected; check the service and reconnect.",
       );
     } finally {
+      signal?.removeEventListener("abort", cancel);
       clearTimeout(timeout);
     }
   }

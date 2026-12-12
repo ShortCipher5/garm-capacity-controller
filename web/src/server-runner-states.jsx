@@ -10,10 +10,15 @@ const states = [
   ["other", "Other"],
 ];
 
+export function completeRunnerStates(host) {
+  const counts = host.runner_states;
+  return counts && states.every(([key]) => Number.isSafeInteger(counts[key]) && counts[key] >= 0) &&
+    states.reduce((total, [key]) => total + counts[key], 0) === host.allocated.runners;
+}
+
 export function ServerRunnerStates({ host }) {
   const counts = host.runner_states;
-  const complete = counts && states.every(([key]) => Number.isSafeInteger(counts[key]) && counts[key] >= 0) &&
-    states.reduce((total, [key]) => total + counts[key], 0) === host.allocated.runners;
+  const complete = completeRunnerStates(host);
   return <section className="server-runner-states" aria-label="Recorded runner states">
     <h3>Recorded runner states</h3>
     {complete ? <>

@@ -28,3 +28,19 @@ test("placement decisions show the binding resource and preserve original receip
     assert.match(html, /Job 91/);
   }
 });
+
+test("incomplete runner states cannot imply zero holds or a verified held count",async t=>{
+  const server = await createServer({server:{middlewareMode:true,hmr:false}});
+  t.after(()=>server.close());
+  const {FleetAttention,FleetSummary} = await server.ssrLoadModule("/src/operator-overview.jsx");
+  const host = {id:"demo",allocated:{runners:1},runner_states:{held:2}};
+  const data = {hosts:[host],pools:[]};
+  const summary = renderToStaticMarkup(React.createElement(FleetSummary,{data}));
+  assert.match(summary,/Fleet runner-state counts are unavailable/);
+  assert.match(summary,/Queued and running GitHub job counts are unavailable/);
+  const scaling = {groups:[{id:"team",limit:{runners:0,disk_mib:0}}]};
+  const html = renderToStaticMarkup(React.createElement(FleetAttention,{data,scaling,settings:{percent:90,held:true,health:true}}));
+  assert.doesNotMatch(html,/2 held|Zero shared budget for disk/);
+  assert.match(html,/Zero shared budget for runner slots/);
+  assert.match(html,/Runner filesystem availability unknown or incomplete on 1 of 1/);
+});

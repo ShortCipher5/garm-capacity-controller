@@ -229,22 +229,24 @@ export function ServerCard({ host, readUsage, readFleetHistory, onManage, follow
   const bound = host.backend_binding_status === "bound_observation";
   const observed = bound && host.observation_fresh;
   return (
-    <article className="card host" data-host={host.id}>
+    <article id={"server-" + host.id} className="card host" data-host={host.id}>
       <div className="host-heading">
         <div className="host-icon" aria-hidden="true">▤</div>
         <div>
           <h3>{host.id}{host.metadata?.label ? ` · ${host.metadata.label}` : ""}</h3>
           <span className="muted">Configured mode: {host.mode}</span>
         </div>
-        <span className={`pill ${host.new_claims_paused ? "amber" : "green"}`}>
-          {host.new_claims_paused ? "New claims paused" : "New claims allowed"}
+        <span className={`pill ${host.new_claims_paused || !observed ? "amber" : "green"}`}>
+          {host.new_claims_paused ? "New claims paused" : "New claims allowed at snapshot"}
         </span>
       </div>
       <p>Backend connection observation: {observed
         ? (host.last_observed_healthy ? "Healthy" : "Unhealthy")
         : (bound ? "Unavailable or stale" : "Unverified")}
+      {observed && !host.observation_valid_until && " at snapshot"}
       {bound && Date.parse(host.observed_at) > 0 && <> · Last observed <time dateTime={host.observed_at}>{date(host.observed_at)}</time></>}
       </p>
+      {observed && host.observation_valid_until && <p className="muted">Observation expires <time dateTime={host.observation_valid_until}>{date(host.observation_valid_until)}</time>.</p>}
       <p className="muted">Backend binding: {bound
         ? "Authenticated daemon observed"
         : (host.backend_binding_status === "legacy_scope_import_required" ? "Qualified scope import required" : "Unbound")}</p>
@@ -262,7 +264,7 @@ export function ServerCard({ host, readUsage, readFleetHistory, onManage, follow
         <span className="muted">Backend-reported totals from last discovery:</span>{" "}
         {host.detected ? (
           <strong>
-            CPU {fmt(host.detected.cpu_millis)} millicores · Memory {fmt(host.detected.ram_mib)} MiB · Disk {fmt(host.detected.disk_mib)} MiB · Runners not measured by discovery
+            CPU {fmt(host.detected.cpu_millis)} millicores · Memory {fmt(host.detected.ram_mib)} MiB · Disk {host.detected.disk_mib > 0 ? fmt(host.detected.disk_mib) + " MiB" : "unknown"} · Runners not measured by discovery
           </strong>
         ) : (
           <strong>unknown — no discovery totals recorded for this host</strong>
@@ -275,7 +277,7 @@ export function ServerCard({ host, readUsage, readFleetHistory, onManage, follow
       {!host.observation_fresh && <p className="drain-warning">Stale or unavailable observation. Health here is the last recorded observation, not live state.</p>}
       <UsagePanel key={host.id} host={host.id} readUsage={readUsage} follow={follow} onFollow={onFollow} activeFollow={activeFollow} />
       {readFleetHistory && <FleetObservationPanel host={host.id} readHistory={readFleetHistory} />}
-      <RunnerDiskHealth readings={host.runner_disk_health} />
+      <RunnerDiskHealth readings={host.runner_disk_health} projected={host.diskRows} />
     </article>
   );
 }
@@ -303,7 +305,7 @@ function ConnectedCapabilityView({ capability }) {
     <p>Connector role: <code>{capability.connector_role}</code>. Pool <code>{capability.storage_pool}</code> uses <code>{capability.storage_driver}</code>.</p>
     <p>Backend totals: CPU {fmt(capability.cpu_millis_total)} millicores · Memory {fmt(capability.ram_mib_total)} MiB · Pool {fmt(capability.pool_mib_total)} MiB total, {fmt(capability.pool_mib_used)} MiB used.</p>
     <p>{capability.storage_driver === "dir"
-      ? "Directory storage is a stock GARM capability only."
+      ? "Directory storage was observed. Guarded placement requires separate commissioning and physical capacity checks."
       : "ZFS was observed; this does not qualify guarded Tier 1 scaling."} Placement remains disabled.</p>
   </section>;
 }
@@ -508,7 +510,7 @@ function EnrollmentAction({result,busy,managementEnabled,enrolling,existingHosts
     : <button className="quiet" type="button" disabled={busy || !managementEnabled} onClick={onOpen}>Enroll this host</button>;
 }
 
-export function Servers({ data, readOnboarding, readUsage, readFleetHistory, readHostLifecycle, refresh, readOverheadRefresh, readNativeEnrollment }) {
+export function Servers({ data, displayHosts = data.hosts, readOnboarding, readUsage, readFleetHistory, readHostLifecycle, refresh, readOverheadRefresh, readNativeEnrollment }) {
   const [followingHost, setFollowingHost] = useState("");
   const activeFollow = useRef(undefined);
   useEffect(() => {
@@ -687,12 +689,12 @@ export function Servers({ data, readOnboarding, readUsage, readFleetHistory, rea
         </div>}
       </div>
       </>}
-      <Management data={data} refresh={refresh} hostRequest={policyTarget} readHostLifecycle={readHostLifecycle} />
+      <Management data={{...data, hosts:displayHosts}} refresh={refresh} hostRequest={policyTarget} readHostLifecycle={readHostLifecycle} />
       {data.hosts.length === 0 ? (
         <p className="empty">No hosts configured in this ledger.</p>
       ) : (
         <div className="hosts">
-          {data.hosts.map((host) => <ServerCard key={host.id} host={host} readUsage={readUsage} readFleetHistory={readFleetHistory}
+          {displayHosts.map((host) => <ServerCard key={host.id} host={host} readUsage={readUsage} readFleetHistory={readFleetHistory}
             follow={followingHost === host.id} activeFollow={activeFollow}
             onFollow={event => setFollowingHost(event.target.checked ? host.id : "")} onManage={data.management_enabled || data.fleet_policy_generation
             ? id => setPolicyTarget({ host: id })

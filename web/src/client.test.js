@@ -301,3 +301,19 @@ test("sibling pool lifecycle reads and verifies only the selected recipe", async
   selected=poolRecipeID;
   assert.equal((await session.repositoryLifecycle(repo,{poolRecipeID})).stock_handoff.pool_recipe_id,poolRecipeID);
 });
+
+test("cancelling an automatic read ignores even late results and keeps the manual session usable", async () => {
+  let called = 0, release;
+  const session = new ReadSession(async () => {
+    if (++called === 2) await new Promise(resolve => {release = resolve;});
+    return response();
+  });
+  await session.connect(token);
+  const controller = new AbortController();
+  const pending = session.refresh(controller.signal);
+  controller.abort();
+  release();
+  await assert.rejects(pending,SessionEnded);
+  assert.deepEqual(await session.refresh(), view);
+  session.disconnect();
+});

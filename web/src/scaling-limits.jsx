@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 
 // ScalingLimitsSummary presents Desired Controller Policy, Effective Upstream
 // Stock GARM Settings, and Live Charged Usage side-by-side without conflating
@@ -74,25 +74,41 @@ function PoolHoldAction({ hold, settingsObserved }) {
   }
 }
 
-export function ScalingLimitsSummary({ read, initialView = null, onObservation }) {
+export function ScalingLimitsSummary({ read, initialView = null, overview = undefined, follow = false, onObservation }) {
   const [view, setView] = useState(initialView);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
 
+  const previous = useRef(overview);
+  const active = useRef(null);
+  // Only follow a summary that the operator loaded successfully. A failure
+  // clears the view, so it takes another explicit read to resume.
+  useEffect(() => {
+    if (previous.current !== overview && follow && view) void load();
+    previous.current = overview;
+  }, [overview, follow, view]);
+  useEffect(() => () => active.current?.abort(), []);
+
   async function load() {
     if (busy || typeof read !== "function") return;
+    const controller = new AbortController();
+    active.current = controller;
+    const timeout = setTimeout(() => controller.abort(), 15000);
     setBusy(true);
     setMessage("");
     setView(null);
     onObservation?.(null);
     try {
-      const next = await read();
+      const next = await read({signal:controller.signal});
+      if (controller.signal.aborted) throw new Error("Scaling summary read timed out.");
       setView(next);
       onObservation?.(next);
     } catch (err) {
       setView(null);
-      setMessage(err instanceof Error ? err.message : "Scaling and limit summary is unavailable.");
+      setMessage(err instanceof Error && err.message ? err.message : "Scaling and limit summary is unavailable. Load it again to restore group warnings.");
     } finally {
+      clearTimeout(timeout);
+      active.current = null;
       setBusy(false);
     }
   }

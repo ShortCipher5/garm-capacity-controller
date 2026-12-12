@@ -20,7 +20,17 @@ Set the gateway's optional admin asset directory to the absolute path of `web/di
 
 Enter the admin service's 64-character lowercase hexadecimal read token. It grants only read access to this admin API, not provisioning permission. The client sends it in the Authorization header, never in a URL, cookie, localStorage or sessionStorage. The input clears immediately on submission. The token and rendered ledger data are discarded on disconnect, cancel, request failure, rejected authentication, or page exit. Reloading requires reconnection. The browser or a password manager may have its own behavior; client-side memory is not an operating-system secret vault.
 
-Requests are same-origin, omit credentials, disallow redirects, and disable caching. Only one current request can update the screen. Cancellation, disconnect and reconnection fence late responses so an interrupted request cannot reopen an old session. There is no automatic retry, polling, token persistence or background data collection.
+Requests are same-origin, omit credentials, disallow redirects, and disable caching. Only one current request can update the screen. Cancellation, disconnect and reconnection fence late responses so an interrupted request cannot reopen an old session. The read token stays in memory. Manual refresh is the default.
+
+**Refresh overview every minute** opts the connected session into polling
+while the tab is visible and online. The scaling summary follows only after
+you load it successfully. Automatic reads skip measured host histories.
+Refresh manually to reload them. A hidden tab or lost connection invalidates
+the displayed health until a fresh read. The controller's
+`observation_valid_until` bounds freshness even between reads.
+Warning preferences are local to this browser. Disk warnings apply to
+both bytes and inodes. Resetting preferences removes the saved thresholds.
+These controls provide no unattended alert delivery.
 
 Refresh obtains another snapshot without changing the ledger. The displayed timestamp identifies the snapshot's server time. Host health and freshness reflect the stored observation, not a new physical-host probe. Admission readiness and experimental provisioning enablement are separate indicators, not a certification of operational safety.
 
