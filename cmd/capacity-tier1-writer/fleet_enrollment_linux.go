@@ -100,30 +100,42 @@ type installedFleetTemplate struct {
 // Static and staged inventory readers must agree on the exact configuration.
 // Distinct physical hosts cannot share a machine identity or inventory key.
 func (m *fleetEnrollmentManager) inventoryConfigs(bundles []fleetEnrollmentBundle) (map[string]dirinventory.ClientConfig, error) {
-	inventory := map[string]dirinventory.ClientConfig{}
+	// Readers retained for existing allocations still own their pins. Reserve
+	// them without treating a withdrawn bundle as current enrollment evidence.
+	known := map[string]dirinventory.ClientConfig{}
 	identity, pin := map[string]string{}, map[string]string{}
-	add := func(host string, c dirinventory.ClientConfig) bool {
+	reserve := func(host string, c dirinventory.ClientConfig) bool {
 		if host == "" || host != c.Host || !isHex32(c.HostIdentitySHA256) || !isHex32(c.ServerSPKI) {
 			return false
 		}
-		if prior, ok := inventory[host]; ok {
+		if prior, ok := known[host]; ok {
 			return prior == c
 		}
 		if identity[c.HostIdentitySHA256] != "" || pin[c.ServerSPKI] != "" {
 			return false
 		}
-		inventory[host] = c
+		known[host] = c
 		identity[c.HostIdentitySHA256], pin[c.ServerSPKI] = host, host
 		return true
 	}
-	for host, c := range m.cfg.GuardedDirInventory {
-		if !add(host, c) {
+	for host, c := range m.hosts {
+		if !reserve(host, c) {
 			return nil, errConfig
 		}
 	}
-	for _, b := range bundles {
-		if c := b.Inventory; c != nil && !add(c.Host, *c) {
+	inventory := map[string]dirinventory.ClientConfig{}
+	for host, c := range m.cfg.GuardedDirInventory {
+		if !reserve(host, c) {
 			return nil, errConfig
+		}
+		inventory[host] = c
+	}
+	for _, b := range bundles {
+		if c := b.Inventory; c != nil {
+			if !reserve(c.Host, *c) {
+				return nil, errConfig
+			}
+			inventory[c.Host] = *c
 		}
 	}
 	for _, b := range bundles {
@@ -262,11 +274,6 @@ func (m *fleetEnrollmentManager) Load(ctx context.Context) error {
 	inventory, err := m.inventoryConfigs(bundles)
 	if err != nil {
 		return err
-	}
-	for host, c := range inventory {
-		if old, loaded := m.hosts[host]; loaded && old != c {
-			return errConfig
-		}
 	}
 	pools := map[string]bool{}
 	var recipes []adminview.BrokerProfileRecipe
