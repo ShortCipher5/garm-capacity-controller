@@ -222,7 +222,7 @@ function validRecordedJobs(view, observed, scopes, handles) {
       const first = timestamp(j.first_sample_at), last = timestamp(j.last_sample_at), end = timestamp(j.completed_at);
       if (!j.execution || !first || !last || !end || first.exact < start.exact || last.exact <= first.exact || last.exact > end.exact ||
           !m || m.window_ns !== j.execution.nanoseconds || m.samples > 241 || m.samples < 2 ||
-          Object.hasOwn(m,"placement") || m.disk?.state !== "unavailable" ||
+          Object.hasOwn(m,"placement") || !m.disk || !["unavailable", "verified"].includes(m.disk.state) ||
           !validateCIJobResourceUsage({state:"partial", as_of:j.observed_at, measured:m})) return false;
     }
     for (const k of ["run_link_handle", "job_link_handle"]) {

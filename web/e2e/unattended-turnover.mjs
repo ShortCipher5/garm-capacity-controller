@@ -42,10 +42,11 @@ try {
     await expect(row).toContainText(`${j.Host} · runner ${j.Runner}`);
     await expect(row).toContainText(`${j.Profile} · revision ${j.Revision}`);
     await expect(row).toContainText("Completed");
-    await row.getByText("CPU and memory", { exact: true }).click();
+    await row.getByText("CPU, memory and disk", { exact: true }).click();
     await expect(row).toContainText(`average ${j.AverageCPU} mCPU, interval peak ${j.PeakCPU} mCPU`);
     await expect(row).toContainText(`time-weighted mean ${j.MeanRAM} B`);
     await expect(row).toContainText(`sampled peak ${j.PeakRAM} B`);
+    await expect(row.getByText(/^Disk (read|written|used)$/).first()).toBeVisible();
   }
   console.log("Verified three retired jobs, CPU and RAM samples, three original retirement receipts and zero charged resources.");
 } finally {

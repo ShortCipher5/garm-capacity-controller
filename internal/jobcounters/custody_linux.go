@@ -94,7 +94,8 @@ func (s *captureSession) record(ctx context.Context, read func(string) (Point, e
 		p.After.Sub(p.Before) > cihealth.MaxJobResourceGap || p.After.After(after.through) ||
 		!s.last.IsZero() && !p.Before.After(s.last) ||
 		p.CgroupDev != before.lease.dev || p.CgroupIno != before.lease.ino || p.Device != before.lease.device ||
-		p.Device == "" && (p.DiskReadBytes != nil || p.DiskWriteBytes != nil) {
+		p.Device == "" && (p.DiskReadBytes != nil || p.DiskWriteBytes != nil || p.DiskUsedBytes != nil) ||
+		p.Device != "" && p.DiskUsedBytes == nil {
 		return ErrUnverified
 	}
 	s.last = p.After
@@ -154,5 +155,6 @@ func clonePoint(p Point) Point {
 	p.MemoryBytes = copyNumber(p.MemoryBytes)
 	p.DiskReadBytes = copyNumber(p.DiskReadBytes)
 	p.DiskWriteBytes = copyNumber(p.DiskWriteBytes)
+	p.DiskUsedBytes = copyNumber(p.DiskUsedBytes)
 	return p
 }

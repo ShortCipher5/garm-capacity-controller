@@ -25,6 +25,10 @@ func (s providerJobCounterSource) EvidenceClass() cihealth.AttributionEvidenceCl
 	return cihealth.EvidenceProviderJobCustody
 }
 
+func (s providerJobCounterSource) diskQualified() bool {
+	return s.producer != nil && s.producer.DiskQualified()
+}
+
 // openExclusive refuses any execution or row that is not exactly the one the
 // producer closed its custody window against. A sibling attempt, a replaced
 // runner registration, a same-name replacement incarnation or a foreign row

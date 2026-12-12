@@ -151,13 +151,17 @@ the request, checks the canonical stock registration and retains only the
 latest 241 readings per original. A completed GitHub job with matching
 original assignment can display readings that fell wholly inside that exact
 job window, including after runner retirement. A missing dimension stays
-unavailable. Disk is unsupported for this source. This measures the runner
-allocation, including listener and init overhead.
+unavailable. Per-runner disk read/write counters and occupied-volume gauges
+are measured only when bound to the original allocation's verified loop/dm
+device and private ext4 mount; host free space is never substituted. This
+measures the runner allocation, including listener and init overhead.
 
 The authenticated GitHub Actions job observation and stock registration
 establish the original runner, job, workflow, attempt and measured window.
 The signed directory intake enrollment restricts allowed workflows. It
 does not identify the workflow file revision, job definition, matrix leg or
 external-builder behavior of each job. Use the individual execution's sizing
-review when checking a profile. Cross-run numeric suggestions require those
-additional independent facts. See [timing and retention](ci-health-timing.md).
+review when checking a single profile. Cross-run numeric suggestions aggregate
+only completed primary attempts sharing the exact workflow, immutable broker
+profile revision and installed CPU/RAM shape, and withhold advice when risk,
+outcome, freshness, span or coverage gates are unmet. See [timing and retention](ci-health-timing.md).

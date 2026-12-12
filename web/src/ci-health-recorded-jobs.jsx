@@ -41,7 +41,7 @@ export function RecordedJobs({view, filter, durationText, openJob, openRun}) {
   return <section aria-label="Recorded runner assignments"><h3>Recorded runner assignments</h3>
     <p className="muted">Includes assignments observed by this writer in the past 30 days for workflows confirmed in the current read.
       The server, runner registration and resource reservation belong to the original job.
-      CPU and memory readings include runner overhead. Disk measurements are unavailable for this source.</p>
+      CPU, memory and disk readings include runner overhead. Disk I/O and occupied volume appear only when bound to the original runner allocation; unsupported or unmeasured disk is never shown as zero.</p>
     {view.selection_limited && <p className="muted">Additional assignments exceeded the display limit.</p>}
     {!rows.length ? <p role="status">No recorded assignments match these filters.</p> :
       <div className="table-wrap"><table><thead><tr>{["Workflow and repository", "Run and attempt", "Job", "Last observed (UTC)", "Last recorded status",
@@ -52,7 +52,7 @@ export function RecordedJobs({view, filter, durationText, openJob, openRun}) {
           <td>{j.completed_at ? "Completed" : "Assigned when observed"}</td><td>{j.server} · runner {j.runner_id}</td>
           <td>{j.profile ? j.profile+" · revision "+j.revision : "Unavailable"}</td>
           <td>{j.allocated_millicpu} mCPU · {j.allocated_ram_mib} MiB RAM · {j.allocated_disk_mib} MiB disk</td>
-          <td>{j.measured_runner_allocation ? <details><summary>CPU and memory</summary>
+          <td>{j.measured_runner_allocation ? <details><summary>CPU, memory and disk</summary>
             <p>Sampled between <time dateTime={j.first_sample_at}>{j.first_sample_at}</time> and <time dateTime={j.last_sample_at}>{j.last_sample_at}</time>.</p>
             <dl><ResourceUsage retained allocation usage={{
             state: "partial", as_of:j.last_sample_at, measured:j.measured_runner_allocation

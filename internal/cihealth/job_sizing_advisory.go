@@ -125,8 +125,9 @@ type JobSizingAdvisoryHost struct {
 type JobSizingDiskAdvice struct {
 	State     string
 	Peak      uint64
-	Samples   int // qualifying samples with an attributable disk gauge
-	Qualified int // qualifying samples
+	Suggested *uint64 // upward-only occupied-volume target with 25% headroom
+	Samples   int     // qualifying samples with an attributable disk gauge
+	Qualified int     // qualifying samples
 }
 
 // JobSizingAdvisory is a display-only, deterministic projection of one
@@ -159,6 +160,11 @@ type JobSizingAdvisory struct {
 	Host                   JobSizingAdvisoryHost
 	Warnings               []string
 	Disk                   JobSizingDiskAdvice
+	Percentiles            JobSizingPercentiles
+	Confidence             string
+	ConfidenceReason       string
+	RunnerSize             JobSizingRunnerSizeAdvice
+	RightSizingReview      JobSizingRightSizingReview
 	Rejected               []SizingRejection
 	Incomparable           int
 	Unverifiable           int

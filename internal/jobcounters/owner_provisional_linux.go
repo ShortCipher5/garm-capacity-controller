@@ -23,6 +23,7 @@ type OwnerCounterWindow struct {
 	AllocationObservedAt time.Time
 	OpeningObservedAt    time.Time
 	ClosingObservedAt    time.Time
+	DiskDevice           string
 	Points               []Point
 }
 
@@ -45,6 +46,7 @@ type OwnerProvisional struct {
 	initPID    int
 	cgroup     *os.File
 	dev, ino   uint64
+	disk       DiskCustody
 	key        provisionalKernelKey
 	ring       provisionalPointRing
 
@@ -106,6 +108,7 @@ func OpenOwnerProvisional(ctx context.Context, workload HeldWorkload) (*OwnerPro
 		return nil, fmt.Errorf("%w: owner workload custody lost during open", ErrProducer)
 	}
 
+	disk := workloadDiskCustody(workload)
 	keep = true
 	return &OwnerProvisional{
 		ctx:        ctx,
@@ -120,6 +123,7 @@ func OpenOwnerProvisional(ctx context.Context, workload HeldWorkload) (*OwnerPro
 		cgroup:     cgroup,
 		dev:        dev,
 		ino:        ino,
+		disk:       disk,
 		ring:       provisionalPointRing{capacity: cihealth.NativeOwnerCounterRingCapacity},
 		key: provisionalKernelKey{
 			bootID:     bootBytes,
@@ -127,6 +131,7 @@ func OpenOwnerProvisional(ctx context.Context, workload HeldWorkload) (*OwnerPro
 			startTicks: runtime.ProcessStartTicks,
 			cgroupDev:  dev,
 			cgroupIno:  ino,
+			device:     disk.Device,
 		},
 	}, nil
 }
@@ -146,7 +151,7 @@ func (o *OwnerProvisional) Sample(ctx context.Context) error {
 		return fmt.Errorf("%w: owner provisional custody revoked before read", ErrProducer)
 	}
 	localBefore := time.Now()
-	pt, err := pointCapturer(ctx, o.cgroup, "")
+	pt, err := captureDisk(ctx, o.cgroup, o.disk)
 	localAfter := time.Now()
 	if err != nil || !freshProbeActive(ctx, localAfter) || !o.physicalCurrentLocked(ctx) {
 		o.revokeAndCloseLocked()
@@ -214,10 +219,16 @@ func (o *OwnerProvisional) SnapshotWindow(ctx context.Context, startedAt, endedA
 	if err != nil {
 		return OwnerCounterWindow{}, err
 	}
-	var prevCPU uint64
-	hasCPU := false
+	var prevCPU, prevRead, prevWrite uint64
+	hasCPU, hasRead, hasWrite := false, false, false
 	if openPt.point.CPUNanos != nil {
 		prevCPU, hasCPU = *openPt.point.CPUNanos, true
+	}
+	if openPt.point.DiskReadBytes != nil {
+		prevRead, hasRead = *openPt.point.DiskReadBytes, true
+	}
+	if openPt.point.DiskWriteBytes != nil {
+		prevWrite, hasWrite = *openPt.point.DiskWriteBytes, true
 	}
 	for _, pt := range inWindow {
 		if pt.CPUNanos != nil {
@@ -226,6 +237,20 @@ func (o *OwnerProvisional) SnapshotWindow(ctx context.Context, startedAt, endedA
 				return OwnerCounterWindow{}, fmt.Errorf("%w: counter discontinuity detected", ErrProducer)
 			}
 			prevCPU, hasCPU = *pt.CPUNanos, true
+		}
+		if pt.DiskReadBytes != nil {
+			if hasRead && *pt.DiskReadBytes < prevRead {
+				o.revokeAndCloseLocked()
+				return OwnerCounterWindow{}, fmt.Errorf("%w: disk read counter discontinuity detected", ErrProducer)
+			}
+			prevRead, hasRead = *pt.DiskReadBytes, true
+		}
+		if pt.DiskWriteBytes != nil {
+			if hasWrite && *pt.DiskWriteBytes < prevWrite {
+				o.revokeAndCloseLocked()
+				return OwnerCounterWindow{}, fmt.Errorf("%w: disk write counter discontinuity detected", ErrProducer)
+			}
+			prevWrite, hasWrite = *pt.DiskWriteBytes, true
 		}
 	}
 	if !o.physicalCurrentLocked(ctx) {
@@ -238,6 +263,7 @@ func (o *OwnerProvisional) SnapshotWindow(ctx context.Context, startedAt, endedA
 		AllocationObservedAt: o.allocAt,
 		OpeningObservedAt:    openPt.point.After.UTC(),
 		ClosingObservedAt:    now,
+		DiskDevice:           o.disk.Device,
 		Points:               inWindow,
 	}, nil
 }

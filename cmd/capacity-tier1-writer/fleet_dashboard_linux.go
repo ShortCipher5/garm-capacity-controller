@@ -43,6 +43,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			s.Generation == authority.Generation && a.Spec.LineageID == activation.Spec.LineageID
 	}
 	var snapshot *adminview.CIHealthSnapshot
+	var sizing *adminview.CISizingSnapshot
 	var operatorRoots *x509.CertPool
 	var writeSecret string
 	var stopHistory = func() {}
@@ -91,6 +92,11 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		}
 		if err := handler.SetFleetConsole(cfg.FleetDashboard.CommissioningConsoleOrigin); err != nil {
 			return nil, err
+		}
+		if sizing != nil {
+			if err := handler.SetCISizingSnapshot(sizing); err != nil {
+				return nil, err
+			}
 		}
 		read := readOnlyFleetDashboard(handler, token, current)
 		if writeSecret == "" {
@@ -143,7 +149,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 	}
 	commissioned := cfg.GuardedDirRollout != nil && cfg.GuardedDirRollout.CommissionedLiveReady()
 	if usage == nil && cfg.GuardedDirJobs != nil {
-		snapshot, stopHistory, err = startDirFleetHistory(ctx, srv, cfg)
+		snapshot, sizing, stopHistory, err = startDirFleetHistory(ctx, srv, cfg)
 		if err != nil {
 			return nil, err
 		}

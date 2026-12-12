@@ -355,12 +355,22 @@ The dashboard labels CPU average/interval peak and memory mean/sampled peak
 as **measured runner allocation**. The payload includes runner overhead.
 At most 241 recent points per original are retained. Missing readings, windows
 with fewer than two interior readings, inconsistent counters, a gap over two
-minutes, or a conflicting assignment cannot produce measured usage. Directory
-disk usage remains unavailable. Stopping the fleet dashboard stops sampling.
+minutes, or a conflicting assignment cannot produce measured usage. When the
+owner verifies the original allocation's loop or dm-linear block device and
+private ext4 mount, per-runner disk read/write bytes (`io.stat`) and occupied
+volume bytes (`statfs` on the runner's own filesystem, never host free space)
+are retained alongside CPU and memory; a measured zero is preserved and an
+unsupported or unmeasured dimension stays explicitly unavailable. Stopping the
+fleet dashboard stops sampling.
 The job's sizing review flags CPU or memory with an average of at least 90%
 of the original reservation over at least 90% of a one-minute or longer job
 with four or more readings. The suggestion applies to the observed original
-profile revision. A numeric target requires independently comparable work.
+profile revision. Cross-run advisory sizing aggregates comparable completed
+primary attempts by exact workflow, runner-size profile and profile revision
+(at least 20 clean primary attempts over 7+ days with 90%+ coverage), reporting
+p50/p95, confidence, an upward-only runner-size tier target, and a manual
+right-sizing review signal for high-confidence sustained low usage. It never
+resizes runners or writes pool settings.
 
 The qualified native counter path can separately display measured CPU and
 RAM, the enrolled server, numeric runner registration and immutable broker

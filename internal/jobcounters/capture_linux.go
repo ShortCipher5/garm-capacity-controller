@@ -32,6 +32,63 @@ type Point struct {
 	Device string
 
 	DiskReadBytes, DiskWriteBytes *uint64
+	// DiskUsedBytes is a point-in-time occupied-byte gauge for the runner's
+	// own verified filesystem, attached by the custody owner rather than read
+	// from cgroup files. It is never host free space.
+	DiskUsedBytes *uint64
+}
+
+// DiskCustody binds one exact runner incarnation to its own block device
+// ("major:minor") and a local, no-network reader for that runner's occupied
+// filesystem bytes. The zero value leaves disk unmeasured.
+type DiskCustody struct {
+	Device    string
+	UsedBytes func() (uint64, bool)
+}
+
+func (d DiskCustody) valid() bool {
+	return d.Device != "" && validDevice(d.Device) && d.UsedBytes != nil
+}
+
+func (d DiskCustody) device() string { return d.Device }
+
+func (d DiskCustody) readUsed() (*uint64, error) {
+	if !d.valid() {
+		return nil, ErrUnverified
+	}
+	used, ok := d.UsedBytes()
+	if !ok {
+		return nil, ErrUnverified
+	}
+	return &used, nil
+}
+
+// captureDisk reads cgroup counters for the qualified device and attaches the
+// runner's own occupied-volume gauge. Without a qualified device it refuses
+// any disk reading rather than inventing one.
+func captureDisk(ctx context.Context, group *os.File, disk DiskCustody) (Point, error) {
+	if disk.Device == "" {
+		if disk.UsedBytes != nil {
+			return Point{}, ErrUnverified
+		}
+		return pointCapturer(ctx, group, "")
+	}
+	if !disk.valid() {
+		return Point{}, ErrUnverified
+	}
+	pt, err := pointCapturer(ctx, group, disk.Device)
+	if err != nil {
+		return Point{}, err
+	}
+	if pt.Device != disk.Device {
+		return Point{}, ErrUnverified
+	}
+	used, err := disk.readUsed()
+	if err != nil {
+		return Point{}, err
+	}
+	pt.DiskUsedBytes = used
+	return pt, nil
 }
 
 // Capture reads only fixed accounting files relative to an already-opened,
@@ -95,6 +152,112 @@ func Capture(ctx context.Context, group *os.File, device string) (Point, error) 
 		return Point{}, ErrUnverified
 	}
 	return point, nil
+}
+
+// RiskCounters holds cumulative cgroup v2 pressure/stop counters read from
+// the same held workload descriptor. Nil means the kernel file or field was
+// unavailable; a kernel-reported zero remains a measured zero.
+type RiskCounters struct {
+	ThrottledNanos *uint64
+	OOMKills       *uint64
+}
+
+// ReadRisk reads cpu.stat throttling time and memory.events oom_kill from the
+// already-opened, non-root cgroup v2 directory. It performs no path lookup.
+func ReadRisk(ctx context.Context, group *os.File) (RiskCounters, error) {
+	if ctx == nil || ctx.Err() != nil || group == nil {
+		return RiskCounters{}, ErrUnverified
+	}
+	raw, err := group.SyscallConn()
+	if err != nil {
+		return RiskCounters{}, ErrUnverified
+	}
+	var out RiskCounters
+	var readErr error
+	err = raw.Control(func(fd uintptr) {
+		dir := int(fd)
+		var fs unix.Statfs_t
+		var st, parent unix.Stat_t
+		if unix.Fstatfs(dir, &fs) != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC ||
+			unix.Fstat(dir, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR ||
+			unix.Fstatat(dir, "..", &parent, unix.AT_SYMLINK_NOFOLLOW) != nil ||
+			st.Dev != parent.Dev || st.Ino == parent.Ino || st.Nlink == 0 {
+			readErr = ErrUnverified
+			return
+		}
+		read := func(name string) (string, error) {
+			n, err := unix.Openat2(dir, name, &unix.OpenHow{
+				Flags:   unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK,
+				Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,
+			})
+			if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EOPNOTSUPP) {
+				return "", nil
+			}
+			if err != nil {
+				return "", ErrUnverified
+			}
+			file := os.NewFile(uintptr(n), name)
+			defer file.Close()
+			var actual unix.Stat_t
+			if unix.Fstat(n, &actual) != nil || actual.Mode&unix.S_IFMT != unix.S_IFREG || actual.Dev != st.Dev {
+				return "", ErrUnverified
+			}
+			data, err := io.ReadAll(io.LimitReader(file, limit+1))
+			if err != nil || len(data) > limit {
+				return "", ErrUnverified
+			}
+			return string(data), nil
+		}
+		out, readErr = parseRiskCounters(ctx, read)
+	})
+	if err != nil || readErr != nil || ctx.Err() != nil {
+		return RiskCounters{}, ErrUnverified
+	}
+	return out, nil
+}
+
+func parseRiskCounters(ctx context.Context, read func(string) (string, error)) (RiskCounters, error) {
+	var out RiskCounters
+	cpuStat, err := read("cpu.stat")
+	if err != nil {
+		return RiskCounters{}, ErrUnverified
+	}
+	for line := range strings.SplitSeq(cpuStat, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != "throttled_usec" {
+			continue
+		}
+		if out.ThrottledNanos != nil || len(fields) != 2 {
+			return RiskCounters{}, ErrUnverified
+		}
+		us, err := number(fields[1])
+		if err != nil || *us > math.MaxUint64/1000 {
+			return RiskCounters{}, ErrUnverified
+		}
+		*us *= 1000
+		out.ThrottledNanos = us
+	}
+	if ctx.Err() != nil {
+		return RiskCounters{}, ErrUnverified
+	}
+	events, err := read("memory.events")
+	if err != nil {
+		return RiskCounters{}, ErrUnverified
+	}
+	for line := range strings.SplitSeq(events, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != "oom_kill" {
+			continue
+		}
+		if out.OOMKills != nil || len(fields) != 2 {
+			return RiskCounters{}, ErrUnverified
+		}
+		out.OOMKills, err = number(fields[1])
+		if err != nil {
+			return RiskCounters{}, ErrUnverified
+		}
+	}
+	return out, nil
 }
 
 func number(s string) (*uint64, error) {

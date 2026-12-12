@@ -177,6 +177,8 @@ const reasonTexts = {
   job_too_short_uncaptured: "The job ended before any sample covered it. Its usage is uncaptured, not zero.",
   overlapping_jobs: "Another job overlapped this runner window, so attribution to this job alone is ambiguous.",
   disk_not_independently_measured: "Disk usage is not independently measured for this job; host free disk is not job usage.",
+  disk_unsupported_by_sources: "Per-job disk measurement is unsupported by the bound source for this runner; no disk usage is inferred.",
+  collection_unavailable: "Verified resource collection is not available for this job.",
 };
 
 export function ciUsageStateLabel(state) { return stateLabels[state] ?? "Unavailable"; }

@@ -173,8 +173,9 @@ func DocumentedMatrix() AttributionCapabilityMatrix {
 // custody source proves the original provider-allocation join, the workload
 // process epoch and exclusive exact-job assignment for the sampled window,
 // and the workload cgroup's cumulative CPU time and current-memory counters.
-// It proves no disk quantity: per-job disk stays out of scope, so every disk
-// fact remains unproven even here.
+// It proves no disk quantity on its own, so every disk fact remains unproven
+// here; owners that also bind the exact block device and occupied-volume
+// reader are qualified separately through ProviderDiskCustodyMatrix.
 func ProviderCustodyMatrix() AttributionCapabilityMatrix {
 	m := DocumentedMatrix()
 	m.Sources = append(m.Sources, AttributionCapability{
@@ -199,6 +200,33 @@ func ProviderCustodyMatrix() AttributionCapabilityMatrix {
 			FactDiskUsedBytes,
 		},
 	})
+	return m
+}
+
+// ProviderDiskCustodyMatrix extends ProviderCustodyMatrix for an owner that
+// has additionally bound the exact workload incarnation to its own block
+// device and occupied-filesystem reader. It is selected only for a concrete
+// counter source that positively reports that disk binding; without one, the
+// collector keeps ProviderCustodyMatrix and disk stays unavailable.
+func ProviderDiskCustodyMatrix() AttributionCapabilityMatrix {
+	m := ProviderCustodyMatrix()
+	for i := range m.Sources {
+		if m.Sources[i].Class != EvidenceProviderJobCustody {
+			continue
+		}
+		m.Sources[i].Proves = append(m.Sources[i].Proves,
+			FactDiskCounters, FactDiskReadBytes, FactDiskWriteBytes, FactDiskUsedBytes)
+		kept := m.Sources[i].NeverProves[:0]
+		for _, fact := range m.Sources[i].NeverProves {
+			switch fact {
+			case FactDiskCounters, FactDiskReadBytes, FactDiskWriteBytes, FactDiskUsedBytes:
+				continue
+			default:
+				kept = append(kept, fact)
+			}
+		}
+		m.Sources[i].NeverProves = kept
+	}
 	return m
 }
 

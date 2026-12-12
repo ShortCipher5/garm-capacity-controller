@@ -302,6 +302,21 @@ test("writer assignment history requires scoped exact identity, valid endpoints 
     ram:{mean_bytes:"20",sample_peak_bytes:"30",gauge_samples:2,covered_ns:"100000",complete:false},
     disk:{state:"unavailable",reason:"disk_not_independently_measured"}};
   assert.equal(validateCIHealthSnapshot(s),s);
+  row.measured_runner_allocation.disk = {
+    state:"verified",version:"disk-measured/v2",
+    read:{bytes:"0",covered_ns:"100000",complete:false},
+    write:{bytes:"4096",covered_ns:"100000",complete:false},
+    used:{sample_peak_bytes:"2048",gauge_samples:2,peak_at:row.first_sample_at,latest_sample_at:row.last_sample_at}
+  };
+  assert.equal(validateCIHealthSnapshot(s),s);
+  for(const bend of [
+    d=>{d.read.covered_ns="2000000000";},
+    d=>{d.used.latest_sample_at="2026-01-20T00:00:02Z";},
+    d=>{d.read_bytes="0";},
+    d=>{d.state="unavailable";d.reason="disk_not_independently_measured";},
+  ]) {
+    const bad=structuredClone(s);bend(bad.recorded_jobs.jobs[0].measured_runner_allocation.disk);assert.throws(()=>validateCIHealthSnapshot(bad));
+  }
   for(const mutate of [r=>r.first_sample_at=r.last_sample_at, r=>r.measured_runner_allocation.window_ns="1", r=>r.measured_runner_allocation.samples=242, r=>r.workflow_id="54",r=>r.completed_at=r.started_at,r=>delete r.revision,r=>r.execution.nanoseconds="0",r=>r.runner_id=22]) {
     const bad=structuredClone(s);mutate(bad.recorded_jobs.jobs[0]);assert.throws(()=>validateCIHealthSnapshot(bad));
   }

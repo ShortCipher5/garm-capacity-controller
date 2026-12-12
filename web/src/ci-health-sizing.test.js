@@ -25,7 +25,12 @@ function sizingSnapshot(overrides = {}) {
     uncertainty: "sampled_peak_bound",
     host: {known: true, host: "host-a", cpu_budget_milli: "64000", cpu_allocated_milli: "4000", cpu_headroom_milli: "60000", ram_budget_bytes: "68719476736", ram_allocated_bytes: "4294967296", ram_headroom_bytes: "64424509440", fit: "fits"},
     warnings: ["sustained_cpu_pressure"],
-    disk: {state: "unavailable", peak_bytes: null, samples: 0, qualified: 20},
+    disk: {state: "unavailable", peak_bytes: null, suggested_bytes: null, samples: 0, qualified: 20},
+    confidence: "low",
+    confidence_reason: "minimum_samples_span_and_coverage",
+    percentiles: {cpu_p50_milli: "880", cpu_p95_milli: "900", ram_p50_bytes: "90", ram_p95_bytes: "96", disk_p95_bytes: null},
+    runner_size: {state: "tier_advised", current: "small", recommended: "medium", cpu_milli: "2000", ram_bytes: "2048", disk_bytes: "4096", reason: "smallest_configured_tier_meets_observed_target"},
+    right_sizing_review: {state: "not_candidate", reason: "increase_advised_or_blocked"},
     rejected: [{source: "registry_1", repository_id: "9007199254740993", workflow_id: "17", run_id: "7", attempt: "1", job_id: "100", reason: "stale"}],
     incomparable: 2,
     unverifiable: 0,
@@ -114,9 +119,16 @@ test("advisory runner sizing renders only qualified advice and never an apply ac
       observed: {cpu_peak_milli: "100", ram_peak_bytes: "10", cpu_saturated: 0, ram_saturated: 0},
       cpu: {state: "unchanged", suggested: null, reason: ""},
       warnings: [],
+      confidence: "high",
+      confidence_reason: "forty_samples_fourteen_days_full_coverage",
+      runner_size: {state: "current_sufficient", current: "small", recommended: "small", cpu_milli: null, ram_bytes: null, disk_bytes: null, reason: "installed_tier_meets_observed_target"},
+      right_sizing_review: {state: "review_candidate", reason: "sustained_low_p95_requires_manual_multi_window_review"},
     }));
     assert.match(lowUsage, /<code>100<\/code> millicores/);
-    assert.match(lowUsage, /upward-only: reductions are never advised automatically, and smaller-profile advice is deferred until a verified current-workload source is wired\./);
+    assert.match(lowUsage, /reductions are never applied or suggested as targets automatically, and sustained low usage only flags a cohort for manual multi-window review\./);
+    assert.match(lowUsage, /High confidence/);
+    assert.match(lowUsage, /Candidate for manual smaller-size review/);
+    assert.match(lowUsage, /Keep <code>small<\/code>/);
 
     const omitted = render(sizingSnapshot({unverifiable: 1, foreign: 2}));
     assert.match(omitted, /1 candidate had an unverifiable identity and was omitted; its identifiers are not retained\./);
@@ -125,9 +137,16 @@ test("advisory runner sizing renders only qualified advice and never an apply ac
     const disk = render(sizingSnapshot({
       outcome: "unchanged",
       cpu: {state: "unchanged", suggested: null, reason: ""},
-      disk: {state: "observed", peak_bytes: "1119", samples: 18, qualified: 20},
+      disk: {state: "observed", peak_bytes: "1119", suggested_bytes: "1399", samples: 18, qualified: 20},
     }));
     assert.match(disk, /Observed disk usage peak <code>1119<\/code> bytes across 18 of 20 qualifying samples/);
+    assert.match(disk, /Suggested volume floor with 25% headroom: <code>1399<\/code> bytes \(advisory only\)\./);
+
+    const tiered = render(sizingSnapshot());
+    assert.match(tiered, /Low confidence \(minimum gate met\)/);
+    assert.match(tiered, /CPU p50 \/ p95.*<code>880<\/code> \/ <code>900<\/code> millicores/s);
+    assert.match(tiered, /<code>small<\/code> → <strong><code>medium<\/code><\/strong> \(2000 mCPU, 2048 bytes RAM, 4096 bytes disk\)/);
+    assert.match(tiered, /Not a smaller-size review candidate/);
   } finally {
     if (server) await server.close();
     await rm(cacheDir, {recursive: true, force: true});

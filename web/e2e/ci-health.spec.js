@@ -446,9 +446,113 @@ test("recorded original runner shows measured coverage and a sizing review for i
   await page.getByRole("combobox",{name:"Execution server", exact:true}).selectOption("east");
   const assignments=page.getByRole("region",{name:"Recorded runner assignments"});
   await expect(assignments).toContainText("9007199254741019");
-  await assignments.getByText("CPU and memory",{exact:true}).click();
+  await assignments.getByText("CPU, memory and disk",{exact:true}).click();
   await expect(assignments).toContainText("average 1800 mCPU, interval peak 1980 mCPU over 95%");
   await expect(assignments).toContainText("time-weighted mean 500 MiB over 95%");
   await expect(assignments).toContainText("Review the CPU limit for build revision 17");
   await expect(assignments).not.toContainText("Review the memory limit");
+});
+
+test("recorded original runner renders independently measured disk I/O and occupied volume", async ({page}) => {
+  const now = Date.now();
+  const at = ms => new Date(now + ms).toISOString();
+  const payload = timing(at(0));
+  payload.coverage = "observed_subset";
+  const a = payload.timing.attempts[0];
+  payload.recorded_jobs = {expires_at:at(110000),jobs:[{
+    source:a.source, repository_id:a.repository_id, workflow_id:a.workflow_id, run_id:a.run_id,
+    attempt:a.attempt, job_id:a.jobs[1].id, runner_id:"9007199254741021", server:"east", profile:"build", revision:"18",
+    started_at:at(-202000), completed_at:at(-2000), observed_at:at(-1000),
+    execution:{basis:"observed_endpoints",nanoseconds:"200000000000"}, allocated_millicpu:"2000", allocated_ram_mib:"1024", allocated_disk_mib:"4096",
+    first_sample_at:at(-201000),last_sample_at:at(-11000),
+    measured_runner_allocation:{samples:8,window_ns:"200000000000",
+      cpu:{covered_ns:"190000000000",complete:false,average_millicpu:"1200",peak_interval_millicpu:"1800"},
+      ram:{covered_ns:"190000000000",complete:false,mean_bytes:"524288000",sample_peak_bytes:"536870912",gauge_samples:8},
+      disk:{state:"verified",version:"disk-measured/v2",
+        read:{bytes:"0",covered_ns:"180000000000",complete:false},
+        write:{bytes:"7340032",covered_ns:"190000000000",complete:false},
+        used:{sample_peak_bytes:"2097152",gauge_samples:8,peak_at:at(-100000),latest_sample_at:at(-11000)}}}}]};
+  await page.route(overviewRoute,route=>route.fulfill({json:{...overview,ci_health_available:true}}));
+  await page.route(timingRoute,route=>route.fulfill({json:payload}));
+  await page.goto("/");
+  await login(page);
+  await page.getByRole("button",{name:"Load timing snapshot"}).click();
+  const assignments=page.getByRole("region",{name:"Recorded runner assignments"});
+  await assignments.getByText("CPU, memory and disk",{exact:true}).click();
+  await expect(assignments).toContainText("Disk read0 B over 90% of the job window (partial coverage)");
+  await expect(assignments).toContainText("Disk written7 MiB over 95% of the job window (partial coverage)");
+  await expect(assignments).toContainText("Disk usedsampled peak 2 MiB across 8 gauge samples");
+  await expect(assignments).toContainText("(point-in-time gauge, not interval coverage)");
+});
+
+test("advisory runner sizing loads comparable cohorts and handles unavailable and error states", async ({page}) => {
+  const now = Date.now();
+  const at = new Date(now).toISOString();
+  const baseCohort = {
+    policy_version: "job-sizing-cohort-policy/v1", advisory_version: "job-sizing-advisory/v2",
+    outcome: "increase_advised",
+    scope: {source: "fixture", repository_id: "9007199254740993", workflow_id: "7"},
+    identity: {matrix: "", profile: "small", revision: "3"},
+    window: {from: new Date(now - 30*86400000).toISOString(), as_of: at, latest_completion_max_age_ns: "604800000000000"},
+    freshness: {latest_primary_completion: new Date(now - 3600000).toISOString(), age_ns: "3600000000000", fresh: true},
+    coverage: "complete",
+    samples: {eligible: 20, primary: 20, retried: 0, successful: 20, at_risk: 0, unknown: 0, unsuccessful: 0, throttled: 0, oom: 0, disk_full: 0, external_builder: 0, qualifying_cpu: 20, qualifying_ram: 20},
+    observed: {cpu_peak_milli: "1800", ram_peak_bytes: "3221225472", cpu_saturated: 18, ram_saturated: 0},
+    installed: {cpu_milli: "2000", ram_bytes: "4294967296"},
+    cpu: {state: "increase_advised", suggested: "2250", reason: ""},
+    ram: {state: "unchanged", suggested: null, reason: ""},
+    uncertainty: "sampled_peak_bound",
+    host: {known: false, host: "", cpu_budget_milli: null, cpu_allocated_milli: null, cpu_headroom_milli: null, ram_budget_bytes: null, ram_allocated_bytes: null, ram_headroom_bytes: null, fit: "unknown"},
+    warnings: ["sustained_cpu_pressure"],
+    disk: {state: "observed", peak_bytes: "1073741824", suggested_bytes: "1342177280", samples: 20, qualified: 20},
+    confidence: "low", confidence_reason: "minimum_samples_span_and_coverage",
+    percentiles: {cpu_p50_milli: "1750", cpu_p95_milli: "1800", ram_p50_bytes: "3000000000", ram_p95_bytes: "3221225472", disk_p95_bytes: "1073741824"},
+    runner_size: {state: "tier_advised", current: "small", recommended: "medium", cpu_milli: "4000", ram_bytes: "8589934592", disk_bytes: "21474836480", reason: "smallest_configured_tier_meets_observed_target"},
+    right_sizing_review: {state: "not_candidate", reason: "increase_advised_or_blocked"},
+    rejected: [], incomparable: 1, unverifiable: 0, foreign: 0,
+  };
+  const secondCohort = {
+    ...baseCohort,
+    scope: {source: "fixture", repository_id: "9007199254740993", workflow_id: "9"},
+    identity: {matrix: "", profile: "medium", revision: "1"},
+    outcome: "unchanged",
+    observed: {cpu_peak_milli: "500", ram_peak_bytes: "1073741824", cpu_saturated: 0, ram_saturated: 0},
+    installed: {cpu_milli: "4000", ram_bytes: "8589934592"},
+    cpu: {state: "unchanged", suggested: null, reason: ""},
+    confidence: "high", confidence_reason: "forty_samples_fourteen_days_full_coverage",
+    percentiles: {cpu_p50_milli: "480", cpu_p95_milli: "500", ram_p50_bytes: "1000000000", ram_p95_bytes: "1073741824", disk_p95_bytes: "1073741824"},
+    runner_size: {state: "current_sufficient", current: "medium", recommended: "medium", cpu_milli: null, ram_bytes: null, disk_bytes: null, reason: "installed_tier_meets_observed_target"},
+    right_sizing_review: {state: "review_candidate", reason: "sustained_low_p95_requires_manual_multi_window_review"},
+  };
+  let mode = "observed";
+  await page.route(overviewRoute,route=>route.fulfill({json:{...overview,ci_health_available:true,ci_health_sizing_available:true}}));
+  await page.route("**/admin/api/v1/ci-health/sizing",route=>{
+    expect(route.request().method()).toBe("GET");
+    expect(route.request().headers().authorization).toBe("Bearer " + token);
+    if (mode === "error") return route.fulfill({status:500,body:"unavailable"});
+    if (mode === "unavailable") return route.fulfill({json:{state:"unavailable",sizing:null}});
+    return route.fulfill({json:{state:"observed",observed_at:at,sizing:baseCohort,cohorts:[baseCohort,secondCohort]}});
+  });
+  await page.goto("/");
+  await login(page);
+  await page.getByRole("link",{name:"Runner sizing",exact:true}).click();
+  const sizing=page.getByRole("region",{name:"Runner sizing (advisory)"});
+  await sizing.getByRole("button",{name:"Load sizing snapshot"}).click();
+  await expect(sizing).toContainText("Low confidence (minimum gate met)");
+  await expect(sizing).toContainText("CPU p50 / p95");
+  await expect(sizing).toContainText("1750 / 1800 millicores");
+  await expect(sizing).toContainText("small → medium");
+  await expect(sizing).toContainText("Suggested volume floor with 25% headroom: 1342177280 bytes");
+  await expect(sizing.getByRole("button",{name:/apply/i})).toHaveCount(0);
+  await sizing.getByRole("combobox",{name:"Comparable workflow cohort"}).selectOption({index:1});
+  await expect(sizing).toContainText("High confidence");
+  await expect(sizing).toContainText("Candidate for manual smaller-size review");
+  await expect(sizing).toContainText("Keep medium");
+
+  mode = "unavailable";
+  await sizing.getByRole("button",{name:"Refresh sizing snapshot"}).click();
+  await expect(sizing).toContainText("Advisory runner sizing is unavailable.");
+  mode = "error";
+  await sizing.getByRole("button",{name:"Load sizing snapshot"}).click();
+  await expect(sizing).toContainText("Advisory runner sizing is unavailable.");
 });
