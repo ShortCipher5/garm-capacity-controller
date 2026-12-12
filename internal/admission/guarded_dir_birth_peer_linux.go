@@ -35,3 +35,21 @@ var birthLaneOperations = observationCatalog{table: "tier1_birth_lane_operations
 	`CREATE TRIGGER tier1_birth_lane_operations_immutable BEFORE UPDATE ON tier1_birth_lane_operations BEGIN SELECT RAISE(ABORT,'immutable birth operation'); END`,
 	`CREATE TRIGGER tier1_birth_lane_operations_permanent BEFORE DELETE ON tier1_birth_lane_operations BEGIN SELECT RAISE(ABORT,'permanent birth operation'); END`,
 }}
+
+// LaneProvisionerPeer resolves the credential for future provisioning after
+// a restart. Promoting a physical owner never transfers the original birth
+// client's authority to that owner.
+func (a Tier1ActivationSpec) LaneProvisionerPeer(host, pool string) string {
+	if b, ok := a.CommissionedBirthScope(pool); ok {
+		if b.Scope.Host != host {
+			return ""
+		}
+		return b.BirthClientLeaf
+	}
+	if !a.ConcurrentDirPools {
+		if owner, ok := a.OwnerForPool(host, pool); ok {
+			return owner.OwnerClientLeaf
+		}
+	}
+	return ""
+}

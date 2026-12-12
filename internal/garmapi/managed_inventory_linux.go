@@ -74,3 +74,28 @@ func (t *managedInventoryTransport) CloseIdleConnections() {
 		c.CloseIdleConnections()
 	}
 }
+
+// ManagedInventoryForProviders creates an independent exact provider filter
+// for one controller inventory read. Keep the pinned transport across reads
+// so a changed or revoked managed source cannot reset its identity.
+func (c *Client) ManagedInventoryForProviders(providers []string) (*Client, error) {
+	if c == nil || c.http == nil || len(providers) == 0 {
+		return nil, ErrInventory
+	}
+	transport, ok := c.http.Transport.(*managedInventoryTransport)
+	if !ok {
+		return nil, ErrInventory
+	}
+	if _, ok := transport.base.(*managedsource.Client); !ok {
+		return nil, ErrInventory
+	}
+	view := *c
+	view.providers = make(map[string]bool, len(providers))
+	for _, provider := range providers {
+		if provider == "" || view.providers[provider] {
+			return nil, ErrInventory
+		}
+		view.providers[provider] = true
+	}
+	return &view, nil
+}

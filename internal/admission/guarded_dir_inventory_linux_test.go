@@ -201,6 +201,24 @@ func TestGuardedDirInventoryRetainsOccupiedAndWithdrawnChargeThroughRelease(t *t
 		t.Fatalf("released host inventory did not reconcile: %v", err)
 	}
 	check(true, 0)
+	// The collector still includes this terminal journal after detachment
+	// while a sibling keeps the physical host in the active inventory.
+	sibling := active.Spec.Scopes[0]
+	sibling.PoolID = "99999999-9999-4999-8999-999999999999"
+	active.Spec.Scopes = append(active.Spec.Scopes, sibling)
+	active.Spec.detachedPools = map[string]bool{pool: true}
+	changed := retired
+	changed.Allocation.BackingFile.Inode++
+	for _, bad := range []dirinventory.Generation{withdrawn, changed} {
+		if err := refresh(bad); !errors.Is(err, ErrReconciliation) {
+			t.Fatalf("accepted nonterminal or altered detached original: %v", err)
+		}
+		check(false, 0)
+	}
+	if err := refresh(retired); err != nil {
+		t.Fatalf("detached terminal journal blocked sibling inventory: %v", err)
+	}
+	check(true, 0)
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"slices"
+	"sync"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirinventory"
@@ -18,13 +19,34 @@ import (
 
 type writerGuardedDirInventoryConfig map[string]dirinventory.ClientConfig
 
-func openGuardedDirStockInventory(ctx context.Context, store *admission.SQLiteStore, cfg writerGarmConfig, controller string, bundles []fleetEnrollmentBundle) (tier1writer.GuardedDirStockInventory, func(), error) {
+type guardedInventoryActivation interface {
+	LookupTier1Activation(context.Context) (admission.Tier1ActivationRecord, admission.Tier1WriterAuthorityState, error)
+}
+
+type guardedDirStockSource struct {
+	store      guardedInventoryActivation
+	cfg        writerGarmConfig
+	controller string
+
+	mu     sync.Mutex
+	client *garmapi.Client
+	trust  *tls.Config
+}
+
+// Open one reader after each reconciliation barrier. The provider filter and
+// pool checks use the same activation. An enrollment or detachment during the
+// read clears the ledger nonce, invalidating this entire observation.
+func (s *guardedDirStockSource) open(ctx context.Context) (tier1writer.GuardedDirStockInventory, error) {
+	cfg, controller := s.cfg, s.controller
 	if !cfg.ManagedProxy {
-		return nil, func() {}, nil
+		return nil, garmapi.ErrInventory
 	}
-	act, _, err := store.LookupTier1Activation(ctx)
+	act, _, err := s.store.LookupTier1Activation(ctx)
 	if err != nil {
-		return nil, func() {}, err
+		return nil, err
+	}
+	if act.Spec.ControllerID != controller {
+		return nil, garmapi.ErrInventory
 	}
 	providers := map[string]bool{}
 	for _, scope := range act.Spec.Scopes {
@@ -37,25 +59,29 @@ func openGuardedDirStockInventory(ctx context.Context, store *admission.SQLiteSt
 			providers[scope.Authority.ProviderName] = true
 		}
 	}
-	for _, bundle := range bundles {
-		if bundle.parsedRecipe != nil && bundle.parsedRecipe.Request.Authority.ProviderName != "" {
-			providers[bundle.parsedRecipe.Request.Authority.ProviderName] = true
-		}
-	}
 	names := make([]string, 0, len(providers))
 	for name := range providers {
 		names = append(names, name)
 	}
 	slices.Sort(names)
-	trust, err := securefiles.LoadTLS(cfg.TLS)
-	if err != nil {
-		return nil, func() {}, err
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.client == nil {
+		trust, err := securefiles.LoadTLS(cfg.TLS)
+		if err != nil {
+			return nil, err
+		}
+		s.client, err = garmapi.NewManagedControllerInventory(cfg.Endpoint, cfg.ProxyServerKeyPin, controller, trust, names)
+		if err != nil {
+			return nil, err
+		}
+		s.trust = trust
 	}
-	source, err := garmapi.NewManagedControllerInventory(cfg.Endpoint, cfg.ProxyServerKeyPin, controller, trust, names)
+	source, err := s.client.ManagedInventoryForProviders(names)
 	if err != nil {
-		return nil, func() {}, err
+		return nil, err
 	}
-	return guardedStockInventory{Client: source, store: store, endpoint: cfg.Endpoint, pin: cfg.ProxyServerKeyPin, trust: trust}, source.Close, nil
+	return guardedStockInventory{Client: source, activation: act.Spec, endpoint: cfg.Endpoint, pin: cfg.ProxyServerKeyPin, trust: s.trust}, nil
 }
 
 func startWriterGuardedDirInventory(ctx context.Context, store *admission.SQLiteStore, cfg writerServeConfig) (*tier1writer.GuardedDirInventoryReconciler, func(), error) {
@@ -74,11 +100,8 @@ func startWriterGuardedDirInventory(ctx context.Context, store *admission.SQLite
 		}
 	}
 	if cfg.Garm.ManagedProxy {
-		stock, closeStock, err := openGuardedDirStockInventory(ctx, store, cfg.Garm, cfg.Controller, loadFleetEnrollmentBundles(cfg.FleetDashboard))
-		if err == nil && stock != nil {
-			reconciler.Stock = stock
-			closeClients = append(closeClients, closeStock)
-		}
+		stock := &guardedDirStockSource{store: store, cfg: cfg.Garm, controller: cfg.Controller}
+		reconciler.StockSource = stock.open
 	}
 	birthPins := make(map[string]string, len(active.Spec.BirthScopes))
 	for _, scope := range active.Spec.BirthScopes {
@@ -110,20 +133,20 @@ func startWriterGuardedDirInventory(ctx context.Context, store *admission.SQLite
 
 type guardedStockInventory struct {
 	*garmapi.Client
-	store    *admission.SQLiteStore
-	endpoint string
-	pin      string
-	trust    *tls.Config
+	activation admission.Tier1ActivationSpec
+	endpoint   string
+	pin        string
+	trust      *tls.Config
 }
 
 func (c guardedStockInventory) Instances(ctx context.Context) ([]gateway.GarmInstance, error) {
+	defer c.Client.Close()
 	rows, err := c.Client.Instances(ctx)
 	if err != nil {
 		return nil, err
 	}
 	source := c.InventoryIdentity()
-	act, _, err := c.store.LookupTier1Activation(ctx)
-	if err != nil || source == "" {
+	if source == "" {
 		return nil, garmapi.ErrInventory
 	}
 	seen := map[string]bool{}
@@ -134,7 +157,7 @@ func (c guardedStockInventory) Instances(ctx context.Context) ([]gateway.GarmIns
 		seen[authority.PoolID] = true
 		observation, err := stockidentity.Observe(ctx, stockidentity.Configuration{
 			Endpoint: c.endpoint, Provider: authority.ProviderName, Pool: authority.PoolID,
-			TLS: c.trust, ManagedServerKeyPin: c.pin, ManagedControllerID: act.Spec.ControllerID,
+			TLS: c.trust, ManagedServerKeyPin: c.pin, ManagedControllerID: c.activation.ControllerID,
 		})
 		if err != nil || !observation.Valid() || observation.Facts().Repository != repository ||
 			observation.SourceIdentity() != source || sourceID != "" && sourceID != source {
@@ -142,16 +165,16 @@ func (c guardedStockInventory) Instances(ctx context.Context) ([]gateway.GarmIns
 		}
 		return nil
 	}
-	for _, scope := range act.Spec.Scopes {
-		if act.Spec.IsPoolDetached(scope.PoolID) {
+	for _, scope := range c.activation.Scopes {
+		if c.activation.IsPoolDetached(scope.PoolID) {
 			continue
 		}
 		if err := check(scope.Authority, scope.RepositoryID, ""); err != nil {
 			return nil, err
 		}
 	}
-	for _, scope := range act.Spec.BirthScopes {
-		if act.Spec.IsPoolDetached(scope.Scope.PoolID) {
+	for _, scope := range c.activation.BirthScopes {
+		if c.activation.IsPoolDetached(scope.Scope.PoolID) {
 			continue
 		}
 		if err := check(scope.Authority, scope.Scope.RepositoryID, scope.SourceIdentity); err != nil {

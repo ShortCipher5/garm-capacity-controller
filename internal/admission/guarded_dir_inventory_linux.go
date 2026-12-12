@@ -151,6 +151,18 @@ func joinGuardedDirInventory(tx *sql.Tx, config Config, now time.Time, act Tier1
 		for _, generation := range host.Generations {
 			a := generation.Allocation
 			match, exists := scopes[a.GARMPoolID]
+			// The physical collector retains the last retired generation of
+			// each pool on a shared host. Only an immutable historical scope
+			// can explain it. verifyGuardedDirGeneration below still requires
+			// the exact charge, deletion and release for that allocation.
+			if !exists && generation.State == "retired" && act.Spec.IsPoolDetached(a.GARMPoolID) {
+				for _, historical := range act.Spec.Scopes {
+					if historical.PoolID == a.GARMPoolID && historical.StorageBackend == nativeidentity.DirStorageBackend {
+						match, exists = guardedInventoryScope{Tier1ScopePin: historical}, true
+						break
+					}
+				}
+			}
 			if !a.Valid() || !a.Staged() || a.StorageLayout != nativeidentity.DirCapsuleLayout || a.Host != host.Host || a.BootID != host.BootID ||
 				!exists || a.Host != match.Host || a.RepositoryID != match.RepositoryID || a.GroupID != match.GroupID || a.Controller != act.Spec.ControllerID ||
 				generated[a.Digest()] || !completeGuardedDirGeneration(generation) {
@@ -201,7 +213,9 @@ func (s *SQLiteStore) pendingGuardedInventoryCanEnable(tx *sql.Tx, host string) 
 	for _, birth := range active.Spec.BirthScopes {
 		if birth.Scope.Host == host {
 			_, pending = active.Spec.PendingBirthScope(birth.Scope.PoolID)
-			break
+			if pending {
+				break
+			}
 		}
 	}
 	if !pending {

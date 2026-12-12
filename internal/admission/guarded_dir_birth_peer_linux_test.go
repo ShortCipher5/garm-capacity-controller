@@ -20,6 +20,9 @@ func TestLanePeersAreScopedToOriginalPoolOnSharedHost(t *testing.T) {
 	}}
 	check := func(promoted bool) {
 		t.Helper()
+		if spec.LaneProvisionerPeer(host, poolA) != birthA || spec.LaneProvisionerPeer(host, poolB) != birthB || spec.LaneProvisionerPeer("elsewhere", poolA) != "" {
+			t.Fatalf("wrong provisioner after promotion=%t", promoted)
+		}
 		for _, c := range []struct {
 			pool, peer string
 			allowed    bool
@@ -36,4 +39,10 @@ func TestLanePeersAreScopedToOriginalPoolOnSharedHost(t *testing.T) {
 	spec.Scopes = []Tier1ScopePin{{Host: host, PoolID: poolA}, {Host: host, PoolID: poolB}}
 	spec.Owners = []Tier1OwnerIdentityPin{{Host: host, PoolID: poolB, OwnerClientLeaf: ownerB}, {Host: host, PoolID: poolA, OwnerClientLeaf: ownerA}}
 	check(true)
+	spec.ConcurrentDirPools = true
+	check(true)
+	spec.detachedPools = map[string]bool{poolA: true}
+	if spec.LaneProvisionerPeer(host, poolA) != "" || spec.LaneProvisionerPeer(host, poolB) != birthB {
+		t.Fatal("detachment changed sibling authority")
+	}
 }

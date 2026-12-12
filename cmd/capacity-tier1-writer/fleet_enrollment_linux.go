@@ -197,9 +197,8 @@ func (m *fleetEnrollmentManager) Load(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			_, pending := act.Spec.PendingBirthScope(a.GARMPoolID)
-			_, promoted := act.Spec.OwnerForPool(a.Host, a.GARMPoolID)
-			if act.Spec.IsPoolDetached(a.GARMPoolID) || !pending && !promoted {
+			peer := act.Spec.LaneProvisionerPeer(a.Host, a.GARMPoolID)
+			if peer == "" {
 				continue
 			}
 			if trust == nil {
@@ -211,15 +210,6 @@ func (m *fleetEnrollmentManager) Load(ctx context.Context) error {
 			tpl, err := buildGuardedDirWriterEnrollment(ctx, m.srv.Store(), trust, cfg, m.cfg.GuardedDirRollout, m.cfg.Garm, m.cfg.Controller, m.jobs)
 			if err != nil {
 				return err
-			}
-			peer := ""
-			if birth, ok := act.Spec.PendingBirthScope(a.GARMPoolID); ok {
-				peer = birth.BirthClientLeaf
-			} else if owner, ok := act.Spec.OwnerForPool(a.Host, a.GARMPoolID); ok {
-				peer = owner.OwnerClientLeaf
-			}
-			if peer == "" {
-				return errConfig
 			}
 			if m.cfg.GuardedDirRollout != nil {
 				if err := m.cfg.GuardedDirRollout.AuthorizeAdmission(a.Host, tpl.RepositoryNumericID, tpl.AllowedWorkflowIDs); err != nil {
