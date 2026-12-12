@@ -33,6 +33,7 @@ export function validateBrokerPolicy(p) {
     const byRepo=new Map(p.repositories.map(r=>[r.id,r.pools]));
     for(const g of p.groups){
       if(!g || !uuid(g.id) || groups.has(g.id) || typeof g.name!=='string' || !g.name.trim() || g.name.trim()!==g.name || new TextEncoder().encode(g.name).length>80 || /[\x00-\x1f\x7f]/.test(g.name)) throw new Error('Each group needs a valid unique ID and name.');
+      if ([g.priority,g.weight].some(value=>value!==undefined && (!count(value) || (g.parent_id && value!==0)))) throw new Error("Only outer groups can set priority and weight. Use whole numbers from 0 to 1000000.");
       groups.add(g.id);
       const parent=g.parent_id ? p.groups.find(row=>row.id===g.parent_id) : null;
       if (g.parent_id && (!parent || parent.parent_id)) throw new Error("Choose a commissioned parent group.");

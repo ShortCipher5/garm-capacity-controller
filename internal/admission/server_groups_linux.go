@@ -11,6 +11,10 @@ import (
 // IDs survive renames. A pool can have one outer group and one scaling
 // subdivision. A host can serve several groups under one physical budget.
 type ServerGroup struct {
+	// Only outer groups compete for capacity. A zero weight inherits one
+	// when group weighting is enabled, and all zeros preserve repo ranking.
+	Priority      uint32           `json:"priority,omitempty"`
+	Weight        uint32           `json:"weight,omitempty"`
 	ID            string           `json:"id"`
 	ParentID      string           `json:"parent_id,omitempty"`
 	Name          string           `json:"name"`
@@ -46,6 +50,9 @@ func indexGroups(p BrokerPolicy) (*groupIndex, error) {
 		return nil, ErrDenied
 	}
 	for _, g := range p.Groups {
+		if g.Priority > 1_000_000 || g.Weight > 1_000_000 || g.ParentID != "" && (g.Priority != 0 || g.Weight != 0) {
+			return nil, ErrDenied
+		}
 		if !routeUUID(g.ID) || x.groups[g.ID].ID != "" || !validHostID(g.Name) || len(g.Name) > 80 || strings.TrimSpace(g.Name) != g.Name || g.Repositories == nil || g.Pools == nil || len(g.Hosts) == 0 || len(g.Hosts) > 256 || len(g.Repositories)+len(g.Pools) > 1000 || g.Limit.Disk < 0 || len(g.ProfileLimits) > 128 || g.Limit.CPU < 0 || g.Limit.RAM < 0 || g.Limit.Runners < 0 || g.Limit.Runners > 1000000 || !validStoredMagnitude(g.Limit) {
 			return nil, ErrDenied
 		}

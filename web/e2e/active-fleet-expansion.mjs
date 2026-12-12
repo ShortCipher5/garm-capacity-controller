@@ -128,15 +128,21 @@ try {
   } else {
     const outer = policy.getByRole("group", { name: "Group 1", exact: true });
     await outer.getByLabel("Runner slot ceiling").fill("3");
+    await outer.getByLabel("Group scheduling priority").fill("6");
+    await outer.getByLabel("Group fairness weight").fill("3");
     await policy.getByRole("button", { name: "Add scaling group", exact: true }).click();
     const nested = policy.getByRole("group", { name: "Group 2", exact: true });
     await nested.getByLabel("Group name", { exact: true }).fill("Third host builds");
+    await expect(nested.getByLabel("Group fairness weight")).toHaveCount(0);
     await nested.getByLabel("Server host-c", { exact: true }).check();
     await nested.getByLabel(`Pool ${fixture.pool_c}`, { exact: true }).check();
     await nested.getByLabel("Runner slot ceiling", { exact: true }).fill("1");
     await policy.getByLabel("Separate management token").fill(fixture.write);
     await policy.getByRole("button", { name: "Save capacity policy", exact: true }).click();
     await expect(policy.getByRole("status")).toContainText("Capacity policy saved");
+    await policy.getByRole("button", { name: "Reload policy (discard edits)", exact: true }).click();
+    await expect(outer.getByLabel("Group scheduling priority")).toHaveValue("6");
+    await expect(outer.getByLabel("Group fairness weight")).toHaveValue("3");
   }
 
   // 5. Detachment preview refuses an unpaused pool with explicit blockers.

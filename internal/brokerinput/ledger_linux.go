@@ -104,6 +104,30 @@ func ledgerSnapshot(state admission.BrokerGrantState, charges []admission.Broker
 		if !ok {
 			return fail()
 		}
+		// The disjoint outer totals include retained physical usage on
+		// dedicated hosts. Subdivisions overlap and must never be added again.
+		ranked := false
+		for _, g := range state.Policy.Groups {
+			ranked = ranked || g.Weight != 0 || g.Priority != 0
+		}
+		if ranked {
+			remaining := resources(state.Allocated.Global)
+			s.Groups.Ranking = make(map[string]capacitybroker.GroupRanking)
+			for _, g := range state.Policy.Groups {
+				if g.ParentID != "" {
+					continue
+				}
+				charged := resources(used[g.ID])
+				for i, n := range charged {
+					if n < 0 || remaining[i] < n {
+						return fail()
+					}
+					remaining[i] -= n
+				}
+				s.Groups.Ranking[g.ID] = capacitybroker.GroupRanking{Priority: g.Priority, Weight: g.Weight, Charged: charged}
+			}
+			s.Groups.Ranking[""] = capacitybroker.GroupRanking{Charged: remaining}
+		}
 		for _, g := range state.Policy.Groups {
 			held := used[g.ID]
 			// Existing policies use zero for no additional group disk ceiling.

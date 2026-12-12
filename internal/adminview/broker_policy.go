@@ -79,7 +79,7 @@ func (h *Handler) serveBrokerPolicy(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		raw, err := json.Marshal(map[string]any{"preparation_eligible_pools": preparationEligible, "concurrent_dir_pools": concurrent, "pool_sizes": poolSizes, "workflow_bound_pools": workflowBound, "eligible_profiles": profiles, "eligible_hosts": hosts, "group_charges": charged, "policy": state.Policy, "status": projectBrokerStatus(state, time.Now()), "advisory_only": true, "writes_enabled": h.management || h.fleetPolicyGeneration > 0})
+		raw, err := json.Marshal(map[string]any{"group_scheduling": true, "preparation_eligible_pools": preparationEligible, "concurrent_dir_pools": concurrent, "pool_sizes": poolSizes, "workflow_bound_pools": workflowBound, "eligible_profiles": profiles, "eligible_hosts": hosts, "group_charges": charged, "policy": state.Policy, "status": projectBrokerStatus(state, time.Now()), "advisory_only": true, "writes_enabled": h.management || h.fleetPolicyGeneration > 0})
 		if err != nil || len(raw) > 2<<20 {
 			fail(503, "policy comparison unavailable")
 			return

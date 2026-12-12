@@ -152,6 +152,24 @@ Browser checks cover real authentication and ledger values, repeated refresh, fa
 
 These tests are local evidence, not live deployment or infrastructure qualification.
 
+## Scheduling across groups
+
+In **Scaling groups**, set the outer group priority and fairness weight.
+A higher priority wins among jobs that fit. A job waiting 30 minutes takes
+precedence in queue order. Queued jobs precede spare capacity. Hard limits
+and placement checks apply at every priority.
+
+With all group weights at zero, equal-priority groups use the repository
+ranking directly. A positive weight enables group sharing. The planner
+compares each group's largest share of global CPU, RAM, disk or slots
+divided by its weight. Smaller values go first. Groups at zero use weight
+one in this mode. A group with weight two can therefore use twice the
+dominant share of a peer with weight one at equal priority. The result
+depends on demand, sizes and which servers have room. A subdivision
+inherits its parent’s scheduling order and retains its own caps.
+Review the change, save it with operator authorization and reload to verify.
+Editing priorities or weights never preempts an existing runner.
+
 ## Changing an active pool's runner size
 
 Set `fleet_dashboard.broker_profile_recipes_file` to an absolute path to a private recipe file and configure `fleet_dashboard.write_token_file`. The writer loads the file at startup. Each recipe contains the existing pool authority, its managed stock endpoint and TLS identity, the enrolled native policies, and an `allowed_sizes` object keyed by saved profile name. For example, `"allowed_sizes":{"medium":{"cpu_millis":2000,"ram_mib":4096,"disk_mib":8192,"runners":1}}` commissions that exact size for the recipe. Updating a saved profile requires the deployment recipe to cover its new dimensions before it can be mapped.

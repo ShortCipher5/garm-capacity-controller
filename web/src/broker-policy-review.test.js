@@ -41,3 +41,23 @@ test('omitted prepared minimum means zero in the draft comparison',()=>{
  draft.repositories[0].pools[0].min_prepared=1;
  assert.deepEqual(brokerPolicyDraftReview(saved,draft,false).rows,[{repository:repo,pool,fields:[{label:'Prepared minimum',before:0,after:1}]}]);
 });
+
+test('outer scheduling changes are explicit and invalid weights cannot reach review',()=>{
+ const saved=policy();
+ saved.groups=[{id:other,name:"Build",hosts:["host-a"],repositories:[repo],pools:[],limit:{cpu_millis:2000,ram_mib:2048,runners:2}}];
+ const draft=structuredClone(saved);
+ const group=draft.groups[0];
+ group.priority=0;
+ group.weight=0;
+ assert.equal(brokerPolicyDraftReview(saved,draft,false).state,'unchanged');
+ group.weight=3;
+ group.priority=10;
+ const review=brokerPolicyDraftReview(saved,draft,false);
+ assert.equal(review.state,'changed');
+ assert.equal(JSON.parse(review.rows[0].fields[0].after).weight,3);
+ assert.equal(JSON.parse(review.rows[0].fields[0].after).priority,10);
+ for(const bad of [-1,1.5,1000001,"",null]){
+   group.weight=bad;
+   assert.equal(brokerPolicyDraftReview(saved,draft,false).state,'invalid');
+ }
+});

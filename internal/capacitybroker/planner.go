@@ -66,10 +66,19 @@ type Charge struct {
 	Resources      Resources
 }
 
+// GroupRanking carries the full pre-plan physical subtotal. The empty
+// key accounts for all usage outside named outer groups.
+type GroupRanking struct {
+	Priority uint32
+	Weight   uint32
+	Charged  Resources
+}
+
 // GroupHeadroom is the coherent ledger limit minus charged physical usage,
 // including retained non-pool overhead. Snapshot.Charges is not subtracted from
 // it again. Only additions selected by this plan consume remaining headroom.
 type GroupHeadroom struct {
+	Ranking map[string]GroupRanking `json:",omitempty"`
 	// ByHost retains the single-group wire format. SharedHosts contains
 	// only hosts with multiple eligible group IDs.
 	Subdivisions     map[string]string   `json:",omitempty"`
@@ -178,6 +187,8 @@ func fits(used, request, budget Resources) bool {
 const priorityAgingWindow = 30 * time.Minute
 
 type placementRank struct {
+	groupPriority uint32
+	groupShare    *big.Rat
 	repo          string
 	priority      uint32
 	stockPriority uint64
@@ -192,7 +203,15 @@ func (a placementRank) precedes(b placementRank) bool {
 		return a.aged
 	case a.aged && !a.oldest.Equal(b.oldest):
 		return a.oldest.Before(b.oldest)
-	case a.priority != b.priority:
+	case a.groupPriority != b.groupPriority:
+		return a.groupPriority > b.groupPriority
+	}
+	if a.groupShare != nil {
+		if cmp := a.groupShare.Cmp(b.groupShare); cmp != 0 {
+			return cmp < 0
+		}
+	}
+	if a.priority != b.priority {
 		return a.priority > b.priority
 	}
 	if cmp := a.share.Cmp(b.share); cmp != 0 {
@@ -250,6 +269,9 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 		}
 	}
 	plannedByGroup := map[string]Resources{}
+	weightedGroups := false
+	groupShares := map[string]*big.Rat{}
+	groupUsage := map[string]Resources{}
 	type groupProfile struct{ group, profile string }
 	plannedByProfile := map[groupProfile]int64{}
 	profileFits := func(pool string) bool {
@@ -267,6 +289,29 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 	if groups := s.Groups; groups != nil {
 		if len(groups.Remaining) > 128 || len(groups.ByPool) > len(s.Pools) || len(groups.ByHost)+len(groups.SharedHosts) > len(s.Hosts) {
 			return Plan{}, ErrSnapshot
+		}
+		if len(groups.Ranking) > 0 {
+			if len(groups.Ranking) > len(groups.Remaining)+1 {
+				return Plan{}, ErrSnapshot
+			}
+			for id, r := range groups.Ranking {
+				_, known := groups.Remaining[id]
+				if !valid(r.Charged) || r.Priority > 1_000_000 || r.Weight > 1_000_000 || len(groups.SubdivisionHosts[id]) > 0 ||
+					(id != "" && !known) || (id == "" && (r.Priority != 0 || r.Weight != 0)) {
+					return Plan{}, ErrSnapshot
+				}
+				groupUsage[id] = r.Charged
+				hasPriorities = hasPriorities || r.Priority != 0
+				weightedGroups = weightedGroups || r.Weight != 0
+			}
+			if _, ok := groups.Ranking[""]; !ok {
+				return Plan{}, ErrSnapshot
+			}
+			for id := range groups.Remaining {
+				if _, ok := groups.Ranking[id]; !ok && len(groups.SubdivisionHosts[id]) == 0 {
+					return Plan{}, ErrSnapshot
+				}
+			}
 		}
 		for pool, group := range groups.Subdivisions {
 			if groups.ByPool[pool] == "" || groups.ByPool[pool] == group || len(groups.SubdivisionHosts[group]) == 0 {
@@ -479,6 +524,17 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 					soleHostDemand[placement]++
 				}
 				rank := placementRank{repo: p.Repository, priority: r.Priority, stockPriority: p.StockPriority, share: share(repos[p.Repository], s.Global, weight(r))}
+				if s.Groups != nil && len(s.Groups.Ranking) > 0 {
+					group := s.Groups.ByPool[id]
+					policy := s.Groups.Ranking[group]
+					rank.groupPriority = policy.Priority
+					if weightedGroups {
+						if groupShares[group] == nil {
+							groupShares[group] = share(groupUsage[group], s.Global, max(1, int64(policy.Weight)))
+						}
+						rank.groupShare = groupShares[group]
+					}
+				}
 				if phase == 0 {
 					rank.oldest = oldest
 					rank.aged = hasPriorities && !oldest.IsZero() && !oldest.After(opt.Now.Add(-priorityAgingWindow))
@@ -534,6 +590,15 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 				}
 			}
 			if s.Groups != nil {
+				if weightedGroups {
+					group := s.Groups.ByPool[selected]
+					var ok bool
+					groupUsage[group], ok = add(groupUsage[group], p.Size)
+					if !ok {
+						return Plan{}, ErrSnapshot
+					}
+					delete(groupShares, group)
+				}
 				for _, id := range s.Groups.PoolGroups(selected) {
 					if id == "" {
 						continue
