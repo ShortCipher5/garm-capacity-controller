@@ -870,7 +870,10 @@ func checkActiveScopeDetachmentTx(tx *sql.Tx, act Tier1ActivationRecord, auth Ti
 			out.Blockers = append(out.Blockers, "Retained charges remain on the server. Verify retirement and reconcile before removing its last pool.")
 		}
 	}
-	if _, err := detachedScopeGroups(policy.Groups, in, removeHost, removeRepo); err != nil {
+	if !removeHost && !hasSiblingGroupRoute(act.Spec, in) && allocated.Hosts[in.Host] != (Resources{}) {
+		out.Blockers = append(out.Blockers, "Removing this server from its shared group changes how retained charges are counted. Drain the server and reconcile all its pools before detaching.")
+	}
+	if _, err := detachedScopeGroups(policy.Groups, in, act.Spec, removeHost, removeRepo); err != nil {
 		out.Blockers = append(out.Blockers, "Move remaining group members to an eligible server before detaching this scope.")
 	}
 	out.Impact.HostBudget = config.Hosts[in.Host].Budget
@@ -964,7 +967,7 @@ func (s *SQLiteStore) DetachActiveScope(ctx context.Context, env Tier1WriterEnve
 		} else {
 			next.Repositories[repoIdx] = repo
 		}
-		next.Groups, err = detachedScopeGroups(next.Groups, in, removeHost, removeRepo)
+		next.Groups, err = detachedScopeGroups(next.Groups, in, act.Spec, removeHost, removeRepo)
 		if err != nil {
 			return nil, err
 		}
@@ -1013,15 +1016,27 @@ func (s *SQLiteStore) DetachActiveScope(ctx context.Context, env Tier1WriterEnve
 	return out, replay, seq, nil
 }
 
+// A shared host may keep serving another outer group after losing its last
+// route in this one. Check both promoted and prospective routes, ignoring
+// detached identities preserved solely for their history.
+func hasSiblingGroupRoute(spec Tier1ActivationSpec, in ActiveScopeDetachment) bool {
+	sibling := func(host, group, pool string) bool {
+		return host == in.Host && group == in.GroupID && pool != in.PoolID && !spec.IsPoolDetached(pool)
+	}
+	return slices.ContainsFunc(spec.Scopes, func(sc Tier1ScopePin) bool { return sibling(sc.Host, sc.GroupID, sc.PoolID) }) ||
+		slices.ContainsFunc(spec.BirthScopes, func(b Tier1BirthScope) bool { return sibling(b.Scope.Host, b.Scope.GroupID, b.Scope.PoolID) })
+}
+
 // Removing a route must not revoke sibling placements or silently drop
 // limits on unrelated members. A group with members needs a replacement
 // host before its last server can be removed.
-func detachedScopeGroups(groups []ServerGroup, in ActiveScopeDetachment, removeHost, removeRepo bool) ([]ServerGroup, error) {
+func detachedScopeGroups(groups []ServerGroup, in ActiveScopeDetachment, spec Tier1ActivationSpec, removeHost, removeRepo bool) ([]ServerGroup, error) {
+	leaveGroup := !hasSiblingGroupRoute(spec, in)
 	kept := make([]ServerGroup, 0, len(groups))
 	dropped := map[string]bool{}
 	for _, g := range groups {
 		hadMembers := len(g.Pools)+len(g.Repositories) > 0
-		if removeHost {
+		if removeHost || leaveGroup && (g.ID == in.GroupID || g.ParentID == in.GroupID) {
 			g.Hosts = removeString(g.Hosts, in.Host)
 		}
 		g.Pools = removeString(g.Pools, in.PoolID)
