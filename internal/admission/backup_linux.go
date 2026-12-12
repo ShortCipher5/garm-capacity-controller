@@ -414,7 +414,13 @@ func sqliteCheckArtifact(ctx context.Context, s *SQLiteStore) error {
 // time or the evidence version, to distinguish those compatible unindexed rows
 // from a modern row whose fields have been lost.
 func sqliteCheckIndexedSlotReleases(ctx context.Context, s *SQLiteStore) error {
-	return s.readTransaction(ctx, func(tx *sql.Tx) error {
+	return s.readTransaction(ctx, sqliteReleaseCheck(ctx, s.expectedSchemaVersion()))
+}
+
+// sqliteReleaseCheck also validates historical releases before a recovery
+// assessment reports a reservation as no longer charged in a v33 artifact.
+func sqliteReleaseCheck(ctx context.Context, version int) func(*sql.Tx) error {
+	return func(tx *sql.Tx) error {
 		conflict := fmt.Errorf("invalid indexed slot release in backup: %w", ErrConflict)
 		// sqliteExport has already opened/migrated the isolated artifact to
 		// the current schema. The migration writes this marker atomically.
@@ -468,7 +474,7 @@ FROM releases x LEFT JOIN (
 			var decoded any
 			switch auditKind {
 			case dirReleaseAudit:
-				if s.expectedSchemaVersion() != sqliteTier1ActiveVersion || scopedID != "" || pair != "" || auditSequence <= firstIndexed.Int64 {
+				if version != sqliteTier1ActiveVersion || scopedID != "" || pair != "" || auditSequence <= firstIndexed.Int64 {
 					return conflict
 				}
 				var evidence dirReleaseRecord
@@ -478,7 +484,7 @@ FROM releases x LEFT JOIN (
 				decoded = evidence
 			case guardedStockReleaseAudit:
 				var evidence guardedStockReleaseEvidence
-				if s.expectedSchemaVersion() != sqliteTier1ActiveVersion || scopedID != "" || pair != "" ||
+				if version != sqliteTier1ActiveVersion || scopedID != "" || pair != "" ||
 					auditSequence <= firstIndexed.Int64 || json.Unmarshal(record, &evidence) != nil ||
 					!sqliteBackupStockRelease(tx, hold, evidence, digest, auditSequence) {
 					return conflict
@@ -521,7 +527,7 @@ FROM releases x LEFT JOIN (
 			}
 		}
 		return rows.Err()
-	})
+	}
 }
 
 // This is a read of the SQLite view including committed WAL, never an
@@ -581,6 +587,10 @@ func sqliteCheckTier1Export(tx *sql.Tx, auditKind string) error {
 	default:
 		return ErrRuntimeLineage
 	}
+	return sqliteCheckTier1Contents(tx, lineage)
+}
+
+func sqliteCheckTier1Contents(tx *sql.Tx, lineage string) error {
 	if err := sqliteCheckTier1ExportCatalog(tx, lineage); err != nil {
 		return err
 	}

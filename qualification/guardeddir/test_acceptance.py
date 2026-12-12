@@ -855,6 +855,36 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
                     msg=f"expected substring {expected_substr!r} in failures={report['failures']}",
                 )
 
+    def test_ambiguous_or_unavailable_probe_is_held(self):
+        for raw in ('{"ready":false,"ready":true}', '{"value":NaN}', '[]'):
+            ok, _, _ = run_acceptance.run_json_command(lambda _: (0, raw, ""), [])
+            self.assertFalse(ok)
+        def unavailable(_):
+            raise OSError()
+        self.assertFalse(run_acceptance.run_json_command(unavailable, [])[0])
+        self.assertNotIn("private", str(run_acceptance.run_json_command(lambda _: (1, "", "private"), [])))
+        for field, value in (("shared_runner_cap", True), ("warm_idle", False)):
+            manifest = sample_manifest_dict()
+            manifest[field] = value
+            with self.assertRaises(ValueError):
+                run_acceptance.load_manifest(self.write_json("bad.json", manifest))
+
+    def test_imported_readiness_is_only_a_template(self):
+        path = self.write_json("manifest.json", sample_manifest_dict())
+        manifest = run_acceptance.load_manifest(path)
+        record = sample_valid_observed_outcome(manifest, datetime.datetime.now(datetime.timezone.utc))["readiness_record"]
+        output = pathlib.Path(path).with_name("template.json")
+        args = ["--manifest", path, "--mode", "init-outcome-template", "--readiness",
+                self.write_json("ready.json", record), "--output", str(output)]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(run_acceptance.main(args), 0)
+            with self.assertRaises(FileExistsError):
+                run_acceptance.main(args)
+        data = json.loads(output.read_text())
+        self.assertEqual(data["readiness_record"], record)
+        self.assertEqual(data["template_status"], "UNFILLED_TEMPLATE")
+        self.assertEqual(output.stat().st_mode & 0o077, 0)
+
     def test_cli_modes_preflight_template_and_verify(self) -> None:
         manifest_path = self.write_json("manifest.json", sample_manifest_dict())
         m = run_acceptance.load_manifest(manifest_path)

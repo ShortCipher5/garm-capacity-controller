@@ -89,10 +89,30 @@ type cycleReader struct {
 // independently of age; the recent window catches terminal runs. No retries,
 // automatic scheduling, persistence, or snapshot publication happen here.
 func ReadCycle(ctx context.Context, source Source, enrolledGarmRepos []string, from, to time.Time) (Cycle, error) {
-	return readCycle(ctx, source, enrolledGarmRepos, from, to, nil)
+	return readCycle(ctx, source, enrolledGarmRepos, from, to, nil, maxCycleHTTPReads)
 }
 
-func readCycle(ctx context.Context, source Source, enrolledGarmRepos []string, from, to time.Time, hint *ActiveContinuation) (Cycle, error) {
+// Divide the ordinary four-minute budget among three serial passes. Even
+// when both repos hit every discovery page, each retains at least two reads
+// for one exact attempt. Leave room for history within the two-minute lease.
+const (
+	FleetPollInterval     = 80 * time.Second
+	FleetPollRepositories = 2
+	fleetHTTPReads        = maxCycleHTTPReads / 3
+	fleetCycleDeadline    = 30 * time.Second
+)
+
+// ReadFleetCycle applies the writer dashboard's smaller polling budget.
+func ReadFleetCycle(ctx context.Context, source Source, repos []string, from, to time.Time, hint *ActiveContinuation) (Cycle, error) {
+	if ctx == nil || len(repos) > FleetPollRepositories {
+		return Cycle{}, ErrCycleObservation
+	}
+	ctx, cancel := context.WithTimeout(ctx, fleetCycleDeadline)
+	defer cancel()
+	return readCycle(ctx, source, repos, from, to, hint, fleetHTTPReads)
+}
+
+func readCycle(ctx context.Context, source Source, enrolledGarmRepos []string, from, to time.Time, hint *ActiveContinuation, reads int) (Cycle, error) {
 	if ctx == nil || ctx.Err() != nil || source == nil || len(enrolledGarmRepos) == 0 || len(enrolledGarmRepos) > maxCycleRepositories ||
 		from.IsZero() || !from.Before(to) || to.After(time.Now()) || to.Sub(from) > maxRecentWindow ||
 		!from.UTC().Truncate(time.Second).Before(to.UTC().Truncate(time.Second)) {
@@ -105,7 +125,7 @@ func readCycle(ctx context.Context, source Source, enrolledGarmRepos []string, f
 	continuation := hint.consume(source, repos)
 	ctx, cancel := context.WithTimeout(ctx, cycleDeadline)
 	defer cancel()
-	r := cycleReader{source: source, budget: readBudget{maxCycleHTTPReads}}
+	r := cycleReader{source: source, budget: readBudget{reads}}
 	scans := make([]repoScan, 0, len(repos))
 	for _, repo := range repos {
 		scan, err := r.discover(ctx, repo, from, to)

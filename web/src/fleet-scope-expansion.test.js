@@ -43,6 +43,17 @@ function jsonResponse(status, body) {
   return { ok: status >= 200 && status < 300, status, json: async () => body };
 }
 
+test("blocked enrollment shows the writer's placement guidance before confirmation", async () => {
+  const preview = blockers => previewFleetScopeEnrollment(token, generation, draft, {
+    fetcher: async () => jsonResponse(200, { preview: { ...enrollPreview, blockers } }),
+  });
+  const guidance = "In Shared server groups, select the existing pools individually.";
+  await assert.rejects(preview([guidance]), { message: guidance });
+  await assert.rejects(preview([""]), /invalid enrollment preview/);
+  await assert.rejects(preview("malformed"), /invalid enrollment preview/);
+  assert.deepEqual(await preview([]), { ...enrollPreview, blockers: [] });
+});
+
 test("scope enrollment preview and commit send exact reviewed payloads without automatic retry", async () => {
   const calls = [];
   const fetcher = async (url, options) => {

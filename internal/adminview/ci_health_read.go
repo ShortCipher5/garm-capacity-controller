@@ -16,6 +16,7 @@ const (
 )
 
 type ciUsageResponse struct {
+	partial     bool
 	withResults []byte
 	expires     time.Time
 	body        []byte
@@ -42,21 +43,22 @@ type CIHealthRepository struct {
 // Request handling serves bounded, pre-encoded data from memory only.
 // A zero-value instance is not a configured source.
 type CIHealthSnapshot struct {
-	scopes     func() []ciViewScope
-	dirCycle   func(cihealthsource.Cycle) bool
-	clock      func() time.Time
-	mu         sync.Mutex
-	latest     time.Time
-	checked    time.Time
-	generation *ciHealthGeneration
-	body       []byte
-	history    ciHistoryResponse
-	recorded   ciUsageResponse
-	usage      ciUsageResponse
-	jobLinks   map[string]ciJobLinkTarget
-	runLinks   map[string]ciRunLinkTarget
-	stopped    bool
-	workflows  map[cihealth.TrendScope]bool
+	scopes       func() []ciViewScope
+	dirCycle     func(cihealthsource.Cycle) bool
+	readerActive func() bool
+	clock        func() time.Time
+	mu           sync.Mutex
+	latest       time.Time
+	checked      time.Time
+	generation   *ciHealthGeneration
+	body         []byte
+	history      ciHistoryResponse
+	recorded     ciUsageResponse
+	usage        ciUsageResponse
+	jobLinks     map[string]ciJobLinkTarget
+	runLinks     map[string]ciRunLinkTarget
+	stopped      bool
+	workflows    map[cihealth.TrendScope]bool
 }
 
 type ciHealthGeneration struct{ reserved byte }
@@ -113,6 +115,10 @@ func (s *CIHealthSnapshot) PublishTiming(observedAt time.Time, facts []cihealth.
 }
 
 func (s *CIHealthSnapshot) publishTiming(observedAt time.Time, facts []cihealth.AttemptFacts, boundedPartial bool, selectJob ciJobLinkSelector, selectRun ciRunLinkSelector) error {
+	return s.publishReaderTiming(observedAt, facts, boundedPartial, selectJob, selectRun, nil)
+}
+
+func (s *CIHealthSnapshot) publishReaderTiming(observedAt time.Time, facts []cihealth.AttemptFacts, boundedPartial bool, selectJob ciJobLinkSelector, selectRun ciRunLinkSelector, active func() bool) error {
 	if s == nil || s.scopes == nil {
 		return ErrConfiguration
 	}
@@ -158,7 +164,7 @@ func (s *CIHealthSnapshot) publishTiming(observedAt time.Time, facts []cihealth.
 	if err != nil || len(wire) > maxCIResponseBytes {
 		return errCIProjection
 	}
-	return s.commitTiming(at, lease, wire, workflows, jobLinks, runLinks)
+	return s.commitTiming(at, lease, wire, workflows, jobLinks, runLinks, active)
 }
 
 func (s *CIHealthSnapshot) begin(at time.Time) *ciHealthGeneration {
@@ -171,17 +177,18 @@ func (s *CIHealthSnapshot) begin(at time.Time) *ciHealthGeneration {
 }
 
 func (s *CIHealthSnapshot) commit(at time.Time, lease *ciHealthGeneration, wire []byte, workflows map[cihealth.TrendScope]bool) error {
-	return s.commitTiming(at, lease, wire, workflows, nil, nil)
+	return s.commitTiming(at, lease, wire, workflows, nil, nil, nil)
 }
 
 func (s *CIHealthSnapshot) commitTiming(at time.Time, lease *ciHealthGeneration, wire []byte, workflows map[cihealth.TrendScope]bool,
-	jobLinks map[string]ciJobLinkTarget, runLinks map[string]ciRunLinkTarget) error {
+	jobLinks map[string]ciJobLinkTarget, runLinks map[string]ciRunLinkTarget, active func() bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.validAtLocked(at) || lease != s.generation {
+	if !s.validAtLocked(at) || lease != s.generation || s.dirCycle != nil && (active == nil || !active()) {
 		return errCIProjection
 	}
 	s.latest, s.body, s.generation = at, wire, &ciHealthGeneration{}
+	s.readerActive = active
 	s.history = ciHistoryResponse{}
 	s.recorded = ciUsageResponse{}
 	s.usage = ciUsageResponse{}
@@ -232,6 +239,7 @@ func (s *CIHealthSnapshot) Stop() {
 
 func (s *CIHealthSnapshot) fenceLocked() {
 	s.body, s.generation = nil, &ciHealthGeneration{}
+	s.readerActive = nil
 	s.history = ciHistoryResponse{}
 	s.recorded = ciUsageResponse{}
 	s.usage = ciUsageResponse{}
@@ -241,12 +249,16 @@ func (s *CIHealthSnapshot) fenceLocked() {
 	}
 }
 
-func (s *CIHealthSnapshot) read() []byte { return s.timingResponse(false, false, false) }
+func (s *CIHealthSnapshot) read() []byte { return s.timingResponse(false, false, false, false) }
 
-func (s *CIHealthSnapshot) timingResponse(leasedUsage, leasedRetainedUsage, recordedResults bool) []byte {
+func (s *CIHealthSnapshot) timingResponse(leasedUsage, leasedRetainedUsage, recordedResults, partialAssignments bool) []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now, stable := s.wallLocked()
+	if s.readerActive != nil && !s.readerActive() {
+		s.fenceLocked()
+		return nil
+	}
 	if !stable || now.Before(s.latest) || !now.Before(s.latest.Add(ciDisplayLifetime)) {
 		s.body = nil
 		s.history = ciHistoryResponse{}
@@ -255,6 +267,9 @@ func (s *CIHealthSnapshot) timingResponse(leasedUsage, leasedRetainedUsage, reco
 	}
 	if s.recorded.body != nil {
 		if len(s.body) > 0 && now.Before(s.recorded.expires) && s.recorded.current() {
+			if s.recorded.partial && !partialAssignments {
+				return s.body
+			}
 			if recordedResults && s.recorded.withResults != nil {
 				return s.recorded.withResults
 			}
@@ -327,7 +342,7 @@ func (h *Handler) serveCIHealth(w http.ResponseWriter, r *http.Request, source *
 		versions := r.Header.Values(header)
 		return local && len(versions) == 1 && versions[0] == "leased-v1"
 	}
-	body := source.timingResponse(requested("X-GARM-CI-Usage"), requested("X-GARM-CI-Retained-Usage"), requested("X-GARM-CI-Recorded-Results"))
+	body := source.timingResponse(requested("X-GARM-CI-Usage"), requested("X-GARM-CI-Retained-Usage"), requested("X-GARM-CI-Recorded-Results"), requested("X-GARM-CI-Partial-Assignments"))
 	if body == nil {
 		_, _ = w.Write([]byte("{\"state\":\"unavailable\",\"timing\":{\"attempts\":[]}}\n"))
 		return

@@ -196,3 +196,23 @@ func (x *UnattendedFixture) InitialHistoryReaders() *demandobserver.FleetJobSour
 	x.t.Cleanup(readers.Close)
 	return readers
 }
+
+// AddBusyHistory adds unrelated completed runs of a known workflow to the
+// GitHub fixture only. No additional ledger assignments are created.
+func (x *UnattendedFixture) AddBusyHistory() func() {
+	h := x.history
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	before := len(h.jobs)
+	for i := range int64(20) {
+		job := h.jobs[0]
+		job.params.RunID = 600000 + i
+		job.params.JobID = 700000 + i
+		h.jobs = append(h.jobs, job)
+	}
+	return func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.jobs = h.jobs[:before]
+	}
+}

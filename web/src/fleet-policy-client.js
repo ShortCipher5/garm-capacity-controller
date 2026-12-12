@@ -79,10 +79,12 @@ export async function reloadFleetEnrollments(token, generation, options = {}) {
 export async function previewFleetScopeEnrollment(token, generation, draft, options = {}) {
   const preview = await postFleetPolicy(token, generation, { scope_enrollment: { draft, confirm: false } }, { ...options, preview: true });
   if (preview.action !== "enroll" || preview.group_id !== draft.group_id ||
+      (preview.blockers != null && (!Array.isArray(preview.blockers) || preview.blockers.some(b => typeof b !== "string" || !b.trim()))) ||
       preview.impact?.generation !== generation || !preview.impact.group_limits || !preview.impact.host_budget ||
       !Number.isSafeInteger(preview.impact.repository_weight) || !Number.isSafeInteger(preview.impact.repository_priority) ||
       preview.impact.new_group !== !!draft.new_group || !preview.impact.readiness_reset)
     throw new Error("The writer returned an invalid enrollment preview.");
+  if (preview.blockers?.length) throw new Error(preview.blockers.join(" "));
   return preview;
 }
 

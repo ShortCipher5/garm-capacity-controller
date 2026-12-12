@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/incusapi"
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/mattn/go-sqlite3"
 )
 
 var ErrReconciliation = errors.New("complete bounded reconciliation required")
@@ -655,24 +655,42 @@ func (s *SQLiteStore) Close() error { s.closed.Store(true); return s.db.Close() 
 // Driver _txlock=immediate makes BeginTx acquire the write reservation before
 // reading budgets. Separate database handles/processes cannot write-skew.
 func (s *SQLiteStore) transaction(ctx context.Context, fn func(*sql.Tx) error) error {
-	return s.runTransaction(ctx, fn, false)
+	return s.runTransaction(ctx, fn, false, 1)
 }
 
 // observationTransaction is only for the exact-catalog optional journals.
 // A context rollback racing their commit cannot leave an uncertain capacity
 // mutation. Other commit failures retain the normal fail-closed handling.
 func (s *SQLiteStore) observationTransaction(ctx context.Context, fn func(*sql.Tx) error) error {
-	return s.runTransaction(ctx, fn, true)
+	return s.runTransaction(ctx, fn, true, 1)
 }
 
-func (s *SQLiteStore) runTransaction(ctx context.Context, fn func(*sql.Tx) error, observation bool) error {
-	if err := s.runtimePathCheck(); err != nil {
-		return err
+// Retry only a busy BEGIN IMMEDIATE. Each attempt goes through database/sql
+// again, giving other callers a turn. No transaction body or commit is replayed.
+func beginSQLiteWrite(ctx context.Context, attempts int, begin func() (*sql.Tx, error)) (*sql.Tx, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		tx, err := begin()
+		attempts--
+		var driverErr sqlite3.Error
+		if attempts <= 0 || !errors.As(err, &driverErr) || driverErr.Code != sqlite3.ErrBusy {
+			return tx, err
+		}
 	}
-	if s.poisoned.Load() {
-		return ErrUncertain
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
+}
+
+func (s *SQLiteStore) runTransaction(ctx context.Context, fn func(*sql.Tx) error, observation bool, attempts int) error {
+	tx, err := beginSQLiteWrite(ctx, attempts, func() (*sql.Tx, error) {
+		if err := s.runtimePathCheck(); err != nil {
+			return nil, err
+		}
+		if s.poisoned.Load() {
+			return nil, ErrUncertain
+		}
+		return s.db.BeginTx(ctx, nil)
+	})
 	if err != nil {
 		return err
 	}
@@ -874,7 +892,8 @@ func sqliteAllocations(config Config, reservations map[string]Reservation, inven
 func (s *SQLiteStore) Admit(ctx context.Context, req Request) (Decision, error) {
 	var result Decision
 	var outcome error
-	err := s.transaction(ctx, func(tx *sql.Tx) error {
+	// Four bounded lock attempts for concurrent admission across handles.
+	err := s.runTransaction(ctx, func(tx *sql.Tx) error {
 		config, ready, epoch, _, err := sqliteMetadata(tx)
 		if err != nil {
 			return err
@@ -973,7 +992,7 @@ func (s *SQLiteStore) Admit(ctx context.Context, req Request) (Decision, error) 
 		}
 		result = Decision{Simulation: true, Reservation: Reservation{Request: req, State: "creating", CreatedAt: now}}
 		return sqliteAudit(tx, "reserved", req.Key, now)
-	})
+	}, false, 4)
 	if err != nil {
 		return Decision{}, err
 	}

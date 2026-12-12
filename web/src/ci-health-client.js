@@ -304,7 +304,7 @@ export function validateCIHealthSnapshot(value) {
       }
     }
   }
-  if (Object.hasOwn(value, "recorded_jobs") && (value.coverage !== "observed_subset" || !validRecordedJobs(value.recorded_jobs, observed, scopes, handles))) fail();
+  if (Object.hasOwn(value, "recorded_jobs") && (!["observed_subset", "bounded_partial"].includes(value.coverage) || !validRecordedJobs(value.recorded_jobs, observed, scopes, handles))) fail();
   if (Object.hasOwn(value, "history") &&
       (value.coverage !== "observed_subset" || !validRetainedHistory(value.history, observed, scopes))) fail();
   if (Object.hasOwn(value, "retained_usage") && !validRetainedUsage(value.retained_usage, value.history, observed)) {

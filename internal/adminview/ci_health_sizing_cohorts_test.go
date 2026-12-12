@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealthsource"
 )
 
 func TestCISizingPublishCohortsServesAllApprovedCohortsAtomically(t *testing.T) {
@@ -54,5 +55,42 @@ func TestCISizingPublishCohortsServesAllApprovedCohortsAtomically(t *testing.T) 
 	}
 	if !strings.Contains(res.Body.String(), `"right_sizing_review":{"state":"not_candidate"`) {
 		t.Fatalf("missing explicit right-sizing review state: %s", res.Body.String())
+	}
+}
+
+func TestFleetSnapshotRefreshAndReaderRevocation(t *testing.T) {
+	approved := []CIHealthRepository{{"github", 12}}
+	timing, err := NewCIHealthSnapshot(approved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sizing, err := NewCISizingSnapshot(approved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	timing.clock = func() time.Time { return now }
+	sizing.clock = timing.clock
+	active := true
+	current := func() bool { return active }
+	for range 4 {
+		if err := timing.publishReaderTiming(now, ciJobLinkFacts(now), false, nil, nil, current); err != nil {
+			t.Fatal(err)
+		}
+		if err := sizing.publishCohorts(now, []cihealth.JobSizingAdvisory{ciSizingAdvisoryFixture(now)}, current); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(cihealthsource.FleetPollInterval)
+		if timing.read() == nil || sizing.read() == nil {
+			t.Fatal("publication expired before the next successful fleet pass")
+		}
+	}
+	active = false
+	if timing.read() != nil || sizing.read() != nil {
+		t.Fatal("retired reader retained a visible snapshot")
+	}
+	active = true
+	if timing.read() != nil || sizing.read() != nil {
+		t.Fatal("old snapshots resurrected")
 	}
 }

@@ -1,0 +1,28 @@
+name: GARM stock pair
+run-name: garm-qual-${{ inputs.case_id }}-${{ inputs.slot }}
+on:
+  workflow_dispatch:
+    inputs:
+      case_id:
+        required: true
+        type: string
+      slot:
+        required: true
+        type: choice
+        options: [a, b]
+permissions: {}
+jobs:
+  hold:
+    # No checkout, credentials, actions, or operator-provided shell commands.
+    runs-on: [self-hosted, "${{ inputs.slot == 'a' && 'garm-qual-pair-a' || 'garm-qual-pair-b' }}"]
+    timeout-minutes: 6
+    steps:
+      - name: Keep the runner observable
+        env:
+          SLOT: ${{ inputs.slot }}
+        run: |
+          case "$SLOT" in
+            a) sleep 240 ;;
+            b) sleep 90 ;;
+            *) exit 2 ;;
+          esac

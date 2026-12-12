@@ -2,10 +2,6 @@
 
 # Consistent SQLite backup and fail-closed restore
 
-For the proposed next broker-policy receipt migration, see the
-[draft schema ownership and rollback plan](broker-policy-receipt-rollout.md).
-It does not change this offline tooling or authorize runtime recovery.
-
 This is a **local offline recovery primitive**, not a live production recovery
 workflow or a backup service. It does not connect to Garm or Incus, stop old
 writers, schedule backups, manage encryption keys, or resume a gateway. No live
@@ -29,7 +25,7 @@ go build -o ./capacity-ledger ./cmd/capacity-ledger
 ./capacity-ledger restore --source /private/backups/new-snapshot.db \
     --destination /private/recovery/new-ledger.db --old-writers-fenced
 
-# Read-only diagnostic on the ordinary v32 schema only.
+# Read-only diagnostic on v32 ledgers and disabled v33 exports.
 ./capacity-ledger assess-recovery --source /private/recovery/new-ledger.db
 ```
 
@@ -49,7 +45,8 @@ history cannot be recovered, and account for ambiguous in-flight work before
 using the restored path. The complete operator procedure below remains mandatory.
 The CLI never collects inventory and cannot verify external credentials, physical
 allocation boundaries, or post-backup operation history. `assess-recovery` opens
-the current schema read-only without migration and reports advisory entries only.
+ordinary v32 ledgers and disabled v33 artifacts read-only without migration.
+The assessment reports advisory entries only.
 Paginated results are separate snapshots, not a consistent global inventory.
 For `assess-recovery`, exit code `0` confirms a successful read only; it
 does not create a file or authorize recovery.
@@ -144,10 +141,24 @@ original archive again for another restore. Backup rejects archived and
 restored v33 inputs. Restore rejects an active v33 database. Neither artifact
 can be opened by an active writer, the pre-activation opener or ordinary
 `OpenSQLite`, even with the original independent identity file. Retained
-authority rows describe historical decisions only. The v32
-`assess-recovery` and offline model procedures below do not apply to v33.
-Keep the standalone copy private and use a read-only inspection tool that
-understands its schema.
+authority rows describe historical decisions only.
+
+Use `capacity-ledger assess-recovery --source PATH --limit 100` on either
+disabled v33 artifact. The tool refuses active v33 ledgers, SQLite sidecars
+and missing or inconsistent export markers. It checks the schema, lineage,
+activation history, release evidence and charge accounting in the same
+read-only snapshot. It never opens a writer. The separate writable v32
+model procedure below does not apply to v33.
+
+The JSON field `artifact_kind` identifies an `archive` or `restored` copy.
+Each page includes the full `global_allocated` charge. Read that value once
+across pages. The `entries` array pages through reservations only, so a
+reserved lane, unused grant or other charge can contribute to the total even
+with an empty array. Pass `--after` the returned `next_after` value until the
+field is absent. Compare unresolved entries with independent history,
+including work after the snapshot. The tool always reports
+`resume_authorized` as false. Retain all external fences. A successful read
+provides no authority to retry a dispatch, release capacity or resume a service.
 
 For staged DIR retirements the exporter checks the frozen generation,
 charged request, deletion claim, signatures and retained process terminal
@@ -269,3 +280,25 @@ migration, and stored terminal observations are not release or fencing authority
 The offline file exporter accepts owned schemas from version 1 through the
 running build's `sqliteCurrentVersion`. It inspects sources read-only and migrates
 only the new exported artifact.
+
+
+## Loss of the canonical writer
+
+A recoverable service interruption and permanent loss of the authoritative
+ledger have different recovery procedures. For an interruption, recover the
+original durable database including its WAL under the original ownership,
+verify the independent writer generation and original custody heads, and
+follow the [operator runbook](../deploy/guarded-dir/OPERATOR_RUNBOOK.md#upgrade-recovery-rehearsal-and-rollback).
+Acquire a new reconciliation barrier before collecting the complete bounded
+inventory. Preserve uncertain operations and keep their charges.
+
+If only an older archive survives, keep admission and external replay fenced.
+An inventory alone cannot reconstruct later claims, accepted requests, one-use
+registrations or releases. Keep the assessment and all newer independent
+records. Escalate permanent loss to the site authority. The supported route
+is to recover the original state from independently retained storage.
+A future design that issues a replacement writer from a restore would need
+an independently durable post-snapshot operation log, proven revocation of
+all old writers and credentials, a complete identity-preserving replay
+contract and an approved failover drill. No existing CLI flag supplies that
+authority. An empty replacement ledger cannot inherit charged capacity.

@@ -702,9 +702,16 @@ func (p *Provisioner) DriveDemand(ctx context.Context, cfg ProductionConfig, dem
 				continue
 			}
 			st, err := p.Drive(ctx, key)
-			// Other hosts may have committed a different, equally eligible
-			// award from the same plan. A definite CAS miss is safe to replan.
-			for retries := 0; err != nil && st.HoldReason == "lane_plan_changed" && retries < 2; retries++ {
+			// A sibling can advance the audit sequence repeatedly while
+			// reserving, enrolling and attaching. Back off across that burst.
+			// Only a definite reservation refusal clears demand and permits
+			// fresh selection. Never retry an uncertain effect here.
+			for i := 0; i < maxLaneReplans && errors.Is(err, ErrHeld) && st.HoldPhase == "reserving" && st.HoldReason == "lane_plan_changed" && st.Demand == nil; i++ {
+				select {
+				case <-ctx.Done():
+					return report, ctx.Err()
+				case <-time.After((10 * time.Millisecond) << i):
+				}
 				st, err = p.Drive(ctx, key)
 			}
 			if err != nil {
@@ -724,6 +731,9 @@ func (p *Provisioner) DriveDemand(ctx context.Context, cfg ProductionConfig, dem
 	}
 	return report, nil
 }
+
+// At most 630 ms of backoff per lane per poll, excluding fresh observations.
+const maxLaneReplans = 6
 
 // DriveReport names the lane that reached ready and every host hold reason.
 type DriveReport struct {

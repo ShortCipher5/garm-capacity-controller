@@ -950,3 +950,53 @@ func TestAdditionalPoolKeepsPrimaryOperationIDsAndSelectsExactStockPool(t *testi
 		t.Fatalf("selected lane %#v %v", report, err)
 	}
 }
+
+type changingPlanWriter struct {
+	*fakeLaneWriter
+	demand    *fakeDemand
+	remaining int
+	calls     int
+}
+
+func (w *changingPlanWriter) ReserveDirLane(ctx context.Context, req tier1writer.GuardedDirLaneReserveRequest) (tier1writer.GuardedDirLaneReserveResponse, error) {
+	w.calls++
+	if req.PlanningSequence != int64(w.calls) {
+		return tier1writer.GuardedDirLaneReserveResponse{}, errors.New("stale demand reused")
+	}
+	if w.remaining > 0 {
+		w.remaining--
+		w.demand.queued[0].PlanningSequence++
+		return tier1writer.GuardedDirLaneReserveResponse{}, admission.ErrBrokerConflict
+	}
+	return w.fakeLaneWriter.ReserveDirLane(ctx, req)
+}
+
+func TestLaneReplansAcrossSiblingMutationsAndBoundsContention(t *testing.T) {
+	for _, conflicts := range []int{4, maxLaneReplans + 1} {
+		root := t.TempDir()
+		cfg := prodTestConfig(root, "host-a")
+		demand := &fakeDemand{queued: []DemandItem{{GroupID: cfg.Hosts[0].Allocation.GroupID, RepositoryNumericID: 101, WorkflowDefinitionID: 9001, WorkflowJobID: 7001, PlanningSequence: 1}}}
+		writer := &changingPlanWriter{fakeLaneWriter: &fakeLaneWriter{charges: map[string]string{}, reserved: map[string]admission.DirLaneReservation{}}, demand: demand, remaining: conflicts}
+		fx, err := NewProductionEffects(cfg, writer, demand, (&fakeAllocator{}).run, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := NewProvisioner(filepath.Join(root, "journal"), fx, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		report, err := p.DriveDemand(t.Context(), cfg, demand)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if conflicts > maxLaneReplans {
+			if report.Ready != nil || report.Holds["host-a"] != "lane_plan_changed" || len(writer.reserved) != 0 || writer.calls != maxLaneReplans+1 {
+				t.Fatalf("unbounded contention %+v calls=%d", report, writer.calls)
+			}
+			report, err = p.DriveDemand(t.Context(), cfg, demand)
+		}
+		if err != nil || report.Ready == nil || writer.calls != conflicts+1 || len(writer.reserved) != 1 {
+			t.Fatalf("replanning %+v calls=%d err=%v", report, writer.calls, err)
+		}
+	}
+}

@@ -34,7 +34,23 @@ def completed(identity, captured, now):
     return start, end
 
 
-def check(bundle_raw, receipt_raw, reviewed_bundle_sha256, now):
+def check_pair(bundle, case):
+    require(digest(case, 32), "invalid reviewed case")
+    for field, slot in (("waiting_initial", "b"), ("waiting_final", "b"), ("retiring_final", "a")):
+        captured = bundle[field]
+        run = captured["run"]
+        jobs = captured["attempt_jobs"]["jobs"]
+        labels = jobs[0].get("labels")
+        require(run["run_attempt"] == 1 and positive_id(run.get("workflow_id"))
+                and run.get("display_title") == f"garm-qual-{case}-{slot}"
+                and len(jobs) == 1 and isinstance(labels, list) and len(labels) == 2
+                and "self-hosted" in labels and f"garm-qual-pair-{slot}" in labels,
+                "wrong case, attempt or placement labels")
+    require(bundle["waiting_initial"]["run"]["workflow_id"] == bundle["waiting_final"]["run"]["workflow_id"],
+            "waiting workflow changed")
+
+
+def check(bundle_raw, receipt_raw, reviewed_bundle_sha256, now, pair_case=None):
     require(digest(reviewed_bundle_sha256, 64) and
             hashlib.sha256(bundle_raw).hexdigest() == reviewed_bundle_sha256,
             "reviewed bundle digest mismatch")
@@ -66,6 +82,8 @@ def check(bundle_raw, receipt_raw, reviewed_bundle_sha256, now):
     # execution states and a numeric assigned runner establish actual execution.
     started_a, ended_a = completed(prior, bundle["retiring_final"], now)
     started_b, _ = completed(wait, bundle["waiting_final"], now)
+    if pair_case is not None:
+        check_pair(bundle, pair_case)
     blocked_at = parse_time(receipt["queued_at"])
     require(parse_time(wait["declared_at"]) < started_a <= observed and started_a <= blocked_at
             and max(blocked_at, observed) < ended_a < released < started_b <= deadline,
@@ -77,10 +95,11 @@ def main():
     parser.add_argument("--bundle", required=True)
     parser.add_argument("--receipt", required=True)
     parser.add_argument("--reviewed-bundle-sha256", required=True)
+    parser.add_argument("--pair-case", help="Require the same reviewed disposable pair case and exact slots")
     args = parser.parse_args()
     try:
         check(load_file(args.bundle), load_file(args.receipt), args.reviewed_bundle_sha256,
-              datetime.now(timezone.utc))
+              datetime.now(timezone.utc), args.pair_case)
     except Invalid as exc:
         print(f"BLOCKED: {exc}", file=sys.stderr)
         return 1

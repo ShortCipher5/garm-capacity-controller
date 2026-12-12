@@ -334,18 +334,33 @@ attempt. Failure of that permission withdraws the destination.
 On the fleet listener, a guarded-directory writer with an enrolled
 `guarded_dir_jobs` reader can display up to 64 recently recorded assignments
 per positively observed workflow and 128 across the visible selection, from
-the last 30 days. The read-only worker polls batches of up to four enrolled repositories every four minutes. Larger enrollments rotate across polls with the same per-cycle request budget. These rows use the original stock runner registration,
+the last 30 days. These rows use the original stock runner registration,
 retained START, execution plan and exact GitHub job sighting. A recorded
 assignment can outlive the runner. It retains its last observed phase.
 The size name and revision appear only when the original consumed grant and
 immutable broker profile agree. CPU, RAM and disk reservations come from
-the executed plan. The GitHub timing reader selects at most four enrolled repositories per
-pass. Larger configurations rotate through batches every four minutes after
-the prior pass completes. Each publication shows only that batch. Its live
-authorization and display lease last at most two minutes. At 100 repositories
-one rotation takes at least 100 minutes. Workflows without a positive observation
-in the current batch do not publish archived assignments. Capacity accounting
-and owner counter sampling operate independently of the GitHub batch.
+the executed plan.
+
+The fleet timing reader rotates through pairs of enrolled repositories.
+A healthy pass starts every 80 seconds. It has a 30-second deadline for
+GitHub and at most 53 logical reads. Three passes fit within the previous
+four-minute budget of 160 reads. The worker never overlaps passes or catches
+up missed ticks. A failed timing pass withdraws timing and sizing and delays
+the next start for four minutes. The shared dashboard rate gate still applies.
+Each successful pass also refreshes the bounded sizing review across approved
+repositories using local history. Capacity accounting and original-owner
+counter sampling continue independently.
+
+Each timing publication replaces the prior pair and expires within two
+minutes. At 100 repositories, 50 passes take at least 66 minutes 40 seconds.
+This is a rotating subset, with no continuous timing view for every repository.
+A busy pair can reach the read limit before all attempts are collected. The
+dashboard marks partial coverage and requests partial assignments with
+`X-GARM-CI-Partial-Assignments: leased-v1`. Each displayed workflow must have
+a complete, positive exact attempt in this pass and its own unexpired lease.
+A partial scan cannot authorize other workflows or publish retained trends.
+Older clients receive only timing for a partial pass. Replacing or stopping
+the approved reader invalidates both timing and sizing.
 
 For [active fleet enrollment](guarded-dir-scaling.md#adding-a-repository-to-an-active-guarded-writer),
 the dashboard picks up each newly approved repository in its polling rotation.

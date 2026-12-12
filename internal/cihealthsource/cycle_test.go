@@ -163,6 +163,10 @@ func TestReadCycleSelectsOnlyEnrolledReposAndPreservesReruns(t *testing.T) {
 	if f := got.Facts()[3]; f.Jobs[0].Steps[0].Key.Number != 9 || f.Jobs[0].Key.JobID != jobID {
 		t.Fatal("caller mutated owned snapshot")
 	}
+	fleet, err := ReadFleetCycle(t.Context(), s, []string{"another", "runners"}, from, to, nil)
+	if err != nil || fleet.State() != CycleObserved || len(fleet.Facts()) != len(facts) {
+		t.Fatalf("fleet lost two-repository view: %v, %d facts, %v", fleet.State(), len(fleet.Facts()), err)
+	}
 	onlyAnother.Store(true)
 	one, err := ReadCycle(t.Context(), s, []string{"another"}, from, to)
 	if err != nil || len(one.Facts()) != 2 || one.Facts()[0].Key.RepositoryID != repoID+1 {
@@ -317,11 +321,18 @@ func TestReadCycleInterleavesRunningAndQueuedUnderAttemptCap(t *testing.T) {
 	})
 	got, err := ReadCycle(t.Context(), s, []string{repo.GarmID}, from, to)
 	facts := got.Facts()
+	ordinaryReads := reads.Swap(0)
+	ordinaryDiscovery := discoveryReads.Swap(0)
+	fleet, fleetErr := ReadFleetCycle(t.Context(), s, []string{repo.GarmID}, from, to, nil)
+	if fleetErr != nil || fleet.State() != CyclePartial || len(fleet.Facts()) != (fleetHTTPReads-12)/2 ||
+		discoveryReads.Load() != 6 || reads.Load() > fleetHTTPReads || 3*fleetHTTPReads > maxCycleHTTPReads {
+		t.Fatalf("fleet cycle exceeded its share or lost complete attempts: %v, %d facts, %d reads, %v", fleet.State(), len(fleet.Facts()), reads.Load(), fleetErr)
+	}
 	detailsMu.Lock()
 	defer detailsMu.Unlock()
 	if err != nil || got.State() != CyclePartial || len(facts) != maxCycleAttempts ||
-		len(details) != maxCycleAttempts || discoveryReads.Load() != 6 || reads.Load() > maxCycleHTTPReads {
-		t.Fatalf("unexpected cycle/attempt budget: state %v facts %d details %d discovery reads %d total reads %d: %v", got.State(), len(facts), len(details), discoveryReads.Load(), reads.Load(), err)
+		len(details) != maxCycleAttempts+len(fleet.Facts()) || ordinaryDiscovery != 6 || ordinaryReads > maxCycleHTTPReads {
+		t.Fatalf("unexpected cycle/attempt budget: state %v facts %d details %d discovery reads %d total reads %d: %v", got.State(), len(facts), len(details), ordinaryDiscovery, ordinaryReads, err)
 	}
 	if details[0] != running || details[1] != runID || details[2] != transition {
 		t.Fatalf("running and queued candidates not interleaved: %v", details)

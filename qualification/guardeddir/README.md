@@ -44,10 +44,13 @@ With the inherited-namespace bridge, expect `result == "held"` with `independent
 python3 qualification/guardeddir/run_acceptance.py \
   --manifest /etc/garm-dir/acceptance-manifest.json \
   --mode init-outcome-template \
+  --readiness /var/lib/garm-dir-acceptance/readiness.json \
   --output /var/lib/garm-dir-acceptance/observed-template.json
 ```
 
-Fill every field in the generated JSON from real verified runtime outputs (embed `readiness.json`, record environment digests/versions, baseline status, A active -> B waiting -> A job completion -> A settled intake fence -> A original process & storage retirement -> single atomic release -> B started afterward, plus `lost_ack` and `restart_restore` observed failure injections), and set `"template_status": "observed_complete"`.
+Use a fresh output path for every command. The runner creates owner-only files, refuses overwrites and rejects duplicate JSON keys. On a timeout, inspect the held probe and collect a fresh preflight. The optional `--readiness` imports only a ready record for the same topology. Final verification still checks freshness and evidence.
+
+Fill every remaining field in the generated JSON from real verified runtime outputs (embed `readiness.json`, record environment digests/versions, baseline status, A active -> B waiting -> A job completion -> A settled intake fence -> A original process & storage retirement -> single atomic release -> B started afterward, plus `lost_ack` and `restart_restore` observed failure injections), and set `"template_status": "observed_complete"`.
 
 ## Step 3 — Strictly Verify Observed Installed Outcome (`--mode verify-outcome`)
 
@@ -74,6 +77,12 @@ Record this result with repository validation. Installed acceptance additionally
 ## Operator Rollback
 
 Use `deploy/guarded-dir/rollback-dir-scaling.sh` to pause new placements first without erasing charges or journals.
+
+The [read-only paired job collector](../../deploy/runtime/trusted-job-recovery/README.md#collect-exact-paired-job-observations)
+can capture the original queued B and final A and B attempts for separately
+authorized disposable work. Keep the original assignment and completion
+observations, commissioned identities and physical receipts for independent
+review. A job start timestamp alone cannot establish the assignment instant.
 
 ## Independently witnessed three-job turnover
 

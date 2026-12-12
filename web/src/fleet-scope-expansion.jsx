@@ -46,6 +46,8 @@ function ImpactSummary({ preview }) {
     <dt>Repository</dt><dd><code>{preview.repository_id}</code>{detach
       ? impact.repository_removed ? " (unlinked from controller policy; last pool removed)" : " (retained; other pools remain)"
       : impact.new_repository ? " (newly linked, cap 0 until enabled)" : " (existing repository, new pool starts at cap 0)"}</dd>
+    {!impact.new_repository && !impact.repository_removed && <><dt>Paused repositories</dt>
+      <dd>Changing pools clears saved resume limits. If paused, review and set new limits in repository policy before resuming.</dd></>}
     <dt>Pool</dt><dd><code>{preview.pool_id}</code>{detach ? " (detached from placement)" : ""}</dd>
     {!detach && <><dt>Group limits</dt><dd>{impact.group_limits.cpu_millis}m CPU · {impact.group_limits.ram_mib} MiB RAM · {impact.group_limits.disk_mib || "unbounded"} MiB disk · {impact.group_limits.runners} runner(s)</dd></>}
     <dt>Shared server group</dt><dd><code>{preview.group_id}</code>{impact.new_group ? " (new)" : ""}</dd>

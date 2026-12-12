@@ -611,30 +611,37 @@ pins. A historical receipt check cannot authorize a new release.
    originals settle under the original owners. Account for every pending
    operation and charge, including held capacity. On an old unbound lane,
    complete drain on the original version before attempting the upgrade.
-2. With writer shutdown verified, archive the **current active v33** using
-   a consistent SQLite snapshot plus its lineage file. For example, an
-   operator with authorized local read access can use a new private directory
-   on separate backup storage. `BACKUP_ROOT` below is an existing secure
-   directory. Use a trusted path without spaces or SQL metacharacters for
-   this example. Preserve authoritative host-side journals, policy, public
-   pins and external fence/custody checkpoints separately under their owners.
+2. With writer shutdown verified, export the **current active v33** using
+   the ledger CLI. Keep the original identity file, host-side journals,
+   policy, public pins and external fence and custody checkpoints separately
+   under their owners. Use a trusted existing private backup root.
 
    ```sh
    set -eu
    umask 077
    snapdir=$(mktemp -d "$BACKUP_ROOT/guarded-v33.XXXXXXXX")
-   sqlite3 -readonly "$STOPPED_WRITER_DB" ".backup '$snapdir/writer.db'"
-   sqlite3 -readonly "$snapdir/writer.db" 'PRAGMA user_version; PRAGMA integrity_check; PRAGMA foreign_key_check;'
+   capacity-ledger backup --source "$STOPPED_WRITER_DB" --destination "$snapdir/writer.db"
    sha256sum "$snapdir/writer.db"
+   capacity-ledger assess-recovery --source "$snapdir/writer.db"
    ```
 
-   Require schema 33, integrity `ok` and zero foreign-key violations. Recover
-   that snapshot to a **new isolated path** on a network-isolated review
-   machine, check its hash, repeat the read-only queries above and reconcile
-   the known originals and releases against the retained host journals.
-   This copy can carry the active lineage marker. Physically prevent it from
-   serving or replaying work. A historical copy cannot establish later
-   custody or dispatch. Keep evidence of both the readback and fencing test.
+   Preserve the original digest with the independent reviewer. After verifying
+   all writers and replay paths are fenced, rehearse restoration in isolation.
+   Use a fresh private destination on the review machine.
+
+   ```sh
+   capacity-ledger restore --source "$snapdir/writer.db" --destination "$REVIEW_ROOT/restored.db" --old-writers-fenced
+   capacity-ledger assess-recovery --source "$REVIEW_ROOT/restored.db"
+   ```
+
+   Compare global charges and every page of reservations against the backup,
+   signed original receipts and later host journals. Use `--after` with
+   `next_after` until the last page. Preserve both artifacts offline.
+   An unsupported legacy release or missing key requires investigation with
+   the original writer and custody owners. Treat exit 3 as uncertain and
+   inspect the destination before using a fresh path. Keep the original
+   canonical state for upgrade and rollback. If that state is lost, keep
+   admission closed and follow the [recovery decision](../../docs/backup-restore.md#loss-of-the-canonical-writer).
 3. For a separately supported **offline v32** input, run
    `capacity-ledger backup --source OLD --destination NEW_BACKUP` and
    `capacity-ledger restore --source NEW_BACKUP --destination NEW_RESTORE --old-writers-fenced`

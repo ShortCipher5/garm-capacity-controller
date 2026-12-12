@@ -55,6 +55,28 @@ Set `host_observations` under `admin` in the ordinary gateway configuration or `
 
 CPU non-idle includes I/O wait and steal. Load averages cover one, five and fifteen minutes. Memory availability uses Linux `MemAvailable`. Storage capacity covers `/`. Disk throughput uses the exact root block device in Linux diskstats and is absent when the filesystem cannot be matched to one block device. The observer continues to provide separately reviewed pressure diagnostics where enabled. [Observer dashboard](observer-dashboard.md)
 
+### Update active writer OS monitoring
+
+To add or revoke OS readers without restarting the active writer, configure
+`fleet_dashboard.host_observation_roster_file` with an absolute path outside
+the enrollment directory. Leave `host_observations.hosts` empty. Keep
+`ssh_key_files` and `retention_days` in the protected startup configuration.
+Precommission the credential aliases needed for later hosts.
+
+The private roster is a JSON object with `writer_generation` set to the
+current numeric generation and `hosts` in the format above. Begin with an
+empty object for `hosts`. After enrollment, independently verify the OS and
+signer, read the binding sequence from the authenticated overview, then
+atomically replace the file in a trusted directory. Use the writer owner
+and mode 0600. Remove a host from the roster to stop subsequent probes.
+
+Each sweep loads the roster again. A missing, malformed or wrong-generation
+file disables those OS probes. A changed roster during a sweep discards
+in-flight OS samples. Ledger observations continue. Recheck the file,
+credential alias, current binding sequence and writer generation when metrics
+are unavailable. Rotating the credential file allowlist requires a reviewed
+startup configuration change.
+
 ## Verification
 
 ```sh

@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/mattn/go-sqlite3"
 )
 
 func sqliteFixtureStore(t *testing.T, config Config, ready bool) *SQLiteStore {
@@ -609,5 +611,38 @@ func TestSQLiteSnapshotExpiresReadinessWithoutAdmission(t *testing.T) {
 	}
 	if _, err := s.Admit(context.Background(), request("still-blocked")); !errors.Is(err, ErrReconciliation) {
 		t.Fatal("expired snapshot readiness silently reopened")
+	}
+}
+
+func TestBeginSQLiteWriteRetriesOnlyBusyBeforeTransaction(t *testing.T) {
+	busy := sqlite3.Error{Code: sqlite3.ErrBusy}
+	for _, tc := range []struct {
+		name      string
+		failure   error
+		cancel    bool
+		wantCalls int
+		wantErr   error
+	}{
+		{"contended", busy, false, 4, busy},
+		{"cancelled", busy, true, 1, context.Canceled},
+		{"locked", sqlite3.Error{Code: sqlite3.ErrLocked}, false, 1, sqlite3.Error{Code: sqlite3.ErrLocked}},
+		{"uncertain", ErrUncertain, false, 1, ErrUncertain},
+		{"acquired", nil, false, 1, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			calls := 0
+			_, err := beginSQLiteWrite(ctx, 4, func() (*sql.Tx, error) {
+				calls++
+				if tc.cancel {
+					cancel()
+				}
+				return nil, tc.failure
+			})
+			if calls != tc.wantCalls || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("calls=%d err=%v", calls, err)
+			}
+		})
 	}
 }

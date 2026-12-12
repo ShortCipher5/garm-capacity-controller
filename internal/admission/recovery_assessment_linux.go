@@ -3,6 +3,9 @@ package admission
 import (
 	"context"
 	"database/sql"
+	"encoding/binary"
+	"errors"
+	"os"
 )
 
 // RecoveryAssessment is advisory evidence from one read-only ledger snapshot.
@@ -10,6 +13,10 @@ import (
 // to resume. Entries include all reservations (not only visibly failed ones):
 // a confirmed create is not proof that the resource is still present or idle.
 type RecoveryAssessment struct {
+	// For disabled v33 artifacts, include the entire ledger charge even
+	// when a page contains no reservations (e.g. a reserved DIR lane).
+	ArtifactKind     string          `json:"artifact_kind,omitempty"`
+	GlobalAllocated  *Resources      `json:"global_allocated,omitempty"`
 	Entries          []RecoveryEntry `json:"entries"`
 	NextAfter        string          `json:"next_after,omitempty"`
 	ResumeAuthorized bool            `json:"resume_authorized"`
@@ -47,12 +54,48 @@ func AssessRecoverySQLiteFile(ctx context.Context, source, after string, limit i
 		return RecoveryAssessment{}, err
 	}
 	store := &SQLiteStore{path: path}
+	// Only a finalized standalone v33 export is eligible. Route by the
+	// header without opening an active WAL ledger or creating sidecars.
+	// readTransaction independently checks the actual SQLite snapshot's
+	// application ID and version, including committed WAL for ordinary v32.
+	file, err := os.Open(path)
+	if err != nil {
+		return RecoveryAssessment{}, err
+	}
+	var header [64]byte
+	_, err = file.ReadAt(header[:], 0)
+	file.Close()
+	if err != nil {
+		return RecoveryAssessment{}, err
+	}
+	if binary.BigEndian.Uint32(header[60:]) == sqliteTier1ActiveVersion {
+		if header[18] != 1 || header[19] != 1 {
+			return RecoveryAssessment{}, ErrRuntimeLineage
+		}
+		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+			if _, err := os.Lstat(path + suffix); !errors.Is(err, os.ErrNotExist) {
+				return RecoveryAssessment{}, ErrRuntimeLineage
+			}
+		}
+		store.expectedVersion = sqliteTier1ActiveVersion
+	}
 	result := RecoveryAssessment{Entries: []RecoveryEntry{}, Blockers: []string{
 		"external_writer_fence_unverified", "fresh_complete_physical_inventory_required",
 		"job_assignment_and_completion_authority_unqualified", "retirement_finalizer_unimplemented",
 		"backup_or_restore_artifacts_cannot_be_activated",
 	}}
 	err = store.readTransaction(ctx, func(tx *sql.Tx) error {
+		if store.expectedSchemaVersion() == sqliteTier1ActiveVersion {
+			kind, allocated, err := assessTier1Artifact(ctx, tx)
+			if err != nil {
+				return err
+			}
+			result.ArtifactKind, result.GlobalAllocated = kind, &allocated
+			result.Blockers = []string{
+				"external_writer_fence_unverified", "fresh_complete_physical_inventory_required",
+				"post_backup_execution_history_unverified", "backup_or_restore_artifacts_cannot_be_activated",
+			}
+		}
 		rows, err := tx.QueryContext(ctx, `SELECT r.request_key,r.pool,r.host,r.state,
    COALESCE(d.state,'not_dispatched'),
    (SELECT COUNT(*) FROM inventory i WHERE i.reservation_key=r.request_key),
@@ -92,4 +135,56 @@ func AssessRecoverySQLiteFile(ctx context.Context, source, after string, limit i
 		return RecoveryAssessment{}, err
 	}
 	return result, nil
+}
+
+// assessTier1Artifact verifies historical evidence only. Neither a writer
+// identity nor a runtime-bound store is required or constructed.
+func assessTier1Artifact(ctx context.Context, tx *sql.Tx) (string, Resources, error) {
+	var kind, lineage string
+	if err := tx.QueryRowContext(ctx, `SELECT runtime_kind,lineage_id FROM ledger_lineage JOIN metadata USING(id)
+		WHERE id=1 AND ready=0 AND nonce='' AND began_at=''`).Scan(&kind, &lineage); err != nil || !nonZeroDigest(lineage) {
+		return "", Resources{}, ErrRuntimeLineage
+	}
+	var offset int
+	switch kind {
+	case "archive":
+	case "restored":
+		offset = 1
+	default:
+		return "", Resources{}, ErrRuntimeLineage
+	}
+	// Restore appends exactly one event to the original archive.
+	var valid bool
+	if tx.QueryRowContext(ctx, `SELECT
+		(SELECT kind='backup_created' AND request_key='' FROM audit ORDER BY sequence DESC LIMIT 1 OFFSET ?) AND
+		(?=0 OR (SELECT kind='backup_restored' AND request_key='' FROM audit ORDER BY sequence DESC LIMIT 1))`, offset, offset).Scan(&valid) != nil || !valid {
+		return "", Resources{}, ErrRuntimeLineage
+	}
+	if err := sqliteCheckTier1Contents(tx, lineage); err != nil {
+		return "", Resources{}, err
+	}
+	if err := sqliteReleaseCheck(ctx, sqliteTier1ActiveVersion)(tx); err != nil {
+		return "", Resources{}, err
+	}
+	config, _, _, _, err := sqliteMetadata(tx)
+	if err != nil {
+		return "", Resources{}, err
+	}
+	reservations, err := sqliteReservations(tx)
+	if err != nil {
+		return "", Resources{}, err
+	}
+	inventory, err := sqliteInventory(tx)
+	if err != nil {
+		return "", Resources{}, err
+	}
+	released, err := sqliteReleasedKeys(tx)
+	if err != nil {
+		return "", Resources{}, err
+	}
+	allocated, err := sqliteAllocationsWithGrants(tx, config, reservations, inventory, released)
+	if err != nil {
+		return "", Resources{}, err
+	}
+	return kind, allocated.Global, nil
 }

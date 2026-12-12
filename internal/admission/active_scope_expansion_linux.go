@@ -501,6 +501,15 @@ func evaluateActiveScopeEnrollmentTx(tx *sql.Tx, act Tier1ActivationRecord, auth
 	} else if in.NewGroup != nil || group.ParentID != "" {
 		return out, ErrActiveScopeConflict
 	}
+	if !out.Impact.NewHost && (!groupExists || !slices.Contains(group.Hosts, in.Host)) {
+		allocated, err := groupEditAllocations(tx, config)
+		if err != nil {
+			return out, err
+		}
+		if allocated.Hosts[in.Host] != (Resources{}) {
+			out.Blockers = append(out.Blockers, "This server has retained charges. Drain it and confirm authoritative release before joining another group.")
+		}
+	}
 	out.Impact.GroupLimits = group.Limit
 	repoIdx := slices.IndexFunc(policy.Repositories, func(r BrokerRepositoryPolicy) bool { return r.ID == in.RepositoryID })
 	if repoIdx < 0 {
@@ -514,6 +523,18 @@ func evaluateActiveScopeEnrollmentTx(tx *sql.Tx, act Tier1ActivationRecord, auth
 		}
 		out.Impact.RepositoryWeight = repo.Weight
 		out.Impact.RepositoryPriority = repo.Priority
+		// A repository selection also owns future pools. Enrollment may
+		// extend its commissioned outer group, never an operator's subgroup.
+		for _, g := range policy.Groups {
+			if !slices.Contains(g.Repositories, in.RepositoryID) {
+				continue
+			}
+			if g.ParentID == "" && g.ID != in.GroupID {
+				out.Blockers = append(out.Blockers, fmt.Sprintf("Commissioned group %q owns every pool in this repository. Request a recipe for that group.", g.Name))
+			} else if g.ParentID != "" && (g.ParentID != in.GroupID || !slices.Contains(g.Hosts, in.Host)) {
+				out.Blockers = append(out.Blockers, fmt.Sprintf("Scaling group %q selects this whole repository and cannot place the new pool. In Shared server groups, select the existing pools individually instead of the repository. Save the policy and review enrollment again.", g.Name))
+			}
+		}
 	}
 	if in.Birth != nil {
 		b := *in.Birth
@@ -576,6 +597,9 @@ func (s *SQLiteStore) EnrollActiveScope(ctx context.Context, env Tier1WriterEnve
 		}
 		if review.Review != in.Review {
 			return nil, ErrActiveScopeConflict
+		}
+		if len(review.Blockers) > 0 {
+			return nil, ErrActiveScopeBlocked
 		}
 		if in.Birth != nil {
 			b := *in.Birth
@@ -870,7 +894,10 @@ func checkActiveScopeDetachmentTx(tx *sql.Tx, act Tier1ActivationRecord, auth Ti
 			out.Blockers = append(out.Blockers, "Retained charges remain on the server. Verify retirement and reconcile before removing its last pool.")
 		}
 	}
-	if _, err := detachedScopeGroups(policy.Groups, in, removeHost, removeRepo); err != nil {
+	if !removeHost && !hasSiblingGroupRoute(act.Spec, in) && allocated.Hosts[in.Host] != (Resources{}) {
+		out.Blockers = append(out.Blockers, "Removing this server from its shared group changes how retained charges are counted. Drain the server and reconcile all its pools before detaching.")
+	}
+	if _, err := detachedScopeGroups(policy.Groups, in, act.Spec, removeHost, removeRepo); err != nil {
 		out.Blockers = append(out.Blockers, "Move remaining group members to an eligible server before detaching this scope.")
 	}
 	out.Impact.HostBudget = config.Hosts[in.Host].Budget
@@ -964,7 +991,7 @@ func (s *SQLiteStore) DetachActiveScope(ctx context.Context, env Tier1WriterEnve
 		} else {
 			next.Repositories[repoIdx] = repo
 		}
-		next.Groups, err = detachedScopeGroups(next.Groups, in, removeHost, removeRepo)
+		next.Groups, err = detachedScopeGroups(next.Groups, in, act.Spec, removeHost, removeRepo)
 		if err != nil {
 			return nil, err
 		}
@@ -1013,15 +1040,27 @@ func (s *SQLiteStore) DetachActiveScope(ctx context.Context, env Tier1WriterEnve
 	return out, replay, seq, nil
 }
 
+// A shared host may keep serving another outer group after losing its last
+// route in this one. Check both promoted and prospective routes, ignoring
+// detached identities preserved solely for their history.
+func hasSiblingGroupRoute(spec Tier1ActivationSpec, in ActiveScopeDetachment) bool {
+	sibling := func(host, group, pool string) bool {
+		return host == in.Host && group == in.GroupID && pool != in.PoolID && !spec.IsPoolDetached(pool)
+	}
+	return slices.ContainsFunc(spec.Scopes, func(sc Tier1ScopePin) bool { return sibling(sc.Host, sc.GroupID, sc.PoolID) }) ||
+		slices.ContainsFunc(spec.BirthScopes, func(b Tier1BirthScope) bool { return sibling(b.Scope.Host, b.Scope.GroupID, b.Scope.PoolID) })
+}
+
 // Removing a route must not revoke sibling placements or silently drop
 // limits on unrelated members. A group with members needs a replacement
 // host before its last server can be removed.
-func detachedScopeGroups(groups []ServerGroup, in ActiveScopeDetachment, removeHost, removeRepo bool) ([]ServerGroup, error) {
+func detachedScopeGroups(groups []ServerGroup, in ActiveScopeDetachment, spec Tier1ActivationSpec, removeHost, removeRepo bool) ([]ServerGroup, error) {
+	leaveGroup := !hasSiblingGroupRoute(spec, in)
 	kept := make([]ServerGroup, 0, len(groups))
 	dropped := map[string]bool{}
 	for _, g := range groups {
 		hadMembers := len(g.Pools)+len(g.Repositories) > 0
-		if removeHost {
+		if removeHost || leaveGroup && (g.ID == in.GroupID || g.ParentID == in.GroupID) {
 			g.Hosts = removeString(g.Hosts, in.Host)
 		}
 		g.Pools = removeString(g.Pools, in.PoolID)
