@@ -71,3 +71,31 @@ reformat a host, or restore over a newer live generation to undo an upgrade.
 Hosted qualification remains deferred. Review the exact combined SHA,
 required checks, stock compatibility, operator browser journeys and separate
 installed DIR and ZFS evidence before any release decision.
+
+## Final integration checks and ownership
+
+* The source review found stale-job replay and enrollment reload gaps.
+  The writer now records the unclaimed refusal before replanning. A
+  suspended scope retains its original readers and ownership. Recheck
+  installed approvals on explicit reload and after each enrollment commit.
+  Keep the original protected files available across restart and retirement.
+* Two spare pools can exceed a lowered shared ceiling. The allocator
+  now requests signed withdrawal of an exact excess original. The low
+  headroom exception applies only to withdrawal with the original seal.
+  The operator must retain approval keys and verify the physical backing
+  floor for each host. Never count a prepared image as a registered runner.
+* The first combined turnover check failed on sizing text after the
+  freshness change. Chromium now verifies the selected cohort, exact
+  retry count and confidence. The next check exposed the v33 backup
+  rejection. The [offline exporter](backup-restore.md) now checks staged
+  retirement receipts and preserves unknown charges through disabled
+  restore. Legacy fixed DIR release histories lack verification keys
+  and remain excluded. There is no live restore activation procedure.
+* The [turnover verifier](../qualification/guardeddir/README.md)
+  authenticates an independent signed snapshot witness and compares
+  original stock registrations, assigned jobs and release order. Local
+  tests use disposable keys. Site reviewers must independently witness
+  the installed run, including failure injections and original custody.
+* Release reviewers own the hosted exact-revision matrix and branch
+  approval. Site owners separately authorize commissioning and installed
+  DIR and ZFS trials. Keep rollout disabled until both reviews pass.
