@@ -40,6 +40,8 @@ type ServerConfig struct {
 // v33 Tier 1 ledger. Every mutation passes through one BEGIN IMMEDIATE
 // transaction enforcing generation, role, scope, operation ID, digest, and CAS.
 type Server struct {
+	laneApproval        sync.RWMutex
+	suspendedDirPools   map[string]bool
 	mu                  sync.Mutex
 	store               *admission.SQLiteStore
 	nativeStock         *gateway.NativeStock
@@ -454,6 +456,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var charges []admission.BrokerPlanningCharge
 		var work []admission.LanePlanningWork
 		var err error
+		suspended := s.SuspendedDirPools()
 		var routes map[string]LanePlanningRoute
 		var readyJobs map[string]int64
 		if role == admission.Tier1RoleOwner || role == admission.Tier1RoleBirth {
@@ -461,7 +464,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			routes = map[string]LanePlanningRoute{}
 			s.mu.Lock()
 			for k, t := range s.dirLaneTemplates {
-				if act.Spec.IsPoolDetached(k.pool) {
+				if act.Spec.IsPoolDetached(k.pool) || suspended[k.pool] {
 					continue
 				}
 				routes[k.pool] = LanePlanningRoute{Host: k.host, Group: t.Route.Allocation.GroupID, Workflows: append([]int64(nil), t.AllowedWorkflowIDs...)}
@@ -493,7 +496,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				prepPools[b.Scope.PoolID] = b.Scope.Host
 			}
 		}
-		writeJSON(w, http.StatusOK, PlanningStateResponse{PreparationPools: prepPools, ReadyDirJobs: readyJobs, ConcurrentDirPools: act.Spec.ConcurrentDirPools, Generation: auth.Generation, State: state, Charges: charges, LaneWork: work, LaneRoutes: routes, WorkflowBoundPools: workflowBound})
+		writeJSON(w, http.StatusOK, PlanningStateResponse{SuspendedDirPools: suspended, PreparationPools: prepPools, ReadyDirJobs: readyJobs, ConcurrentDirPools: act.Spec.ConcurrentDirPools, Generation: auth.Generation, State: state, Charges: charges, LaneWork: work, LaneRoutes: routes, WorkflowBoundPools: workflowBound})
 
 	case RouteGrantState:
 		if r.Method != http.MethodGet {

@@ -79,6 +79,20 @@ func TestTier2MonitorAdoptionRevokesAtomicallyWithEnrollmentAndRejectsReplacemen
 		ObserverServerSPKISHA: pin("3"),
 		ObserverClientSPKISHA: pin("4"),
 	}
+	for _, mode := range []string{"enabled", "draining"} {
+		if err := store.SetHostMode(ctx, enrolled.HostID, mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.RecordTier2MonitorAdoption(ctx, rec); err != ErrConflict {
+			t.Fatalf("adopted after host changed to %s: %v", mode, err)
+		}
+		if _, found, err := store.ActiveTier2MonitorAdoption(ctx, enrolled.HostID); err != nil || found {
+			t.Fatalf("unexpected adoption: %v %v", found, err)
+		}
+	}
+	if err := store.SetHostMode(ctx, enrolled.HostID, "disabled"); err != nil {
+		t.Fatal(err)
+	}
 	saved, err := store.RecordTier2MonitorAdoption(ctx, rec)
 	if err != nil || saved.ConnectedEnrollmentID != enrolled.ID || saved.AdoptedAt.IsZero() {
 		t.Fatalf("failed to adopt compatible monitor: %+v, %v", saved, err)
@@ -87,6 +101,17 @@ func TestTier2MonitorAdoptionRevokesAtomicallyWithEnrollmentAndRejectsReplacemen
 	again, err := store.RecordTier2MonitorAdoption(ctx, rec)
 	if err != nil || again != saved {
 		t.Fatalf("exact monitor re-adoption failed: %+v, %v", again, err)
+	}
+	// Enabling after a successful adoption must preserve the original
+	// monitoring identity for ongoing work. Only new writes are fenced.
+	if err := store.SetHostMode(ctx, enrolled.HostID, "enabled"); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := store.ActiveTier2MonitorAdoption(ctx, enrolled.HostID); err != nil || !found || got != saved {
+		t.Fatalf("active identity lost after enable: %+v %v", got, err)
+	}
+	if err := store.SetHostMode(ctx, enrolled.HostID, "disabled"); err != nil {
+		t.Fatal(err)
 	}
 	// Different boot/machine claiming the same host without revocation conflicts.
 	replaced := rec

@@ -8,16 +8,17 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
-	"sort"
+	"reflect"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirinventory"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
 )
@@ -35,53 +36,105 @@ type fleetEnrollmentBundle struct {
 	parsedRecipe *adminview.BrokerProfileRecipe
 }
 
-func loadFleetEnrollmentBundles(dash *writerFleetDashboardConfig) []fleetEnrollmentBundle {
-	if dash == nil || dash.EnrollmentDir == "" || !filepath.IsAbs(dash.EnrollmentDir) {
-		return nil
+// A malformed, ambiguous or unreadable staged file must not masquerade as
+// an empty, successfully reloaded directory.
+func loadFleetEnrollmentBundles(dash *writerFleetDashboardConfig) ([]fleetEnrollmentBundle, error) {
+	if dash == nil || dash.EnrollmentDir == "" {
+		return nil, nil
 	}
 	info, err := os.Lstat(dash.EnrollmentDir)
-	if err != nil || !info.IsDir() || info.Mode().Perm()&0022 != 0 {
-		return nil
+	if err != nil || !filepath.IsAbs(dash.EnrollmentDir) || filepath.Clean(dash.EnrollmentDir) != dash.EnrollmentDir || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return nil, errConfig
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Uid != uint32(os.Geteuid()) {
+		return nil, errConfig
 	}
 	entries, err := os.ReadDir(dash.EnrollmentDir)
 	if err != nil || len(entries) > 128 {
-		return nil
+		return nil, errConfig
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	var out []fleetEnrollmentBundle
-	seen := map[string]bool{}
+	seen, templates, recipes := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(name, ".json") || len(out) >= 128 {
+		if !strings.HasSuffix(name, ".json") {
 			continue
 		}
 		raw, err := securefiles.Read(filepath.Join(dash.EnrollmentDir, name), 1<<20)
-		if err != nil {
-			continue
-		}
 		var b fleetEnrollmentBundle
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.DisallowUnknownFields()
-		if dec.Decode(&b) != nil || dec.Decode(new(any)) != io.EOF || b.ID == "" || len(b.ID) > 128 {
-			continue
-		}
-		if seen[b.ID] {
-			return nil
+		if err != nil || gatewayrpc.Decode(bytes.NewReader(raw), &b) != nil || b.ID == "" || len(b.ID) > 128 || seen[b.ID] {
+			return nil, errConfig
 		}
 		seen[b.ID] = true
 		if len(b.ProfileRecipe) > 0 {
-			recipes, err := adminview.ParseBrokerProfileRecipes(append([]byte("["), append(b.ProfileRecipe, ']')...))
-			if err != nil || len(recipes) != 1 {
-				continue
+			parsed, err := adminview.ParseBrokerProfileRecipes(append([]byte("["), append(b.ProfileRecipe, ']')...))
+			if err != nil || len(parsed) != 1 || recipes[parsed[0].ID] {
+				return nil, errConfig
 			}
-			b.parsedRecipe = &recipes[0]
+			recipes[parsed[0].ID] = true
+			b.parsedRecipe = &parsed[0]
+		}
+		if b.LaneTemplate != nil {
+			pool := b.LaneTemplate.Route.Allocation.GARMPoolID
+			if pool == "" || !b.LaneTemplate.LaneTemplateOnly || templates[pool] {
+				return nil, errConfig
+			}
+			templates[pool] = true
 		}
 		if b.Inventory == nil && b.LaneTemplate == nil && b.parsedRecipe == nil {
-			continue
+			return nil, errConfig
 		}
 		out = append(out, b)
 	}
-	return out
+	return out, nil
+}
+
+var errStagedLaneSuspended = errors.New("enrollment approval or template withdrawn")
+
+type installedFleetTemplate struct {
+	config  writerGuardedDirConfig
+	rollout tier1writer.GuardedDirRolloutPolicy
+}
+
+// Static and staged inventory readers must agree on the exact configuration.
+// Distinct physical hosts cannot share a machine identity or inventory key.
+func (m *fleetEnrollmentManager) inventoryConfigs(bundles []fleetEnrollmentBundle) (map[string]dirinventory.ClientConfig, error) {
+	inventory := map[string]dirinventory.ClientConfig{}
+	identity, pin := map[string]string{}, map[string]string{}
+	add := func(host string, c dirinventory.ClientConfig) bool {
+		if host == "" || host != c.Host || !isHex32(c.HostIdentitySHA256) || !isHex32(c.ServerSPKI) {
+			return false
+		}
+		if prior, ok := inventory[host]; ok {
+			return prior == c
+		}
+		if identity[c.HostIdentitySHA256] != "" || pin[c.ServerSPKI] != "" {
+			return false
+		}
+		inventory[host] = c
+		identity[c.HostIdentitySHA256], pin[c.ServerSPKI] = host, host
+		return true
+	}
+	for host, c := range m.cfg.GuardedDirInventory {
+		if !add(host, c) {
+			return nil, errConfig
+		}
+	}
+	for _, b := range bundles {
+		if c := b.Inventory; c != nil && !add(c.Host, *c) {
+			return nil, errConfig
+		}
+	}
+	for _, b := range bundles {
+		if r := b.parsedRecipe; r != nil && r.FirstBirth != nil {
+			scope := r.FirstBirth.Host.Scope
+			if inventory[scope.Host].HostIdentitySHA256 != scope.HostIdentitySHA256 {
+				return nil, errConfig
+			}
+		}
+	}
+	return inventory, nil
 }
 
 type fleetEnrollmentManager struct {
@@ -91,21 +144,23 @@ type fleetEnrollmentManager struct {
 	reconciler *tier1writer.GuardedDirInventoryReconciler
 	jobs       *demandobserver.FleetJobSources
 	handler    *adminview.Handler
-	hosts      map[string]func()
-	templates  map[string]bool
+	hosts      map[string]dirinventory.ClientConfig
+	templates  map[string]installedFleetTemplate
 	closes     []func()
 }
 
 func newFleetEnrollmentManager(srv *tier1writer.Server, cfg writerServeConfig, reconciler *tier1writer.GuardedDirInventoryReconciler, jobs *demandobserver.FleetJobSources, handler *adminview.Handler) *fleetEnrollmentManager {
 	return &fleetEnrollmentManager{
 		srv: srv, cfg: cfg, reconciler: reconciler, jobs: jobs, handler: handler,
-		hosts: map[string]func(){}, templates: map[string]bool{},
+		hosts: map[string]dirinventory.ClientConfig{}, templates: map[string]installedFleetTemplate{},
 	}
 }
 
 // currentRecipe rejects a removed or ambiguous recipe even if a previous
 // directory load retained its reader for an existing allocation.
-func (m *fleetEnrollmentManager) currentRecipe(id string) (adminview.BrokerProfileRecipe, bool) {
+func (m *fleetEnrollmentManager) currentRecipe(ctx context.Context, id, bootID string) (adminview.BrokerProfileRecipe, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	var found adminview.BrokerProfileRecipe
 	dash := m.cfg.FleetDashboard
 	if dash.BrokerProfileRecipesFile != "" {
@@ -119,7 +174,10 @@ func (m *fleetEnrollmentManager) currentRecipe(id string) (adminview.BrokerProfi
 			}
 		}
 	}
-	bundles := loadFleetEnrollmentBundles(dash)
+	bundles, err := loadFleetEnrollmentBundles(dash)
+	if err != nil {
+		return adminview.BrokerProfileRecipe{}, false
+	}
 	for _, bundle := range bundles {
 		if r := bundle.parsedRecipe; r != nil && r.ID == id {
 			if found.ID != "" {
@@ -130,6 +188,16 @@ func (m *fleetEnrollmentManager) currentRecipe(id string) (adminview.BrokerProfi
 	}
 	if found.FirstBirth != nil {
 		scope := found.FirstBirth.Host.Scope
+		inventory, err := m.inventoryConfigs(bundles)
+		if err != nil || m.reconciler == nil || inventory[scope.Host].HostIdentitySHA256 != scope.HostIdentitySHA256 {
+			return adminview.BrokerProfileRecipe{}, false
+		}
+		if _, static := m.cfg.GuardedDirInventory[scope.Host]; !static && m.hosts[scope.Host] != inventory[scope.Host] {
+			return adminview.BrokerProfileRecipe{}, false
+		}
+		if bootID != "" && !m.reconciler.VerifyEnrollmentHost(ctx, scope.Host, scope.HostIdentitySHA256, bootID) {
+			return adminview.BrokerProfileRecipe{}, false
+		}
 		for _, b := range bundles {
 			cfg := b.LaneTemplate
 			if cfg == nil || cfg.Route.Allocation.GARMPoolID != scope.PoolID {
@@ -159,15 +227,46 @@ func (m *fleetEnrollmentManager) Load(ctx context.Context) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	bundles := loadFleetEnrollmentBundles(m.cfg.FleetDashboard)
-	if len(bundles) == 0 {
-		if info, err := os.Lstat(m.cfg.FleetDashboard.EnrollmentDir); err != nil || !info.IsDir() {
-			return errConfig
+	approvals, approvalErr := loadFleetJobApprovals(m.cfg.FleetDashboard)
+	bundles, bundleErr := loadFleetEnrollmentBundles(m.cfg.FleetDashboard)
+	staged := map[string]*writerGuardedDirConfig{}
+	for _, b := range bundles {
+		if b.LaneTemplate != nil {
+			staged[b.LaneTemplate.Route.Allocation.GARMPoolID] = b.LaneTemplate
 		}
 	}
-	approvals, err := loadFleetJobApprovals(m.cfg.FleetDashboard)
+	// A failed reload never lifts a previous suspension. Withdrawal of an
+	// independent approval must still take effect during a staging error.
+	var restore []string
+	withdrawn := false
+	for pool, t := range m.templates {
+		policy, _, err := m.laneAuthority(t.config, approvals, false)
+		denied := approvalErr != nil || err != nil || policy == nil || !reflect.DeepEqual(t.rollout, *policy)
+		if bundleErr != nil && !denied {
+			continue
+		}
+		suspended := denied || !reflect.DeepEqual(staged[pool], &t.config)
+		if suspended {
+			m.srv.SetDirLaneSuspended(pool, true)
+			withdrawn = true
+		} else {
+			restore = append(restore, pool)
+		}
+	}
+	if approvalErr != nil {
+		return approvalErr
+	}
+	if bundleErr != nil {
+		return bundleErr
+	}
+	inventory, err := m.inventoryConfigs(bundles)
 	if err != nil {
 		return err
+	}
+	for host, c := range inventory {
+		if old, loaded := m.hosts[host]; loaded && old != c {
+			return errConfig
+		}
 	}
 	pools := map[string]bool{}
 	var recipes []adminview.BrokerProfileRecipe
@@ -188,6 +287,27 @@ func (m *fleetEnrollmentManager) Load(ctx context.Context) error {
 			recipes = append(recipes, *b.parsedRecipe)
 		}
 	}
+	for host, c := range inventory {
+		if _, static := m.cfg.GuardedDirInventory[host]; static {
+			continue
+		}
+		if _, loaded := m.hosts[host]; loaded {
+			continue
+		}
+		if m.reconciler == nil {
+			return errConfig
+		}
+		client, err := c.Open()
+		if err != nil {
+			return err
+		}
+		if err := m.reconciler.RegisterHost(host, client.Inventory); err != nil {
+			client.Close()
+			return err
+		}
+		m.hosts[host] = c
+		m.closes = append(m.closes, client.Close)
+	}
 	if len(recipes) > 0 && m.handler != nil {
 		if err := m.handler.AddFleetProfileRecipes(recipes); err != nil {
 			return err
@@ -195,36 +315,13 @@ func (m *fleetEnrollmentManager) Load(ctx context.Context) error {
 	}
 	var trust *tls.Config
 	for _, b := range bundles {
-		if b.Inventory != nil {
-			host := b.Inventory.Host
-			if _, ok := m.hosts[host]; !ok {
-				client, err := b.Inventory.Open()
-				if err != nil {
-					return err
-				}
-				if m.reconciler == nil {
-					client.Close()
-					return errConfig
-				}
-				if err := m.reconciler.RegisterHost(host, client.Inventory); err != nil {
-					client.Close()
-					if !errors.Is(err, tier1writer.ErrConflict) {
-						return err
-					}
-				} else {
-					m.hosts[host] = client.Close
-					m.closes = append(m.closes, client.Close)
-				}
-			}
-		}
 		if b.LaneTemplate != nil {
 			cfg := *b.LaneTemplate
 			if !cfg.LaneTemplateOnly {
 				return errConfig
 			}
 			a := cfg.Route.Allocation
-			key := a.Host + "\x00" + a.GARMPoolID
-			if m.templates[key] {
+			if _, ok := m.templates[a.GARMPoolID]; ok {
 				continue
 			}
 			// A staged bundle may be loaded before the operator enrolls its
@@ -277,8 +374,14 @@ func (m *fleetEnrollmentManager) Load(ctx context.Context) error {
 				m.srv.RemoveDirLaneTemplate(a.Host, a.GARMPoolID)
 				return err
 			}
-			m.templates[key] = true
+			m.templates[a.GARMPoolID] = installedFleetTemplate{config: cfg, rollout: *policy}
 		}
+	}
+	for _, pool := range restore {
+		m.srv.SetDirLaneSuspended(pool, false)
+	}
+	if withdrawn {
+		return errStagedLaneSuspended
 	}
 	return nil
 }

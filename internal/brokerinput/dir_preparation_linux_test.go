@@ -74,6 +74,11 @@ func TestPreparationPlanOnlyAfterDemandWithPressureAndScopeFence(t *testing.T) {
 	if _, batch, err := enrolledCycle(activeIdleTargets(v, obs), v.Charges, obs, obs.SourceIdentity(), opt, time.Minute); err != nil || len(batch.Grants) != 0 {
 		t.Fatal("prepared target became stock grant")
 	}
+	v.SuspendedDirPools = map[string]bool{pool: true}
+	if err := run(nil, nil); err != nil || c.count != 0 {
+		t.Fatal("prepared on suspended pool", err)
+	}
+	v.SuspendedDirPools = nil
 	deadline := time.Now().Add(20 * time.Second)
 	veto := func(_ context.Context, _ tier1writer.PlanningStateResponse, g []admission.BrokerGrantSpec) (time.Time, error) {
 		if len(g) != 1 || g[0].Authority.PoolID != pool || g[0].Host != "host" || g[0].HostBindingSequence != 4 {

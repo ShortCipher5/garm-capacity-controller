@@ -353,7 +353,11 @@ func startWriterGuardedDirJobs(parent context.Context, server *tier1writer.Serve
 	// A pre-approved repository can be staged in a protected bundle instead
 	// of the startup template list. It still needs an exact locator and pin.
 	if len(covered) < len(cfg.GuardedDirJobs.Repositories) {
-		for _, b := range loadFleetEnrollmentBundles(cfg.FleetDashboard) {
+		bundles, err := loadFleetEnrollmentBundles(cfg.FleetDashboard)
+		if err != nil {
+			return nil, err
+		}
+		for _, b := range bundles {
 			if entry := b.LaneTemplate; entry != nil && entry.LaneTemplateOnly && entry.Provider != nil && entry.Route.Allocation.Controller == cfg.Controller && exactJobReader(sources.Reader(entry.Route.Allocation.RepositoryID), *entry) {
 				covered[entry.Route.Allocation.RepositoryID] = true
 			}

@@ -207,8 +207,14 @@ reader only for an enrolled scope. Readers share the existing GitHub transport
 and throttle. A new reader cannot change another repository's authorization.
 
 Keep approved files and bundles available through drain and retirement so
-a restart can reconstruct the original readers and lane templates. Removing
-a file does not revoke a running reader, drain a pool or release any charge.
+a restart can reconstruct the original readers and lane templates. When the operator
+reloads staged enrollments, a missing or changed approval or lane template
+suspends new reservations and preparations for that pool. If the approval
+file cannot be validated, the writer suspends all lanes that depend on it.
+A suspended pool retains its original readers, committed receipts and
+retirement paths. Signed withdrawal of an unused preparation remains
+available. Restore the exact approved files and reload to resume new work.
+Suspension does not drain a pool or release any charge.
 Pause and drain through the active writer, verify detachment, then withdraw
 the corresponding approval and bundle. Detached pools are skipped on restart.
 

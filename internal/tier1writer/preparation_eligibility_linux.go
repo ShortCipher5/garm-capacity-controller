@@ -51,7 +51,7 @@ func (s *Server) servePreparationEligibility(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	b, ok := act.Spec.CommissionedBirthScope(q.Pool)
-	if !ok || act.Spec.IsPoolDetached(q.Pool) {
+	if !ok || act.Spec.IsPoolDetached(q.Pool) || s.SuspendedDirPools()[q.Pool] {
 		hold()
 		return
 	}

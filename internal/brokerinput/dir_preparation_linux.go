@@ -149,9 +149,9 @@ func planDirPreparation(ctx context.Context, w preparationPlanner, v tier1writer
 			if pending, ok := state.PendingBirthPools[id]; ok {
 				p.Hosts = []string{pending.Host}
 			}
-			wanted[id] = target.MinPrepared == 1 && enabled[id] && v.WorkflowBoundPools[id] && host != "" && slices.Contains(p.Hosts, host) && snap.Hosts[host].AcceptNew
+			wanted[id] = !v.SuspendedDirPools[id] && target.MinPrepared == 1 && enabled[id] && v.WorkflowBoundPools[id] && host != "" && slices.Contains(p.Hosts, host) && snap.Hosts[host].AcceptNew
 			target.MinPrepared, target.WarmIdle = 0, 0
-			if state.Allocated.Pools[id].Runners != 0 || v.ReadyDirJobs[id] != 0 || originals[id].ID != "" {
+			if v.SuspendedDirPools[id] || state.Allocated.Pools[id].Runners != 0 || v.ReadyDirJobs[id] != 0 || originals[id].ID != "" {
 				p.Hosts = nil
 			} else {
 				candidates[id] = target.MaxRunners > 0 && enabled[id] && slices.ContainsFunc(p.Hosts, func(host string) bool { return snap.Hosts[host].AcceptNew })

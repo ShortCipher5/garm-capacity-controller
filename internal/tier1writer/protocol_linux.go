@@ -68,6 +68,7 @@ type LanePlanningRoute struct {
 }
 
 type PlanningStateResponse struct {
+	SuspendedDirPools  map[string]bool                  `json:"suspended_dir_pools,omitempty"`
 	PreparationPools   map[string]string                `json:"preparation_pools,omitempty"`
 	ReadyDirJobs       map[string]int64                 `json:"ready_dir_jobs,omitempty"`
 	ConcurrentDirPools bool                             `json:"concurrent_dir_pools,omitempty"`

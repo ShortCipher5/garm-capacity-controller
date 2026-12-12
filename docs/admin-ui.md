@@ -106,7 +106,12 @@ The writer loads bundles at startup, after each committed enrollment, or when
 the operator selects **Reload staged enrollment bundles**. Loading a bundle
 registers only its inventory reader and profile recipe while its pool is
 unenrolled; its lane template and provisioner identity activate only after the
-ledger holds the exact scope.
+ledger holds the exact scope. Each staged first-birth recipe requires a
+matching inventory reader. Review and confirmation challenge that reader
+and compare the machine identity and boot with the independent host
+witness. These checks cannot satisfy the post-commit reconciliation barrier.
+Unreadable or ambiguous JSON files block reload. Check the staged directory,
+inventory pins and independent rollout approvals before retrying.
 
 In **Repositories → Commissioned pools → Add server, repository & pool after
 activation**, select a staged host/pool recipe, a compatible saved runner size,

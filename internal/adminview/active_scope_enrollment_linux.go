@@ -30,7 +30,7 @@ type ActiveScopeEnrollmentDraft struct {
 
 // ActiveRecipeLookup rereads the deployment-owned recipe and trust material.
 // A cached catalog is suitable for display only.
-type ActiveRecipeLookup func(string) (BrokerProfileRecipe, bool)
+type ActiveRecipeLookup func(ctx context.Context, id, bootID string) (BrokerProfileRecipe, bool)
 
 func (h *Handler) resolveActiveBirthCandidate(ctx context.Context, draft ActiveScopeEnrollmentDraft, lookup ActiveRecipeLookup) (admission.ActiveScopeEnrollment, dircommission.Observation, stockidentity.Observation, BrokerProfileRecipe, error) {
 	var enrollment admission.ActiveScopeEnrollment
@@ -38,7 +38,7 @@ func (h *Handler) resolveActiveBirthCandidate(ctx context.Context, draft ActiveS
 		return enrollment, dircommission.Observation{}, stockidentity.Observation{}, BrokerProfileRecipe{}, ErrConfiguration
 	}
 	cached, listed := h.lookupRecipe(draft.Recipe)
-	recipe, ok := lookup(draft.Recipe)
+	recipe, ok := lookup(ctx, draft.Recipe, "")
 	if !listed || !ok || recipe.FirstBirth == nil || recipe.FirstBirth.Host.Scope.GroupID != draft.GroupID || brokerRecipeRevision(cached) != draft.RecipeRevision ||
 		brokerRecipeRevision(recipe) != draft.RecipeRevision {
 		return enrollment, dircommission.Observation{}, stockidentity.Observation{}, BrokerProfileRecipe{}, admission.ErrBrokerConflict
@@ -74,7 +74,7 @@ func (h *Handler) resolveActiveBirthCandidate(ctx context.Context, draft ActiveS
 		return enrollment, dircommission.Observation{}, stockidentity.Observation{}, BrokerProfileRecipe{}, err
 	}
 	// A trust change during either authenticated read invalidates the operation.
-	if current, ok := lookup(draft.Recipe); !ok || brokerRecipeRevision(current) != draft.RecipeRevision {
+	if current, ok := lookup(ctx, draft.Recipe, hostObs.BootID()); !ok || brokerRecipeRevision(current) != draft.RecipeRevision {
 		return enrollment, dircommission.Observation{}, stockidentity.Observation{}, BrokerProfileRecipe{}, admission.ErrBrokerConflict
 	}
 	act, auth, err := h.store.LookupTier1Activation(ctx)

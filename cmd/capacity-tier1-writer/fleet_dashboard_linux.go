@@ -128,7 +128,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			writer.enroll = func(call context.Context, env admission.Tier1WriterEnvelope, draft adminview.ActiveScopeEnrollmentDraft, review string) (admission.ActiveScopeReceipt, bool, int64, error) {
 				receipt, replay, seq, err := handler.EnrollActiveScope(call, env, draft, review, manager.currentRecipe)
 				if err == nil && !replay {
-					if loadErr := manager.Load(call); loadErr != nil {
+					if loadErr := manager.Load(call); loadErr != nil && (loadErr != errStagedLaneSuspended || srv.SuspendedDirPools()[receipt.PoolID]) {
 						// The ledger has committed. Even a configuration rejection
 						// here must preserve the operation ID for receipt recovery.
 						return receipt, replay, seq, admission.ErrUncertain
@@ -143,6 +143,8 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 				receipt, replay, seq, err := handler.DetachActiveScope(call, env, change)
 				if err == nil && !replay {
 					srv.RemoveDirLaneTemplate(change.Host, change.PoolID)
+					delete(manager.templates, change.PoolID)
+					srv.SetDirLaneSuspended(change.PoolID, false)
 				}
 				return receipt, replay, seq, err
 			}

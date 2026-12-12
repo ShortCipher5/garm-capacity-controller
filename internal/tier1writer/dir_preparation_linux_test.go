@@ -75,6 +75,10 @@ func TestPreparedOriginalRequiresPositiveProofAndExactDemand(t *testing.T) {
 		if err != nil || current.Allocated.Hosts[h.Spec.Host] != row.Size || current.Allocated.Pools[pool] != row.Size || current.Allocated.Global != row.Size {
 			t.Fatal("charge", current.Allocated, err)
 		}
+		status, err := x.Allocator.InstalledStatus(ctx)
+		if err != nil || !status.LaneReplenishmentReady || status.GroupCharged[x.Group] != row.Size.Runners {
+			t.Fatal("readiness", state, status.LaneReplenishmentReady, err)
+		}
 		if h.AllocationCount() != 0 || h.ActiveAllocation() != nil || h.RunningOriginal() != nil {
 			t.Fatal("premature stock runner")
 		}
@@ -132,6 +136,7 @@ func TestPreparedOriginalRequiresPositiveProofAndExactDemand(t *testing.T) {
 	setMinimum(1)
 	plan("")
 	interrupted := check("preparing")
+	x.Server.SetDirLaneSuspended(pool, true)
 	plan(interrupted.ID)
 	cancel := check("withdrawing")
 	if !cancel.CancelUnconfirmed || cancel.BackingDigest != "" {
@@ -143,6 +148,11 @@ func TestPreparedOriginalRequiresPositiveProofAndExactDemand(t *testing.T) {
 	}
 	prove(cancel)
 	check("")
+	view, err := x.Allocator.ReadPlanningState(ctx)
+	if err != nil || !view.SuspendedDirPools[pool] || x.Allocator.PlanDirPreparation(ctx, view.Generation, view.State.Sequence, pool, "", time.Now().Add(10*time.Second)) == nil {
+		t.Fatal("suspended pool admitted preparation", err)
+	}
+	x.Server.SetDirLaneSuspended(pool, false)
 	plan("")
 	next := check("preparing")
 	if next.ID == original.ID || next.RequestKey != original.RequestKey {

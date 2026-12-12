@@ -102,6 +102,7 @@ test("enrollment bundle reload and invalid credentials fail closed before or at 
   assert.equal(calls, 0);
   const out = await reloadFleetEnrollments(token, generation, { fetcher });
   assert.deepEqual(out, { reloaded: true });
+  await assert.rejects(reloadFleetEnrollments(token,generation,{fetcher:async()=>jsonResponse(503,{})}),/Reload incomplete.*suspend new work/);
   assert.equal(calls, 1);
   await assert.rejects(enrollFleetScope(token, generation, draft, "bad", { operationId: "f".repeat(64), fetcher }));
   assert.equal(calls, 1);

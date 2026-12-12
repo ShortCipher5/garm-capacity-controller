@@ -90,9 +90,22 @@ func TestFirstBirthWriterChecksActualParentWorkflowAndReplays(t *testing.T) {
 		}
 	}
 	x.SetQueuedRunMetadata(0, 91, h.Numeric, h.Workflow)
+	x.Server.SetDirLaneSuspended(h.Spec.GARMPoolID, true)
+	blocked, err := h.Client.ReadPlanningState(ctx)
+	if err != nil || !blocked.SuspendedDirPools[h.Spec.GARMPoolID] || blocked.LaneRoutes[h.Spec.GARMPoolID].Host != "" || blocked.LaneRoutes[other.Spec.GARMPoolID].Host != other.Spec.Host {
+		t.Fatalf("incorrect planning suspension %+v %v", blocked.LaneRoutes, err)
+	}
+	if _, err := h.Client.ReserveDirLane(ctx, req); err == nil {
+		t.Fatal("stale plan grew suspended pool")
+	}
+	x.Server.SetDirLaneSuspended(h.Spec.GARMPoolID, false)
 	first, err := h.Client.ReserveDirLane(ctx, req)
 	if err != nil || first.Replayed || first.Reservation.WorkflowJobID != 91 {
 		t.Fatalf("corrected original did not reserve %+v %v", first, err)
+	}
+	x.Server.SetDirLaneSuspended(h.Spec.GARMPoolID, true)
+	if got, err := h.Client.ReserveDirLane(ctx, req); err != nil || !got.Replayed || got.Reservation != first.Reservation {
+		t.Fatalf("suspension lost original receipt: %+v %v", got, err)
 	}
 	// Exercise the host platform with the actual provisioner certificate
 	// and writer client. Only the physical storage effect is simulated.

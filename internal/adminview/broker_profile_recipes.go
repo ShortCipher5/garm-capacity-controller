@@ -7,11 +7,12 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
-	"io"
+
 	"strings"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
@@ -50,9 +51,7 @@ func ParseBrokerProfileRecipes(raw []byte) ([]BrokerProfileRecipe, error) {
 			Policy   nativeapi.PolicySpec `json:"policy"`
 		} `json:"domains"`
 	}
-	d := json.NewDecoder(bytes.NewReader(raw))
-	d.DisallowUnknownFields()
-	if d.Decode(&config) != nil || d.Decode(new(any)) != io.EOF || len(config) == 0 || len(config) > 1000 {
+	if gatewayrpc.Decode(bytes.NewReader(raw), &config) != nil || len(config) == 0 || len(config) > 1000 {
 		return nil, ErrConfiguration
 	}
 	out := []BrokerProfileRecipe{}

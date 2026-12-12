@@ -200,3 +200,15 @@ func (c *GuardedDirInventoryReconciler) Start(ctx context.Context) (func(), erro
 	}()
 	return func() { cancel(); <-done }, nil
 }
+
+// VerifyEnrollmentHost probes the registered reader before a scope change
+// can close readiness for the fleet. This identity check is never persisted
+// or reused for reconciliation. The writer still requires a new barrier.
+func (c *GuardedDirInventoryReconciler) VerifyEnrollmentHost(ctx context.Context, host, identity, boot string) bool {
+	reader := c.hostReaders()[host]
+	if reader == nil || boot == "" || identity == "" {
+		return false
+	}
+	observed, err := reader(ctx)
+	return err == nil && ctx.Err() == nil && observed.Complete() && observed.Host == host && observed.HostIdentitySHA256 == identity && observed.BootID == boot
+}

@@ -40,6 +40,8 @@ async function postFleetPolicy(token, generation, body, /** @type {FleetOptions 
     throw Object.assign(new Error("Outcome unknown. Check the original policy receipt before another edit."), { operationId });
   });
   if (preview) {
+    if (body.reload_enrollments && !response.ok && response.status !== 401 && response.status !== 403 && response.status !== 409)
+      throw new Error("Reload incomplete. Check staged bundles, inventory readers and rollout approvals. Missing or changed approvals can suspend new work. Original charges remain.");
     if (!response.ok) throw new Error(response.status === 401 || response.status === 403
       ? "The writer requires its management token and the enrolled operator client certificate."
       : response.status === 409

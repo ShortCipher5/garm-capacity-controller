@@ -72,3 +72,39 @@ func TestFleetJobIndependentApproval(t *testing.T) {
 		t.Fatal("staging directory supplied rollout approval")
 	}
 }
+
+func TestFleetEnrollmentDirectoryRejectsAmbiguousInputs(t *testing.T) {
+	d := &writerFleetDashboardConfig{EnrollmentDir: t.TempDir()}
+	if err := os.Chmod(d.EnrollmentDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := loadFleetEnrollmentBundles(d); err != nil || len(got) != 0 {
+		t.Fatal("empty staging", err)
+	}
+	f := filepath.Join(d.EnrollmentDir, "one.json")
+	for _, raw := range []string{"{", `{"id":"x","unexpected":true}`, `{"id":"x","id":"x","inventory":{}}`, `{"id":"x","Inventory":{}}`, `{"id":"x"}`} {
+		if err := os.WriteFile(f, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadFleetEnrollmentBundles(d); err == nil {
+			t.Fatal("accepted invalid input", raw)
+		}
+	}
+	for _, name := range []string{"one.json", "two.json"} {
+		if err := os.WriteFile(filepath.Join(d.EnrollmentDir, name), []byte(`{"id":"x","inventory":{"host":"demo"}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := loadFleetEnrollmentBundles(d); err == nil {
+		t.Fatal("duplicate bundle id")
+	}
+	if err := os.Remove(f); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(d.EnrollmentDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadFleetEnrollmentBundles(d); err == nil {
+		t.Fatal("accepted public staging directory")
+	}
+}

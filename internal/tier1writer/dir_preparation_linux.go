@@ -60,6 +60,10 @@ func (s *Server) servePreparation(w http.ResponseWriter, r *http.Request, role a
 		b, _ := act.Spec.CommissionedBirthScope(in.Pool)
 		fence := admission.DirLanePlanFence{Until: in.Until}
 		if in.WithdrawID == "" {
+			if s.SuspendedDirPools()[in.Pool] {
+				fail()
+				return
+			}
 			s.mu.Lock()
 			tpl, ok := s.dirLaneTemplates[laneTemplateKey{b.Scope.Host, in.Pool}]
 			s.mu.Unlock()
@@ -83,7 +87,18 @@ func (s *Server) servePreparation(w http.ResponseWriter, r *http.Request, role a
 		}
 		digest, err := CanonicalRequestDigest(r.URL.Path, in)
 		env := admission.Tier1WriterEnvelope{OperationID: digest, RequestDigest: digest, Generation: in.Generation, Role: role, CallerFingerprint: peer, RequireSequence: true, ExpectedSequence: in.Sequence}
-		if err != nil || s.store.PlanDirPreparation(ctx, env, in.Pool, in.WithdrawID, fence) != nil {
+		if err != nil {
+			fail()
+			return
+		}
+		s.laneApproval.RLock()
+		if in.WithdrawID == "" && s.suspendedDirPools[in.Pool] {
+			err = admission.ErrDenied
+		} else {
+			err = s.store.PlanDirPreparation(ctx, env, in.Pool, in.WithdrawID, fence)
+		}
+		s.laneApproval.RUnlock()
+		if err != nil {
 			fail()
 			return
 		}

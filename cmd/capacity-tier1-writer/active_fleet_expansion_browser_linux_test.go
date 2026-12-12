@@ -485,7 +485,44 @@ func runActiveFleetExpansion(t *testing.T, assetPath string, createGroup bool) {
 		if err := m.Load(ctx); err != nil {
 			t.Fatal(err)
 		}
-		recipe, ok := m.currentRecipe("host-c-pool-c")
+		bundleFile := filepath.Join(enrollDir, "host-c.json")
+		writeBundle := func(raw []byte) {
+			t.Helper()
+			if err := os.WriteFile(bundleFile, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, ok := m.currentRecipe(ctx, "host-c-pool-c", repoA); ok {
+			t.Fatal("accepted inventory witness for another boot")
+		}
+		for _, changed := range []any{nil, func() dirinventory.ClientConfig {
+			c := hC.inventoryCfg
+			c.HostIdentitySHA256 = strings.Repeat("a", 64)
+			return c
+		}(), func() dirinventory.ClientConfig { c := hC.inventoryCfg; c.Endpoint = "https://127.0.0.1:1"; return c }()} {
+			if changed == nil {
+				delete(bundle, "inventory")
+			} else {
+				bundle["inventory"] = changed
+			}
+			raw, err := json.Marshal(bundle)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeBundle(raw)
+			if err := m.Load(ctx); err == nil {
+				t.Fatal("accepted absent or changed reader")
+			}
+			if _, ok := m.currentRecipe(ctx, "host-c-pool-c", hC.boot); ok {
+				t.Fatal("review accepted absent or changed inventory reader")
+			}
+		}
+		bundle["inventory"] = hC.inventoryCfg
+		writeBundle(rawBundle)
+		if err := m.Load(ctx); err != nil {
+			t.Fatal(err)
+		}
+		recipe, ok := m.currentRecipe(ctx, "host-c-pool-c", hC.boot)
 		if !ok || jobsSource.Reader(repoC) != nil || len(jobsSource.HistoryReader().Repositories()) != 2 {
 			t.Fatal("preview should not install a reader")
 		}
@@ -519,20 +556,39 @@ func runActiveFleetExpansion(t *testing.T, assetPath string, createGroup bool) {
 			t.Fatal(err)
 		}
 		reader := jobsSource.Reader(repoC)
-		if reader == nil || !exactJobReader(jobsSource.HistoryReader(), bundle["lane_template"].(writerGuardedDirConfig)) || !m.templates[hC.host+"\x00"+poolC] {
+		if reader == nil || !exactJobReader(jobsSource.HistoryReader(), bundle["lane_template"].(writerGuardedDirConfig)) || m.templates[poolC].config.Provider == nil {
 			t.Fatal("missing committed template or reader")
 		}
 		if err := os.WriteFile(cfg.FleetDashboard.EnrollmentApprovalsFile, []byte("[]"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if _, ok := m.currentRecipe("host-c-pool-c"); ok {
+		if _, ok := m.currentRecipe(ctx, "host-c-pool-c", hC.boot); ok {
 			t.Fatal("removed approval enabled new enrollment")
+		}
+		if err := m.Load(ctx); err == nil || !srv.SuspendedDirPools()[poolC] {
+			t.Fatal("withdrawal left new admissions active")
 		}
 		if jobsSource.Reader(repoC) != reader || !reader.LifetimeActive() {
 			t.Fatal("running reader lost")
 		}
 		if err := os.WriteFile(cfg.FleetDashboard.EnrollmentApprovalsFile, data, 0600); err != nil {
 			t.Fatal(err)
+		}
+		if err := m.Load(ctx); err != nil || srv.SuspendedDirPools()[poolC] {
+			t.Fatal("exact approval did not restore eligibility", err)
+		}
+		if err := os.Remove(bundleFile); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Load(ctx); err != errStagedLaneSuspended || !srv.SuspendedDirPools()[poolC] {
+			t.Fatal("missing bundle remained eligible", err)
+		}
+		writeBundle(rawBundle)
+		if err := m.Load(ctx); err != nil || srv.SuspendedDirPools()[poolC] {
+			t.Fatal("restored bundle did not recover", err)
+		}
+		if jobsSource.Reader(repoC) != reader {
+			t.Fatal("restoration replaced original reader")
 		}
 		m.Close()
 		jobsSource.Close()
@@ -554,7 +610,7 @@ func runActiveFleetExpansion(t *testing.T, assetPath string, createGroup bool) {
 		if err := next.Load(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if !exactJobReader(jobs.HistoryReader(), bundle["lane_template"].(writerGuardedDirConfig)) || !next.templates[hC.host+"\x00"+poolC] || !exactJobReader(jobs.Reader(repoC), bundle["lane_template"].(writerGuardedDirConfig)) {
+		if !exactJobReader(jobs.HistoryReader(), bundle["lane_template"].(writerGuardedDirConfig)) || next.templates[poolC].config.Provider == nil || !exactJobReader(jobs.Reader(repoC), bundle["lane_template"].(writerGuardedDirConfig)) {
 			t.Fatal("restart lost dynamic jobs or template")
 		}
 		return

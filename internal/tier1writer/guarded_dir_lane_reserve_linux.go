@@ -5,6 +5,7 @@ package tier1writer
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"time"
@@ -96,6 +97,10 @@ func (s *Server) serveDirLaneReserve(w http.ResponseWriter, r *http.Request, pee
 				return
 			}
 			if !committed {
+				if s.SuspendedDirPools()[a.Pool] {
+					failed("dir_held")
+					return
+				}
 				if pending {
 					fence.PendingHost, err = template.observeBirth(r.Context(), b)
 					if err != nil {
@@ -114,7 +119,7 @@ func (s *Server) serveDirLaneReserve(w http.ResponseWriter, r *http.Request, pee
 			}
 		}
 	}
-	res, replay, seq, err := s.store.ReserveDirLane(r.Context(), env, in.Reservation, fence)
+	res, replay, seq, err := s.reserveApprovedDirLane(r.Context(), env, in.Reservation, fence)
 	if err != nil {
 		if errors.Is(err, admission.ErrDirLaneUpgradeRequired) {
 			failed("legacy_lane_reconciliation_required")
@@ -239,4 +244,39 @@ func (s *Server) serveDirLaneStatus(w http.ResponseWriter, r *http.Request, peer
 		}
 	}
 	writeError(w, http.StatusConflict, "dir_held", "exact lane unavailable")
+}
+
+// SetDirLaneSuspended fences new work at the next admission boundary without
+// replacing readers needed for receipt recovery, attach and retirement.
+func (s *Server) SetDirLaneSuspended(pool string, suspended bool) {
+	s.laneApproval.Lock()
+	defer s.laneApproval.Unlock()
+	if !suspended {
+		delete(s.suspendedDirPools, pool)
+		return
+	}
+	if s.suspendedDirPools == nil {
+		s.suspendedDirPools = map[string]bool{}
+	}
+	s.suspendedDirPools[pool] = true
+}
+
+func (s *Server) SuspendedDirPools() map[string]bool {
+	s.laneApproval.RLock()
+	defer s.laneApproval.RUnlock()
+	return maps.Clone(s.suspendedDirPools)
+}
+
+func (s *Server) reserveApprovedDirLane(ctx context.Context, env admission.Tier1WriterEnvelope, r admission.DirLaneReservation, fence admission.DirLanePlanFence) (admission.DirLaneReservation, bool, int64, error) {
+	// Serialize only the durable decision with reload. No external observation
+	// runs under this lock. Exact committed operations can still replay.
+	s.laneApproval.RLock()
+	defer s.laneApproval.RUnlock()
+	if s.suspendedDirPools[r.Pool] {
+		_, committed, err := s.store.LookupActiveTier1Operation(ctx, env.OperationID, env.Generation, env.Role, env.CallerFingerprint, "reserve_guarded_dir_lane", env.RequestDigest)
+		if err != nil || !committed {
+			return admission.DirLaneReservation{}, false, 0, admission.ErrDenied
+		}
+	}
+	return s.store.ReserveDirLane(ctx, env, r, fence)
 }
