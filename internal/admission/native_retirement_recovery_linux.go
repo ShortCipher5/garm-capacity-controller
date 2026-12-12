@@ -36,12 +36,8 @@ func (s *SQLiteStore) LookupClaimedNativeRetirementPhase(ctx context.Context, ex
 	}
 	var out ClaimedNativeRetirementPhase
 	e = s.readTransaction(ctx, func(tx *sql.Tx) error {
-		_, intentHash, err := nativeRetirementIntent(tx, expectedIntent.PermitID)
-		if err != nil || intentHash != wantedIntentHash {
-			return ErrRetirementAuthority
-		}
-		claim, err := nativeRetirementClaimByStep(tx, expectedIntent.PermitID, expectedClaim.Step)
-		if err != nil || claim.ID != expectedClaim.ID || claim.IntentDigest != intentHash {
+		claim, intent, domain, err := retirementClaimEvidence(tx, expectedClaim.ID)
+		if err != nil || claim.PermitID != expectedIntent.PermitID || claim.Step != expectedClaim.Step || claim.IntentDigest != wantedIntentHash {
 			return ErrRetirementAuthority
 		}
 		_, gotClaimHash, err := nativeJSON(claim)
@@ -49,7 +45,7 @@ func (s *SQLiteStore) LookupClaimedNativeRetirementPhase(ctx context.Context, ex
 			return ErrRetirementAuthority
 		}
 		for _, kind := range []string{"accepted", "succeeded", "failed", "unknown"} {
-			receipt, err := nativeRetirementReceipt(tx, claim.ID, kind)
+			receipt, err := nativeRetirementReceiptRow(tx, claim.ID, kind)
 			if errors.Is(err, sql.ErrNoRows) {
 				var audited bool
 				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM audit
@@ -57,6 +53,9 @@ func (s *SQLiteStore) LookupClaimedNativeRetirementPhase(ctx context.Context, ex
 					return ErrRetirementAuthority
 				}
 				continue
+			}
+			if err == nil {
+				receipt, err = validateNativeRetirementReceipt(tx, receipt, claim, intent, domain, kind)
 			}
 			if err != nil || receipt.Record.Outcome != kind || receipt.ObservedAt.IsZero() {
 				return ErrRetirementAuthority

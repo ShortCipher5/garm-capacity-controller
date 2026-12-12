@@ -221,10 +221,7 @@ func (s *SQLiteStore) ClaimNativeRetirement(ctx context.Context, owner NativeOwn
 		if e != nil || hash != intentDigest {
 			return ErrRetirementAuthority
 		}
-		if e = nativeRetirementCurrent(tx, v, s.now()); e != nil {
-			return e
-		}
-		env, _, e := nativeEnvelopeRecord(tx, permit)
+		env, e := nativeRetirementCurrentEnvelope(tx, v, s.now())
 		if e != nil {
 			return e
 		}
@@ -233,11 +230,7 @@ func (s *SQLiteStore) ClaimNativeRetirement(ctx context.Context, owner NativeOwn
 			return ErrRetirementAuthority
 		}
 		if step == NativeRetireDelete {
-			previous, e := nativeRetirementClaimByStep(tx, permit, NativeRetireStop)
-			if e != nil {
-				return e
-			}
-			if _, e = nativeRetirementReceipt(tx, previous.ID, "succeeded"); e != nil {
+			if _, e = verifiedStopReceipt(tx, v, hash, domain); e != nil {
 				return e
 			}
 		}
@@ -304,33 +297,73 @@ func validateRetirementClaimIntent(c NativeRetirementClaim, v NativeRetirementIn
 	return nil
 }
 
-func nativeRetirementClaim(tx *sql.Tx, id string) (NativeRetirementClaim, error) {
-	c, e := nativeRetirementClaimRow(tx, id)
-	if e != nil {
-		return c, e
+// verifiedStopReceipt uses the intent and domain verified in this transaction.
+// DELETE always requires the original STOP acceptance and terminal receipt.
+func verifiedStopReceipt(tx *sql.Tx, intent NativeRetirementIntent, digest string, domain NativeDomainBinding) (NativeRetirementReceipt, error) {
+	var id string
+	if err := tx.QueryRow("SELECT claim_id FROM native_retirement_claims WHERE permit_id=? AND step=?", intent.PermitID, NativeRetireStop).Scan(&id); err != nil {
+		return NativeRetirementReceipt{}, err
 	}
-	v, h, e := nativeRetirementIntent(tx, c.PermitID)
-	if e != nil || validateRetirementClaimIntent(c, v, h) != nil {
-		return c, ErrRetirementAuthority
+	stop, err := nativeRetirementClaimRow(tx, id)
+	if err != nil || stop.Step != NativeRetireStop || validateRetirementClaimIntent(stop, intent, digest) != nil {
+		return NativeRetirementReceipt{}, ErrRetirementAuthority
+	}
+	row, err := nativeRetirementReceiptRow(tx, id, "succeeded")
+	if err != nil {
+		return NativeRetirementReceipt{}, err
+	}
+	return validateNativeRetirementReceipt(tx, row, stop, intent, domain, "succeeded")
+}
+
+// Read the original lineage once per snapshot. Rebuild it after any write.
+func retirementClaimEvidence(tx *sql.Tx, id string) (NativeRetirementClaim, NativeRetirementIntent, NativeDomainBinding, error) {
+	var domain NativeDomainBinding
+	c, err := nativeRetirementClaimRow(tx, id)
+	if err != nil {
+		return c, NativeRetirementIntent{}, domain, err
+	}
+	intent, digest, err := nativeRetirementIntent(tx, c.PermitID)
+	if err != nil || validateRetirementClaimIntent(c, intent, digest) != nil {
+		return c, intent, domain, ErrRetirementAuthority
+	}
+	env, _, err := nativeEnvelopeRecord(tx, c.PermitID)
+	if err != nil {
+		return c, intent, domain, err
+	}
+	domain, err = nativeDomainRecord(tx, env.DomainBindingSequence)
+	if err != nil {
+		return c, intent, domain, err
 	}
 	if c.Step == NativeRetireDelete {
-		previous, e := nativeRetirementClaimByStep(tx, c.PermitID, NativeRetireStop)
-		if e != nil {
-			return c, e
-		}
-		r, e := nativeRetirementReceipt(tx, previous.ID, "succeeded")
-		if e != nil || c.ClaimedAt.Before(r.ObservedAt) {
-			return c, ErrRetirementAuthority
+		previous, err := verifiedStopReceipt(tx, intent, digest, domain)
+		if err != nil || c.ClaimedAt.Before(previous.ObservedAt) {
+			return c, intent, domain, ErrRetirementAuthority
 		}
 	}
-	return c, nil
+	return c, intent, domain, nil
+}
+
+func nativeRetirementClaim(tx *sql.Tx, id string) (NativeRetirementClaim, error) {
+	c, _, _, err := retirementClaimEvidence(tx, id)
+	return c, err
 }
 func nativeRetirementClaimByStep(tx *sql.Tx, permit, step string) (NativeRetirementClaim, error) {
 	var id string
 	if e := tx.QueryRow("SELECT claim_id FROM native_retirement_claims WHERE permit_id=? AND step=?", permit, step).Scan(&id); e != nil {
+		// Only a genuinely unclaimed step can authorize the first POST.
+		if errors.Is(e, sql.ErrNoRows) {
+			var audited bool
+			if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM audit WHERE kind='native_retirement_claimed' AND request_key=?)", permit+":"+step).Scan(&audited); err != nil || audited {
+				return NativeRetirementClaim{}, ErrRetirementAuthority
+			}
+		}
 		return NativeRetirementClaim{}, e
 	}
-	return nativeRetirementClaim(tx, id)
+	claim, err := nativeRetirementClaim(tx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return NativeRetirementClaim{}, ErrRetirementAuthority
+	}
+	return claim, err
 }
 func nativeRetirementReceiptRow(tx *sql.Tx, id, kind string) (NativeRetirementReceipt, error) {
 	var v NativeRetirementReceipt
@@ -353,19 +386,7 @@ func nativeRetirementReceipt(tx *sql.Tx, id, kind string) (NativeRetirementRecei
 	if e != nil {
 		return v, e
 	}
-	c, e := nativeRetirementClaim(tx, id)
-	if e != nil {
-		return v, e
-	}
-	intent, _, e := nativeRetirementIntent(tx, c.PermitID)
-	if e != nil {
-		return v, e
-	}
-	env, _, e := nativeEnvelopeRecord(tx, c.PermitID)
-	if e != nil {
-		return v, e
-	}
-	binding, e := nativeDomainRecord(tx, env.DomainBindingSequence)
+	c, intent, binding, e := retirementClaimEvidence(tx, id)
 	if e != nil {
 		return v, e
 	}
@@ -419,20 +440,11 @@ func (s *SQLiteStore) RecordNativeRetirementOperation(ctx context.Context, o nat
 	}
 	r := o.Record()
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		c, e := nativeRetirementClaim(tx, r.ClaimID)
+		c, v, domain, e := retirementClaimEvidence(tx, r.ClaimID)
 		if e != nil {
 			return e
 		}
-		v, _, e := nativeRetirementIntent(tx, c.PermitID)
-		if e != nil {
-			return e
-		}
-		env, e := nativeRetirementCurrentEnvelope(tx, v, s.now())
-		if e != nil {
-			return e
-		}
-		domain, e := nativeDomainRecord(tx, env.DomainBindingSequence)
-		if e != nil {
+		if e = nativeRetirementCurrent(tx, v, s.now()); e != nil {
 			return e
 		}
 		if !nativeRetirementMatches(r, c, v) || o.OwnerServerLeaf() != domain.Spec.OwnerServerLeaf || o.ObservedAt().Before(c.ClaimedAt) || o.ObservedAt().After(s.now()) || s.now().Sub(o.ObservedAt()) > time.Minute {

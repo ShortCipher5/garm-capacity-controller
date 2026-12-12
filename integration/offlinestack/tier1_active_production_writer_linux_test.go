@@ -1537,9 +1537,9 @@ func exerciseTier1Demand(t *testing.T, atRelease func(tier1ReleaseAuthorityFixtu
 			t.Fatalf("unexpected release tombstone without physical proof: found=%v err=%v", found, err)
 		}
 	}
-	if _, reason, err := bridge.DeleteStockProviderWithReason(ctx, handleA.String(), authA); !errors.Is(err, gateway.ErrUnavailable) || reason != gateway.NativeStockBlockedPhysicalProof {
-		t.Fatalf("expected the lost-ACK request to fail closed, got reason=%q err=%v", reason, err)
-	}
+	startedDelete := time.Now()
+	_, reason, lostErr := bridge.DeleteStockProviderWithReason(ctx, handleA.String(), authA)
+	elapsedDelete := time.Since(startedDelete)
 	owner.mu.Lock()
 	stops, deletes, ackDrops, proofBlocksBefore := owner.stopCalls, owner.deleteCalls, owner.deleteACKDrops, owner.blockedProofReads
 	var ownerDeleteClaim, ownerDeleteOperation string
@@ -1547,6 +1547,9 @@ func exerciseTier1Demand(t *testing.T, atRelease func(tier1ReleaseAuthorityFixtu
 		ownerDeleteClaim, ownerDeleteOperation = st.deleteClaim.ID, st.deleteOpID
 	}
 	owner.mu.Unlock()
+	if !errors.Is(lostErr, gateway.ErrUnavailable) || reason != gateway.NativeStockBlockedPhysicalProof {
+		t.Fatalf("expected the lost-ACK request to fail closed, got reason=%q err=%v elapsed=%s stop=%d delete=%d drops=%d first_proof_reads=%d", reason, lostErr, elapsedDelete, stops, deletes, ackDrops, proofBlocksBefore)
+	}
 	if stops != 1 || deletes != 1 || ackDrops != 1 || proofBlocksBefore > 1 || ownerDeleteClaim == "" || ownerDeleteOperation == "" {
 		t.Fatalf("expected one STOP and DELETE with ACK genuinely dropped after the original claim: stop=%d delete=%d drops=%d first_proof_reads=%d", stops, deletes, ackDrops, proofBlocksBefore)
 	}
