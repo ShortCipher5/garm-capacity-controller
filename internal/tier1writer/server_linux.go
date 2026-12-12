@@ -130,7 +130,7 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 			}
 		}
 		for _, owner := range act.Spec.Owners {
-			if owner.OwnerClientLeaf == fp {
+			if !act.Spec.ConcurrentDirPools && owner.OwnerClientLeaf == fp {
 				enrolled = true
 				break
 			}
@@ -213,7 +213,7 @@ func (s *Server) RegisterDirLaneProvisioner(peer string) error {
 			break
 		}
 	}
-	if !enrolled {
+	if !enrolled && !act.Spec.ConcurrentDirPools {
 		for _, sc := range act.Spec.Scopes {
 			if act.Spec.IsPoolDetached(sc.PoolID) {
 				continue
@@ -433,6 +433,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var work []admission.LanePlanningWork
 		var err error
 		var routes map[string]LanePlanningRoute
+		var readyJobs map[string]int64
 		if role == admission.Tier1RoleOwner || role == admission.Tier1RoleBirth {
 			state, charges, work, err = s.store.ReadNewLanePlanningState(r.Context())
 			routes = map[string]LanePlanningRoute{}
@@ -444,6 +445,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				routes[k.pool] = LanePlanningRoute{Host: k.host, Group: t.Route.Allocation.GroupID, Workflows: append([]int64(nil), t.AllowedWorkflowIDs...)}
 			}
 			s.mu.Unlock()
+		} else if act.Spec.ConcurrentDirPools {
+			state, charges, readyJobs, err = s.store.ReadConcurrentDirGrantPlan(r.Context(), s.GuardedDirRoutes())
 		} else {
 			state, charges, err = s.store.ReadBrokerPlanningState(r.Context())
 		}
@@ -462,7 +465,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				workflowBound[b.Scope.PoolID] = true
 			}
 		}
-		writeJSON(w, http.StatusOK, PlanningStateResponse{ConcurrentDirPools: act.Spec.ConcurrentDirPools, Generation: auth.Generation, State: state, Charges: charges, LaneWork: work, LaneRoutes: routes, WorkflowBoundPools: workflowBound})
+		writeJSON(w, http.StatusOK, PlanningStateResponse{ReadyDirJobs: readyJobs, ConcurrentDirPools: act.Spec.ConcurrentDirPools, Generation: auth.Generation, State: state, Charges: charges, LaneWork: work, LaneRoutes: routes, WorkflowBoundPools: workflowBound})
 
 	case RouteGrantState:
 		if r.Method != http.MethodGet {

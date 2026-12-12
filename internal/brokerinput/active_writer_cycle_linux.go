@@ -74,7 +74,7 @@ func activeGrantCycleWithIssuer(ctx context.Context, writer *tier1writer.Client,
 	if err != nil {
 		return GrantCycleResult{}, 0, err
 	}
-	if _, _, err = enrolledCycle(activeIdleTargets(planState, observation), planState.Charges, observation, sourceIdentity, opt, ttl); err != nil {
+	if _, _, err = enrolledCycle(activeIdleTargets(planState, observation), planState.Charges, activeGrantDemand(planState, observation), sourceIdentity, opt, ttl); err != nil {
 		return GrantCycleResult{}, 0, err
 	}
 
@@ -102,7 +102,7 @@ func activeGrantCycleWithIssuer(ctx context.Context, writer *tier1writer.Client,
 		return GrantCycleResult{}, 0, err
 	}
 	opt.Now = time.Now().UTC()
-	plan, batch, err := enrolledCycle(activeIdleTargets(planState, observation), planState.Charges, observation, sourceIdentity, opt, ttl)
+	plan, batch, err := enrolledCycle(activeIdleTargets(planState, observation), planState.Charges, activeGrantDemand(planState, observation), sourceIdentity, opt, ttl)
 	if err != nil {
 		return GrantCycleResult{}, 0, err
 	}
@@ -422,4 +422,21 @@ func activeIdleTargets(view tier1writer.PlanningStateResponse, observed garmapi.
 		state.Policy.Repositories[i] = r
 	}
 	return state
+}
+
+// The stock queue can list several eligible pools for one job. Concurrent
+// grant planning must follow the pool that actually holds that job, even
+// when another eligible pool would rank first. Do not mutate the observation
+// used by the next revision or by the independent reservation planner.
+func activeGrantDemand(view tier1writer.PlanningStateResponse, obs garmapi.DemandObservation) garmapi.DemandObservation {
+	if !view.ConcurrentDirPools {
+		return obs
+	}
+	obs.Jobs = slices.Clone(obs.Jobs)
+	for i, job := range obs.Jobs {
+		obs.Jobs[i].CandidatePoolIDs = slices.DeleteFunc(slices.Clone(job.CandidatePoolIDs), func(pool string) bool {
+			return job.Locked || view.ReadyDirJobs[pool] != job.WorkflowJobID
+		})
+	}
+	return obs
 }

@@ -108,8 +108,11 @@ func TestConcurrentCommissionedPoolsPreserveSiblingCharges(t *testing.T) {
 	for range daemons {
 		got := <-results
 		if got.err != nil || got.report.Ready == nil {
-			t.Fatalf("sibling reservation: %+v %v", got.report, got.err)
+			t.Errorf("sibling reservation: %+v %v", got.report, got.err)
 		}
+	}
+	if t.Failed() {
+		t.FailNow()
 	}
 	both := admission.Resources{CPU: 4000, RAM: 5120, Disk: 12288, Runners: 2}
 	check := func(want admission.Resources) {
@@ -207,4 +210,50 @@ func restrictToSiblingPools(t *testing.T, x *tier1writer.UnattendedFixture) stri
 		t.Fatal(err)
 	}
 	return originalHost
+}
+
+// A lost reserve reply leaves A charged without a physical route. Both jobs
+// remain queued. Only B has a route eligible for grant transfer.
+func TestConcurrentGrantSkipsUnattachedOriginal(t *testing.T) {
+	ctx := t.Context()
+	x := tier1writer.NewConcurrentBirthFixture(t, func(controller, group, host, pool string) string {
+		return (laneprovision.LaneKey{Controller: controller, GroupID: group, Host: host, Pool: pool, Epoch: 1}).AllocationID()
+	})
+	host := restrictToSiblingPools(t, x)
+	a, b := x.Hosts[0], x.Hosts[3]
+	root := t.TempDir()
+	lost := &loseCommittedReserve{Client: a.Client}
+	first := openUnattendedDaemon(t, x, a, root, lost)
+	second := openUnattendedDaemon(t, x, b, t.TempDir())
+	for _, d := range []unattendedDaemon{first, second} {
+		if err := os.WriteFile(d.cfg.Hosts[0].OnboardedMarker, []byte("commissioned"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	x.QueueBoth(91, 92)
+	if got := first.drive(t); got.Ready != nil || !lost.dropped || a.AllocationCount() != 0 {
+		t.Fatalf("lost reservation: %+v", got)
+	}
+	if got := second.drive(t); got.Ready == nil {
+		t.Fatalf("sibling refused: %+v", got)
+	}
+	v, err := x.Allocator.ReadPlanningState(ctx)
+	if err != nil || !v.ConcurrentDirPools || len(v.ReadyDirJobs) != 1 || v.ReadyDirJobs[b.Spec.GARMPoolID] != 92 ||
+		v.State.Allocated.Hosts[host] != (admission.Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1}) {
+		t.Fatalf("unattached claim lost or transferred: %+v %+v %v", v.ReadyDirJobs, v.State.Allocated, err)
+	}
+	issueQueuedLaneGrant(t, x)
+	state, err := x.Server.Store().ReadBrokerGrantState(ctx)
+	if err != nil || len(state.Grants) != 1 || state.Grants[0].Spec.Authority.PoolID != b.Spec.GARMPoolID || state.Allocated.Global.Runners != 2 {
+		t.Fatalf("wrong grant or charge %+v %v", state.Allocated, err)
+	}
+	x.Restart()
+	if got := openUnattendedDaemon(t, x, a, root).drive(t); got.Ready == nil || got.Ready.Epoch != 1 || a.AllocationCount() != 1 {
+		t.Fatalf("lost ACK replay: %+v", got)
+	}
+	issueQueuedLaneGrant(t, x)
+	state, err = x.Server.Store().ReadBrokerGrantState(ctx)
+	if err != nil || len(state.Grants) != 2 || state.Allocated.Global.Runners != 2 || state.Allocated.Hosts[host].CPU != 4000 {
+		t.Fatalf("double charge on replay %+v %v", state.Allocated, err)
+	}
 }

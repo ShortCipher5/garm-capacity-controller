@@ -30,6 +30,7 @@ type CIHealthSource struct {
 	client *demandrepair.GitHubClient
 	source *demandrepair.CIHealthSource
 	close  sync.Once
+	queued chan struct{}
 }
 
 func NewCIHealthSource(c Config, in CIHealthInput) (*CIHealthSource, error) {
@@ -94,7 +95,7 @@ func NewCIHealthSource(c Config, in CIHealthInput) (*CIHealthSource, error) {
 		return nil, ErrObserver
 	}
 	failed = false
-	return &CIHealthSource{life: life, cancel: cancel, client: client, source: source}, nil
+	return &CIHealthSource{life: life, cancel: cancel, client: client, source: source, queued: make(chan struct{}, 1)}, nil
 }
 
 func (s *CIHealthSource) Close() {
@@ -135,6 +136,15 @@ func (s *CIHealthSource) QueuedWorkflowDefinitionID(ctx context.Context, reposit
 		if !slices.ContainsFunc(source.Repositories(), func(r demandrepair.CIRepository) bool {
 			return r.GarmID == repository && r.GitHubID == numericRepository
 		}) {
+			return 0, ErrObserver
+		}
+		// The transport deliberately refuses overlapping requests. Serialize
+		// each job/run pair from concurrent provisioners before entering it.
+		// Never retry a refused request or override the transport rate gate.
+		select {
+		case s.queued <- struct{}{}:
+			defer func() { <-s.queued }()
+		case <-ctx.Done():
 			return 0, ErrObserver
 		}
 		return s.client.QueuedWorkflowDefinitionID(ctx, repository, job, numericRepository)

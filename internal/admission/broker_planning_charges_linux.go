@@ -168,6 +168,7 @@ type LanePlanningWork struct {
 	Pool          string `json:"pool"`
 	Host          string `json:"host"`
 	WorkflowJobID int64  `json:"workflow_job_id"`
+	requestKey    string
 	charge        BrokerPlanningCharge
 }
 
@@ -180,7 +181,7 @@ func readLanePlanningWork(tx *sql.Tx) ([]LanePlanningWork, error) {
 	if err = verifyDirLaneUpgrade(tx); err != nil {
 		return nil, err
 	}
-	rows, err := tx.Query(`SELECT r.lane_id,r.host,r.pool,r.workflow_job_id,r.state,COALESCE(s.cpu,0),COALESCE(s.ram,0),COALESCE(s.disk,0),COALESCE(s.runners,0)
+	rows, err := tx.Query(`SELECT r.lane_id,r.host,r.pool,r.workflow_job_id,r.request_key,r.state,COALESCE(s.cpu,0),COALESCE(s.ram,0),COALESCE(s.disk,0),COALESCE(s.runners,0)
 		FROM guarded_dir_lane_reservations r LEFT JOIN guarded_dir_lane_resources s ON s.lane_id=r.lane_id
 		WHERE r.state IN ('reserved','consumed') ORDER BY r.lane_id LIMIT 10001`)
 	if err != nil {
@@ -191,7 +192,7 @@ func readLanePlanningWork(tx *sql.Tx) ([]LanePlanningWork, error) {
 		var w LanePlanningWork
 		var id, state string
 		var size Resources
-		if err := rows.Scan(&id, &w.Host, &w.Pool, &w.WorkflowJobID, &state, &size.CPU, &size.RAM, &size.Disk, &size.Runners); err != nil {
+		if err := rows.Scan(&id, &w.Host, &w.Pool, &w.WorkflowJobID, &w.requestKey, &state, &size.CPU, &size.RAM, &size.Disk, &size.Runners); err != nil {
 			return nil, err
 		}
 		if len(out) >= 10000 || !nonZeroDigest(id) || !routeUUID(w.Pool) || !validHostID(w.Host) || w.WorkflowJobID <= 0 {
@@ -223,4 +224,41 @@ func (s *SQLiteStore) ReadNewLanePlanningState(ctx context.Context) (BrokerGrant
 		}
 	}
 	return state, charges, work, nil
+}
+
+// ReadConcurrentDirGrantPlan permits an advisory transfer only for a
+// reservation whose exact request has an attached route. A sibling awaiting
+// attachment still occupies its full budget. The issue transaction rechecks
+// custody and performs the only authoritative transfer.
+func (s *SQLiteStore) ReadConcurrentDirGrantPlan(ctx context.Context, routes []GuardedDirRoute) (BrokerGrantState, []BrokerPlanningCharge, map[string]int64, error) {
+	var work []LanePlanningWork
+	state, charges, err := s.readBrokerPlanningState(ctx, &work)
+	if err != nil {
+		return BrokerGrantState{}, nil, nil, err
+	}
+	attached := make(map[string]GuardedDirRoute, len(routes))
+	for _, route := range routes {
+		attached[route.Allocation.RequestKey] = route
+	}
+	ready := map[string]int64{}
+	for _, w := range work {
+		if w.charge.ID == "" {
+			continue
+		}
+		route, ok := attached[w.requestKey]
+		a := route.Allocation
+		_, pending := state.PendingBirthPools[w.Pool]
+		if ok && !pending && a.GARMPoolID == w.Pool && a.Host == w.Host && a.RepositoryID == state.PoolProfiles[w.Pool].Repository {
+			if ready[w.Pool] != 0 {
+				return BrokerGrantState{}, nil, nil, ErrDenied
+			}
+			ready[w.Pool] = w.WorkflowJobID
+			continue
+		}
+		if !state.Allocated.addPoolCharge(w.Host, w.Pool, w.charge.Resources) {
+			return BrokerGrantState{}, nil, nil, ErrDenied
+		}
+		charges = append(charges, w.charge)
+	}
+	return state, charges, ready, nil
 }
