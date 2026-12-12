@@ -40,7 +40,7 @@ import argparse
 import dataclasses
 import datetime
 import json
-import pathlib
+import os
 import re
 import subprocess
 import sys
@@ -154,11 +154,35 @@ class AcceptanceManifest:
     exclusion_bin: str = "capacity-dir-exclusion-authority"
 
 
+def decode_record(raw: str) -> dict[str, Any]:
+    def unique(pairs):
+        record = {}
+        for key, value in pairs:
+            if key in record:
+                raise ValueError("duplicate evidence field")
+            record[key] = value
+        return record
+
+    def reject_constant(_):
+        raise ValueError("invalid numeric constant")
+
+    record = json.loads(raw, object_pairs_hook=unique, parse_constant=reject_constant)
+    if not isinstance(record, dict):
+        raise ValueError("expected JSON object")
+    return record
+
+
+def read_record(path: str) -> dict[str, Any]:
+    with open(path, "rb") as source:
+        raw = source.read(4 * 1024 * 1024 + 1)
+    if len(raw) > 4 * 1024 * 1024:
+        raise ValueError("evidence exceeds four MiB")
+    return decode_record(raw.decode("utf-8"))
+
+
 def load_manifest(path: str) -> AcceptanceManifest:
-    raw = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError("manifest must be a JSON object")
-    if raw.get("shared_runner_cap") != 1 or raw.get("warm_idle") != 0:
+    raw = read_record(path)
+    if not _eq_int(raw, "shared_runner_cap", 1) or not _eq_int(raw, "warm_idle", 0):
         raise ValueError("acceptance requires shared_runner_cap == 1 and warm_idle == 0")
     group_id = raw.get("group_id")
     if not isinstance(group_id, str) or not group_id.strip():
@@ -273,15 +297,16 @@ def default_runner(argv: list[str]) -> tuple[int, str, str]:
 
 
 def run_json_command(runner: Runner, argv: list[str]) -> tuple[bool, dict[str, Any], str]:
-    rc, out, err = runner(argv)
-    if rc != 0:
-        return False, {}, (err.strip() or out.strip() or f"exit {rc}")
     try:
-        parsed = json.loads(out)
-    except json.JSONDecodeError as exc:
-        return False, {}, f"invalid JSON output: {exc}"
-    if not isinstance(parsed, dict):
-        return False, {}, "expected JSON object output"
+        rc, out, _ = runner(argv)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return False, {}, "probe unavailable or timed out"
+    if rc != 0:
+        return False, {}, f"probe failed with exit {rc}"
+    try:
+        parsed = decode_record(out)
+    except (ValueError, RecursionError):
+        return False, {}, "invalid probe JSON"
     return True, parsed, ""
 
 
@@ -1550,20 +1575,32 @@ def main(argv: list[str] | None = None, runner: Runner = default_runner) -> int:
         default=DEFAULT_MAX_READINESS_AGE_SECONDS,
         help="Maximum allowed age in seconds between readiness_record and baseline.observed_at",
     )
+    parser.add_argument("--readiness", help="Embed the exact ready preflight in an unfilled template")
     parser.add_argument("--output", help="Optional path to write canonical JSON output")
     args = parser.parse_args(argv)
 
+    if args.readiness and args.mode != "init-outcome-template":
+        parser.error("--readiness requires --mode init-outcome-template")
     manifest = load_manifest(args.manifest)
     if args.mode == "preflight":
         report = run_preflight(manifest, runner)
         rc = 0 if report["result"] == "ready" else 1
     elif args.mode == "init-outcome-template":
         report = build_outcome_template(manifest)
+        if args.readiness:
+            record = read_record(args.readiness)
+            if (record.get("topology") != report["topology"]
+                    or record.get("evidence_class") != EVIDENCE_READINESS
+                    or record.get("result") != "ready" or record.get("ready") is not True
+                    or record.get("hold_reasons") != [] or record.get("executed") is not False
+                    or record.get("passed") is not False):
+                parser.error("expected a ready preflight for the same topology")
+            report["readiness_record"] = record
         rc = 0
     else:
         if not args.evidence:
             parser.error("--evidence is required for --mode verify-outcome")
-        raw = json.loads(pathlib.Path(args.evidence).read_text(encoding="utf-8"))
+        raw = read_record(args.evidence)
         rc, report = verify_observed_outcome(
             manifest,
             raw,
@@ -1572,10 +1609,17 @@ def main(argv: list[str] | None = None, runner: Runner = default_runner) -> int:
 
     encoded = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.output:
-        pathlib.Path(args.output).write_text(encoded, encoding="utf-8")
+        with os.fdopen(os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                       "w", encoding="utf-8") as output:
+            output.write(encoded)
+            output.flush()
+            os.fsync(output.fileno())
     sys.stdout.write(encoded)
     return rc
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (ValueError, RecursionError, OSError):
+        sys.exit("Blocked. Check the input JSON, file permissions and a fresh output path. Preserve any partial output.")
