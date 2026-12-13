@@ -118,6 +118,68 @@ func copyFixtureBytes(t *testing.T, blob string) []byte {
 	return b
 }
 
+func TestCopyProviderObjectExtent(t *testing.T) {
+	f, err := elf.NewFile(bytes.NewReader(copyFixtureBytes(t, copyFixtureProvider)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	symbols, err := f.DynamicSymbols()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sym := range symbols {
+		if sym.Name != "runtime_data" {
+			continue
+		}
+		if !runtimeReadableObject(f, sym) {
+			t.Fatal("fixture object must be readable")
+		}
+		provider := readCopyFixture(t, copyFixtureProvider)
+		if provider.exportSizes["libfixture.so.1"][sym.Name] != sym.Size {
+			t.Fatal("verified extent not reflected in provider evidence")
+		}
+		for name, change := range map[string]func(*elf.Symbol){
+			"reserved section": func(s *elf.Symbol) { s.Section = elf.SHN_ABS },
+			"outside section":  func(s *elf.Symbol) { sec := f.Sections[s.Section]; s.Value = sec.Addr + sec.Size },
+			"section overrun":  func(s *elf.Symbol) { s.Size = f.Sections[s.Section].Size + 1 },
+			"empty object":     func(s *elf.Symbol) { s.Size = 0 },
+		} {
+			t.Run(name, func(t *testing.T) {
+				changed := sym
+				change(&changed)
+				if runtimeReadableObject(f, changed) {
+					t.Fatal("unreadable extent accepted")
+				}
+			})
+		}
+		writable := f.Sections[sym.Section]
+		for _, p := range f.Progs {
+			if p.Type == elf.PT_LOAD && sym.Value >= p.Vaddr && sym.Value-p.Vaddr < p.Memsz {
+				flags := p.Flags
+				p.Flags &^= elf.PF_R
+				if runtimeReadableObject(f, sym) {
+					t.Fatal("unreadable LOAD accepted")
+				}
+				p.Flags = flags
+				break
+			}
+		}
+		// An allocated NOBITS object in a readable zero-fill tail is valid.
+		bss := elf.Symbol{Section: sym.Section, Value: writable.Addr, Size: 4}
+		load := &elf.Prog{ProgHeader: elf.ProgHeader{Type: elf.PT_LOAD, Vaddr: bss.Value, Memsz: 4, Flags: elf.PF_R}}
+		zero := &elf.Section{SectionHeader: elf.SectionHeader{Type: elf.SHT_NOBITS, Flags: elf.SHF_ALLOC, Addr: bss.Value, Size: 4}}
+		sections := append([]*elf.Section(nil), f.Sections...)
+		sections[bss.Section] = zero
+		f0 := &elf.File{Sections: sections, Progs: []*elf.Prog{load}}
+		if !runtimeReadableObject(f0, bss) {
+			t.Fatal("legitimate zero-filled source rejected")
+		}
+		return
+	}
+	t.Fatal("missing provider object fixture")
+}
+
 func TestCopyRelocationEvidenceRejectsHiddenIndexedTarget(t *testing.T) {
 	f, err := elf.NewFile(bytes.NewReader(copyFixtureBytes(t, copyFixtureConsumer)))
 	if err != nil {
