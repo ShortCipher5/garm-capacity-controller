@@ -1,6 +1,7 @@
 package nativeimage
 
 import (
+	"bytes"
 	"debug/elf"
 	"io"
 )
@@ -10,16 +11,21 @@ import (
 // versioned symbol names/types, not unversioned lookup/interposition, loader
 // execution, symbol semantics or complete application ABI behavior.
 type elfVersions struct {
-	defined map[string]bool
-	needed  map[string][]string
-	imports map[string][]versionedSymbol
-	exports map[string]map[string]elf.SymType
+	defined        map[string]bool
+	needed         map[string][]string
+	imports        map[string][]versionedSymbol
+	exports        map[string]map[string]elf.SymType
+	copySizes      map[string]map[versionedSymbol]uint64
+	exportSizes    map[string]map[string]uint64
+	runtimeExports bool
 }
 
 type versionedSymbol struct {
 	name, version string
 	kind          elf.SymType
 }
+
+type providerVersion struct{ lib, ver string }
 
 func readVersions(r io.ReaderAt) (elfVersions, error) {
 	f, e := elf.NewFile(r)
@@ -30,15 +36,16 @@ func readVersions(r io.ReaderAt) (elfVersions, error) {
 	if f.SectionByType(elf.SHT_DYNSYM) == nil && (f.SectionByType(elf.SHT_GNU_VERNEED) != nil || f.SectionByType(elf.SHT_GNU_VERDEF) != nil || f.SectionByType(elf.SHT_GNU_VERSYM) != nil) {
 		return elfVersions{}, ErrImage
 	}
-	out := elfVersions{defined: map[string]bool{}, needed: map[string][]string{}, imports: map[string][]versionedSymbol{}, exports: map[string]map[string]elf.SymType{}}
+	out := elfVersions{defined: map[string]bool{}, needed: map[string][]string{}, imports: map[string][]versionedSymbol{}, exports: map[string]map[string]elf.SymType{}, copySizes: map[string]map[versionedSymbol]uint64{}, exportSizes: map[string]map[string]uint64{}}
 	definitionIndex := map[uint16]string{}
-	type providerVersion struct{ lib, ver string }
+	var definitionCount int
 	neededIndex := map[uint16]providerVersion{}
 	if f.SectionByType(elf.SHT_GNU_VERDEF) != nil {
 		defs, e := f.DynamicVersions()
 		if e != nil || len(defs) == 0 {
 			return elfVersions{}, ErrImage
 		}
+		definitionCount = len(defs)
 		baseSeen := false
 		for _, d := range defs {
 			if d.Flags&elf.VER_FLG_BASE != 0 {
@@ -88,6 +95,9 @@ func readVersions(r io.ReaderAt) (elfVersions, error) {
 		} else if len(out.needed) != 0 {
 			return elfVersions{}, ErrImage
 		}
+		if definitionCount > 0 {
+			out.runtimeExports = runtimeProviderVersions(f, len(symbols), definitionCount)
+		}
 		var copies map[copyRelocation]bool
 		for i, sym := range symbols {
 			var index uint16
@@ -126,7 +136,7 @@ func readVersions(r io.ReaderAt) (elfVersions, error) {
 					return elfVersions{}, ErrImage
 				}
 				if copies == nil {
-					copies, err = readCopyRelocations(f, symbols, indices)
+					copies, err = readCopyRelocations(f, symbols, indices, len(out.needed), neededIndex)
 					if err != nil {
 						return elfVersions{}, err
 					}
@@ -135,16 +145,26 @@ func readVersions(r io.ReaderAt) (elfVersions, error) {
 					return elfVersions{}, ErrImage
 				}
 				// A copied object or same-location alias still requires a provider.
-				out.imports[sym.Library] = append(out.imports[sym.Library], versionedSymbol{sym.Name, sym.Version, kind})
+				needSymbol := versionedSymbol{sym.Name, sym.Version, kind}
+				if out.copySizes[sym.Library] == nil {
+					out.copySizes[sym.Library] = map[versionedSymbol]uint64{}
+				}
+				if prev := out.copySizes[sym.Library][needSymbol]; prev != 0 && prev != sym.Size {
+					return elfVersions{}, ErrImage
+				}
+				out.copySizes[sym.Library][needSymbol] = sym.Size
+				out.imports[sym.Library] = append(out.imports[sym.Library], needSymbol)
 				continue
 			}
 			if out.exports[sym.Version] == nil {
 				out.exports[sym.Version] = map[string]elf.SymType{}
+				out.exportSizes[sym.Version] = map[string]uint64{}
 			}
-			if prior, exists := out.exports[sym.Version][sym.Name]; exists && prior != kind {
+			if prior, exists := out.exports[sym.Version][sym.Name]; exists && (prior != kind || out.exportSizes[sym.Version][sym.Name] != sym.Size) {
 				return elfVersions{}, ErrImage
 			}
 			out.exports[sym.Version][sym.Name] = kind
+			out.exportSizes[sym.Version][sym.Name] = sym.Size
 		}
 	}
 	return out, nil
@@ -174,10 +194,23 @@ func runtimeFileRange(f *elf.File, addr, size, off uint64) bool {
 	}
 	return n == 1
 }
-func readCopyRelocations(f *elf.File, symbols []elf.Symbol, indices []byte) (map[copyRelocation]bool, error) {
+func readCopyRelocations(f *elf.File, symbols []elf.Symbol, indices []byte, needCount int, neededIndex map[uint16]providerVersion) (map[copyRelocation]bool, error) {
 	result := map[copyRelocation]bool{}
-	if indices == nil || f.Class != elf.ELFCLASS64 || !runtimeDynamicTable(f) ||
-		!runtimeVersionTable(f, elf.SHT_GNU_VERSYM, elf.DT_VERSYM) || !runtimeVersionTable(f, elf.SHT_GNU_VERNEED, elf.DT_VERNEED) {
+	dynamic, err := readRuntimeDynamic(f)
+	if indices == nil || f.Class != elf.ELFCLASS64 || err != nil ||
+		!runtimeVersionTable(f, elf.SHT_GNU_VERSYM, dynamic[elf.DT_VERSYM]) || !runtimeVersionTable(f, elf.SHT_GNU_VERNEED, dynamic[elf.DT_VERNEED]) {
+		return nil, ErrImage
+	}
+	dynsym := f.SectionByType(elf.SHT_DYNSYM)
+	versym := f.SectionByType(elf.SHT_GNU_VERSYM)
+	verneed := f.SectionByType(elf.SHT_GNU_VERNEED)
+	if dynsym == nil || versym.Link >= uint32(len(f.Sections)) || f.Sections[versym.Link] != dynsym ||
+		dynsym.Link >= uint32(len(f.Sections)) || verneed.Link != dynsym.Link ||
+		!runtimeStringTable(f, f.Sections[dynsym.Link], dynamic[elf.DT_STRTAB], dynamic[elf.DT_STRSZ]) {
+		return nil, ErrImage
+	}
+	count := dynamic[elf.DT_VERNEEDNUM]
+	if len(count) != 1 || count[0] != uint64(needCount) || count[0] != uint64(verneed.Info) || !runtimeVersionNeeds(f, verneed, f.Sections[dynsym.Link], dynamic[elf.DT_NEEDED], needCount) {
 		return nil, ErrImage
 	}
 	if f.Machine != elf.EM_X86_64 || f.Data != elf.ELFDATA2LSB {
@@ -193,26 +226,11 @@ func readCopyRelocations(f *elf.File, symbols []elf.Symbol, indices []byte) (map
 			isExecutable = true
 		}
 	}
-	rela, e := f.DynValue(elf.DT_RELA)
-	if e != nil {
-		return nil, e
-	}
-	sizes, e := f.DynValue(elf.DT_RELASZ)
-	if e != nil {
-		return nil, e
-	}
-	ents, e := f.DynValue(elf.DT_RELAENT)
-	if e != nil {
-		return nil, e
-	}
-	symtab, e := f.DynValue(elf.DT_SYMTAB)
-	if e != nil {
-		return nil, e
-	}
-	syment, e := f.DynValue(elf.DT_SYMENT)
-	if e != nil {
-		return nil, e
-	}
+	rela := dynamic[elf.DT_RELA]
+	sizes := dynamic[elf.DT_RELASZ]
+	ents := dynamic[elf.DT_RELAENT]
+	symtab := dynamic[elf.DT_SYMTAB]
+	syment := dynamic[elf.DT_SYMENT]
 	if len(rela) == 0 && len(sizes) == 0 {
 		return result, nil
 	}
@@ -221,6 +239,13 @@ func readCopyRelocations(f *elf.File, symbols []elf.Symbol, indices []byte) (map
 	}
 	if sizes[0] == 0 {
 		return result, nil
+	}
+	var relativeCount uint64
+	if count := dynamic[elf.DT_RELACOUNT]; len(count) != 0 {
+		if len(count) != 1 || count[0] > sizes[0]/24 {
+			return nil, ErrImage
+		}
+		relativeCount = count[0]
 	}
 	matched := false
 	targets := map[uint64]bool{}
@@ -232,7 +257,7 @@ func readCopyRelocations(f *elf.File, symbols []elf.Symbol, indices []byte) (map
 			continue
 		}
 		syms := f.Sections[r.Link]
-		if matched || r.Entsize != 24 || r.Flags&elf.SHF_ALLOC == 0 || syms.Addr != symtab[0] || syms.Entsize != 24 ||
+		if matched || syms != dynsym || r.Entsize != 24 || r.Flags&elf.SHF_ALLOC == 0 || syms.Addr != symtab[0] || syms.Entsize != 24 ||
 			syms.Size != uint64(len(symbols)+1)*24 || !runtimeFileRange(f, r.Addr, r.Size, r.Offset) ||
 			!runtimeFileRange(f, syms.Addr, syms.Size, syms.Offset) {
 			return nil, ErrImage
@@ -244,6 +269,12 @@ func readCopyRelocations(f *elf.File, symbols []elf.Symbol, indices []byte) (map
 		}
 		for i := 0; i < len(b); i += 24 {
 			off, info := f.ByteOrder.Uint64(b[i:]), f.ByteOrder.Uint64(b[i+8:])
+			if uint64(i/24) < relativeCount {
+				if uint32(info) != uint32(elf.R_X86_64_RELATIVE) || info>>32 != 0 {
+					return nil, ErrImage
+				}
+				continue
+			}
 			if uint32(info) != want {
 				continue
 			}
@@ -267,8 +298,15 @@ func readCopyRelocations(f *elf.File, symbols []elf.Symbol, indices []byte) (map
 				return nil, ErrImage
 			}
 			v := f.ByteOrder.Uint16(indices[2*j:]) & 0x7fff
-			if v <= 1 || sym.Library == "" || sym.Version == "" {
+			if v <= 1 {
 				continue
+			}
+			bind, visibility := elf.ST_BIND(sym.Info), elf.ST_VISIBILITY(sym.Other)
+			need, ok := neededIndex[v]
+			if !ok || sym.Name == "" || sym.Library != need.lib || sym.Version != need.ver ||
+				(bind != elf.STB_GLOBAL && bind != elf.STB_WEAK) ||
+				(visibility != elf.STV_DEFAULT && visibility != elf.STV_PROTECTED) {
+				return nil, ErrImage
 			}
 			result[copyRelocation{off, sym.Size, sym.Section, v, sym.Library, sym.Version}] = true
 		}
@@ -280,31 +318,218 @@ func readCopyRelocations(f *elf.File, symbols []elf.Symbol, indices []byte) (map
 }
 
 // Keep section-based analysis tied to the bytes the loader will use.
-func runtimeVersionTable(f *elf.File, typ elf.SectionType, tag elf.DynTag) bool {
+func runtimeVersionTable(f *elf.File, typ elf.SectionType, address []uint64) bool {
 	sec := f.SectionByType(typ)
 	if sec == nil || sec.Size == 0 || sec.Size > 16<<20 {
 		return false
 	}
-	v, err := f.DynValue(tag)
-	return err == nil && len(v) == 1 && v[0] == sec.Addr &&
+	return len(address) == 1 && address[0] == sec.Addr &&
 		runtimeFileRange(f, sec.Addr, sec.Size, sec.Offset)
 }
 
-func runtimeDynamicTable(f *elf.File) bool {
-	sec := f.SectionByType(elf.SHT_DYNAMIC)
-	if sec == nil || sec.Size == 0 || sec.Size > 1<<20 || sec.Entsize != 16 || sec.Size%16 != 0 || !runtimeFileRange(f, sec.Addr, sec.Size, sec.Offset) {
+// For COPY providers, only trust sizes from the actual loader-facing
+// symbol, version, and string tables. Ordinary ABI checks remain unchanged.
+func runtimeProviderVersions(f *elf.File, symbolCount, definitionCount int) bool {
+	dynamic, err := readRuntimeDynamic(f)
+	if err != nil {
 		return false
+	}
+	dynsym := f.SectionByType(elf.SHT_DYNSYM)
+	versym := f.SectionByType(elf.SHT_GNU_VERSYM)
+	verdef := f.SectionByType(elf.SHT_GNU_VERDEF)
+	symEnt, versions := dynamic[elf.DT_SYMENT], dynamic[elf.DT_VERDEFNUM]
+	if dynsym == nil || versym == nil || verdef == nil ||
+		len(symEnt) != 1 || symEnt[0] != 24 || dynsym.Entsize != 24 || dynsym.Size != uint64(symbolCount+1)*24 ||
+		len(versions) != 1 || versions[0] != uint64(definitionCount) || versions[0] != uint64(verdef.Info) ||
+		versym.Link >= uint32(len(f.Sections)) || f.Sections[versym.Link] != dynsym ||
+		dynsym.Link >= uint32(len(f.Sections)) || verdef.Link != dynsym.Link ||
+		!runtimeVersionTable(f, elf.SHT_DYNSYM, dynamic[elf.DT_SYMTAB]) ||
+		!runtimeVersionTable(f, elf.SHT_GNU_VERSYM, dynamic[elf.DT_VERSYM]) ||
+		!runtimeVersionTable(f, elf.SHT_GNU_VERDEF, dynamic[elf.DT_VERDEF]) {
+		return false
+	}
+	strSec := f.Sections[dynsym.Link]
+	if !runtimeStringTable(f, strSec, dynamic[elf.DT_STRTAB], dynamic[elf.DT_STRSZ]) {
+		return false
+	}
+	str, err := strSec.Data()
+	if err != nil || uint64(len(str)) != strSec.Size {
+		return false
+	}
+	b, err := verdef.Data()
+	if err != nil || uint64(len(b)) != verdef.Size || definitionCount > len(b)/20 {
+		return false
+	}
+	order := f.ByteOrder
+	for i, off := 0, 0; i < definitionCount; i++ {
+		if off > len(b)-20 {
+			return false
+		}
+		record := b[off : off+20]
+		count := int(order.Uint16(record[6:]))
+		aux, next := int(order.Uint32(record[12:])), int(order.Uint32(record[16:]))
+		limit := len(b) - off
+		if order.Uint16(record) != 1 || count == 0 || aux < 20 || aux%4 != 0 ||
+			(i == definitionCount-1) != (next == 0) {
+			return false
+		}
+		if next != 0 {
+			if next < 28 || next%4 != 0 || next > limit {
+				return false
+			}
+			limit = next
+		}
+		for j := 0; j < count; j++ {
+			if aux > limit-8 {
+				return false
+			}
+			entry := b[off+aux : off+aux+8]
+			nameOff, step := uint64(order.Uint32(entry)), int(order.Uint32(entry[4:]))
+			if nameOff >= uint64(len(str)) || (j == count-1) != (step == 0) {
+				return false
+			}
+			label := str[nameOff:]
+			end := bytes.IndexByte(label, 0)
+			if end <= 0 || (j == 0 && order.Uint32(record[8:]) != elfVersionHash(label[:end])) {
+				return false
+			}
+			if step != 0 && (step < 8 || step%4 != 0 || step > limit-aux) {
+				return false
+			}
+			aux += step
+		}
+		off += next
+	}
+	return true
+}
+
+// Validate the complete version-need chain as consumed by the loader;
+// an abbreviated or overlapping section must not supply COPY provenance.
+func runtimeVersionNeeds(f *elf.File, sec, strings *elf.Section, needed []uint64, count int) bool {
+	b, err := sec.Data()
+	if err != nil || uint64(len(b)) != sec.Size || count <= 0 || count > len(b)/16 {
+		return false
+	}
+	str, err := strings.Data()
+	if err != nil || uint64(len(str)) != strings.Size {
+		return false
+	}
+	strAt := func(off uint64) []byte {
+		if off >= uint64(len(str)) {
+			return nil
+		}
+		s := str[off:]
+		n := bytes.IndexByte(s, 0)
+		if n <= 0 {
+			return nil
+		}
+		return s[:n]
+	}
+	actual := make(map[string]bool)
+	for _, off := range needed {
+		name := strAt(off)
+		if len(name) == 0 {
+			return false
+		}
+		actual[string(name)] = true
+	}
+	order := f.ByteOrder
+	for i, off := 0, 0; i < count; i++ {
+		if off > len(b)-16 {
+			return false
+		}
+		record := b[off : off+16]
+		version, auxCount := order.Uint16(record), int(order.Uint16(record[2:]))
+		name := strAt(uint64(order.Uint32(record[4:])))
+		aux, next := int(order.Uint32(record[8:])), int(order.Uint32(record[12:]))
+		limit := len(b) - off
+		if version != 1 || auxCount <= 0 || len(name) == 0 || !actual[string(name)] ||
+			aux < 16 || aux%4 != 0 || (i == count-1) != (next == 0) {
+			return false
+		}
+		if next != 0 {
+			if next < 32 || next%4 != 0 || next > limit {
+				return false
+			}
+			limit = next
+		}
+		for j := 0; j < auxCount; j++ {
+			if aux > limit-16 {
+				return false
+			}
+			entry := b[off+aux : off+aux+16]
+			label := strAt(uint64(order.Uint32(entry[8:])))
+			step := int(order.Uint32(entry[12:]))
+			if len(label) == 0 || order.Uint32(entry) != elfVersionHash(label) ||
+				(j == auxCount-1) != (step == 0) {
+				return false
+			}
+			if step != 0 && (step < 16 || step%4 != 0 || step > limit-aux) {
+				return false
+			}
+			aux += step
+		}
+		off += next
+	}
+	return true
+}
+
+func elfVersionHash(name []byte) uint32 {
+	var h uint32
+	for _, c := range name {
+		h = (h << 4) + uint32(c)
+		top := h & 0xf0000000
+		h ^= top >> 24
+		h &^= top
+	}
+	return h
+}
+
+// Dynamic symbol names and provider/version names share the loader's strings.
+func runtimeStringTable(f *elf.File, sec *elf.Section, addr, size []uint64) bool {
+	if sec.Type != elf.SHT_STRTAB || sec.Size == 0 || sec.Size > 16<<20 {
+		return false
+	}
+	return len(addr) == 1 && addr[0] == sec.Addr && len(size) == 1 && size[0] == sec.Size &&
+		runtimeFileRange(f, sec.Addr, sec.Size, sec.Offset)
+}
+
+// The loader stops at the first DT_NULL. Padding never supplies runtime evidence.
+func readRuntimeDynamic(f *elf.File) (map[elf.DynTag][]uint64, error) {
+	sec := f.SectionByType(elf.SHT_DYNAMIC)
+	if sec == nil || f.Class != elf.ELFCLASS64 || sec.Size == 0 || sec.Size > 1<<20 ||
+		sec.Entsize != 16 || sec.Size%16 != 0 || !runtimeFileRange(f, sec.Addr, sec.Size, sec.Offset) {
+		return nil, ErrImage
 	}
 	n := 0
 	for _, p := range f.Progs {
 		if p.Type == elf.PT_DYNAMIC {
 			if p.Vaddr != sec.Addr || p.Off != sec.Offset || p.Filesz != sec.Size {
-				return false
+				return nil, ErrImage
 			}
 			n++
 		}
 	}
-	return n == 1
+	if n != 1 {
+		return nil, ErrImage
+	}
+	b, err := sec.Data()
+	if err != nil || uint64(len(b)) != sec.Size {
+		return nil, ErrImage
+	}
+	tags := make(map[elf.DynTag][]uint64)
+	for i := 0; i < len(b); i += 16 {
+		tag := elf.DynTag(f.ByteOrder.Uint64(b[i:]))
+		if tag == elf.DT_NULL {
+			return tags, nil
+		}
+		switch tag {
+		case elf.DT_RELA, elf.DT_RELASZ, elf.DT_RELAENT, elf.DT_RELACOUNT, elf.DT_SYMTAB, elf.DT_SYMENT, elf.DT_STRTAB, elf.DT_STRSZ,
+			elf.DT_VERNEED, elf.DT_VERNEEDNUM, elf.DT_VERDEF, elf.DT_VERDEFNUM, elf.DT_VERSYM, elf.DT_NEEDED:
+			tags[tag] = append(tags[tag], f.ByteOrder.Uint64(b[i+8:]))
+		}
+	}
+	return nil, ErrImage
 }
 func runtimeWritableRange(f *elf.File, addr, size uint64) bool {
 	n := 0
@@ -360,6 +585,9 @@ func versionsSatisfied(m Manifest, actual map[string]elfVersions) bool {
 				for _, need := range v.imports[lib] {
 					kind, ok := provider.exports[need.version][need.name]
 					if !ok || !symbolTypeMatches(need.kind, kind) {
+						return false
+					}
+					if copySize := v.copySizes[lib][need]; copySize != 0 && (!provider.runtimeExports || provider.exportSizes[need.version][need.name] != copySize) {
 						return false
 					}
 				}
