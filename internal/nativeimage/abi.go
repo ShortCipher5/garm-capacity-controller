@@ -160,11 +160,21 @@ func readVersions(r io.ReaderAt) (elfVersions, error) {
 				out.exports[sym.Version] = map[string]elf.SymType{}
 				out.exportSizes[sym.Version] = map[string]uint64{}
 			}
-			if prior, exists := out.exports[sym.Version][sym.Name]; exists && (prior != kind || out.exportSizes[sym.Version][sym.Name] != sym.Size) {
+			prior, exists := out.exports[sym.Version][sym.Name]
+			if exists && prior != kind {
 				return elfVersions{}, ErrImage
 			}
 			out.exports[sym.Version][sym.Name] = kind
-			out.exportSizes[sym.Version][sym.Name] = sym.Size
+			var readableSize uint64
+			if out.runtimeExports && kind == elf.STT_OBJECT && runtimeReadableObject(f, sym) {
+				readableSize = sym.Size
+			}
+			if exists && out.exportSizes[sym.Version][sym.Name] != readableSize {
+				// Ambiguous extents cannot satisfy COPY; retain the original
+				// symbol-kind evidence for ordinary versioned imports.
+				readableSize = 0
+			}
+			out.exportSizes[sym.Version][sym.Name] = readableSize
 		}
 	}
 	return out, nil
@@ -531,6 +541,48 @@ func readRuntimeDynamic(f *elf.File) (map[elf.DynTag][]uint64, error) {
 	}
 	return nil, ErrImage
 }
+
+// A COPY source must be wholly readable in the runtime image. Data backed
+// by a normal PROGBITS section must map the same bytes; NOBITS belongs to
+// the load segment's zero-filled tail and needn't have a file range.
+func runtimeReadableObject(f *elf.File, sym elf.Symbol) bool {
+	if sym.Section == elf.SHN_UNDEF || sym.Section >= elf.SHN_LORESERVE ||
+		int(sym.Section) >= len(f.Sections) || sym.Size == 0 {
+		return false
+	}
+	sec := f.Sections[sym.Section]
+	if sec.Flags&elf.SHF_ALLOC == 0 || (sec.Type != elf.SHT_PROGBITS && sec.Type != elf.SHT_NOBITS) || sym.Value < sec.Addr {
+		return false
+	}
+	sectionDelta := sym.Value - sec.Addr
+	if sectionDelta > sec.Size || sym.Size > sec.Size-sectionDelta {
+		return false
+	}
+	n := 0
+	for _, p := range f.Progs {
+		if p.Type != elf.PT_LOAD || sym.Value < p.Vaddr {
+			continue
+		}
+		d := sym.Value - p.Vaddr
+		if d > p.Memsz || sym.Size > p.Memsz-d {
+			continue
+		}
+		if p.Flags&elf.PF_R == 0 {
+			return false
+		}
+		if sec.Type == elf.SHT_PROGBITS {
+			if d > p.Filesz || sym.Size > p.Filesz-d || sec.Offset+sectionDelta < sec.Offset ||
+				sec.Offset+sectionDelta < p.Off || sec.Offset+sectionDelta-p.Off != d {
+				return false
+			}
+		} else if d < p.Filesz {
+			return false
+		}
+		n++
+	}
+	return n == 1
+}
+
 func runtimeWritableRange(f *elf.File, addr, size uint64) bool {
 	n := 0
 	for _, p := range f.Progs {
