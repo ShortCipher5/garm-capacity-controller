@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/managedlaunch"
 	"io"
 	"os"
 	"path/filepath"
@@ -24,6 +25,11 @@ var digest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 // Specification is an installation-time pin set, not evidence. The root-owned
 // observer must inspect the actual daemon and kernel namespace on every check.
 type Specification struct {
+	// RequireUnpublishedIngress is required for private preparation. Observe
+	// verifies Docker's configured and effective host bindings; it never
+	// treats the prepare-time intent as runtime evidence.
+	RequireUnpublishedIngress                bool `json:"require_unpublished_ingress,omitempty"`
+	GuardedDirStagedGateway                  bool `json:"guarded_dir_staged_gateway,omitempty"`
 	GarmServerFingerprint                    string
 	DockerSocket                             string
 	GarmID, ControllerID, IngressID          string
@@ -50,7 +56,11 @@ type container struct {
 		Privileged, ReadonlyRootfs    bool
 		CapAdd, CapDrop, SecurityOpt  []string
 		PortBindings                  map[string][]struct{ HostIP, HostPort string }
+		PublishAllPorts               *bool
 		Devices                       []json.RawMessage
+	}
+	NetworkSettings *struct {
+		Ports map[string][]struct{ HostIP, HostPort string }
 	}
 	Mounts []struct {
 		Source, Destination string
@@ -76,6 +86,9 @@ func (o Observation) ObservedAt() time.Time { return o.at }
 func (o Observation) Namespace() string     { return o.namespace }
 
 func validSpec(s Specification) bool {
+	if s.GuardedDirStagedGateway && !s.RequireUnpublishedIngress {
+		return false
+	}
 	ids := []string{s.GarmID, s.ControllerID, s.IngressID}
 	seen := map[string]bool{}
 	for _, id := range ids {
@@ -103,7 +116,7 @@ func validateContainers(s Specification, c [3]container) error {
 	ids := []string{s.GarmID, s.ControllerID, s.IngressID}
 	images := []string{s.GarmImage, s.ControllerImage, s.IngressImage}
 	users := []string{"65530:65530", "65532:65532", "65531:65531"}
-	commands := [][]string{managedStockCommand(), {"/usr/local/bin/capacity-gateway", "-config", "/run/controlplane/config/gateway.json"}, {"/usr/local/bin/capacity-stock-ingress", "/run/controlplane/ingress/ingress.json"}}
+	commands := [][]string{managedStockCommand(), managedlaunch.GatewayCommand(s.GuardedDirStagedGateway), {"/usr/local/bin/capacity-stock-ingress", "/run/controlplane/ingress/ingress.json"}}
 	sources := map[string]string{"/etc/garm": "garm-config", "/var/lib/garm": "garm-state", "/run/controlplane/config": "controller-config", "/var/lib/capacity-gateway": "controller-state", "/run/controlplane/ingress": "ingress"}
 	mounts := []map[string]bool{{"/etc/garm": false, "/var/lib/garm": true}, {"/run/controlplane/config": false, "/var/lib/capacity-gateway": true}, {"/run/controlplane/ingress": false}}
 	for i, v := range c {
@@ -120,6 +133,18 @@ func validateContainers(s Specification, c [3]container) error {
 			}
 		} else if v.HostConfig.NetworkMode != "container:"+s.GarmID {
 			return ErrBoundary
+		}
+		if s.RequireUnpublishedIngress {
+			if v.HostConfig.PublishAllPorts == nil || *v.HostConfig.PublishAllPorts ||
+				len(v.HostConfig.PortBindings) != 0 || v.NetworkSettings == nil {
+				return ErrBoundary
+			}
+			// Docker includes exposed-but-unpublished ports with null bindings.
+			for _, bindings := range v.NetworkSettings.Ports {
+				if len(bindings) != 0 {
+					return ErrBoundary
+				}
+			}
 		}
 		for port := range v.HostConfig.PortBindings {
 			if i != 0 || port != "8443/tcp" {

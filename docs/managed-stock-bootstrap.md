@@ -83,3 +83,46 @@ journal, session authentication and startup validation remain required. It does
 not adopt an existing installation, create credentials, qualify the managed
 Docker boundary, or enable advisory planning without its enrolled inputs. No
 Compose or live configuration is changed by this option.
+
+## Verify an unpublished disposable deployment
+
+When preparing with `"omit_ingress_publication": true`, set
+`"require_unpublished_ingress": true` in the root-owned boundary specification
+used by inspection, bootstrap, and the supervisor. This is an explicit
+observer requirement, not proof supplied by the installer. The observer checks
+each running managed container's configured and effective Docker host bindings
+and rejects automatic publication. A port declared by an image with no host
+binding is not published. The requirement does not verify an external edge
+route or establish that any application service is ready.
+
+### Explicit staged guarded-dir gateway
+
+For a fresh disposable stack, preparation may choose
+`"guarded_dir_staged_gateway": true` together with
+`"omit_ingress_publication": true`. The observer specification must explicitly
+select the same staged mode and require unpublished ingress. Older deployments
+keep their exact original command. This mode is neither the administrative
+commissioning server nor a substitute for commissioning.
+
+1. Start the exact prepared containers with `controller-config/gateway.json`
+   absent. The gateway remains running with no listener, ledger or credentials
+   loaded. Inspect the actual stack and run the existing one-shot private stock
+   bootstrap; keep the same stock and gateway containers.
+2. Enroll the stock source, independent active writer, and exact pools and
+   role-specific TLS credentials. The root-supervised source serves on
+   `127.0.0.1:9445` in the verified namespace. The active writer is a
+   different service; arrange a qualified private route to its pinned mTLS
+   listener. A loopback address in another network namespace is not that route.
+3. Stage all gateway TLS inputs inside its existing private read-only mount,
+   with the gateway identity's permissions. Atomically install the complete
+   owner-only `gateway.json` in that mount last. The same gateway process
+   starts active-writer mode only with the private listener
+   `127.0.0.1:9443` and managed source at `https://127.0.0.1:9445`; existing
+   active writer identity, custody and authority checks still apply.
+   A malformed, insecure or otherwise invalid present configuration stops
+   startup instead of being treated as a pending file.
+
+Before attaching an edge or allowing job intake, qualify both approved pools
+and the private authenticated source, writer and gateway paths. A running but
+waiting gateway intentionally does not mean active scaling is ready. This
+startup mode does not start, activate or place the independent writer itself.

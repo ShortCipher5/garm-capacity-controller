@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/managedlaunch"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,9 +15,11 @@ import (
 type Preparation struct {
 	Directory, GarmImage, ControllerImage, IngressImage string
 	OmitIngressPublication                              bool `json:"omit_ingress_publication,omitempty"`
+	GuardedDirStagedGateway                             bool `json:"guarded_dir_staged_gateway,omitempty"`
 }
 type prepared struct {
 	OmitIngressPublication                   bool `json:"omit_ingress_publication,omitempty"`
+	GuardedDirStagedGateway                  bool `json:"guarded_dir_staged_gateway,omitempty"`
 	GarmServerFingerprint                    string
 	Version, Deployment, State               string
 	GarmImage, ControllerImage, IngressImage string
@@ -54,7 +57,7 @@ func exclusiveFile(path string, b []byte, uid int) error {
 // containers, expose ports, initialize accounts, issue tokens or enable writes.
 // Existing directories are never adopted, cleared or overwritten.
 func Prepare(p Preparation) error {
-	if os.Geteuid() != 0 || !filepath.IsAbs(p.Directory) || filepath.Clean(p.Directory) != p.Directory || p.Directory == "/" {
+	if p.GuardedDirStagedGateway && !p.OmitIngressPublication || os.Geteuid() != 0 || !filepath.IsAbs(p.Directory) || filepath.Clean(p.Directory) != p.Directory || p.Directory == "/" {
 		return ErrBoundary
 	}
 	for _, v := range []string{p.GarmImage, p.ControllerImage, p.IngressImage} {
@@ -146,7 +149,7 @@ func Prepare(p Preparation) error {
 
 // preparationMetadata records intent only; no runtime verifier consumes this field.
 func preparationMetadata(p Preparation, id, serverPin string) prepared {
-	return prepared{OmitIngressPublication: p.OmitIngressPublication, GarmServerFingerprint: serverPin, Version: "managed-garm/v1", Deployment: id, State: "prepared_not_initialized", GarmImage: p.GarmImage, ControllerImage: p.ControllerImage, IngressImage: p.IngressImage}
+	return prepared{OmitIngressPublication: p.OmitIngressPublication, GuardedDirStagedGateway: p.GuardedDirStagedGateway, GarmServerFingerprint: serverPin, Version: "managed-garm/v1", Deployment: id, State: "prepared_not_initialized", GarmImage: p.GarmImage, ControllerImage: p.ControllerImage, IngressImage: p.IngressImage}
 }
 
 // managedStockCommand names the stock v0.2.2 amd64 executable and the prepared
@@ -170,7 +173,7 @@ func composeDocument(p Preparation, id string) map[string]any {
 	garm["volumes"] = []any{mount("garm-config", "/etc/garm", true), mount("garm-state", "/var/lib/garm", false)}
 	controller := base(p.ControllerImage, "65532:65532", "controller")
 	controller["network_mode"] = "service:garm"
-	controller["command"] = []string{"/usr/local/bin/capacity-gateway", "-config", "/run/controlplane/config/gateway.json"}
+	controller["command"] = managedlaunch.GatewayCommand(p.GuardedDirStagedGateway)
 	controller["volumes"] = []any{mount("controller-config", "/run/controlplane/config", true), mount("controller-state", "/var/lib/capacity-gateway", false)}
 	ingress := base(p.IngressImage, "65531:65531", "ingress")
 	ingress["network_mode"] = "service:garm"

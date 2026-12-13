@@ -23,6 +23,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hostmetrics"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/managedlaunch"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 )
 
@@ -666,7 +667,12 @@ func main() {
 	bootstrap := flag.Bool("allow-prepared-host-bootstrap", false, "allow separately authorized installation on deployment-approved prepared hosts; no account creation or sshd changes")
 	sshInventory := flag.Bool("allow-read-only-ssh-inventory", false, "allow separately authorized pinned SSH inventory only; no installation or enrollment")
 	monitoring := flag.Bool("allow-experimental-monitoring", false, "allow periodic host utilization sampling into the admission usage history; monitoring data never gates admission, fits or retirement")
+	stagedGateway := flag.Bool(managedlaunch.WaitFlag, false, "wait without listeners for the managed guarded-dir configuration to be installed")
 	flag.Parse()
+	if *stagedGateway && !managedlaunch.ExactStagedGatewayArgs(os.Args[1:]) {
+		fmt.Fprintln(os.Stderr, "invalid managed staged gateway startup")
+		os.Exit(1)
+	}
 	if *pressureControl != "" || *pressureChild {
 		if flag.NFlag() != 1 || flag.NArg() != 0 {
 			fmt.Fprintln(os.Stderr, "invalid signed pressure startup mode")
@@ -699,7 +705,20 @@ func main() {
 		}
 		return
 	}
-	raw, err := securefiles.Read(*configPath, 1<<20)
+	var raw []byte
+	var err error
+	var stagedContext context.Context
+	if *stagedGateway {
+		var stop context.CancelFunc
+		stagedContext, stop = signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+		defer stop()
+		raw, err = managedlaunch.WaitForConfiguration(stagedContext, managedlaunch.ConfigurationPath)
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+	} else {
+		raw, err = securefiles.Read(*configPath, 1<<20)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gateway configuration unavailable")
 		os.Exit(1)
@@ -707,6 +726,11 @@ func main() {
 	var config configuration
 	if gatewayrpc.Decode(bytes.NewReader(raw), &config) != nil {
 		fmt.Fprintln(os.Stderr, "gateway configuration unavailable")
+		os.Exit(1)
+	}
+	if *stagedGateway && (config.Listen != managedlaunch.GatewayListen ||
+		config.Garm.Endpoint != managedlaunch.StockSourceEndpoint || config.ActiveTier1Writer == nil) {
+		fmt.Fprintln(os.Stderr, "managed staged gateway endpoints are not configured")
 		os.Exit(1)
 	}
 	config.EnableTier3PressureAdvisory = *pressureAdvisory
@@ -838,8 +862,15 @@ func main() {
 		fmt.Println("gateway selected static checks passed; full configuration, runtime policy, connectivity, safety and deployment readiness not checked")
 		return
 	}
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer cancel()
+	ctx := stagedContext
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+		defer cancel()
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	if err := serve(ctx, config, *provision, *monitoring); err != nil {
 		fmt.Fprintln(os.Stderr, gatewayStartupFailureMessage(err))
 		os.Exit(1)
