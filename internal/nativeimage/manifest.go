@@ -95,6 +95,11 @@ func (m Manifest) validateDirCapsule() error {
 	if err := m.validateInventory(); err != nil {
 		return err
 	}
+	for _, p := range dirRootIdentityPaths {
+		if m.Files[p].Mode != 0444 {
+			return &dirRootIdentityError{path: p, reason: "must be a directly inventoried 0444 regular file"}
+		}
+	}
 	dirs := m.dirStartupDirectories()
 	for _, name := range dirIncusStartupPrograms {
 		if !m.hasDirStartupProgram(name, dirs) {

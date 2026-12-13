@@ -88,6 +88,9 @@ func dirCapsuleManifestFixture() Manifest {
 		m.Files["usr/bin/"+name] = File{SHA256: strings.Repeat("a", 64), Mode: 0555}
 	}
 	m.Files["usr/lib/os-release"] = File{SHA256: strings.Repeat("b", 64), Mode: 0444}
+	for _, p := range dirRootIdentityPaths {
+		m.Files[p] = File{SHA256: strings.Repeat("c", 64), Mode: 0444}
+	}
 	return m
 }
 
@@ -176,5 +179,29 @@ func TestBuildDirCapsuleReportsMissingStartupExecutable(t *testing.T) {
 	_, err := BuildDirCapsule(context.Background(), Configuration{}, m)
 	if !errors.Is(err, ErrImage) || !strings.Contains(err.Error(), "missing executable Incus startup helper tar") {
 		t.Fatalf("expected classified missing helper, got %v", err)
+	}
+}
+
+func TestBuildDirCapsuleRequiresDirectReadOnlyRootIdentityFiles(t *testing.T) {
+	for _, path := range []string{"etc/group", "etc/passwd", "etc/nsswitch.conf"} {
+		for _, variant := range []string{"missing", "executable", "alias"} {
+			t.Run(path+"/"+variant, func(t *testing.T) {
+				m := dirCapsuleManifestFixture()
+				f := m.Files[path]
+				delete(m.Files, path)
+				switch variant {
+				case "executable":
+					f.Mode = 0555
+					m.Files[path] = f
+				case "alias":
+					m.Files["etc/other"] = f
+					m.Links[path] = "other"
+				}
+				_, err := BuildDirCapsule(context.Background(), Configuration{}, m)
+				if !errors.Is(err, ErrImage) || !strings.Contains(err.Error(), "/"+path) {
+					t.Fatalf("expected actionable refusal for %s, got %v", path, err)
+				}
+			})
+		}
 	}
 }

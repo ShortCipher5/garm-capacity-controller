@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"golang.org/x/sys/unix"
 	"io"
 	"io/fs"
@@ -54,7 +55,11 @@ func build(ctx context.Context, c Configuration, m Manifest) (Result, error) {
 	if os.Geteuid() != 0 || ctx == nil || ctx.Err() != nil || !absolute(c.Source) || !absolute(c.Destination) || safeDir(c.Source) != nil || safeDir(filepath.Dir(c.Destination)) != nil {
 		return Result{}, ErrImage
 	}
-	if inspect(c.Source, m) != nil {
+	if err := inspect(c.Source, m); err != nil {
+		var identityErr *dirRootIdentityError
+		if m.Version == DirCapsuleVersion && errors.As(err, &identityErr) {
+			return Result{}, err
+		}
 		return Result{}, ErrImage
 	}
 	mkfs, e := pin(c.Mkfs, c.MkfsSHA256)
@@ -278,9 +283,18 @@ func inspectTree(root string, m Manifest, mountedImage bool) error {
 			return ErrImage
 		}
 		defer f.Close()
-		h := sha256.New()
-		if _, e = io.Copy(h, f); e != nil || hex.EncodeToString(h.Sum(nil)) != expected.SHA256 {
-			return ErrImage
+		if m.Version == DirCapsuleVersion && isDirRootIdentityPath(rel) {
+			if st.Mode().Perm() != 0444 {
+				return &dirRootIdentityError{path: rel, reason: "must have mode 0444"}
+			}
+			if err := checkDirRootIdentity(rel, f, expected.SHA256); err != nil {
+				return err
+			}
+		} else {
+			h := sha256.New()
+			if _, e = io.Copy(h, f); e != nil || hex.EncodeToString(h.Sum(nil)) != expected.SHA256 {
+				return ErrImage
+			}
 		}
 		magic := make([]byte, 4)
 		f.ReadAt(magic, 0)
