@@ -95,22 +95,87 @@ func (m Manifest) validateDirCapsule() error {
 	if err := m.validateInventory(); err != nil {
 		return err
 	}
+	dirs := m.dirStartupDirectories()
 	for _, name := range dirIncusStartupPrograms {
-		if !m.hasDirStartupProgram(name) {
+		if !m.hasDirStartupProgram(name, dirs) {
 			return fmt.Errorf("%w: missing executable Incus startup helper %s", ErrImage, name)
 		}
 	}
 	return nil
 }
 
-func (m Manifest) hasDirStartupProgram(name string) bool {
+// dirStartupDirectories matches the directories materialized by the builder:
+// the root, runtime directories and parents of inventoried files and links.
+func (m Manifest) dirStartupDirectories() map[string]bool {
+	dirs := map[string]bool{".": true}
+	add := func(p string) {
+		for !dirs[p] {
+			dirs[p] = true
+			p = path.Dir(p)
+		}
+	}
+	for p := range m.Files {
+		add(path.Dir(p))
+	}
+	for p := range m.Links {
+		add(path.Dir(p))
+	}
+	for _, p := range m.runtimeDirs() {
+		add(p)
+	}
+	return dirs
+}
+
+func (m Manifest) hasDirStartupProgram(name string, dirs map[string]bool) bool {
 	for _, directory := range strings.Split(DirCapsuleNativePATH, ":") {
-		resolved, err := m.resolve(path.Join(strings.TrimPrefix(directory, "/"), name))
-		if err == nil && m.Files[resolved].Mode == 0555 {
-			return true
+		candidate := path.Join(strings.TrimPrefix(directory, "/"), name)
+		for hops := 0; hops < 32; hops++ {
+			if f, ok := m.Files[candidate]; ok {
+				if f.Mode == 0555 {
+					return true
+				}
+				break
+			}
+			link, ok := m.Links[candidate]
+			if !ok {
+				break
+			}
+			candidate, ok = dirStartupLinkTarget(candidate, link, dirs)
+			if !ok {
+				break
+			}
 		}
 	}
 	return false
+}
+
+// The kernel walks a symlink's raw components. In particular, a component
+// followed by "/" must be an existing directory even when ".." follows it.
+// Lexical path.Clean alone can incorrectly accept missing components or a
+// trailing slash on a regular file. Inventory validation already prohibits
+// directory symlinks, so no traversed directory can hide another alias.
+func dirStartupLinkTarget(linkPath, target string, dirs map[string]bool) (string, bool) {
+	current := path.Dir(linkPath)
+	if strings.HasPrefix(target, "/") {
+		current = "."
+	}
+	parts := strings.Split(target, "/")
+	for i, part := range parts {
+		switch part {
+		case "", ".":
+		case "..":
+			if current == "." {
+				return "", false
+			}
+			current = path.Dir(current)
+		default:
+			current = path.Join(current, part)
+		}
+		if i < len(parts)-1 && !dirs[current] {
+			return "", false
+		}
+	}
+	return current, relative(current)
 }
 
 func (m Manifest) validateInventory() error {

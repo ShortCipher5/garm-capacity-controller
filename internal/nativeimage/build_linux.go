@@ -44,8 +44,8 @@ func Build(ctx context.Context, c Configuration, m Manifest) (Result, error) {
 // BuildDirCapsule builds a new ext4 runtime for the disposable guarded dir
 // capsule. Its manifest is accepted only by the separate dir capsule path.
 func BuildDirCapsule(ctx context.Context, c Configuration, m Manifest) (Result, error) {
-	if m.validateDirCapsule() != nil {
-		return Result{}, ErrImage
+	if err := m.validateDirCapsule(); err != nil {
+		return Result{}, err
 	}
 	return build(ctx, c, m)
 }

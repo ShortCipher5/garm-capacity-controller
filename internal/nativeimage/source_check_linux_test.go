@@ -134,6 +134,10 @@ func TestDirCapsuleManifestOnlyCountsExecutablePathsInNativePATH(t *testing.T) {
 		{name: "direct sbin", path: "sbin/tar", mode: 0555, ok: true},
 		{name: "relative alias", path: "usr/sbin/tar", link: "../lib/capsule-tar", mode: 0555, ok: true},
 		{name: "absolute alias", path: "bin/tar", link: "/usr/lib/capsule-tar", mode: 0555, ok: true},
+		{name: "existing directory before dotdot", path: "bin/tar", link: "/usr/bin/../lib/capsule-tar", mode: 0555, ok: true},
+		{name: "missing directory before dotdot", path: "usr/bin/tar", link: "../lib/absent/../capsule-tar", mode: 0555},
+		{name: "nondirectory before dotdot", path: "usr/bin/tar", link: "../lib/capsule-tar/../capsule-tar", mode: 0555},
+		{name: "trailing slash on regular file", path: "bin/tar", link: "/usr/lib/capsule-tar/", mode: 0555},
 		{name: "nonexecutable target", path: "bin/tar", link: "/usr/lib/capsule-tar", mode: 0444},
 		{name: "outside PATH", path: "opt/tar", mode: 0555},
 		{name: "escaping alias", path: "bin/tar", link: "../../usr/lib/capsule-tar", mode: 0555},
@@ -155,5 +159,22 @@ func TestDirCapsuleManifestOnlyCountsExecutablePathsInNativePATH(t *testing.T) {
 				t.Fatalf("expected accepted=%t, got %v", tc.ok, err)
 			}
 		})
+	}
+}
+
+func TestDirCapsuleManifestFindsLaterExecutableAfterNonExecutablePATHEntry(t *testing.T) {
+	m := dirCapsuleManifestFixture()
+	m.Files["usr/sbin/tar"] = File{SHA256: strings.Repeat("d", 64), Mode: 0444}
+	if err := m.validateDirCapsule(); err != nil {
+		t.Fatalf("expected executable in later PATH directory, got %v", err)
+	}
+}
+
+func TestBuildDirCapsuleReportsMissingStartupExecutable(t *testing.T) {
+	m := dirCapsuleManifestFixture()
+	delete(m.Files, "usr/bin/tar")
+	_, err := BuildDirCapsule(context.Background(), Configuration{}, m)
+	if !errors.Is(err, ErrImage) || !strings.Contains(err.Error(), "missing executable Incus startup helper tar") {
+		t.Fatalf("expected classified missing helper, got %v", err)
 	}
 }
