@@ -11,8 +11,10 @@ import (
 
 // Inert ELF inputs, never executed. Reproduce on Linux amd64 using GNU ld:
 // data.c: int runtime_data = 17;
-// main.c: extern int runtime_data; int main(void) { return runtime_data != 17; }
-// lib.map: libfixture.so.1 { global: runtime_data; local: *; };
+// extern int runtime_alias __attribute__((weak, alias("runtime_data")));
+// main.c: extern int runtime_data, runtime_alias;
+// int main(void) { return runtime_data != runtime_alias; }
+// lib.map: libfixture.so.1 { global: runtime_data; runtime_alias; local: *; };
 // cc -shared -fPIC -Wl,-soname,libfixture.so.1 -Wl,--version-script=lib.map -o libfixture.so.1 data.c
 // cc -fno-pie -no-pie -o consumer main.c ./libfixture.so.1
 // gzip with mtime=0, then base64-encode.
@@ -22,14 +24,23 @@ func TestVersionedCopyRelocationIsProviderImport(t *testing.T) {
 	consumer := readCopyFixture(t, copyFixtureConsumer)
 	provider := readCopyFixture(t, copyFixtureProvider)
 	imports := consumer.imports[lib]
-	if len(imports) != 1 || imports[0] != (versionedSymbol{symbol, lib, elf.STT_OBJECT}) {
+	if len(imports) != 2 {
 		t.Fatalf("unexpected COPY imports: %+v", imports)
 	}
-	if _, exists := consumer.exports[lib][symbol]; exists {
-		t.Fatal("copied import must not be an export")
+	got := map[versionedSymbol]bool{}
+	for _, imp := range imports {
+		got[imp] = true
 	}
-	if kind, exists := provider.exports[lib][symbol]; !exists || kind != elf.STT_OBJECT || !provider.defined[lib] {
-		t.Fatal("the real ABI namespace, distinct from BASE, must provide the object")
+	for _, name := range []string{symbol, "runtime_alias"} {
+		if !got[versionedSymbol{name, lib, elf.STT_OBJECT}] {
+			t.Fatalf("missing versioned COPY import: %s", name)
+		}
+		if _, exists := consumer.exports[lib][name]; exists {
+			t.Fatal("copied import must not be an export")
+		}
+		if kind, exists := provider.exports[lib][name]; !exists || kind != elf.STT_OBJECT || !provider.defined[lib] {
+			t.Fatal("the real ABI namespace, distinct from BASE, must provide both objects")
+		}
 	}
 	// The compiler emits unrelated libc imports; this isolates the fixture edge.
 	consumer.needed = map[string][]string{lib: {lib}}
@@ -53,9 +64,43 @@ func TestVersionedCopyRelocationIsProviderImport(t *testing.T) {
 	if versionsSatisfied(m, actual) {
 		t.Fatal("non-object provider accepted")
 	}
+	provider.exports[lib][symbol] = elf.STT_OBJECT
+	provider.exportSizes[lib][symbol]--
+	if versionsSatisfied(m, actual) {
+		t.Fatal("provider smaller than copied object accepted")
+	}
+	provider.exportSizes[lib][symbol] += 2
+	if versionsSatisfied(m, actual) {
+		t.Fatal("provider larger than copied object accepted")
+	}
+	provider.exportSizes[lib][symbol]--
+	if !versionsSatisfied(m, actual) {
+		t.Fatal("restored exact provider rejected")
+	}
+	provider.runtimeExports = false
+	actual[dst] = provider
+	if versionsSatisfied(m, actual) {
+		t.Fatal("provider with unverified runtime metadata accepted")
+	}
+	provider.runtimeExports = true
+	actual[dst] = provider
+	m.Files["lib/"+lib] = File{}
+	actual["lib/"+lib] = elfVersions{defined: map[string]bool{lib: true}}
+	if versionsSatisfied(m, actual) {
+		t.Fatal("ambiguous candidate without copied object accepted")
+	}
 }
 
 func readCopyFixture(t *testing.T, blob string) elfVersions {
+	t.Helper()
+	v, err := readVersions(bytes.NewReader(copyFixtureBytes(t, blob)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func copyFixtureBytes(t *testing.T, blob string) []byte {
 	t.Helper()
 	compressed, err := base64.StdEncoding.DecodeString(blob)
 	if err != nil {
@@ -70,59 +115,186 @@ func readCopyFixture(t *testing.T, blob string) elfVersions {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v, err := readVersions(bytes.NewReader(b))
+	return b
+}
+
+func TestCopyRelocationEvidenceRejectsHiddenIndexedTarget(t *testing.T) {
+	f, err := elf.NewFile(bytes.NewReader(copyFixtureBytes(t, copyFixtureConsumer)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return v
+	defer f.Close()
+	symbols, err := f.DynamicSymbols()
+	if err != nil {
+		t.Fatal(err)
+	}
+	indices, err := f.SectionByType(elf.SHT_GNU_VERSYM).Data()
+	if err != nil {
+		t.Fatal(err)
+	}
+	needs, err := f.DynamicVersionNeeds()
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := make(map[uint16]providerVersion)
+	for _, n := range needs {
+		for _, v := range n.Needs {
+			index[v.Index] = providerVersion{n.Name, v.Dep}
+		}
+	}
+	if _, err := readCopyRelocations(f, symbols, indices, len(needs), index); err != nil {
+		t.Fatalf("valid relocation fixture: %v", err)
+	}
+	for i := range symbols {
+		if symbols[i].Name == "runtime_data" {
+			symbols[i].Other = byte(elf.STV_HIDDEN)
+			if _, err := readCopyRelocations(f, symbols, indices, len(needs), index); err == nil {
+				t.Fatal("hidden indexed target must never anchor alias evidence")
+			}
+			return
+		}
+	}
+	t.Fatal("missing indexed COPY target")
 }
 
-const copyFixtureConsumer = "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"
+func TestVersionedCopyRejectsInconsistentRuntimeEvidence(t *testing.T) {
+	good := copyFixtureBytes(t, copyFixtureConsumer)
+	f, err := elf.NewFile(bytes.NewReader(good))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	order := f.ByteOrder
+	tags, err := readRuntimeDynamic(f)
+	if err != nil || len(tags[elf.DT_RELA]) != 1 {
+		t.Fatalf("invalid fixture: %v", err)
+	}
+	var rel *elf.Section
+	for _, sec := range f.Sections {
+		if sec.Type == elf.SHT_RELA && sec.Addr == tags[elf.DT_RELA][0] {
+			rel = sec
+			break
+		}
+	}
+	if rel == nil {
+		t.Fatal("fixture has no active relocation section")
+	}
+	relOffset := -1
+	for i := int(rel.Offset); i < int(rel.Offset+rel.Size); i += 24 {
+		if uint32(order.Uint64(good[i+8:])) == uint32(elf.R_X86_64_COPY) {
+			relOffset = i
+			break
+		}
+	}
+	if relOffset < 0 {
+		t.Fatal("fixture has no COPY")
+	}
+	dynamic := f.SectionByType(elf.SHT_DYNAMIC)
+	tagOffset := func(want elf.DynTag) int {
+		t.Helper()
+		for i := int(dynamic.Offset); i < int(dynamic.Offset+dynamic.Size); i += 16 {
+			if elf.DynTag(order.Uint64(good[i:])) == want {
+				return i
+			}
+		}
+		t.Fatalf("fixture lacks %v", want)
+		return -1
+	}
+	for name, mutate := range map[string]func([]byte){
+		"no COPY": func(b []byte) {
+			value := order.Uint64(b[relOffset+8:])
+			order.PutUint64(b[relOffset+8:], value&^0xffffffff)
+		},
+		"wrong destination": func(b []byte) {
+			order.PutUint64(b[relOffset:], order.Uint64(b[relOffset:])+1)
+		},
+		"wrong COPY symbol index": func(b []byte) {
+			order.PutUint64(b[relOffset+8:], uint64(elf.R_X86_64_COPY))
+		},
+		"wrong version record count": func(b []byte) {
+			i := tagOffset(elf.DT_VERNEEDNUM)
+			order.PutUint64(b[i+8:], order.Uint64(b[i+8:])+1)
+		},
+		"wrong loader string bounds": func(b []byte) {
+			i := tagOffset(elf.DT_STRSZ)
+			order.PutUint64(b[i+8:], order.Uint64(b[i+8:])-1)
+		},
+		"COPY covered by relative prefix": func(b []byte) {
+			i := tagOffset(elf.DT_DEBUG)
+			order.PutUint64(b[i:], uint64(elf.DT_RELACOUNT))
+			order.PutUint64(b[i+8:], uint64((relOffset-int(rel.Offset))/24+1))
+		},
+		"truncated version aux chain": func(b []byte) {
+			off := f.SectionByType(elf.SHT_GNU_VERNEED).Offset
+			count := order.Uint16(b[off+2:])
+			order.PutUint16(b[off+2:], count+1)
+		},
+		"invalid requested version hash": func(b []byte) {
+			off := f.SectionByType(elf.SHT_GNU_VERNEED).Offset
+			aux := order.Uint32(b[off+8:])
+			order.PutUint32(b[off+uint64(aux):], 0)
+		},
+		"required entries after terminator": func(b []byte) {
+			order.PutUint64(b[tagOffset(elf.DT_STRTAB):], uint64(elf.DT_NULL))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			input := bytes.Clone(good)
+			mutate(input)
+			if _, err := readVersions(bytes.NewReader(input)); err == nil {
+				t.Fatal("inconsistent COPY metadata must be rejected")
+			}
+		})
+	}
+}
 
-const copyFixtureProvider = "H4sIAAAAAAACA+1bX2gcRRifvT/1Yq/JxVZsbWlSUGyw3V7/YSqmvfSSdAtJ/5lA+yDD3u1ecuXutuzN1URQC0EwlEJRRATB16Av" +
-	"ASvUB9EaKVXz0BaEPvbB0ghSItJSte05uzvf3exkNyn4oMj8jr3ffN/MN/93Zh++7+3+wYGIoiBAFO1FTQmhDOOLu3hdN0rQ/3Vo" +
-	"rVs2hsJxPOZnlPLIsYtzsshxxc+8nVtVJ9MLDM00+sTZraDPZtWTN+/188+snXmhvQiz62Z23Xv9fF7xc4JrPwYVBPBzyM/Q36O3" +
-	"iLECPT5g2o5Ru9gS47uh+Fnh2l3jrjtCBw6NoNt/WdP9fR/WZn4cmRuY2nn63sYth6HbcW4ek2e8HsdZPdezd1+ZPZ/vCevnALdU" +
-	"PLaE6FMheiVEn6NPO/qtLupHXP1qlMgI+wLj0bJVwVWi2wRjhA8OD2HDtM3RYpWY9vBQtmRVzGE9VzK9vOAcnB/XcaFY0UvFN0xk" +
-	"1yqkWDaxoRMdlYq5QnGc1GxTrVrqdrfv3i9Cf5De1PWFO/8b2BhgjBEuD3F5sJ6wzxbYBkgL+pmU/wVOCC/0lX0er+D2goOrnD7C" +
-	"6W9w+iinv8npY0hCQkJCQkJCQkJC4r8MbfLXhHY2/tM2mnznGxKpX9Umv0vMNvLru3+gWfXn5+h/W0eGpt6jqcL5hv25nu8d23Px" +
-	"bx3ac588Tat7i1XXUr/Z1nHGKTfLmJb/yC2/26lH63qkTS1ol+7s0y7dj2rKZe3aI7KGVrCbVZCo3yy0dfQ17X9v2/jnmZ6jNBvV" +
-	"XhzRJnsiTlKbukWS2tkelQrzJ+r1+rxB/y7Hu6isvEZtffa/vE4zYey+0UpISEhISEhISEhISEhISEhISEhISEhISEhISEj8/wF+" +
-	"puBX2sr04JeahIIsfxUTHzB5HZPBf3U9k8Ev9VnG4Me6Qci/+6huufbMKRX8ju8zGXymjzD5SSbbjFcyXssYfFjnmf/qE0yeifrb" +
-	"nWbcItg/qHv9GWflHzIZfGYXmHyS5f/B5Oi/tH7gr74IGY/a6XMgm325c3OfmSvqlc7tu9Qdanrr9j1dLLl0/Z5f/mL/66Q7JytR" +
-	"JuXXtzL9KUG/ielnBP1LbhtrUDLTbM9B1k23NfYN4CSrZ0Go57RbvrWxDwEfhPQ/bFwfu3mrAp3Rg8p/6pZPLVqHz139apTK+PVf" +
-	"Mz0S9HPuuBJNx3+G664+2XjfADfcep5q7HPAHRTsR/8QBfvRr1KCy78Qos8qwX73R0LKo7xNqqRWKKh51HTDx6SM8467fRVhbFh4" +
-	"tGTl9BI2iGVXsV4bR3mrfKpkEtOg+zOwhOOcX8S6besT2KwQewIVbN1x0a+VyxPUhJMwLUl8RR0/ftofjAeO9Q714/5DfU6kQN+J" +
-	"Q71DB7NUPTyUBSU2qhYe0yuGExXgVITclhE+MHh4f+8gPjww8Gr/MB7u3T/Yj8W4ATFUYImAgyXCFHzRB0J4A1KrE2Wi5ygT2+Mx" +
-	"SFUsYqqjlZqaqxVLxtaigVxpTK+OIdWYqFBLj4nt5Zw27WrRqvgETK1ss6Q7BZHqToB6qkTUUYsmiDlO/935UM0xb869Qt50e3mQ" +
-	"pjXo5WIeObZOHVTjjEjNVatIpQtepovzj8/D9ezMb8Q4hMTnNN9pP5wwm3v0TAczuJcaLNwzCfE8ZndSRLi3gKe5dhXOfi13bEc5" +
-	"e7gHge2Ac4yHRp8613+4p4Bbhf6LYUwj7M4DGe5B4G6u/5GA8RtcHn/vAk+HzB+Mv4KasUj8dwfwM8us30XBvjPlZ+EYXRSmRgT7" +
-	"dMrP4ngTAr8p2MP9CPxlSPuAScEezn3glmXGP4UgzggmwM+xkP4D3md7JCp810H82XLj/4Q+bZw93N/px7T/DPljkRpxecwe4vFi" +
-	"gh3M4zgbP9hDPNSVbf7pCGv/gmAP9+v8Nv8+DbP/SrBv3PNp4Xs6ZP5nmQ7s4bsomQ5eP/H9v8J04mcd2HeE2PMcCThX08z+eKT5" +
-	"Hq4OeH9bQr6F393hMVaW7n97iP3tnR5fW2b8fwNyNoeY+DoAAA=="
+const copyFixtureConsumer = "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" +
+	"vQb/Py+wlPxQPQAA"
+
+const copyFixtureProvider = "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"
