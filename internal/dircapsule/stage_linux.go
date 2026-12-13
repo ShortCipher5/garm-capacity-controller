@@ -234,7 +234,7 @@ func RunStage() error {
 		return err
 	}
 	return syscall.Exec(fmt.Sprintf("/proc/self/fd/%d", native.Fd()), []string{"incusd", "--group=root"},
-		[]string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "INCUS_DIR=" + StoragePath + "/incus", "TMPDIR=" + StoragePath + "/tmp", "INCUS_EXEC_PATH=/proc/self/exe"})
+		[]string{"PATH=" + nativeimage.DirCapsuleNativePATH, "LANG=C", "INCUS_DIR=" + StoragePath + "/incus", "TMPDIR=" + StoragePath + "/tmp", "INCUS_EXEC_PATH=/proc/self/exe"})
 }
 
 func validAppArmorName(s string) bool {

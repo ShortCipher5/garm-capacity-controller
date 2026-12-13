@@ -25,6 +25,7 @@ const (
 	DirCapsuleVersion     = "dir-capsule-runtime/v1"
 	DirCapsuleStage       = "usr/lib/garm-capacity/dir-egress-stage"
 	DirCapsuleIP          = "usr/bin/ip"
+	DirCapsuleNativePATH  = "/usr/sbin:/usr/bin:/sbin:/bin"
 	DirCapsuleState       = "var/lib/garm-dir-capsule"
 	DirCapsuleBackingMask = "var/lib/garm-dir-custody/backing"
 )
@@ -50,6 +51,9 @@ type Manifest struct {
 
 var required = []string{"usr/lib/garm-capacity/native-stage", "usr/lib/garm-capacity/quota-read", "usr/libexec/incus/incusd", "usr/sbin/zfs"}
 var dirRequired = []string{DirCapsuleStage, DirCapsuleIP, "usr/libexec/incus/incusd"}
+
+// Incus 7.0.2 checks these PATH lookups before initializing the daemon.
+var dirIncusStartupPrograms = [...]string{"ip", "rsync", "setfattr", "tar", "unsquashfs", "xz"}
 var emptyDirs = []string{"dev", "proc", "sys", "run", "tmp", "var/lib/garm-capacity-native"}
 
 func (m Manifest) runtimeDirs() []string {
@@ -88,7 +92,25 @@ func (m Manifest) validateDirCapsule() error {
 	if err != nil || m.Files[osRelease].Mode != 0444 {
 		return ErrImage
 	}
-	return m.validateInventory()
+	if err := m.validateInventory(); err != nil {
+		return err
+	}
+	for _, name := range dirIncusStartupPrograms {
+		if !m.hasDirStartupProgram(name) {
+			return fmt.Errorf("%w: missing executable Incus startup helper %s", ErrImage, name)
+		}
+	}
+	return nil
+}
+
+func (m Manifest) hasDirStartupProgram(name string) bool {
+	for _, directory := range strings.Split(DirCapsuleNativePATH, ":") {
+		resolved, err := m.resolve(path.Join(strings.TrimPrefix(directory, "/"), name))
+		if err == nil && m.Files[resolved].Mode == 0555 {
+			return true
+		}
+	}
+	return false
 }
 
 func (m Manifest) validateInventory() error {

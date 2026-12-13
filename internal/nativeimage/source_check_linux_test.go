@@ -75,7 +75,7 @@ func TestCheckSourceInventoryOnly(t *testing.T) {
 	}
 }
 
-func TestDirCapsuleManifestKeepsPinnedIncusSevenSeparateFromZFSRuntime(t *testing.T) {
+func dirCapsuleManifestFixture() Manifest {
 	m := fixture()
 	m.Version, m.IncusVersion, m.ZFSVersion = DirCapsuleVersion, "7.0.2", ""
 	for _, file := range required {
@@ -84,7 +84,15 @@ func TestDirCapsuleManifestKeepsPinnedIncusSevenSeparateFromZFSRuntime(t *testin
 	for _, file := range dirRequired {
 		m.Files[file] = File{SHA256: strings.Repeat("a", 64), Mode: 0555}
 	}
+	for _, name := range dirIncusStartupPrograms {
+		m.Files["usr/bin/"+name] = File{SHA256: strings.Repeat("a", 64), Mode: 0555}
+	}
 	m.Files["usr/lib/os-release"] = File{SHA256: strings.Repeat("b", 64), Mode: 0444}
+	return m
+}
+
+func TestDirCapsuleManifestKeepsPinnedIncusSevenSeparateFromZFSRuntime(t *testing.T) {
+	m := dirCapsuleManifestFixture()
 	raw, err := json.Marshal(m)
 	if err != nil {
 		t.Fatal(err)
@@ -98,5 +106,54 @@ func TestDirCapsuleManifestKeepsPinnedIncusSevenSeparateFromZFSRuntime(t *testin
 	m.Files[DirCapsuleState+"/adopted-pool"] = File{SHA256: strings.Repeat("c", 64), Mode: 0444}
 	if m.validateDirCapsule() == nil {
 		t.Fatal("approved runtime would overlay unexpected contents at the allocation mount")
+	}
+}
+
+func TestDirCapsuleManifestRequiresEveryIncusStartupProgram(t *testing.T) {
+	// List the upstream commands independently so dropping one from the
+	// implementation cannot also silently remove its regression.
+	for _, name := range []string{"ip", "rsync", "setfattr", "tar", "unsquashfs", "xz"} {
+		t.Run(name, func(t *testing.T) {
+			m := dirCapsuleManifestFixture()
+			delete(m.Files, "usr/bin/"+name)
+			if err := m.validateDirCapsule(); !errors.Is(err, ErrImage) {
+				t.Fatalf("missing mandatory %s was not rejected: %v", name, err)
+			}
+		})
+	}
+}
+
+func TestDirCapsuleManifestOnlyCountsExecutablePathsInNativePATH(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+		link string
+		mode uint32
+		ok   bool
+	}{
+		{name: "direct sbin", path: "sbin/tar", mode: 0555, ok: true},
+		{name: "relative alias", path: "usr/sbin/tar", link: "../lib/capsule-tar", mode: 0555, ok: true},
+		{name: "absolute alias", path: "bin/tar", link: "/usr/lib/capsule-tar", mode: 0555, ok: true},
+		{name: "nonexecutable target", path: "bin/tar", link: "/usr/lib/capsule-tar", mode: 0444},
+		{name: "outside PATH", path: "opt/tar", mode: 0555},
+		{name: "escaping alias", path: "bin/tar", link: "../../usr/lib/capsule-tar", mode: 0555},
+		{name: "broken alias", path: "bin/tar", link: "/usr/lib/missing", mode: 0555},
+		{name: "loop alias", path: "bin/tar", link: "tar", mode: 0555},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := dirCapsuleManifestFixture()
+			delete(m.Files, "usr/bin/tar")
+			entry := File{SHA256: strings.Repeat("a", 64), Mode: tc.mode}
+			if tc.link == "" {
+				m.Files[tc.path] = entry
+			} else {
+				m.Files["usr/lib/capsule-tar"] = entry
+				m.Links[tc.path] = tc.link
+			}
+			err := m.validateDirCapsule()
+			if tc.ok && err != nil || !tc.ok && !errors.Is(err, ErrImage) {
+				t.Fatalf("expected accepted=%t, got %v", tc.ok, err)
+			}
+		})
 	}
 }
