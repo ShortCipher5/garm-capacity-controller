@@ -63,7 +63,7 @@ type laneTemplateKey struct{ host, pool string }
 func (s *Server) RegisterDirLaneTemplate(host string, tpl GuardedDirWriterEnrollment) error {
 	if s == nil || host == "" || tpl.ObservePool == nil || tpl.OwnerTLS == nil || tpl.RetainedOnly ||
 		tpl.Lease == nil || tpl.Reader == nil || tpl.Provider == nil || tpl.Provider.Policy.Host() != host ||
-		tpl.OwnerEndpoint == "" || tpl.LaneLeaseEndpoint == "" || !validHexDigest(tpl.LaneLeaseServerKeySHA256) || !tpl.Route.PolicyPinned() ||
+		tpl.OwnerEndpoint == "" || tpl.LaneLeaseEndpoint == "" || !validHexDigest(tpl.LaneLeaseServerKeySHA256) || !tpl.dirLaneTemplatePolicyReady() ||
 		tpl.Rollout == nil || tpl.Rollout.Validate() != nil || tpl.RepositoryNumericID <= 0 || !validSortedPositiveInt64(tpl.AllowedWorkflowIDs, 64) {
 		return ErrUnavailable
 	}
@@ -132,6 +132,18 @@ func (s *Server) RegisterDirLaneTemplate(host string, tpl GuardedDirWriterEnroll
 	}
 	s.dirLaneTemplates[key] = tpl
 	return nil
+}
+
+// dirLaneTemplatePolicyReady is used solely for template registration. Actual
+// route attachment checks the measured hash, current fence and custody proof.
+func (tpl GuardedDirWriterEnrollment) dirLaneTemplatePolicyReady() bool {
+	if tpl.Route.PolicyPinned() {
+		return true
+	}
+	return !tpl.RetainedOnly && tpl.GenerationContinuity != nil && tpl.Continuity != nil &&
+		tpl.ContinuityPin.LeaseID == "" && tpl.ContinuityPin.EnforcementSHA256 == "" &&
+		tpl.Route.Allocation.ID == "" && tpl.Route.Allocation.RequestKey == "" &&
+		tpl.Route.PolicyGeneration > 0 && tpl.Route.ExclusionPolicySHA256 == ""
 }
 
 // RemoveDirLaneTemplate withdraws a detached pool's onboarding template from

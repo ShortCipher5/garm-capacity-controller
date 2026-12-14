@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -93,7 +94,10 @@ type HostConfig struct {
 	StorageKey            string  `json:"storage_public_key_hex"`
 	PolicyGeneration      uint64  `json:"policy_generation"`
 	ExclusionPolicySHA256 string  `json:"exclusion_policy_sha256"`
-	FreeFloorBytes        uint64  `json:"free_floor_bytes"`
+	// RequireGenerationPolicy selects protected birth: no static fallback is
+	// valid, and the authoritative birth result must include its policy hash.
+	RequireGenerationPolicy bool   `json:"require_generation_policy,omitempty"`
+	FreeFloorBytes          uint64 `json:"free_floor_bytes"`
 	// OnboardedMarker must exist (regular file, mode 0600) for the host to
 	// be eligible; one-time host onboarding writes it.
 	OnboardedMarker  string `json:"onboarded_marker,omitempty"`
@@ -170,7 +174,9 @@ func (c ProductionConfig) Validate() error {
 	for _, h := range c.Hosts {
 		if h.Host == "" || h.LeaseEndpoint == "" || h.OwnerEndpoint == "" ||
 			!validHex64(h.LeaseServerKeySHA256) || !validHex64(h.OwnerKey) || !validHex64(h.StorageKey) ||
-			h.PolicyGeneration == 0 || !validHex64(h.ExclusionPolicySHA256) || (h.OnboardedMarker == "" && h.OnboardingConfig == "" || (h.OnboardingConfig != "") != validHex64(h.OnboardingSHA256)) {
+			h.PolicyGeneration == 0 ||
+			(h.RequireGenerationPolicy && h.ExclusionPolicySHA256 != "") ||
+			(!h.RequireGenerationPolicy && !validHex64(h.ExclusionPolicySHA256)) || (h.OnboardedMarker == "" && h.OnboardingConfig == "" || (h.OnboardingConfig != "") != validHex64(h.OnboardingSHA256)) {
 			return ErrHeld
 		}
 		k := h.key(c.Controller, h.Allocation.GroupID)
@@ -508,8 +514,11 @@ func (e *ProductionEffects) EnrollGeneration(ctx context.Context, key LaneKey, a
 		return nil, HoldError{Class: "allocation_phase_hold", Err: errors.New("allocation identity incomplete")}
 	}
 	policySHA := host.ExclusionPolicySHA256
+	if host.RequireGenerationPolicy && res.ExclusionPolicySHA256 == "" {
+		return nil, HoldError{Class: "allocation_identity_conflict", Err: ErrHeld}
+	}
 	if res.ExclusionPolicySHA256 != "" {
-		if !validHex64(res.ExclusionPolicySHA256) {
+		if !validHex64(res.ExclusionPolicySHA256) || res.ExclusionPolicySHA256 == strings.Repeat("0", 64) {
 			return nil, HoldError{Class: "allocation_identity_conflict", Err: ErrHeld}
 		}
 		policySHA = res.ExclusionPolicySHA256

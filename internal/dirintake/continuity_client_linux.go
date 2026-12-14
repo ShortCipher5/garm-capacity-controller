@@ -34,6 +34,24 @@ func (e ContinuityEndpoint) Open(intakeServerSPKI string) (*ContinuityClient, er
 	return NewContinuityClient(e.Endpoint, e.ServerSPKI, trust, e.Pin)
 }
 
+// OpenProspective pins the role and transport, not a lease that does not
+// exist yet. Read and VerifyStart reject this client until it is bound.
+func (e ContinuityEndpoint) OpenProspective(intakeServerSPKI string) (*ContinuityClient, error) {
+	key := e.Pin.publicKey()
+	if e.ServerSPKI == intakeServerSPKI || key == nil || e.Pin.LeaseID != "" || e.Pin.EnforcementSHA256 != "" {
+		return nil, ErrContinuityBroken
+	}
+	trust, err := securefiles.LoadTLS(e.TLS)
+	if err != nil {
+		return nil, ErrContinuityBroken
+	}
+	transport, err := NewAuthorityClient(e.Endpoint, e.ServerSPKI, trust, key)
+	if err != nil {
+		return nil, ErrContinuityBroken
+	}
+	return &ContinuityClient{transport: transport, pin: e.Pin}, nil
+}
+
 // ContinuityClient has read-only credentials for an external enforcement
 // authority. This repository supplies no production issuer for this protocol.
 type ContinuityClient struct {
@@ -58,7 +76,7 @@ func (c *ContinuityClient) Close() {
 
 func (c *ContinuityClient) Read(ctx context.Context, query ContinuityRequest) (ContinuityEnvelope, error) {
 	var env ContinuityEnvelope
-	if ctx == nil || ctx.Err() != nil || !query.valid() ||
+	if c == nil || !c.pin.Valid() || ctx == nil || ctx.Err() != nil || !query.valid() ||
 		query.LeaseID != c.pin.LeaseID || query.EnforcementSHA256 != c.pin.EnforcementSHA256 {
 		return env, ErrContinuityBroken
 	}
@@ -92,7 +110,7 @@ func (c *ContinuityClient) Read(ctx context.Context, query ContinuityRequest) (C
 }
 
 func (c *ContinuityClient) VerifyStart(ctx context.Context, binding ContinuityBinding, opening *ContinuityEnvelope) error {
-	if opening == nil {
+	if c == nil || !c.pin.Valid() || opening == nil {
 		return ErrContinuityBroken
 	}
 	// Require coverage through the start of this independent read and the
@@ -113,10 +131,18 @@ func (c *ContinuityClient) ForPin(pin ContinuityPin) (*ContinuityClient, error) 
 	return &ContinuityClient{transport: c.transport, pin: pin}, nil
 }
 func (c *AuthorityClient) ForContinuity(pin ContinuityPin) (*AuthorityClient, error) {
-	if c == nil || !pin.Valid() || len(c.continuity) != 1 || c.continuity[0].PublicKeyHex != pin.PublicKeyHex {
+	if c == nil || !pin.Valid() {
+		return nil, ErrContinuityBroken
+	}
+	guardian := c.prospectiveGuardian
+	if guardian == "" && len(c.continuity) == 1 {
+		guardian = c.continuity[0].PublicKeyHex
+	}
+	if guardian != pin.PublicKeyHex {
 		return nil, ErrContinuityBroken
 	}
 	clone := *c
+	clone.prospectiveGuardian = ""
 	clone.continuity = []ContinuityPin{pin}
 	return &clone, nil
 }

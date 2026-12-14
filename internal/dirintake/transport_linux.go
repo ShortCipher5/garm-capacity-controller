@@ -233,10 +233,11 @@ func NewAuthorityServerWithRoles(address string, conf *tls.Config, backend Autho
 // AuthorityClient is a pinned mTLS 1.3 client for an independently
 // commissioned intake-closure authority.
 type AuthorityClient struct {
-	endpoint   string
-	pubKey     ed25519.PublicKey
-	http       *http.Client
-	continuity []ContinuityPin
+	endpoint            string
+	pubKey              ed25519.PublicKey
+	http                *http.Client
+	continuity          []ContinuityPin
+	prospectiveGuardian string
 }
 
 func NewAuthorityClient(endpoint, serverSPKI string, trust *tls.Config, pubKey ed25519.PublicKey, continuity ...ContinuityPin) (*AuthorityClient, error) {
@@ -274,6 +275,22 @@ func NewAuthorityClient(endpoint, serverSPKI string, trust *tls.Config, pubKey e
 	}, nil
 }
 
+// NewProspectiveAuthorityClient pins only the guardian key while a lane has
+// no allocation. No intake requests are allowed until the generation's exact
+// continuity pin is supplied by the guarded lane enrollment.
+func NewProspectiveAuthorityClient(endpoint, serverSPKI string, trust *tls.Config, pubKey ed25519.PublicKey, guardian string) (*AuthorityClient, error) {
+	p := ContinuityPin{PublicKeyHex: guardian}
+	if p.publicKey() == nil || guardian == hex.EncodeToString(pubKey) {
+		return nil, ErrContinuityBroken
+	}
+	c, err := NewAuthorityClient(endpoint, serverSPKI, trust, pubKey)
+	if err != nil {
+		return nil, err
+	}
+	c.prospectiveGuardian = guardian
+	return c, nil
+}
+
 func (c *AuthorityClient) Close() {
 	if c != nil && c.http != nil {
 		c.http.CloseIdleConnections()
@@ -281,7 +298,7 @@ func (c *AuthorityClient) Close() {
 }
 
 func (c *AuthorityClient) call(ctx context.Context, route string, target admission.GuardedDirDrainTarget, localSettlementSHA string) (VerifiedFence, error) {
-	if c == nil || c.http == nil || ctx == nil || ctx.Err() != nil {
+	if c == nil || c.prospectiveGuardian != "" || c.http == nil || ctx == nil || ctx.Err() != nil {
 		return VerifiedFence{}, ErrIntakeAuthorityUnavailable
 	}
 	challenge, err := randomChallenge()
@@ -326,7 +343,7 @@ func (c *AuthorityClient) VerifyClosed(ctx context.Context, target admission.Gua
 }
 
 func (c *AuthorityClient) callCommission(ctx context.Context, route string, creq CommissionRequest) (CommissionReceipt, error) {
-	if c == nil || c.http == nil || ctx == nil || ctx.Err() != nil || !creq.Valid() {
+	if c == nil || c.prospectiveGuardian != "" || c.http == nil || ctx == nil || ctx.Err() != nil || !creq.Valid() {
 		return CommissionReceipt{}, ErrIntakeAuthorityUnavailable
 	}
 	reqBody, err := json.Marshal(creq)

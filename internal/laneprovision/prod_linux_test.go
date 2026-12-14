@@ -3,6 +3,7 @@
 package laneprovision
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -998,5 +999,46 @@ func TestLaneReplansAcrossSiblingMutationsAndBoundsContention(t *testing.T) {
 		if err != nil || report.Ready == nil || writer.calls != conflicts+1 || len(writer.reserved) != 1 {
 			t.Fatalf("replanning %+v calls=%d err=%v", report, writer.calls, err)
 		}
+	}
+}
+
+func TestGenerationBoundEnrollmentRequiresBirthPolicy(t *testing.T) {
+	cfg := prodTestConfig(t.TempDir(), "host-a")
+	h := &cfg.Hosts[0]
+	h.RequireGenerationPolicy = true
+	if cfg.Validate() == nil {
+		t.Fatal("generated policy mode accepted configured fallback")
+	}
+	h.ExclusionPolicySHA256 = ""
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("generation-bound config rejected: %v", err)
+	}
+	e := &ProductionEffects{cfg: cfg}
+	k := h.key(cfg.Controller, h.Allocation.GroupID)
+	k.Epoch = 1
+	res := stagedTestAllocation(h.Allocation)
+	for _, invalid := range []string{"", "bad", string(bytes.Repeat([]byte("0"), 64))} {
+		res.ExclusionPolicySHA256 = invalid
+		raw, err := json.Marshal(res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = e.EnrollGeneration(context.Background(), k, raw); err == nil {
+			t.Fatal("unproven birth policy accepted")
+		}
+	}
+	hash := sha256.Sum256([]byte("measured generation test witness"))
+	res.ExclusionPolicySHA256 = hex.EncodeToString(hash[:])
+	raw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delta, err := e.EnrollGeneration(context.Background(), k, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req tier1writer.GuardedDirLaneAttachRequest
+	if err := json.Unmarshal(delta, &req); err != nil || req.Route.ExclusionPolicySHA256 != res.ExclusionPolicySHA256 || req.Route.PolicyGeneration != h.PolicyGeneration {
+		t.Fatalf("birth proof missing from attach: %v", err)
 	}
 }

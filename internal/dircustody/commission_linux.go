@@ -91,7 +91,11 @@ func verifyCommission(ctx context.Context, root string, cfg OnboardingConfig, cl
 	if managedgarm.ValidateSupervisorFilePath(cfg.SetupStateFile) != nil || managedgarm.ValidateSupervisorFilePath(root) != nil {
 		return ErrHeld
 	}
-	probe := defaultOnboardingProbe()
+	probe, closeMountProbe, err := commissionHostMountProbe(defaultOnboardingProbe())
+	if err != nil {
+		return err
+	}
+	defer closeMountProbe()
 	probe.ReadFile = func(path string) ([]byte, error) {
 		if path == cfg.SetupStateFile {
 			return securefiles.Read(path, 65536)
