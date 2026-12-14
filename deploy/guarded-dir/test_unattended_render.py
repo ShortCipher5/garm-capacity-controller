@@ -91,9 +91,17 @@ class UnattendedConfiguration(unittest.TestCase):
                 self.assertTrue(template["lane_template_only"])
                 self.assertNotIn("request_key", a)
                 self.assertNotIn("id", a)
+                self.assertGreater(template["route"]["policy_generation"], 0)
+                self.assertNotIn("exclusion_policy_sha256", template["route"])
+                prospective_pin = template["intake_authority"]["continuity_authority"]["pin"]
+                self.assertNotIn("lease_id", prospective_pin)
+                self.assertNotIn("enforcement_sha256", prospective_pin)
                 path = route_paths.get(a["garm_pool_id"], rendered / "hosts" / a["host"] / "lane-provisioner.json")
                 invoke(bins / "capacity-dir-lane-provisioner", "check", path)
                 c = json.loads(path.read_text())
+                for host in c["lane"]["hosts"]:
+                    self.assertTrue(host["require_generation_policy"])
+                    self.assertNotIn("exclusion_policy_sha256", host)
                 lane_reader = c["demand_garm"]["github"]
                 self.assertEqual(writer_reader["github_endpoint"], lane_reader["endpoint"])
                 self.assertEqual(writer_reader["github_authority"], lane_reader["authority"])

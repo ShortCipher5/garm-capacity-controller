@@ -184,7 +184,7 @@ func validateServeConfig(cfg writerServeConfig) error {
 				return errWriterJobLifecycle
 			}
 		}
-		if !dir.Route.PolicyPinned() {
+		if !dir.policyPinsReady() {
 			return errGuardedDirPolicyPins
 		}
 		if dir.LaneTemplateOnly && (len(cfg.DirLaneProvisioners) == 0 || dir.RetainedOnly || dir.Provider == nil || dir.Fence == nil || dir.Intake == nil ||

@@ -67,6 +67,20 @@ type writerGuardedDirConfig struct {
 	CreateSeed           string                           `json:"create_seed_file,omitempty"`
 }
 
+// A generation-backed onboarding template is not an enrolled route. Its
+// exact physical policy is unavailable until protected birth. Every attached
+// and retained route still requires the measured, independently verified hash.
+func (c writerGuardedDirConfig) policyPinsReady() bool {
+	if c.Route.PolicyPinned() {
+		return true
+	}
+	return c.LaneTemplateOnly && !c.RetainedOnly && c.GenerationContinuity != nil &&
+		c.Intake != nil && c.Intake.Continuity != nil && c.Intake.Continuity.Pin.LeaseID == "" &&
+		c.Intake.Continuity.Pin.EnforcementSHA256 == "" &&
+		c.Route.Allocation.ID == "" && c.Route.Allocation.RequestKey == "" &&
+		c.Route.PolicyGeneration > 0 && c.Route.ExclusionPolicySHA256 == ""
+}
+
 func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, configs []writerGuardedDirConfig, rollout *tier1writer.GuardedDirRolloutPolicy, garm writerGarmConfig, controller string, registerLanes bool, jobs *demandobserver.FleetJobSources) error {
 	trust, err := securefiles.LoadTLS(garm.TLS)
 	if err != nil {
@@ -119,7 +133,7 @@ func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLit
 	if err != nil {
 		return entry, err
 	}
-	if !config.Route.PolicyPinned() {
+	if !config.policyPinsReady() {
 		return entry, errGuardedDirPolicyPins
 	}
 	if !config.LaneTemplateOnly && !config.Route.ValidDeployed() {
@@ -173,8 +187,16 @@ func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLit
 			return entry, dirintake.ErrContinuityBroken
 		}
 		continuityPin = config.Intake.Continuity.Pin
+		prospective := config.LaneTemplateOnly && config.GenerationContinuity != nil && continuityPin.LeaseID == "" && continuityPin.EnforcementSHA256 == ""
+		if prospective && (config.RetainedOnly || config.GenerationContinuity.PublicKey != continuityPin.PublicKeyHex) {
+			return entry, dirintake.ErrContinuityBroken
+		}
 		if !config.RetainedOnly {
-			continuity, err = config.Intake.Continuity.Open(config.Intake.ServerSPKI)
+			if prospective {
+				continuity, err = config.Intake.Continuity.OpenProspective(config.Intake.ServerSPKI)
+			} else {
+				continuity, err = config.Intake.Continuity.Open(config.Intake.ServerSPKI)
+			}
 			if err != nil {
 				return entry, err
 			}
@@ -188,7 +210,13 @@ func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLit
 			return entry, errConfig
 		}
 		brokerPub = ed25519.PublicKey(pubRaw)
-		intakeClient, err := dirintake.NewAuthorityClient(config.Intake.Endpoint, config.Intake.ServerSPKI, intakeTrust, brokerPub, continuityPin)
+		openIntake := func(t *tls.Config) (*dirintake.AuthorityClient, error) {
+			if prospective {
+				return dirintake.NewProspectiveAuthorityClient(config.Intake.Endpoint, config.Intake.ServerSPKI, t, brokerPub, continuityPin.PublicKeyHex)
+			}
+			return dirintake.NewAuthorityClient(config.Intake.Endpoint, config.Intake.ServerSPKI, t, brokerPub, continuityPin)
+		}
+		intakeClient, err := openIntake(intakeTrust)
 		if err != nil {
 			return entry, err
 		}
@@ -200,7 +228,7 @@ func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLit
 			if err != nil {
 				return entry, err
 			}
-			commClient, err := dirintake.NewAuthorityClient(config.Intake.Endpoint, config.Intake.ServerSPKI, commTrust, brokerPub, continuityPin)
+			commClient, err := openIntake(commTrust)
 			if err != nil {
 				return entry, err
 			}

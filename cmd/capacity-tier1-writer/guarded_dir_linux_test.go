@@ -13,7 +13,9 @@ import (
 	"testing"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircapsule"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
@@ -300,5 +302,42 @@ func TestValidateServeConfigGuardedDirPolicyPins(t *testing.T) {
 	err = run(context.Background(), []string{"serve", "--config", cfgPath}, &stdout, &stderr)
 	if !errors.Is(err, errGuardedDirPolicyPins) || !errors.Is(err, errConfig) {
 		t.Fatalf("CLI serve accepted unpinned commissioned_live config or returned wrong error: %v", err)
+	}
+}
+
+func TestProspectiveTemplateDoesNotInventStoragePolicy(t *testing.T) {
+	cfg := fixtureGuardedDirServeConfig()
+	x := &cfg.GuardedDir[0]
+	x.LaneTemplateOnly = true
+	x.Route.Allocation = nativeidentity.DirAllocation{Controller: cfg.Controller, Host: x.Route.Allocation.Host,
+		GARMPoolID: x.Route.Allocation.GARMPoolID, RepositoryID: x.Route.Allocation.RepositoryID,
+		GroupID: x.Route.Allocation.GroupID}
+	x.Route.ExclusionPolicySHA256 = ""
+	x.Fence = &writerGuardedDirFenceConfig{}
+	x.GenerationContinuity = &dircapsule.GenerationContinuity{}
+	x.Intake = &writerGuardedDirIntakeConfig{Continuity: &dirintake.ContinuityEndpoint{}}
+	cfg.GuardedDirRollout.Mode = tier1writer.GuardedDirModeObservationOnly
+	cfg.DirLaneProvisioners = []string{strings.Repeat("a", 64)}
+	if err := validateServeConfig(cfg); err != nil {
+		t.Fatalf("unallocated generation template rejected at config preflight: %v", err)
+	}
+	for name, bad := range map[string]func(*writerGuardedDirConfig){
+		"static template":           func(c *writerGuardedDirConfig) { c.GenerationContinuity = nil },
+		"live route":                func(c *writerGuardedDirConfig) { c.LaneTemplateOnly = false },
+		"retained route":            func(c *writerGuardedDirConfig) { c.RetainedOnly = true },
+		"allocated route":           func(c *writerGuardedDirConfig) { c.Route.Allocation.ID = strings.Repeat("a", 64) },
+		"missing policy generation": func(c *writerGuardedDirConfig) { c.Route.PolicyGeneration = 0 },
+		"malformed policy":          func(c *writerGuardedDirConfig) { c.Route.ExclusionPolicySHA256 = "not-a-hash" },
+		"prebound lease": func(c *writerGuardedDirConfig) {
+			c.Intake = &writerGuardedDirIntakeConfig{Continuity: &dirintake.ContinuityEndpoint{Pin: dirintake.ContinuityPin{LeaseID: strings.Repeat("a", 64)}}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := *x
+			bad(&c)
+			if c.policyPinsReady() {
+				t.Fatal("unproven route claimed policy readiness")
+			}
+		})
 	}
 }

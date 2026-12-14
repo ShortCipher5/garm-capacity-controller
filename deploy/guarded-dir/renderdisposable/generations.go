@@ -81,6 +81,10 @@ func (r *renderer) renderLaneGenerationServices() {
 		writerContinuity := writerIntake["continuity_authority"].(map[string]any)
 		writerIntake["endpoint"] = url(9447)
 		writerContinuity["endpoint"] = url(9449)
+		writerContinuityPin := writerContinuity["pin"].(map[string]any)
+		delete(writerContinuityPin, "lease_id")
+		delete(writerContinuityPin, "enforcement_sha256")
+		delete(writerEntry["route"].(map[string]any), "exclusion_policy_sha256")
 		writerEntry["generation_fence"].(map[string]any)["endpoint"] = url(9445)
 		makeLeaf := func(ca, role string, server bool) *certMaterial { return issueLeaf(peers[ca], role+"-"+name, server) }
 		fenceOwner := makeLeaf("fence-ca", "native-owner", false)
@@ -242,6 +246,11 @@ func (r *renderer) renderLaneGenerationServices() {
 		lanePath := filepath.Join(dir, "lane-provisioner.json")
 		lane := readGenerationDoc(lanePath)
 		lane["writer"].(map[string]any)["tls"] = files("provisioner", "birth-writer", r.writerCA, birthClient)
+		for _, raw := range lane["lane"].(map[string]any)["hosts"].([]any) {
+			host := raw.(map[string]any)
+			host["require_generation_policy"] = true
+			delete(host, "exclusion_policy_sha256")
+		}
 		writeGenerationDoc(lanePath, lane)
 		if i == 0 {
 			writeGenerationDoc(filepath.Join(r.out, "lane-provisioner.json"), lane)
