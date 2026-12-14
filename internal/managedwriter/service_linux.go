@@ -82,6 +82,12 @@ func newService(ctx context.Context, boundary managedgarm.Specification, journal
 	if leaf := options.SiteCollectorLeaf; leaf != "" && (leaf == inspectorLeaf || leaf == serverPin || leaf == boundary.GarmServerFingerprint) {
 		return nil, managedgarm.ErrBoundary
 	}
+	options.PlannerLeaves = append([]string(nil), options.PlannerLeaves...)
+	for _, leaf := range options.PlannerLeaves {
+		if leaf == serverPin || leaf == boundary.GarmServerFingerprint || leaf == inspectorLeaf {
+			return nil, managedgarm.ErrBoundary
+		}
+	}
 	for _, pin := range options.GuardianStockReaders {
 		if pin.Leaf == serverPin || pin.Leaf == boundary.GarmServerFingerprint || pin.Leaf == inspectorLeaf {
 			return nil, managedgarm.ErrBoundary

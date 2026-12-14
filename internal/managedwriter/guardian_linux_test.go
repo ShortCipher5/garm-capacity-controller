@@ -53,10 +53,12 @@ func TestGuardianStockReaderPins(t *testing.T) {
 func TestGuardianStockReaderRealTLSRouteIsolation(t *testing.T) {
 	a, _ := readOnlyTLSLeaf(t, x509.ExtKeyUsageClientAuth)
 	b, _ := readOnlyTLSLeaf(t, x509.ExtKeyUsageClientAuth)
+	pa, _ := readOnlyTLSLeaf(t, x509.ExtKeyUsageClientAuth)
+	pb, _ := readOnlyTLSLeaf(t, x509.ExtKeyUsageClientAuth)
 	foreign, _ := readOnlyTLSLeaf(t, x509.ExtKeyUsageClientAuth)
 	serverCert, serverRoots := readOnlyTLSLeaf(t, x509.ExtKeyUsageServerAuth)
 	pool := x509.NewCertPool()
-	for _, cert := range []tls.Certificate{a, b, foreign} {
+	for _, cert := range []tls.Certificate{a, b, foreign, pa, pb} {
 		leaf, e := x509.ParseCertificate(cert.Certificate[0])
 		if e != nil {
 			t.Fatal(e)
@@ -68,7 +70,15 @@ func TestGuardianStockReaderRealTLSRouteIsolation(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	h := &Handler{guardians: pins, leaf: [32]byte{9}}
+	ka, kb := sha256.Sum256(pa.Certificate[0]), sha256.Sum256(pb.Certificate[0])
+	planners, err := plannerPins([]string{hex.EncodeToString(ka[:]), hex.EncodeToString(kb[:])}, pins, [32]byte{9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{planners: planners, guardians: pins, leaf: [32]byte{9}}
+	if h.SetSourceInspector(hex.EncodeToString(ka[:])) == nil {
+		t.Fatal("planner became inspector")
+	}
 	if h.SetSourceInspector(hex.EncodeToString(pinA[:])) == nil {
 		t.Fatal("guardian also became inspector")
 	}
@@ -81,6 +91,9 @@ func TestGuardianStockReaderRealTLSRouteIsolation(t *testing.T) {
 		method, path string
 		want         int
 	}{
+		{pa, "GET", "/api/v1/jobs", 503}, {pb, "GET", "/api/v1/pools", 503}, {pa, "GET", "/api/v1/instances", 503},
+		{pa, "GET", "/api/v1/pools/" + guardianPoolA, 403}, {pb, "GET", "/api/v1/jobs?", 403},
+		{pb, "POST", "/api/v1/jobs", 403}, {pa, "POST", "/v1/managed/metadata/secret", 403}, {pb, "GET", "/v1/managed/source", 403},
 		{a, "GET", "/api/v1/pools/" + guardianPoolA, 503}, {b, "GET", "/api/v1/pools/" + guardianPoolB, 503},
 		{a, "GET", "/api/v1/instances", 503}, {a, "GET", "/api/v1/pools/" + guardianPoolB, 403},
 		{b, "GET", "/api/v1/pools/" + guardianPoolA, 403}, {foreign, "GET", "/api/v1/instances", 403},
