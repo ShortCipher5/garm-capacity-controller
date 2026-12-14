@@ -25,6 +25,7 @@ const (
 	DirCapsuleVersion     = "dir-capsule-runtime/v1"
 	DirCapsuleStage       = "usr/lib/garm-capacity/dir-egress-stage"
 	DirCapsuleIP          = "usr/bin/ip"
+	DirCapsuleNativePATH  = "/usr/sbin:/usr/bin:/sbin:/bin"
 	DirCapsuleState       = "var/lib/garm-dir-capsule"
 	DirCapsuleBackingMask = "var/lib/garm-dir-custody/backing"
 )
@@ -50,6 +51,9 @@ type Manifest struct {
 
 var required = []string{"usr/lib/garm-capacity/native-stage", "usr/lib/garm-capacity/quota-read", "usr/libexec/incus/incusd", "usr/sbin/zfs"}
 var dirRequired = []string{DirCapsuleStage, DirCapsuleIP, "usr/libexec/incus/incusd"}
+
+// Incus 7.0.2 checks these PATH lookups before initializing the daemon.
+var dirIncusStartupPrograms = [...]string{"ip", "rsync", "setfattr", "tar", "unsquashfs", "xz"}
 var emptyDirs = []string{"dev", "proc", "sys", "run", "tmp", "var/lib/garm-capacity-native"}
 
 func (m Manifest) runtimeDirs() []string {
@@ -88,7 +92,95 @@ func (m Manifest) validateDirCapsule() error {
 	if err != nil || m.Files[osRelease].Mode != 0444 {
 		return ErrImage
 	}
-	return m.validateInventory()
+	if err := m.validateInventory(); err != nil {
+		return err
+	}
+	for _, p := range dirRootIdentityPaths {
+		if m.Files[p].Mode != 0444 {
+			return &dirRootIdentityError{path: p, reason: "must be a directly inventoried 0444 regular file"}
+		}
+	}
+	dirs := m.dirStartupDirectories()
+	for _, name := range dirIncusStartupPrograms {
+		if !m.hasDirStartupProgram(name, dirs) {
+			return fmt.Errorf("%w: missing executable Incus startup helper %s", ErrImage, name)
+		}
+	}
+	return nil
+}
+
+// dirStartupDirectories matches the directories materialized by the builder:
+// the root, runtime directories and parents of inventoried files and links.
+func (m Manifest) dirStartupDirectories() map[string]bool {
+	dirs := map[string]bool{".": true}
+	add := func(p string) {
+		for !dirs[p] {
+			dirs[p] = true
+			p = path.Dir(p)
+		}
+	}
+	for p := range m.Files {
+		add(path.Dir(p))
+	}
+	for p := range m.Links {
+		add(path.Dir(p))
+	}
+	for _, p := range m.runtimeDirs() {
+		add(p)
+	}
+	return dirs
+}
+
+func (m Manifest) hasDirStartupProgram(name string, dirs map[string]bool) bool {
+	for _, directory := range strings.Split(DirCapsuleNativePATH, ":") {
+		candidate := path.Join(strings.TrimPrefix(directory, "/"), name)
+		for hops := 0; hops < 32; hops++ {
+			if f, ok := m.Files[candidate]; ok {
+				if f.Mode == 0555 {
+					return true
+				}
+				break
+			}
+			link, ok := m.Links[candidate]
+			if !ok {
+				break
+			}
+			candidate, ok = dirStartupLinkTarget(candidate, link, dirs)
+			if !ok {
+				break
+			}
+		}
+	}
+	return false
+}
+
+// The kernel walks a symlink's raw components. In particular, a component
+// followed by "/" must be an existing directory even when ".." follows it.
+// Lexical path.Clean alone can incorrectly accept missing components or a
+// trailing slash on a regular file. Inventory validation already prohibits
+// directory symlinks, so no traversed directory can hide another alias.
+func dirStartupLinkTarget(linkPath, target string, dirs map[string]bool) (string, bool) {
+	current := path.Dir(linkPath)
+	if strings.HasPrefix(target, "/") {
+		current = "."
+	}
+	parts := strings.Split(target, "/")
+	for i, part := range parts {
+		switch part {
+		case "", ".":
+		case "..":
+			if current == "." {
+				return "", false
+			}
+			current = path.Dir(current)
+		default:
+			current = path.Join(current, part)
+		}
+		if i < len(parts)-1 && !dirs[current] {
+			return "", false
+		}
+	}
+	return current, relative(current)
 }
 
 func (m Manifest) validateInventory() error {
