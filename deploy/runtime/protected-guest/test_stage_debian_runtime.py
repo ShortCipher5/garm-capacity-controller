@@ -29,15 +29,34 @@ class ProjectTest(unittest.TestCase):
                   ('usr/bin/dash',tarfile.LNKTYPE,'./usr/bin/bash',0o755),
                   ('usr/bin/sh',tarfile.SYMTYPE,'/usr/bin/dash',0o777),
                   ('bin',tarfile.SYMTYPE,'usr/bin',0o777),
+                  ('usr',tarfile.DIRTYPE,'',0o755),
+                  ('usr/sbin',tarfile.DIRTYPE,'',0o755),
+                  ('sbin',tarfile.SYMTYPE,'usr/sbin',0o777),
+                  ('usr/bin/which',tarfile.SYMTYPE,'/etc/alternatives/which',0o777),
+                  ('etc/alternatives/which',tarfile.SYMTYPE,'/usr/bin/which.debianutils',0o777),
+                  ('usr/bin/which.debianutils','file',b'which',0o755),
+                  ('usr/lib/ssl/private',tarfile.SYMTYPE,'/etc/ssl/private',0o777),
                   ('dev/null',tarfile.CHRTYPE,'',0o666)]
             a,h=make(rows)
             def project(name,pin=h):
                 return normalize(a,d/name,expected=pin,expected_sizes={a.stat().st_size})
-            self.assertEqual(project('ready')['regular'],2)
+            self.assertEqual(project('ready')['regular'],3)
             root=d/'ready/root'
             self.assertEqual((root/'bin/sh').read_bytes(),b'bash')
             self.assertNotEqual((root/'bin/bash').stat().st_ino,(root/'bin/dash').stat().st_ino)
             self.assertFalse((root/'dev').exists())
+            self.assertTrue((root/'sbin').is_dir())
+            self.assertEqual(list((root/'sbin').iterdir()),[])
+            self.assertEqual((root/'bin/which').read_bytes(),b'which')
+            self.assertFalse((root/'usr/lib/ssl/private').is_symlink())
+            for bad_row in (None, ('usr/sbin',tarfile.SYMTYPE,'/usr/bin',0o777),
+                            ('usr/sbin',tarfile.DIRTYPE,'',0o777)):
+                broken = [r for r in rows if r[0] != 'usr/sbin']
+                if bad_row is not None:
+                    broken.append(bad_row)
+                a,h=make(broken)
+                with self.assertRaisesRegex(ValueError,'unsafe source usr/sbin'):
+                    project('bad-sbin',h)
             with self.assertRaisesRegex(ValueError,'reviewed input pin'):
                 project('bad-pin','0'*64)
             for bad, reason in [

@@ -26,6 +26,10 @@ DATA = ("usr/lib/git-core/", "usr/share/git-core/templates/", "usr/lib/ssl/")
 
 
 def selected_base(name):
+    if name == "usr/lib/ssl/private" or name.startswith("usr/lib/ssl/private/"):
+        return False
+    if name == "usr/bin/which.debianutils":
+        return True
     if name in ALIASES or name in CONFIG or name.startswith(DATA):
         return True
     if name.startswith(LIBDIR):
@@ -110,6 +114,14 @@ def normalize(archive, destination, *, expected=BASE_HASH, expected_sizes=BASE_S
                      "unsafe selected base file")
                 need(target.uid == 0 and target.gid == 0, "selected base file is not root:root")
                 regular[name] = target
+            if links.get("sbin") == "usr/sbin":
+                source_sbin = index.get("usr/sbin")
+                need(source_sbin is not None and source_sbin.isdir() and
+                     source_sbin.uid == 0 and source_sbin.gid == 0 and
+                     not source_sbin.mode & 0o7022 and
+                     index.get("usr") is not None and index["usr"].isdir(),
+                     "missing or unsafe source usr/sbin directory")
+                dirs.update(("usr", "usr/sbin"))
             check_os_links(links, set(regular), dirs, forbid_runner=True)
             need(len(selection_names) <= 2500 and sum(x.size for x in regular.values()) <= 320 << 20,
                  "trimmed Debian base exceeds v4 leaf/payload budget")
