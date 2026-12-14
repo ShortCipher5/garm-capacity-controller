@@ -17,34 +17,37 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmmanagement"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/managedsource"
 )
 
 // Options is immutable for a handler/service lifetime. ReadOnly removes mutation
 // routes; it never expands the existing authenticated read allowlist.
 type Options struct {
-	AdditionalScopesFile string
-	ReadOnly             bool
-	SiteAssignments      bool
-	SiteGuard            string
-	SiteEpoch            uint64
-	SiteCollectorLeaf    string
+	DormantStock022SHA256 string
+	AdditionalScopesFile  string
+	ReadOnly              bool
+	SiteAssignments       bool
+	SiteGuard             string
+	SiteEpoch             uint64
+	SiteCollectorLeaf     string
 }
 
 type Handler struct {
-	additionalScopesFile string
-	readOnly             bool
-	siteAssignments      bool
-	siteGuard            string
-	siteEpoch            uint64
-	inspector            *[32]byte
-	siteCollector        *[32]byte
-	providers            map[string]bool
-	repositories         map[string]bool
-	pools                map[string]bool
-	session              *managedgarm.Session
-	manager              *garmmanagement.Manager
-	custodied            *garmmanagement.CustodiedSettingsView
-	leaf                 [32]byte
+	dormantStock022SHA256 string
+	additionalScopesFile  string
+	readOnly              bool
+	siteAssignments       bool
+	siteGuard             string
+	siteEpoch             uint64
+	inspector             *[32]byte
+	siteCollector         *[32]byte
+	providers             map[string]bool
+	repositories          map[string]bool
+	pools                 map[string]bool
+	session               *managedgarm.Session
+	manager               *garmmanagement.Manager
+	custodied             *garmmanagement.CustodiedSettingsView
+	leaf                  [32]byte
 }
 
 func New(session *managedgarm.Session, journal *garmmanagement.Journal, clientLeaf string, providers, pools, repositories []string) (*Handler, error) {
@@ -59,6 +62,12 @@ func newHandler(ctx context.Context, session *managedgarm.Session, journal *garm
 	if custody != nil && !options.ReadOnly {
 		return nil, garmmanagement.ErrWriterCustodyUnavailable
 	}
+	if options.DormantStock022SHA256 != "" {
+		if options.DormantStock022SHA256 != managedgarm.StockGARM022AMD64SHA256 || !options.ReadOnly || options.SiteAssignments ||
+			options.AdditionalScopesFile != "" || len(pools) != 2 || len(repositories) != 2 {
+			return nil, managedgarm.ErrBoundary
+		}
+	}
 	raw, e := hex.DecodeString(clientLeaf)
 	if e != nil || len(raw) != 32 || hex.EncodeToString(raw) != clientLeaf {
 		return nil, managedgarm.ErrBoundary
@@ -67,7 +76,7 @@ func newHandler(ctx context.Context, session *managedgarm.Session, journal *garm
 	if e != nil {
 		return nil, e
 	}
-	h := &Handler{additionalScopesFile: options.AdditionalScopesFile, readOnly: options.ReadOnly, siteAssignments: options.SiteAssignments, siteGuard: options.SiteGuard, siteEpoch: options.SiteEpoch, session: session, providers: map[string]bool{}, repositories: map[string]bool{}, pools: map[string]bool{}}
+	h := &Handler{dormantStock022SHA256: options.DormantStock022SHA256, additionalScopesFile: options.AdditionalScopesFile, readOnly: options.ReadOnly, siteAssignments: options.SiteAssignments, siteGuard: options.SiteGuard, siteEpoch: options.SiteEpoch, session: session, providers: map[string]bool{}, repositories: map[string]bool{}, pools: map[string]bool{}}
 	if custody != nil {
 		h.custodied, e = garmmanagement.NewCustodiedSettingsView(ctx, remote, custody, journal)
 	} else {
@@ -157,6 +166,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodGet && r.URL.Path == siteAssignmentsPath && h.siteAssignments {
 		h.serveSiteAssignments(w, r)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == managedsource.DormantInventoryPath {
+		h.serveDormantInventory(w, r, fail)
 		return
 	}
 	if r.Method == http.MethodGet && r.URL.Path == "/api/v1/instances" {

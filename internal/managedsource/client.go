@@ -16,6 +16,7 @@ import (
 	"time"
 )
 
+const DormantInventoryPath = "/v1/managed/dormant-inventory"
 const SiteAssignmentsPath = "/v1/managed/site-assignments"
 const SiteGuardHeader = "X-Capacity-Site-Guard"
 const SiteEpochHeader = "X-Capacity-Site-Epoch"
@@ -142,7 +143,7 @@ func (c *Client) verifySource(res *http.Response) error {
 	return nil
 }
 func readPath(p string) bool {
-	if p == SourcePath || p == SiteAssignmentsPath {
+	if p == SourcePath || p == SiteAssignmentsPath || p == DormantInventoryPath {
 		return true
 	}
 	if p == "/api/v1/instances" || p == "/api/v1/pools" || p == "/api/v1/jobs" {

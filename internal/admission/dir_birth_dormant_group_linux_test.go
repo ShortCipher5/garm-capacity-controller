@@ -1,0 +1,295 @@
+//go:build linux
+
+package admission
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirinventory"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/managedsource"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
+)
+
+func dormantTestScopes() (Config, []Tier1BirthScope) {
+	r := Resources{CPU: 1000, RAM: 1024, Disk: 1024, Runners: 1}
+	c := Config{Global: r, Hosts: map[string]Host{}, Pools: map[string]Pool{}, MaxObservationAge: time.Minute}
+	var scopes []Tier1BirthScope
+	id := func(i int) string { return fmt.Sprintf("%08x-1111-4111-8111-111111111111", i) }
+	for i := range 2 {
+		h := func(s string) string { return evidenceDigest([]byte(fmt.Sprintf("%d-%s", i, s))) }
+		s := dircommission.Scope{Host: fmt.Sprintf("host-%d", i), Controller: id(9), GroupID: id(1),
+			RepositoryID: id(i + 10), RepositoryNumericID: int64(i + 100), PoolID: id(i + 20), DomainID: h("domain"),
+			PolicyDigest: h("policy"), OwnerIncarnation: h("incarnation"), OwnerScopeSHA256: h("scope"),
+			NativeServerKey: h("native-key"), OwnerClientLeaf: h("owner-client"), OwnerServerLeaf: h("owner-server"),
+			RequestKey: h("request"), HostIdentitySHA256: h("site"), OnboardingSHA256: h("onboarding"), BirthClientLeaf: h("birth-client")}
+		c.Hosts[s.Host] = Host{Mode: "disabled", Budget: r, ObservedAt: time.Now().UTC()}
+		c.Pools[s.PoolID] = Pool{Hosts: []string{s.Host}, Budget: r}
+		scopes = append(scopes, Tier1BirthScope{Scope: s, BootID: id(i + 30)})
+	}
+	return c, scopes
+}
+
+func TestDormantBirthPolicyExactZeroCapacity(t *testing.T) {
+	c, s := dormantTestScopes()
+	p, err := dormantTwoLanePolicy(c, s)
+	if err != nil || len(p.Groups) != 1 || p.Groups[0].Limit.Runners != 1 || p.Repositories[0].MaxRunners != 0 ||
+		p.Repositories[1].Pools[0].MaxRunners != 0 || p.Repositories[0].Pools[0].WarmIdle != 0 || p.Revision != 0 {
+		t.Fatalf("policy=%+v, err=%v", p, err)
+	}
+	for _, alter := range []func(*Config, []Tier1BirthScope){
+		func(c *Config, s []Tier1BirthScope) {
+			h := c.Hosts[s[0].Scope.Host]
+			h.Mode = "enabled"
+			c.Hosts[s[0].Scope.Host] = h
+		},
+		func(c *Config, s []Tier1BirthScope) { s[1].Scope.RepositoryNumericID = s[0].Scope.RepositoryNumericID },
+		func(c *Config, s []Tier1BirthScope) { s[1].Scope.PoolID = s[0].Scope.PoolID },
+		func(c *Config, s []Tier1BirthScope) { s[1].Scope.HostIdentitySHA256 = s[0].Scope.HostIdentitySHA256 },
+		func(c *Config, s []Tier1BirthScope) {
+			x := c.Pools[s[1].Scope.PoolID]
+			x.Hosts = []string{s[0].Scope.Host}
+			c.Pools[s[1].Scope.PoolID] = x
+		},
+	} {
+		c, s := dormantTestScopes()
+		alter(&c, s)
+		if _, err := dormantTwoLanePolicy(c, s); err == nil {
+			t.Fatal("scope substitution accepted")
+		}
+	}
+}
+
+func TestDormantBirthPhysicalMustBeFreshExplicitlyEmpty(t *testing.T) {
+	_, s := dormantTestScopes()
+	b := s[0]
+	now := time.Now().UTC()
+	o := dirinventory.Observation{Host: b.Scope.Host, HostIdentitySHA256: b.Scope.HostIdentitySHA256, BootID: b.BootID, ObservedAt: now, Generations: []dirinventory.Generation{}}
+	if !dormantPhysicalMatches(o, b, now) {
+		t.Fatal("exact empty scope refused")
+	}
+	for _, alter := range []func(*dirinventory.Observation){
+		func(x *dirinventory.Observation) { x.Generations = nil },
+		func(x *dirinventory.Observation) { x.Generations = append(x.Generations, dirinventory.Generation{}) },
+		func(x *dirinventory.Observation) { x.ObservedAt = now.Add(-31 * time.Second) },
+		func(x *dirinventory.Observation) { x.ObservedAt = now.Add(time.Second) },
+		func(x *dirinventory.Observation) { x.BootID = s[1].BootID },
+		func(x *dirinventory.Observation) { x.Host = s[1].Scope.Host },
+		func(x *dirinventory.Observation) { x.HostIdentitySHA256 = s[1].Scope.HostIdentitySHA256 },
+	} {
+		copy := o
+		alter(&copy)
+		if dormantPhysicalMatches(copy, b, now) {
+			t.Fatal("incomplete/changed physical accepted")
+		}
+	}
+}
+
+func TestDormantBirthMissingEvidenceNeverWritesPolicyOrReady(t *testing.T) {
+	c, _ := dormantTestScopes()
+	d := t.TempDir()
+	if e := os.Chmod(d, 0700); e != nil {
+		t.Fatal(e)
+	}
+	path, identity := filepath.Join(d, "ledger"), filepath.Join(d, "identity")
+	if e := InitializeSQLite(path, identity, c); e != nil {
+		t.Fatal(e)
+	}
+	store, e := OpenRuntimeSQLite(path, identity)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	if e := store.readTransaction(ctx, func(tx *sql.Tx) error { return dormantBirthHistoryClear(tx) }); e != nil {
+		t.Fatalf("clean v32 ledger refused before proof: %v", e)
+	}
+	if _, e := store.InitializeDormantBirthGroup(ctx, make([]DormantBirthLaneEvidence, 2), stockidentity.EmptyManagedInventory{}); e == nil {
+		t.Fatal("unverified group committed")
+	}
+	if p, e := store.BrokerPolicy(ctx); e != nil || p.Revision != 0 || len(p.Groups) != 0 {
+		t.Fatalf("policy changed: %+v / %v", p, e)
+	}
+	if s, e := store.Snapshot(ctx); e != nil || s.Ready {
+		t.Fatalf("readiness changed: %v / %v", s.Ready, e)
+	}
+}
+
+func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
+	c, scopes := dormantTestScopes()
+	d := t.TempDir()
+	if e := os.Chmod(d, 0700); e != nil {
+		t.Fatal(e)
+	}
+	path, identity := filepath.Join(d, "ledger"), filepath.Join(d, "identity")
+	if e := InitializeSQLite(path, identity, c); e != nil {
+		t.Fatal(e)
+	}
+	store, e := OpenRuntimeSQLite(path, identity)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer store.Close()
+
+	ctx := t.Context()
+	if p, err := store.BrokerPolicy(ctx); err != nil || p.Revision != 0 || len(p.Groups) != 0 {
+		t.Fatalf("new ledger has broker policy: %+v / %v", p, err)
+	}
+	if err := store.ProfileUpsert(ctx, "small", c.Global.CPU, c.Global.RAM, c.Global.Disk); err != nil {
+		t.Fatal(err)
+	}
+	controller := scopes[0].Scope.Controller
+	source := evidenceDigest([]byte("managed-fixture"))
+	mux := http.NewServeMux()
+	wire := managedsource.DormantStock022{ExecutableSHA256: evidenceDigest([]byte("reviewed stock ELF fixture"))}
+	for _, b := range scopes {
+		sc := b.Scope
+		provider := "provider-" + sc.Host
+		raw := []byte(fmt.Sprintf(`{"id":%q,"repo_id":%q,"provider_name":%q,"flavor":"small","image":"stock","os_type":"linux","os_arch":"amd64","max_runners":1}`, sc.PoolID, sc.RepositoryID, provider))
+		normalized, err := stockidentity.NormalizeDormantStock022(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire.Scope.Pools = append(wire.Scope.Pools, sc.PoolID)
+		wire.Scope.Providers = append(wire.Scope.Providers, provider)
+		wire.Scope.Repositories = append(wire.Scope.Repositories, sc.RepositoryID)
+		wire.Pools = append(wire.Pools, normalized)
+		mux.HandleFunc("/api/v1/pools/"+sc.PoolID, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set(managedsource.SourceHeader, source)
+			w.Header().Set(managedsource.ControllerHeader, controller)
+			w.Write(raw)
+		})
+	}
+	mux.HandleFunc(managedsource.DormantInventoryPath, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(managedsource.SourceHeader, source)
+		w.Header().Set(managedsource.ControllerHeader, controller)
+		json.NewEncoder(w).Encode(wire)
+	})
+	stock, trust, _ := testsupport.NativeTLS(t, mux)
+	last := stockidentity.Configuration{Endpoint: stock.URL, ManagedControllerID: controller,
+		ManagedServerKeyPin: nativeidentity.Fingerprint(stock.Certificate().RawSubjectPublicKeyInfo), TLS: trust}
+	var evidence []DormantBirthLaneEvidence
+	for i := range scopes {
+		b := &scopes[i]
+		// Both proof consumers below traverse actual TLS fixture handlers. The
+		// namespace/stock actors here are simulated, not installed evidence.
+		commMux := http.NewServeMux()
+		comm, cc, _ := testsupport.NativeTLS(t, commMux)
+		native, _, _ := testsupport.NativeTLS(t, http.NotFoundHandler())
+		cert := native.TLS.Certificates[0]
+		cert.Certificate = cert.Certificate[:1]
+		b.Scope.NativeServerKey = nativeidentity.Fingerprint(native.Certificate().RawSubjectPublicKeyInfo)
+		b.CommissionerSPKI = nativeidentity.Fingerprint(comm.Certificate().RawSubjectPublicKeyInfo)
+		pin := func(purpose string) string { return evidenceDigest([]byte(b.Scope.Host + "/" + purpose)) }
+		profiles := []string{"default"}
+		img := &protectedboot.ImageDescriptor{InitSHA256: pin("init"), LauncherSHA256: pin("init"), BundleDigest: pin("layout"),
+			RunnerRelease: protectedboot.PinnedRunnerRelease, UID: 1001, GID: 1001,
+			Layout: &protectedboot.ImageLayout{Version: protectedboot.RunnerLayoutV4Version, SHA256: pin("layout"), ListenerSHA256: pin("listener")}}
+		policy, err := nativeapi.NewGuardedDirPolicy(nativeapi.PolicySpec{Version: nativeapi.GuardedDirPolicyVersion,
+			ServerVersion: nativeapi.GuardedDirNativeVersion, Controller: controller, Host: b.Scope.Host, DomainID: b.Scope.DomainID,
+			NativeSHA256: pin("native"), LauncherSHA256: pin("launcher"), EgressDigest: pin("egress"), Pools: map[string]nativeapi.Pool{
+				b.Scope.PoolID: {Flavor: "small", Image: "stock", Fingerprint: pin("image"), Type: "container", Arch: "amd64",
+					ExpectedProfiles: profiles, StoragePool: "isolated", Bridge: "garmintake0", ProtectedImage: img},
+			}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Scope.PolicyDigest = policy.Digest()
+		h, err := dircommission.Handler(b.Scope, nativeidentity.Fingerprint(cc.Certificates[0].Certificate[0]),
+			b.CommissionerSPKI, cert, func(context.Context) (string, error) { return b.BootID, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		commMux.Handle(dircommission.Path, h)
+		seal, err := dircommission.Observe(ctx, comm.URL, b.CommissionerSPKI, cc, b.Scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		imux := http.NewServeMux()
+		isrv, ic, _ := testsupport.NativeTLS(t, imux)
+		ih, err := dirinventory.Handler(nativeidentity.Fingerprint(ic.Certificates[0].Certificate[0]), func(context.Context) (dirinventory.Observation, error) {
+			return dirinventory.Observation{Host: b.Scope.Host, HostIdentitySHA256: b.Scope.HostIdentitySHA256, BootID: b.BootID, Generations: []dirinventory.Generation{}}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		imux.Handle(dirinventory.Path, ih)
+		target := dirinventory.ClientConfig{Endpoint: isrv.URL, ServerSPKI: nativeidentity.Fingerprint(isrv.Certificate().RawSubjectPublicKeyInfo), Host: b.Scope.Host, HostIdentitySHA256: b.Scope.HostIdentitySHA256}
+		icl, err := dirinventory.NewClient(target, ic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		physical, err := icl.ObserveEmpty(ctx)
+		icl.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		last.Pool, last.Provider = b.Scope.PoolID, "provider-"+b.Scope.Host
+		pool, err := stockidentity.Observe(ctx, last)
+		if err != nil {
+			t.Fatal(err)
+		}
+		evidence = append(evidence, DormantBirthLaneEvidence{Commission: seal, Physical: physical, PhysicalEndpoint: target.Endpoint, PhysicalServerSPKI: target.ServerSPKI})
+		request := BrokerPoolProfileRequest{SizeProfile: "small", SourceIdentity: pool.SourceIdentity(),
+			Authority: StockProviderAuthority{Controller: controller, PoolID: b.Scope.PoolID, ProviderName: last.Provider, ClientFingerprint: pin("stock-leaf")},
+			Execution: ExecutionImage{Controller: controller, Flavor: "small", Image: "stock", Arch: "amd64", Type: "container", Fingerprint: pin("image"), Profiles: profiles}}
+		receipt, err := store.PrepareDirBirthScope(ctx, seal, pool, request, policy, b.Scope.BirthClientLeaf)
+		if err != nil {
+			t.Fatalf("prepare birth scope with existing disabled config: %v", err)
+		}
+		*b = receipt
+	}
+	observed, err := stockidentity.ObserveEmptyManagedInventory(ctx, last)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range evidence {
+		evidence[i].Pool = observed.Pool(evidence[i].Commission.Scope().PoolID)
+	}
+	for name, bad := range map[string]func([]DormantBirthLaneEvidence){
+		"duplicate":               func(p []DormantBirthLaneEvidence) { p[1] = p[0] },
+		"wrong pool read":         func(p []DormantBirthLaneEvidence) { p[1].Pool = p[0].Pool },
+		"wrong physical host":     func(p []DormantBirthLaneEvidence) { p[1].Physical = p[0].Physical },
+		"incomplete physical":     func(p []DormantBirthLaneEvidence) { p[1].Physical = dirinventory.EmptyObservation{} },
+		"wrong physical SPKI":     func(p []DormantBirthLaneEvidence) { p[1].PhysicalServerSPKI = p[0].PhysicalServerSPKI },
+		"wrong physical endpoint": func(p []DormantBirthLaneEvidence) { p[1].PhysicalEndpoint = p[0].PhysicalEndpoint },
+	} {
+		copy := append([]DormantBirthLaneEvidence(nil), evidence...)
+		bad(copy)
+		if _, err = store.InitializeDormantBirthGroup(ctx, copy, observed); err == nil {
+			t.Fatalf("accepted %s", name)
+		}
+	}
+	r, err := store.InitializeDormantBirthGroup(ctx, evidence, observed)
+	if err != nil || len(r.Lanes) != 2 || !nonZeroDigest(r.ReceiptSHA256) {
+		t.Fatalf("commit refused: %v, receipt %s", err, r.ReceiptSHA256)
+	}
+	if _, err = store.InitializeDormantBirthGroup(ctx, evidence, observed); err == nil {
+		t.Fatal("duplicate use committed")
+	}
+	snap, err := store.Snapshot(ctx)
+	if err != nil || snap.Ready {
+		t.Fatalf("generic readiness changed: %+v %v", snap, err)
+	}
+	p, err := store.BrokerPolicy(ctx)
+	if err != nil || p.Revision != 1 || len(p.Groups) != 1 || p.Groups[0].Limit.Runners != 1 {
+		t.Fatalf("wrong saved policy %+v %v", p, err)
+	}
+	for _, repo := range p.Repositories {
+		if repo.MaxRunners != 0 || len(repo.Pools) != 1 || repo.Pools[0].MaxRunners != 0 || repo.Pools[0].WarmIdle != 0 {
+			t.Fatal("runnable policy committed")
+		}
+	}
+}

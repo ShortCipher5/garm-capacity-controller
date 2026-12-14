@@ -124,10 +124,6 @@ func (s *SQLiteStore) replaceBrokerPolicyTx(ctx context.Context, tx *sql.Tx, p B
 	if p.Revision >= 9007199254740990 {
 		return ErrDenied
 	}
-	body, err := json.Marshal(p.Repositories)
-	if err != nil {
-		return err
-	}
 	old, err := sqliteBrokerPolicy(tx)
 	if err != nil {
 		return err
@@ -193,6 +189,14 @@ func (s *SQLiteStore) replaceBrokerPolicyTx(ctx context.Context, tx *sql.Tx, p B
 		}
 	}
 	if err := invalidateEditedRepositoryPauses(tx, old, p); err != nil {
+		return err
+	}
+	return s.persistBrokerPolicyTx(tx, p)
+}
+
+func (s *SQLiteStore) persistBrokerPolicyTx(tx *sql.Tx, p BrokerPolicy) error {
+	body, err := json.Marshal(p.Repositories)
+	if err != nil {
 		return err
 	}
 	groups, err := json.Marshal(p.Groups)

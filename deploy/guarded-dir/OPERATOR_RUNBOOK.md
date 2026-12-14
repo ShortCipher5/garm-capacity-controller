@@ -420,6 +420,66 @@ Restart the commissioning gateway with the same database, independent identity, 
    is lost, repeat the same preparation. Setup output, certificate paths,
    guessed fingerprints and a stock pool name cannot supply an enrollment receipt.
 
+For the separate two-repository prospective pilot with two already
+registered, manually staged stock pools, the operator can prepare only a
+dormant first group without synthesizing guided stage receipts. On this variant, use `capacity-ledger initialize --policy PRIVATE`
+with the two exact disabled host budget rows and the two stock pool UUID
+budget/host associations in its initial `admission.Config`. These are local
+policy coordinates only: this initializes no enrolled physical hosts, stock
+ownership, broker policy, native identity, or readiness. Create the reviewed
+runner size profile through the v32 management profile operation, and then
+run the original two `prepare-dir-birth-scope` commands. Do not begin with
+empty host/pool budget maps as in the guided-add-server example above.
+
+Both pools
+must still be disabled (stock maximum one, explicit minimum idle zero), both
+ledger hosts disabled, both host inventories positively empty, and both
+original prospective scopes persisted as above. The ledger must be new,
+unactivated v32, with exactly the two scoped hosts/pools and no prior
+groups, native bindings, allocations, reservations or charges.
+
+On the private read-only managed writer with exact fixed scopes, set
+`dormant_stock_v0_2_2_sha256` to the independently reviewed **executable**
+SHA-256 from the verified official Linux amd64 release
+(`88999c32ae07b2be450cdd467c8925721951da1c1d51813f932c663c6e4a37d9`).
+Do not use the tarball or Docker image digest. The dormant API measures the live stock executable against that
+pin before and after collection, accepts only an unpaginated explicit
+empty raw controller collection, and never filters or exposes runner rows.
+Only this measured adapter interprets the documented v0.2.2 omitted zero
+boolean/min-idle values; it emits the resulting explicit values. Keep
+normal stock reporting unchanged.
+
+Use a private recipe with keys `controller`, `stock_garm_v0_2_2_sha256`
+(the same independently pinned executable digest), `stock` (the pinned managed
+read endpoint, `server_spki_sha256`, and reader `tls`), and exactly two
+`lanes` entries (`commission` = the identical host reader from that
+pool's prospective birth recipe, `inventory` = the separate dedicated
+physical inventory reader with that same host and site pin, and `provider`
+= its stock provider name). Each physical reader has a distinct reviewed
+server SPKI and canonical HTTPS origin in this private recipe; these are
+not ledger enrollments. The command re-reads both signed commissions,
+both pinned empty host inventories and the managed stock pools and instances.
+It derives, rather than accepts, the policy: one root group with shared cap
+one and all repository/pool maximums, minimum idle and minimum prepared
+at zero. Retain its exact receipt JSON in the protected evidence store; its
+canonical receipt digest is recorded in the same ledger transaction.
+No readiness, host enablement, route mutation, stock mutation, grant or
+birth is requested or authorized.
+
+```sh
+capacity-ledger prepare-dir-dormant-group --source "$LEDGER" \
+  --identity-file "$IDENTITY" --config "$DORMANT_RECIPE" \
+  --allow-prospective-dormant-group > "$DORMANT_RECEIPT"
+```
+
+After the normal active writer verifies both independent empty hosts again,
+use its scoped operator policy controls to enable the exact enrolled hosts
+and raise the two repository/pool limits to one. Keep the shared group at
+one and minimum idle at zero. Recheck active readiness after the host
+change before enabling the disposable stock pools and dispatching. This
+initialization does not apply to the fixed preallocated #907 acceptance
+lane, nor replace the later A1 → B → A2 unattended qualification.
+
 4. **Migrate and activate the same ledger.** Stop its v32 owner and take
    a consistent backup with its matching independent identity. Preserve
    the site-reviewed activation version, writer authority, controller,

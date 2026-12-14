@@ -71,35 +71,50 @@ func text(m map[string]json.RawMessage, k string, required bool) (string, error)
 
 // ParseFacts allows read adapters to calculate the identical stable projection.
 // It cannot mint an Observation. Volatile pool limits/state do not enter it.
-func ParseFacts(raw []byte) (Facts, error) {
+func parsePoolObject(raw []byte, dormant bool) (map[string]json.RawMessage, error) {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	tok, e := d.Token()
 	if e != nil || tok != json.Delim('{') {
-		return Facts{}, ErrObservation
+		return nil, ErrObservation
 	}
 	m := map[string]json.RawMessage{}
 	for d.More() {
 		key, e := d.Token()
 		s, ok := key.(string)
 		if e != nil || !ok {
-			return Facts{}, ErrObservation
+			return nil, ErrObservation
 		}
 		if _, ok = m[s]; ok {
-			return Facts{}, ErrObservation
+			return nil, ErrObservation
 		}
 		for _, k := range []string{"id", "repo_id", "org_id", "enterprise_id", "provider_name", "flavor", "image", "os_type", "os_arch"} {
 			if strings.EqualFold(k, s) && k != s {
-				return Facts{}, ErrObservation
+				return nil, ErrObservation
+			}
+		}
+		if dormant {
+			for _, k := range []string{"enabled", "max_runners", "min_idle_runners"} {
+				if strings.EqualFold(k, s) && k != s {
+					return nil, ErrObservation
+				}
 			}
 		}
 		var v json.RawMessage
 		if d.Decode(&v) != nil {
-			return Facts{}, ErrObservation
+			return nil, ErrObservation
 		}
 		m[s] = v
 	}
 	if _, e = d.Token(); e != nil || d.Decode(new(any)) != io.EOF {
-		return Facts{}, ErrObservation
+		return nil, ErrObservation
+	}
+	return m, nil
+}
+
+func ParseFacts(raw []byte) (Facts, error) {
+	m, e := parsePoolObject(raw, false)
+	if e != nil {
+		return Facts{}, e
 	}
 	f := Facts{}
 	for _, pair := range []struct {
