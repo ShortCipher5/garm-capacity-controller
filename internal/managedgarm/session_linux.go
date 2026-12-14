@@ -392,6 +392,35 @@ func ValidateSupervisorFilePath(path string) error {
 // 0.2.2 linux-amd64 release archive (archive SHA-256: 43daaa4f76af2749beaf962778b031ee5b68f773fdea8c4108548eac1ecd3538).
 const StockGARM022AMD64SHA256 = "88999c32ae07b2be450cdd467c8925721951da1c1d51813f932c663c6e4a37d9"
 
+// Debian merged-/usr exposes /bin as the literal link usr/bin. Inspect the
+// link without traversing it; providerExecutable still requires every component
+// of exactly one selected physical path to be link-free. Never try a fallback.
+func verifyDormantExecutable(root *os.Root, digest string, running os.FileInfo) error {
+	bin, err := root.Lstat("bin")
+	if err != nil || running == nil {
+		return ErrBoundary
+	}
+	path := "bin/garm"
+	if bin.Mode()&os.ModeSymlink != 0 {
+		target, err := root.Readlink("bin")
+		if err != nil || target != "usr/bin" {
+			return ErrBoundary
+		}
+		path = "usr/bin/garm"
+	} else if !bin.IsDir() {
+		return ErrBoundary
+	}
+	image, err := providerExecutable(root, path, digest)
+	if err != nil || !os.SameFile(image, running) {
+		return ErrBoundary
+	}
+	after, err := root.Lstat("bin")
+	if err != nil || !os.SameFile(bin, after) {
+		return ErrBoundary
+	}
+	return nil
+}
+
 // ReadDormantStock022 performs a bounded, private two-pool read under the pinned
 // stock executable and managed authority, without disclosing credentials.
 func (s *Session) ReadDormantStock022(ctx context.Context, executable string, pools []string) ([]byte, [][]byte, error) {
@@ -411,9 +440,8 @@ func (s *Session) ReadDormantStock022(ctx context.Context, executable string, po
 			return Observation{}, ErrBoundary
 		}
 		defer root.Close()
-		image, err := providerExecutable(root, "bin/garm", executable)
 		actual, exeErr := os.Stat(fmt.Sprintf("/proc/%d/exe", o.garmPID))
-		if err != nil || exeErr != nil || !os.SameFile(image, actual) {
+		if exeErr != nil || verifyDormantExecutable(root, executable, actual) != nil {
 			return Observation{}, ErrBoundary
 		}
 		return o, nil
