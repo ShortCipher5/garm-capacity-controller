@@ -36,6 +36,10 @@ type guardianStockReaderConfiguration struct {
 }
 
 type configuration struct {
+	PlannerReaders []struct {
+		Leaf            string `json:"client_leaf"`
+		CertificateFile string `json:"certificate_file"`
+	} `json:"planner_stock_readers,omitempty"`
 	GuardianStockReaders           []guardianStockReaderConfiguration `json:"guardian_stock_readers,omitempty"`
 	DormantStock022SHA256          string                             `json:"dormant_stock_v0_2_2_sha256,omitempty"`
 	AdditionalScopesFile           string                             `json:"additional_scopes_file,omitempty"`
@@ -178,6 +182,22 @@ func run(ctx context.Context, args []string) error {
 		}
 		roles = append(roles, cert)
 		options.GuardianStockReaders = append(options.GuardianStockReaders, guardian.GuardianStockReader)
+	}
+	if len(c.PlannerReaders) != 0 && (len(c.PlannerReaders) != 2 || len(c.GuardianStockReaders) != 2) {
+		return managedgarm.ErrBoundary
+	}
+	for _, planner := range c.PlannerReaders {
+		cert, err := readRoleCertificate(planner.CertificateFile, planner.Leaf)
+		if err != nil || len(cert.RawSubjectPublicKeyInfo) == 0 {
+			return managedgarm.ErrBoundary
+		}
+		for _, other := range roles {
+			if bytes.Equal(cert.RawSubjectPublicKeyInfo, other.RawSubjectPublicKeyInfo) {
+				return managedgarm.ErrBoundary
+			}
+		}
+		roles = append(roles, cert)
+		options.PlannerLeaves = append(options.PlannerLeaves, planner.Leaf)
 	}
 	var anchor *writeranchor.Client
 	if c.WriterAnchor != nil {

@@ -754,3 +754,20 @@ ambiguous matching-pool rows and exposes no provider identifier values,
 job records, pool settings, credential metadata, inspection/control endpoint
 or write authority. This uses the existing listener, changes no activation
 or admission logic, and is not commissioning or installed evidence.
+
+### Two-host managed demand readers
+
+For on-demand scheduling with the guardian pair, add exactly two
+`planner_stock_readers` objects to the managed-writer recipe, each with
+`client_leaf` and `certificate_file` as above. Use two new client key
+pairs, separate from all other roles. Point each host-local provisioner's
+`demand_garm.tls` at its own reader certificate and key, never the
+primary writer or guardian key. Keep the managed endpoint, server pin and
+both approved GARM repository/provider mappings consistent across hosts.
+
+Both planners must observe the same competition for the single slot.
+Unlike a guardian, each can GET only the paired pools, jobs and instance
+collections, not individual pools or JIT metadata. Unexpected pool or
+instance occupancy blocks planning. No host birth, reservation or allocation
+authority is conveyed. Retain each host's own local birth socket and writer
+enrollment, and verify actual two-host observations before dispatch.
