@@ -64,6 +64,7 @@ func checkGeneratedComposePublication(raw []byte, spec Specification, omit bool)
 	if len(doc.Services) != 3 {
 		return fmt.Errorf("unexpected services")
 	}
+	spec.RequireUnpublishedIngress = omit
 	var projected [3]container
 	for i, name := range []string{"garm", "controller", "ingress"} {
 		v, ok := doc.Services[name]
@@ -89,6 +90,12 @@ func checkGeneratedComposePublication(raw []byte, spec Specification, omit bool)
 		// These are not assertions that a container exists or is running.
 		c.State.Running, c.State.Pid = true, 100+i
 		c.HostConfig.ReadonlyRootfs, c.HostConfig.CapDrop, c.HostConfig.SecurityOpt = v.ReadOnly, v.CapDrop, v.SecurityOpt
+		notPublished := false
+		c.HostConfig.PublishAllPorts = &notPublished
+		if err := json.Unmarshal([]byte(`{"NetworkSettings":{"Ports":null}}`), c); err != nil {
+			return err
+		}
+
 		if i == 0 {
 			expectedPorts := []string{"8443:8443"}
 			if omit {
@@ -196,5 +203,26 @@ func TestPreparationPublicationOptionChangesOnlyDeclaredPort(t *testing.T) {
 		if !reflect.DeepEqual(doc, defaultDoc) {
 			t.Fatal("option changed unrelated launch fields")
 		}
+	}
+}
+
+func TestGeneratedStagedGatewayComposesWithUnpublishedObserver(t *testing.T) {
+	spec, _ := topologyFixture()
+	spec.GuardedDirStagedGateway = true
+	if validSpec(spec) {
+		t.Fatal("staged gateway must require no host publication")
+	}
+	prep := Preparation{Directory: "/private/deployment", GarmImage: spec.GarmImage, ControllerImage: spec.ControllerImage, IngressImage: spec.IngressImage, OmitIngressPublication: true, GuardedDirStagedGateway: true}
+	doc := composeDocument(prep, "fixture")
+	raw, err := json.Marshal(doc)
+	if err != nil || checkGeneratedComposePublication(raw, spec, true) != nil {
+		t.Fatal("private installer and observer disagree")
+	}
+	spec.GuardedDirStagedGateway = false
+	if checkGeneratedComposePublication(raw, spec, true) == nil {
+		t.Fatal("legacy observer accepted staged active-writer flags")
+	}
+	if err := Prepare(Preparation{GuardedDirStagedGateway: true}); err == nil {
+		t.Fatal("staged gateway without no-publication requirement accepted")
 	}
 }
