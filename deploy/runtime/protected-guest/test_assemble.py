@@ -354,6 +354,83 @@ class AssemblyV3Test(unittest.TestCase):
                                   stage_lock_path=self.stage_path if stage_path is None else stage_path,
                                   stage_lock_pin=self.stage_pin if stage_pin is None else stage_pin)
 
+    def test_v4_fixed_profile_pins_and_layout_document(self):
+        lock = deepcopy(self.lock)
+        stage = stage_runner.strict_json(self.stage_raw)
+        layout = {"files": {name: facts["sha256"] for name, facts in stage["files"].items()},
+                  "links": stage["links"]}
+        wire = builder.runner_layout_v3.canonical_runner_layout_v4(layout)
+        lock.update(schema=builder.ASSEMBLY_V4, runner_release="2.338.2",
+                    image_profile=dict(builder.V4_PROFILE), runner_layout_version=builder.V4_LAYOUT,
+                    runner_bundle_sha256=builder.runner_layout_v3.runner_layout_digest_v4(layout))
+        lock["files"][builder.V4_LAYOUT_PATH] = {"sha256": digest(wire), "size": len(wire), "mode": "0444"}
+        path = self.staged / builder.V4_LAYOUT_PATH
+        path.write_bytes(wire)
+        path.chmod(0o444)
+        for name, target in builder.V4_PID1_LINKS.items():
+            lock["files"][name] = {"target": target}
+            link = self.staged / name
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(target)
+        for name in builder.V4_MARKERS:
+            lock["files"][name] = {"sha256": digest(b""), "size": 0, "mode": "0600"}
+            marker = self.staged / name
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.touch(mode=0o600)
+        with self.assertRaisesRegex(ValueError, "wrong fixed v4"):
+            self.build(lock=lock)
+        with patch.object(builder, "V4_ARCHIVE", stage["archive_sha256"]):
+            for name in builder.V4_MARKERS:
+                mutated = deepcopy(lock)
+                mutated["files"].pop(name)
+                with self.assertRaisesRegex(ValueError, "empty v4 layout markers"):
+                    self.build("missing-marker", lock=mutated)
+                mutated = deepcopy(lock)
+                mutated["files"][name].update(size=1, sha256=digest(b"x"))
+                with self.assertRaisesRegex(ValueError, "empty v4 layout markers"):
+                    self.build("nonempty-marker", lock=mutated)
+            for name in ("run/other", "var/lib/garm-capacity/old", "etc/garm-capacity/jit", "usr/bin/other"):
+                mutated = deepcopy(lock)
+                mutated["files"][name] = {"sha256": digest(b""), "size": 0, "mode": "0600"}
+                with self.assertRaisesRegex(ValueError, "runtime-only|invalid or oversized"):
+                    self.build("wrong-marker", lock=mutated)
+            out = self.build(lock=lock)
+            receipt = json.loads((out / "assembly-receipt.json").read_bytes())
+            self.assertEqual(receipt["schema"], "protected-guest-assembly-receipt-v4")
+            self.assertFalse(receipt["boot_qualified"])
+            for bad in (None, {"target": "../lib/systemd/systemd"}, deepcopy(lock["files"][INIT])):
+                mutated = deepcopy(lock)
+                if bad is None:
+                    mutated["files"].pop("usr/sbin/init")
+                else:
+                    mutated["files"]["usr/sbin/init"] = bad
+                with self.assertRaisesRegex(ValueError, "v4 PID1"):
+                    self.build("bad-pid1", lock=mutated)
+            link = self.staged / "usr/sbin/init"
+            link.unlink()
+            link.symlink_to("../lib/systemd/systemd")
+            with self.assertRaisesRegex(ValueError, "staged link target mismatch"):
+                self.build("changed-pid1", lock=lock)
+            with tarfile.open(out / "rootfs.tar") as tar:
+                for name in builder.V4_MARKERS:
+                    marker = tar.getmember(name)
+                    self.assertEqual((marker.uid, marker.gid, marker.mode, marker.size), (0, 0, 0o600, 0))
+                for name, target in builder.V4_PID1_LINKS.items():
+                    self.assertEqual(tar.getmember(name).linkname, target)
+                self.assertEqual(tar.extractfile(builder.V4_LAYOUT_PATH).read(), wire)
+            mutated = deepcopy(lock)
+            mutated["image_profile"]["max_payload_bytes"] += 1
+            with self.assertRaisesRegex(ValueError, "invalid reviewed"):
+                self.build("bad-profile", lock=mutated)
+            mutated = deepcopy(lock)
+            mutated["files"][builder.V4_LAYOUT_PATH]["sha256"] = "9" * 64
+            with self.assertRaisesRegex(ValueError, "layout document"):
+                self.build("bad-document", lock=mutated)
+            mutated = deepcopy(lock)
+            mutated["schema"] = builder.ASSEMBLY_V3
+            with self.assertRaisesRegex(ValueError, "invalid reviewed"):
+                self.build("legacy-budget", lock=mutated)
+
     def test_actual_stage_v3_assembles_and_preflights_deterministically(self):
         a, b = self.build(), self.build("other")
         for f in a.iterdir():

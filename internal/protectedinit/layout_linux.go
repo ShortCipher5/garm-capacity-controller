@@ -11,9 +11,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
 	"golang.org/x/sys/unix"
 )
 
@@ -24,7 +26,8 @@ type RunnerLayoutSpec struct {
 	Bundle, Destination, JITFile, RunnerName string
 	UID, GID                                 uint32
 	// Exact file inventory below bin/ and externals/, pinned by the image builder.
-	Files map[string]string
+	Files       map[string]string
+	imageLayout *protectedboot.ImageLayout
 }
 
 // RunnerLayout holds actual root-created mounts and an open listener descriptor.
@@ -43,12 +46,13 @@ func (l *RunnerLayout) Close() error {
 	return e
 }
 
-// PrepareRunnerLayout is intentionally not wired into the stock bootstrap.
-// It performs actual root mount/file setup when called as dedicated guest PID1.
+// PrepareRunnerLayout performs root mount/file setup only when called by the
+// dedicated protected guest PID1 after bootstrap verification.
 // Failed preparation leaves a consumed destination for explicit operator recovery;
 // never unmount/retry while ownership or accepted work might be uncertain.
 func PrepareRunnerLayout(s RunnerLayoutSpec) (*RunnerLayout, error) {
-	if os.Geteuid() != 0 || os.Getpid() != 1 || s.UID < 1000 || s.GID < 1000 || s.RunnerName == "" || len(s.Files) == 0 || len(s.Files) > 20000 {
+	if os.Geteuid() != 0 || os.Getpid() != 1 || s.UID < 1000 || s.GID < 1000 || s.RunnerName == "" || (s.imageLayout == nil && (len(s.Files) == 0 || len(s.Files) > 20000)) ||
+		(s.imageLayout != nil && s.Files != nil) {
 		return nil, ErrRefused
 	}
 	if !filepath.IsAbs(s.Bundle) || filepath.Clean(s.Bundle) != s.Bundle || !filepath.IsAbs(s.Destination) || filepath.Clean(s.Destination) != s.Destination {
@@ -98,51 +102,80 @@ func PrepareRunnerLayout(s RunnerLayoutSpec) (*RunnerLayout, error) {
 			}
 		}
 	}
-	seen := map[string]bool{}
-	var total int64
-	for _, dir := range []string{"bin", "externals"} {
-		e = filepath.WalkDir(filepath.Join(s.Bundle, dir), func(path string, d os.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			st, err := os.Lstat(path)
-			if err != nil {
-				return err
-			}
-			u, ok := st.Sys().(*syscall.Stat_t)
-			if !ok || u.Uid != 0 || st.Mode().Perm()&0022 != 0 || st.Mode()&(os.ModeSymlink|os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
-				return ErrRefused
-			}
-			if d.IsDir() {
-				return nil
-			}
-			rel, err := filepath.Rel(s.Bundle, path)
-			if err != nil || !digest(s.Files[rel]) || !st.Mode().IsRegular() || st.Size() > 512<<20 {
-				return ErrRefused
-			}
-			total += st.Size()
-			if total > 4<<30 {
-				return ErrRefused
-			}
-			f, err := rootFile(path, false)
-			if err != nil {
-				return err
-			}
-			h := sha256.New()
-			_, err = io.Copy(h, f)
-			f.Close()
-			if err != nil || hex.EncodeToString(h.Sum(nil)) != s.Files[rel] {
-				return ErrRefused
-			}
-			seen[rel] = true
-			return nil
-		})
+	var inventory *protectedboot.RunnerLayoutV4
+	var sources, mounted [2]*os.File
+	if s.imageLayout != nil {
+		inventory, e = loadRunnerLayoutV4(s.imageLayout)
+		if e != nil {
+			return nil, e
+		}
+		root, e := os.Open("/")
 		if e != nil {
 			return nil, ErrRefused
 		}
-	}
-	if len(seen) != len(s.Files) || !seen["bin/Runner.Listener"] || !seen["bin/Runner.Listener.dll"] {
-		return nil, ErrRefused
+		defer root.Close()
+		bundle := root
+		for _, segment := range strings.Split(strings.TrimPrefix(s.Bundle, "/"), "/") {
+			bundle, e = openV4Directory(int(bundle.Fd()), segment, true)
+			if e != nil {
+				return nil, e
+			}
+			defer bundle.Close()
+		}
+		for i, dir := range []string{"bin", "externals"} {
+			sources[i], e = openV4Directory(int(bundle.Fd()), dir, true)
+			if e != nil {
+				return nil, e
+			}
+			defer sources[i].Close()
+		}
+	} else {
+		seen := map[string]bool{}
+		var total int64
+		for _, dir := range []string{"bin", "externals"} {
+			e = filepath.WalkDir(filepath.Join(s.Bundle, dir), func(path string, d os.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				st, err := os.Lstat(path)
+				if err != nil {
+					return err
+				}
+				u, ok := st.Sys().(*syscall.Stat_t)
+				if !ok || u.Uid != 0 || st.Mode().Perm()&0022 != 0 || st.Mode()&(os.ModeSymlink|os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+					return ErrRefused
+				}
+				if d.IsDir() {
+					return nil
+				}
+				rel, err := filepath.Rel(s.Bundle, path)
+				if err != nil || !digest(s.Files[rel]) || !st.Mode().IsRegular() || st.Size() > 512<<20 {
+					return ErrRefused
+				}
+				total += st.Size()
+				if total > 4<<30 {
+					return ErrRefused
+				}
+				f, err := rootFile(path, false)
+				if err != nil {
+					return err
+				}
+				h := sha256.New()
+				_, err = io.Copy(h, f)
+				f.Close()
+				if err != nil || hex.EncodeToString(h.Sum(nil)) != s.Files[rel] {
+					return ErrRefused
+				}
+				seen[rel] = true
+				return nil
+			})
+			if e != nil {
+				return nil, ErrRefused
+			}
+		}
+		if len(seen) != len(s.Files) || !seen["bin/Runner.Listener"] || !seen["bin/Runner.Listener.dll"] {
+			return nil, ErrRefused
+		}
 	}
 	if e = os.Mkdir(s.Destination, 0700); e != nil {
 		return nil, ErrRefused
@@ -161,12 +194,16 @@ func PrepareRunnerLayout(s RunnerLayoutSpec) (*RunnerLayout, error) {
 	if e = unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); e != nil {
 		return nil, ErrRefused
 	}
-	for _, dir := range []string{"bin", "externals"} {
+	for i, dir := range []string{"bin", "externals"} {
 		dest := filepath.Join(s.Destination, dir)
 		if e = os.Mkdir(dest, 0755); e != nil {
 			return nil, e
 		}
-		if e = unix.Mount(filepath.Join(s.Bundle, dir), dest, "", unix.MS_BIND, ""); e != nil {
+		source := filepath.Join(s.Bundle, dir)
+		if inventory != nil {
+			source = "/proc/self/fd/" + strconv.FormatUint(uint64(sources[i].Fd()), 10)
+		}
+		if e = unix.Mount(source, dest, "", unix.MS_BIND, ""); e != nil {
 			return nil, ErrRefused
 		}
 		if e = unix.Mount("", dest, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV, ""); e != nil {
@@ -175,6 +212,28 @@ func PrepareRunnerLayout(s RunnerLayoutSpec) (*RunnerLayout, error) {
 		var fs unix.Statfs_t
 		if e = unix.Statfs(dest, &fs); e != nil || fs.Flags&(unix.ST_RDONLY|unix.ST_NOSUID|unix.ST_NODEV) != (unix.ST_RDONLY|unix.ST_NOSUID|unix.ST_NODEV) {
 			return nil, ErrRefused
+		}
+		if inventory != nil {
+			parent, e := os.Open(s.Destination)
+			if e != nil {
+				return nil, ErrRefused
+			}
+			mounted[i], e = openV4Directory(int(parent.Fd()), dir, false)
+			parent.Close()
+			if e != nil {
+				return nil, e
+			}
+			defer mounted[i].Close()
+			src, se := sources[i].Stat()
+			dst, de := mounted[i].Stat()
+			if se != nil || de != nil || !os.SameFile(src, dst) {
+				return nil, ErrRefused
+			}
+		}
+	}
+	if inventory != nil {
+		if e = verifyV4Bundle(mounted, inventory); e != nil {
+			return nil, e
 		}
 	}
 	for _, dir := range []string{"_diag", "_work"} {

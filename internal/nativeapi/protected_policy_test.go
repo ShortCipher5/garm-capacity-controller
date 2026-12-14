@@ -152,3 +152,50 @@ func TestProtectedPolicyPinsImageAndCanonicalBootPayload(t *testing.T) {
 		t.Fatal("v3 missing descriptor")
 	}
 }
+
+func TestCompactImageLayoutV4IsLimitedToGuardedDirAMD64(t *testing.T) {
+	base, a := fixturePolicy(t)
+	spec := base.spec
+	spec.Version = GuardedDirPolicyVersion
+	spec.ServerVersion = GuardedDirNativeVersion
+	spec.EgressDigest = strings.Repeat("a", 64)
+	pool := spec.Pools[a.Pool]
+	pool.ZFSDataset = ""
+	pool.Arch = "amd64"
+	a.Arch = pool.Arch
+	digest := strings.Repeat("1", 64)
+	image := protectedboot.ImageDescriptor{
+		InitSHA256: strings.Repeat("2", 64), LauncherSHA256: strings.Repeat("2", 64),
+		BundleDigest: digest, RunnerRelease: protectedboot.PinnedRunnerRelease, UID: 1001, GID: 1001,
+		Layout: &protectedboot.ImageLayout{Version: protectedboot.RunnerLayoutV4Version, SHA256: digest, ListenerSHA256: strings.Repeat("3", 64)},
+	}
+	pool.ProtectedImage = &image
+	spec.Pools[a.Pool] = pool
+	policy, err := NewGuardedDirPolicy(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := policy.ProtectedImage(a.Pool)
+	if !ok || got.Layout == nil {
+		t.Fatal("missing layout")
+	}
+	got.Layout.SHA256 = strings.Repeat("4", 64)
+	check, ok := policy.ProtectedImage(a.Pool)
+	if !ok || check.Layout.SHA256 != digest {
+		t.Fatal("policy layout was changed through clone")
+	}
+	pool.Arch = "arm64"
+	spec.Pools[a.Pool] = pool
+	if _, err := NewGuardedDirPolicy(spec); err == nil {
+		t.Fatal("v4 accepted on arm64")
+	}
+	pool.Arch = "amd64"
+	pool.ZFSDataset = "legacy"
+	spec.Pools[a.Pool] = pool
+	spec.Version = ProtectedPolicyVersion
+	spec.ServerVersion = NativeVersion
+	spec.EgressDigest = ""
+	if _, err := NewPolicy(spec); err == nil {
+		t.Fatal("v4 accepted by legacy policy")
+	}
+}
