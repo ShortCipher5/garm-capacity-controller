@@ -30,27 +30,33 @@ type writerAnchorConfiguration struct {
 	TLS securefiles.TLSFiles `json:"tls"`
 }
 
+type guardianStockReaderConfiguration struct {
+	managedwriter.GuardianStockReader
+	CertificateFile string `json:"certificate_file"`
+}
+
 type configuration struct {
-	DormantStock022SHA256          string                           `json:"dormant_stock_v0_2_2_sha256,omitempty"`
-	AdditionalScopesFile           string                           `json:"additional_scopes_file,omitempty"`
-	SiteCutover                    *siteCutoverConfig               `json:"tier3_site_cutover,omitempty"`
-	SiteAssignments                bool                             `json:"tier3_site_assignments,omitempty"`
-	SiteCollectorLeaf              string                           `json:"tier3_collector_leaf,omitempty"`
-	SiteCollectorCertificate       string                           `json:"tier3_collector_certificate_file,omitempty"`
-	ReadOnly                       bool                             `json:"read_only"`
-	SourceInspectorLeaf            string                           `json:"source_inspector_leaf,omitempty"`
-	SourceInspectorCertificateFile string                           `json:"source_inspector_certificate_file,omitempty"`
-	ClientCertificateFile          string                           `json:"client_certificate_file"`
-	Boundary                       managedgarm.Specification        `json:"boundary"`
-	TLS                            securefiles.TLSFiles             `json:"tls"`
-	ClientLeaf                     string                           `json:"client_leaf"`
-	Journal                        string                           `json:"journal"`
-	JournalLineage                 string                           `json:"journal_lineage"`
-	LocalCustody                   *garmmanagement.WriterCustodyPin `json:"local_custody,omitempty"`
-	WriterAnchor                   *writerAnchorConfiguration       `json:"writer_anchor,omitempty"`
-	Providers                      []string                         `json:"providers"`
-	Pools                          []string                         `json:"pools"`
-	Repositories                   []string                         `json:"repositories"`
+	GuardianStockReaders           []guardianStockReaderConfiguration `json:"guardian_stock_readers,omitempty"`
+	DormantStock022SHA256          string                             `json:"dormant_stock_v0_2_2_sha256,omitempty"`
+	AdditionalScopesFile           string                             `json:"additional_scopes_file,omitempty"`
+	SiteCutover                    *siteCutoverConfig                 `json:"tier3_site_cutover,omitempty"`
+	SiteAssignments                bool                               `json:"tier3_site_assignments,omitempty"`
+	SiteCollectorLeaf              string                             `json:"tier3_collector_leaf,omitempty"`
+	SiteCollectorCertificate       string                             `json:"tier3_collector_certificate_file,omitempty"`
+	ReadOnly                       bool                               `json:"read_only"`
+	SourceInspectorLeaf            string                             `json:"source_inspector_leaf,omitempty"`
+	SourceInspectorCertificateFile string                             `json:"source_inspector_certificate_file,omitempty"`
+	ClientCertificateFile          string                             `json:"client_certificate_file"`
+	Boundary                       managedgarm.Specification          `json:"boundary"`
+	TLS                            securefiles.TLSFiles               `json:"tls"`
+	ClientLeaf                     string                             `json:"client_leaf"`
+	Journal                        string                             `json:"journal"`
+	JournalLineage                 string                             `json:"journal_lineage"`
+	LocalCustody                   *garmmanagement.WriterCustodyPin   `json:"local_custody,omitempty"`
+	WriterAnchor                   *writerAnchorConfiguration         `json:"writer_anchor,omitempty"`
+	Providers                      []string                           `json:"providers"`
+	Pools                          []string                           `json:"pools"`
+	Repositories                   []string                           `json:"repositories"`
 }
 
 func run(ctx context.Context, args []string) error {
@@ -156,6 +162,22 @@ func run(ctx context.Context, args []string) error {
 		}
 		options.SiteCollectorLeaf = c.SiteCollectorLeaf
 		roles = append(roles, collector)
+	}
+	if len(c.GuardianStockReaders) != 0 && (len(c.GuardianStockReaders) != 2 || c.SiteAssignments || c.LocalCustody != nil || c.AdditionalScopesFile != "") {
+		return managedgarm.ErrBoundary
+	}
+	for _, guardian := range c.GuardianStockReaders {
+		cert, err := readRoleCertificate(guardian.CertificateFile, guardian.Leaf)
+		if err != nil || len(cert.RawSubjectPublicKeyInfo) == 0 {
+			return managedgarm.ErrBoundary
+		}
+		for _, other := range roles {
+			if bytes.Equal(cert.RawSubjectPublicKeyInfo, other.RawSubjectPublicKeyInfo) {
+				return managedgarm.ErrBoundary
+			}
+		}
+		roles = append(roles, cert)
+		options.GuardianStockReaders = append(options.GuardianStockReaders, guardian.GuardianStockReader)
 	}
 	var anchor *writeranchor.Client
 	if c.WriterAnchor != nil {

@@ -23,6 +23,7 @@ import (
 // Options is immutable for a handler/service lifetime. ReadOnly removes mutation
 // routes; it never expands the existing authenticated read allowlist.
 type Options struct {
+	GuardianStockReaders  []GuardianStockReader
 	DormantStock022SHA256 string
 	AdditionalScopesFile  string
 	ReadOnly              bool
@@ -33,6 +34,7 @@ type Options struct {
 }
 
 type Handler struct {
+	guardians             map[[32]byte]GuardianStockReader
 	dormantStock022SHA256 string
 	additionalScopesFile  string
 	readOnly              bool
@@ -96,6 +98,11 @@ func newHandler(ctx context.Context, session *managedgarm.Session, journal *garm
 		h.pools[id] = true
 	}
 	copy(h.leaf[:], raw)
+	h.guardians, e = guardianPins(options, h.leaf, h.providers, h.pools, h.repositories)
+	if e != nil {
+		remote.Close()
+		return nil, e
+	}
 	if options.SiteCollectorLeaf != "" {
 		collector, err := hex.DecodeString(options.SiteCollectorLeaf)
 		if !h.siteAssignments || err != nil || len(collector) != 32 || hex.EncodeToString(collector) != options.SiteCollectorLeaf ||
@@ -138,6 +145,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	leaf := sha256.Sum256(r.TLS.PeerCertificates[0].Raw)
+	if pin, ok := h.guardians[leaf]; ok {
+		h.serveGuardian(w, r, pin, fail)
+		return
+	}
 	if r.URL.Path == "/v1/managed/source" {
 		h.serveSource(w, r, leaf)
 		return
