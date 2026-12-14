@@ -31,6 +31,18 @@ MAX_PAYLOAD = 1 << 29
 COPY_CHUNK = 1 << 20
 MAX_LOCK_BYTES = 4 << 20
 ASSEMBLY_V3 = "protected-guest-assembly-v3"
+ASSEMBLY_V4 = "protected-guest-assembly-v4"
+VERSIONED_ASSEMBLIES = (ASSEMBLY_V3, ASSEMBLY_V4)
+V4_MARKERS = frozenset(("var/lib/garm-capacity/.protected-runner-layout",
+                         "run/garm-capacity/.protected-runner-layout"))
+V4_PID1_LINKS = {"sbin": "usr/sbin", "usr/sbin/init": "../lib/garm-capacity/protected-init"}
+V4_LAYOUT_PATH = "usr/lib/garm-capacity/protected-runner-layout-v4.json"
+V4_LAYOUT = "protected-runner-layout/v4"
+V4_ARCHIVE = "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"
+V4_PROFILE = {"id": "gha-2-338-2-linux-x64-debian13-v1",
+              "max_file_bytes": 512 << 20, "max_payload_bytes": 1 << 30,
+              "max_rootfs_members": 20000}
+
 RECEIPT_V3 = "protected-guest-assembly-receipt-v3"
 DEFAULT_DIRS = {"dev": 0o755, "proc": 0o755, "sys": 0o755, "run": 0o755, "tmp": 0o1777}
 
@@ -232,7 +244,8 @@ def prepare_v3(lock, stage_raw, stage_pin, expected_commit):
     checked_shape(lock, ("schema", "commit", "architecture", "epoch", "runner_release",
                          "runner_uid", "runner_gid", "runner_bundle_sha256", "input_digests",
                          "files", "runner_stage_lock_sha256", "runner_layout_version", "image_profile"))
-    need(lock["schema"] == ASSEMBLY_V3 and type(expected_commit) is str and
+    v4 = lock["schema"] == ASSEMBLY_V4
+    need(lock["schema"] in VERSIONED_ASSEMBLIES and type(expected_commit) is str and
          re.fullmatch(r"[0-9a-f]{40}", expected_commit) and lock["commit"] == expected_commit,
          "unapproved v3 source revision")
     need(lock["architecture"] == "x86_64" and type(lock["epoch"]) is int and
@@ -246,12 +259,15 @@ def prepare_v3(lock, stage_raw, stage_pin, expected_commit):
     need(type(profile["id"]) is str and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", profile["id"]) and
          all(type(profile[k]) is int for k in ("max_file_bytes", "max_payload_bytes", "max_rootfs_members")) and
          0 < profile["max_file_bytes"] <= MAX_FILE and
-         profile["max_file_bytes"] <= profile["max_payload_bytes"] <= MAX_PAYLOAD and
+         profile["max_file_bytes"] <= profile["max_payload_bytes"] <= (1 << 30 if v4 else MAX_PAYLOAD) and
          0 < profile["max_rootfs_members"] <= 20000, "invalid reviewed v3 image profile")
     pins = lock["input_digests"]
     checked_shape(pins, ("base_rootfs", "runner_archive", "go_toolchain"))
     need(all(pinned_hash(value) for value in pins.values()), "missing provenance pin")
-    need(lock["runner_layout_version"] == runner_layout_v3.LAYOUT_VERSION and pinned_hash(lock["runner_bundle_sha256"]),
+    need(not v4 or (profile == V4_PROFILE and lock["runner_release"] == "2.338.2"
+                    and pins["runner_archive"] == V4_ARCHIVE), "wrong fixed v4 profile or runner pin")
+    layout_version = V4_LAYOUT if v4 else runner_layout_v3.LAYOUT_VERSION
+    need(lock["runner_layout_version"] == layout_version and pinned_hash(lock["runner_bundle_sha256"]),
          "unapproved runner layout")
     need(type(stage_raw) is bytes and 0 < len(stage_raw) <= MAX_LOCK_BYTES and
          pinned_hash(stage_pin) and stage_pin == lock["runner_stage_lock_sha256"],
@@ -275,8 +291,15 @@ def prepare_v3(lock, stage_raw, stage_pin, expected_commit):
             need(len(tail) >= 2 and tail[0] in ("bin", "externals"), "invalid runner member")
             parts = (*RUNNER_ROOT.split("/"), *tail)
             need(len(parts) <= 32 and len(name) <= 240, "oversized assembly member path")
+        elif v4 and name in V4_MARKERS:
+            # Exact literal exception to the ban on preseeded /run content.
+            parts = tuple(name.split("/"))
         else:
             parts = member_path(name).parts
+            if v4:
+                need(not any(parts[:len(prefix)] == prefix for prefix in
+                             (("var", "lib", "garm-capacity"), ("etc", "garm-capacity"))),
+                     "runtime-only protected state in staged source")
         parts_by_name[name] = tuple(parts)
         parents.update("/".join(parts[:i]) for i in range(1, len(parts)))
         need(len(rows) + len(parents) + len(DEFAULT_DIRS) <= profile["max_rootfs_members"],
@@ -289,7 +312,7 @@ def prepare_v3(lock, stage_raw, stage_pin, expected_commit):
                 os_links[name] = value["target"]
         else:
             checked_shape(value, ("sha256", "size", "mode"))
-            need(pinned_hash(value["sha256"]) and value["mode"] in ("0444", "0555") and
+            need(pinned_hash(value["sha256"]) and value["mode"] in (("0600",) if v4 and name in V4_MARKERS else ("0444", "0555")) and
                  type(value["size"]) is int and 0 <= value["size"] <= profile["max_file_bytes"],
                  "invalid or oversized staged v3 file")
             regular[name] = value
@@ -303,8 +326,18 @@ def prepare_v3(lock, stage_raw, stage_pin, expected_commit):
     # Position/type/hash/metadata were checked separately. The layout digest
     # covers only paths, content digests and literal link text, not approval.
     layout = {"files": {name: f["sha256"] for name, f in runner_files.items()}, "links": runner_links}
-    need(runner_layout_v3.runner_layout_digest_v3(layout) == lock["runner_bundle_sha256"],
+    layout_digest = runner_layout_v3.runner_layout_digest_v4 if v4 else runner_layout_v3.runner_layout_digest_v3
+    need(layout_digest(layout) == lock["runner_bundle_sha256"],
          "runner v3 layout digest mismatch")
+    if v4:
+        empty_marker = {"sha256": digest(b""), "size": 0, "mode": "0600"}
+        need(all(regular.get(name) == empty_marker for name in V4_MARKERS),
+             "two exact empty v4 layout markers required")
+        need(all(os_links.get(name) == target for name, target in V4_PID1_LINKS.items()),
+             "v4 PID1 must resolve through the pinned usrmerge links to protected-init")
+        wire = runner_layout_v3.canonical_runner_layout_v4(layout)
+        need(regular.get(V4_LAYOUT_PATH) == {"sha256": digest(wire), "size": len(wire), "mode": "0444"},
+             "missing or inconsistent v4 layout document")
     dirs = {name: 0o755 for name in parents} | DEFAULT_DIRS
     check_os_links(os_links, set(regular), set(dirs), forbid_runner=True)
     payload_bytes = sum(f["size"] for f in regular.values())
@@ -317,7 +350,7 @@ def prepare_v3(lock, stage_raw, stage_pin, expected_commit):
 
 
 def v3_receipt_fields(lock, plan):
-    return {"schema": RECEIPT_V3, "runner_stage_schema": stage_runner.SCOPED_SCHEMA,
+    return {"schema": ("protected-guest-assembly-receipt-v4" if lock["schema"] == ASSEMBLY_V4 else RECEIPT_V3), "runner_stage_schema": stage_runner.SCOPED_SCHEMA,
             "runner_stage_lock_sha256": lock["runner_stage_lock_sha256"],
             "runner_layout_version": lock["runner_layout_version"], "image_profile": lock["image_profile"],
             "payload_bytes": plan["payload_bytes"], "rootfs_members": plan["rootfs_members"]}
@@ -340,7 +373,7 @@ def assemble(staged, destination, lock_bytes, expected_lock_sha, expected_commit
         need(type(lock_bytes) is bytes and 0 < len(lock_bytes) <= MAX_LOCK_BYTES, "invalid v3 assembly lock length")
     need(SHA.fullmatch(expected_lock_sha) and digest(lock_bytes) == expected_lock_sha, "unapproved lock digest")
     lock = decode(lock_bytes)
-    if type(lock) is dict and lock.get("schema") == ASSEMBLY_V3:
+    if type(lock) is dict and lock.get("schema") in VERSIONED_ASSEMBLIES:
         need(pinned_hash(expected_lock_sha), "unapproved v3 assembly lock")
         plan = prepare_v3(lock, stage_lock_bytes, expected_stage_lock_sha, expected_commit)
         files = [(name, int(f["mode"], 8), f["sha256"]) for name, f in sorted(plan["regular"].items())]
@@ -437,7 +470,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("staged", "destination", "lock", "expected-lock-sha256", "expected-commit"):
         parser.add_argument("--" + option, required=True)
-    parser.add_argument("--runner-stage-lock", help="assembly v3 only: separately reviewed stage-v3 lock")
+    parser.add_argument("--runner-stage-lock", help="assembly v3 or v4: separately reviewed stage-v3 lock")
     parser.add_argument("--expected-runner-stage-lock-sha256", help="expected stage lock SHA-256 from independent review")
     args = parser.parse_args()
     try:

@@ -86,7 +86,8 @@ func newPolicy(spec PolicySpec, dir bool) (Policy, error) {
 			return Policy{}, ErrPolicy
 		}
 		if spec.Version == ProtectedPolicyVersion || spec.Version == EgressPolicyVersion || spec.Version == PartitionPolicyVersion || dir {
-			if p.ProtectedImage == nil || protectedboot.ValidateDescriptor(*p.ProtectedImage) != nil {
+			if p.ProtectedImage == nil || protectedboot.ValidateDescriptor(*p.ProtectedImage) != nil ||
+				(p.ProtectedImage.Layout != nil && (!dir || p.Arch != "amd64")) {
 				return Policy{}, ErrPolicy
 			}
 		} else if p.ProtectedImage != nil {

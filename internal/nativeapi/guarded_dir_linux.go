@@ -292,6 +292,10 @@ func PrepareGuardedDir(policy Policy, original nativeidentity.DirAllocation, a A
 		return Prepared{}, ErrPolicy
 	}
 	capsule := original.StorageLayout == nativeidentity.DirCapsuleLayout
+	if image := policy.spec.Pools[a.Pool].ProtectedImage; image != nil && image.Layout != nil && !capsule {
+		// Reject the wrong topology before the writer can dispatch CREATE.
+		return Prepared{}, ErrPolicy
+	}
 	if capsule {
 		if policy.spec.Pools[a.Pool].Bridge != nativeidentity.DirCapsuleBridge {
 			return Prepared{}, ErrPolicy

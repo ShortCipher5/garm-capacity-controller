@@ -140,13 +140,13 @@ def _check(assembly, lock_path, lock_pin, commit, upstream, image_pins, *,
     lock_raw, lock = read_json(lock_path, assemble.MAX_LOCK_BYTES, deadline=deadline)
     need(isinstance(lock, dict) and hashlib.sha256(lock_raw).hexdigest() == lock_pin, "lock digest mismatch")
     schema = lock.get("schema")
-    need(schema in ("protected-guest-assembly-v1", assemble.ASSEMBLY_V3) and lock.get("commit") == commit,
+    need(schema in ("protected-guest-assembly-v1", *assemble.VERSIONED_ASSEMBLIES) and lock.get("commit") == commit,
          "lock source/schema mismatch")
     if held_archive is not None:
-        need(schema == assemble.ASSEMBLY_V3 and lock.get("runner_release") == held_archive[2],
+        need(schema in assemble.VERSIONED_ASSEMBLIES and lock.get("runner_release") == held_archive[2],
              "held archive release or assembly v3 scope mismatch")
     v3_fields = {}
-    if schema == assemble.ASSEMBLY_V3:
+    if schema in assemble.VERSIONED_ASSEMBLIES:
         need(stage_lock_path is not None and pinned_hash(stage_lock_pin), "missing independently pinned runner stage lock")
         # Keep the established unsigned diagnostic's stage-lock exception
         # contract. Qualified intake must share the verifier's original wall.

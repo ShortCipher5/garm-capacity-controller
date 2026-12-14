@@ -109,7 +109,8 @@ func Boot() error {
 		return e
 	}
 	manifest, payload, e := parseBoot(raw, jit)
-	if e != nil || !selfMatches(payload.Image) {
+	if e != nil || !selfMatches(payload.Image) ||
+		(payload.Image.Layout != nil && (!manifest.CapsuleLink || manifest.Mediation == nil)) {
 		return ErrRefused
 	}
 	if manifest.Mediation != nil {
@@ -137,7 +138,7 @@ func Boot() error {
 	if e = consumeLaunchJournal(journal, record); e != nil {
 		return ErrRefused
 	}
-	layout, e := PrepareRunnerLayout(RunnerLayoutSpec{Bundle: ProtectedBundlePath, Destination: ProtectedRuntimePath, JITFile: protectedboot.JITPath, RunnerName: payload.RunnerName, UID: payload.Image.UID, GID: payload.Image.GID, Files: payload.Image.Files})
+	layout, e := PrepareRunnerLayout(RunnerLayoutSpec{Bundle: ProtectedBundlePath, Destination: ProtectedRuntimePath, JITFile: protectedboot.JITPath, RunnerName: payload.RunnerName, UID: payload.Image.UID, GID: payload.Image.GID, Files: payload.Image.Files, imageLayout: payload.Image.Layout})
 	if e != nil {
 		return ErrRefused
 	}
@@ -148,7 +149,7 @@ func Boot() error {
 		return ErrRefused
 	}
 	h := sha256.New()
-	if _, e = io.Copy(h, layout.listener); e != nil || hex.EncodeToString(h.Sum(nil)) != payload.Image.Files["bin/Runner.Listener"] {
+	if _, e = io.Copy(h, layout.listener); e != nil || hex.EncodeToString(h.Sum(nil)) != payload.Image.ListenerSHA256() {
 		return ErrRefused
 	}
 	if _, e = layout.listener.Seek(0, 0); e != nil {

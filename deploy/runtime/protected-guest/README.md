@@ -103,3 +103,36 @@ the independent pins. It does not establish vendor signatures or release
 approval, import or execute an artifact, prove PID 1 compatibility, or make a
 guest eligible to boot or deploy. The current positive integration test uses
 only synthetic non-executable fixture data.
+
+## Fixed stock-runner v4 assembly profile (unqualified)
+
+`protected-guest-assembly-v4` accepts only the reviewed stock 2.338.2 Linux x64
+archive pin and the `gha-2-338-2-linux-x64-debian13-v1` profile. It retains the
+stage-v3 lock, 512 MiB per-file, 20,000-member ceiling and explicit inventory
+checks, but bounds the rootfs regular-file aggregate at 1 GiB. Older assembly
+and layout bounds are unchanged. The larger budget is not Debian provenance
+evidence: exact independently reviewed base rootfs, toolchain, source, lock and
+image pins remain mandatory.
+
+The staged root must also hold the 0444 regular file
+`usr/lib/garm-capacity/protected-runner-layout-v4.json`, containing the same
+canonical sorted compact JSON shape as v3. V4 separately caps that document
+at 2 MiB and hashes it with the domain `garm-protected-runner-layout/v4` followed
+by a NUL byte. Its exact raw hash, size and mode must match the assembly
+inventory. V4 uses a distinct assembly receipt schema and the same boot and
+signature non-claims as v3. An image is not remotely or locally eligible to
+boot until its independent source and output pins and installed gate pass.
+
+V4 requires the exact relative usrmerge links `sbin -> usr/sbin` and
+`usr/sbin/init -> ../lib/garm-capacity/protected-init` in the reviewed
+inventory and on disk. This lets Incus start its default `/sbin/init` as the
+same inode as the pinned protected init. A copy or a systemd fallback is not
+accepted. The assembler verifies both links and does not set Incus runtime
+options.
+
+The v4 inventory must include exactly two empty, root-owned mode-0600
+regular marker files at `var/lib/garm-capacity/.protected-runner-layout` and
+`run/garm-capacity/.protected-runner-layout`. Only these paths receive the
+0600 allowance; only that exact marker is permitted under `run/`. Do not
+preseed journals or guest bootstrap/JIT credentials. An installed boot must
+separately verify that its `/run` mount does not hide the required marker.

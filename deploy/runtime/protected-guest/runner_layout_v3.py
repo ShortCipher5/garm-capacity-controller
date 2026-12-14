@@ -19,7 +19,7 @@ MAX_WIRE_BYTES = 1 << 20
 ZERO_PIN = "0" * 64
 
 
-def canonical_runner_layout_v3(layout):
+def _canonical_runner_layout(layout, max_wire_bytes):
     """Validate an already decoded layout and return canonical wire bytes.
 
     Any future JSON caller must reject duplicate keys during decoding, before
@@ -54,10 +54,22 @@ def canonical_runner_layout_v3(layout):
     leaves = files.keys() | links.keys()
     need(not (files.keys() & links.keys()) and not (dirs & leaves), "overlapping runner layout leaves")
     wire = json.dumps(layout, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
-    need(len(wire) <= MAX_WIRE_BYTES, "oversized canonical v3 layout")
+    need(len(wire) <= max_wire_bytes, "oversized canonical v3 layout")
     return wire
 
 
 def runner_layout_digest_v3(layout):
     """Return the v3 domain-separated SHA-256 of the validated projection."""
     return hashlib.sha256(DOMAIN + canonical_runner_layout_v3(layout)).hexdigest()
+
+def canonical_runner_layout_v3(layout):
+    return _canonical_runner_layout(layout, MAX_WIRE_BYTES)
+
+
+def canonical_runner_layout_v4(layout):
+    return _canonical_runner_layout(layout, 2 << 20)
+
+
+def runner_layout_digest_v4(layout):
+    wire = canonical_runner_layout_v4(layout)
+    return hashlib.sha256(b"garm-protected-runner-layout/v4\x00" + wire).hexdigest()

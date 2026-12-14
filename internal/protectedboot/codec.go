@@ -28,7 +28,22 @@ type ImageDescriptor struct {
 	RunnerRelease  string            `json:"runner_release"`
 	UID            uint32            `json:"uid"`
 	GID            uint32            `json:"gid"`
-	Files          map[string]string `json:"files"`
+	Files          map[string]string `json:"files,omitempty"`
+	Layout         *ImageLayout      `json:"layout,omitempty"`
+}
+
+// ImageLayout is the compact v4 alternative to the legacy inline file map.
+type ImageLayout struct {
+	Version        string `json:"version"`
+	SHA256         string `json:"sha256"`
+	ListenerSHA256 string `json:"listener_sha256"`
+}
+
+func (v ImageDescriptor) ListenerSHA256() string {
+	if v.Layout != nil {
+		return v.Layout.ListenerSHA256
+	}
+	return v.Files["bin/Runner.Listener"]
 }
 
 func Hash(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
@@ -62,7 +77,10 @@ func Decode(raw []byte) (Payload, error) {
 		return Payload{}, ErrPayload
 	}
 	canonical, e := json.Marshal(p)
-	if e != nil || !bytes.Equal(raw, canonical) || p.Version != Version || ValidateDescriptor(p.Image) != nil || p.RunnerName == "" || len(p.RunnerName) > 63 || len(p.Image.Files) == 0 || len(p.Image.Files) > 20000 {
+	if e != nil || !bytes.Equal(raw, canonical) || p.Version != Version || ValidateDescriptor(p.Image) != nil || p.RunnerName == "" || len(p.RunnerName) > 63 {
+		return Payload{}, ErrPayload
+	}
+	if p.Image.Layout != nil && p.Mediation != nil && p.Mediation.RunnerArch != "x64" {
 		return Payload{}, ErrPayload
 	}
 	if err := ValidateMediation(p.Mediation, p.Image.RunnerRelease); err != nil {
@@ -218,7 +236,19 @@ func uuid(s string) bool {
 }
 
 func ValidateDescriptor(v ImageDescriptor) error {
-	if !v.Valid() || len(v.Files) == 0 || len(v.Files) > 20000 {
+	if !v.Valid() {
+		return ErrPayload
+	}
+	if v.Layout != nil {
+		if v.Files != nil || v.Layout.Version != RunnerLayoutV4Version ||
+			v.RunnerRelease != PinnedRunnerRelease || !layoutV4Pin(v.InitSHA256) ||
+			v.InitSHA256 != v.LauncherSHA256 || !layoutV4Pin(v.Layout.SHA256) ||
+			v.Layout.SHA256 != v.BundleDigest || !layoutV4Pin(v.Layout.ListenerSHA256) {
+			return ErrPayload
+		}
+		return nil
+	}
+	if len(v.Files) == 0 || len(v.Files) > 20000 {
 		return ErrPayload
 	}
 	for name, hash := range v.Files {
@@ -236,6 +266,13 @@ func ValidateDescriptor(v ImageDescriptor) error {
 	return nil
 }
 func CloneDescriptor(v ImageDescriptor) ImageDescriptor {
+	if v.Layout != nil {
+		clone := *v.Layout
+		v.Layout = &clone
+	}
+	if v.Files == nil {
+		return v
+	}
 	m := make(map[string]string, len(v.Files))
 	for k, x := range v.Files {
 		m[k] = x

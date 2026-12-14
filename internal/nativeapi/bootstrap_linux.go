@@ -49,7 +49,7 @@ func (c *Client) DeliverBootstrap(ctx context.Context, p Prepared, resource stri
 func (c *Client) deliverBootstrap(ctx context.Context, p Prepared, resource, userData string, stopped func() (string, error)) (BootstrapFiles, error) {
 	fail := func() (BootstrapFiles, error) { return BootstrapFiles{}, ErrNative }
 	payload, e := protectedboot.Decode([]byte(userData))
-	if e != nil {
+	if e != nil || (payload.Image.Layout != nil && (!p.capsuleLink || payload.Mediation == nil)) {
 		return fail()
 	}
 	files, e := protectedboot.Materialize(payload, protectedboot.Binding{DomainID: c.policy.DomainID(), PolicyDigest: c.policy.Digest(), ResourceID: resource, ImageFingerprint: p.allocation.Fingerprint, CapsuleLink: p.capsuleLink})
