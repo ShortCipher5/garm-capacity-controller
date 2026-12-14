@@ -1,0 +1,55 @@
+//go:build linux
+
+package dirinventory
+
+import (
+	"context"
+	"net"
+	"net/url"
+	"strings"
+)
+
+// EmptyObservation can only be minted by the pinned independent inventory
+// client after a complete successful challenge-bound empty observation. It
+// retains the authenticated reader's configured transport identity; it is
+// not a ledger enrollment and cannot open readiness or authorize mutation.
+type EmptyObservation struct {
+	result               Observation
+	endpoint, serverSPKI string
+}
+
+func (c *Client) ObserveEmpty(ctx context.Context) (EmptyObservation, error) {
+	o, err := c.Inventory(ctx)
+	if err != nil || !o.Complete() || len(o.Generations) != 0 || !canonicalEmptyOrigin(c.cfg.Endpoint) {
+		return EmptyObservation{}, ErrIncomplete
+	}
+	return EmptyObservation{o, c.cfg.Endpoint, c.cfg.ServerSPKI}, nil
+}
+
+// BoundTo requires the exact separately reviewed private recipe values.
+func (o EmptyObservation) BoundTo(endpoint, spki string) (Observation, bool) {
+	if !canonicalEmptyOrigin(endpoint) || o.endpoint != endpoint || !digest(spki) || o.serverSPKI != spki ||
+		!o.result.Complete() || len(o.result.Generations) != 0 || o.result.ObservedAt.IsZero() {
+		return Observation{}, false
+	}
+	return o.result, true
+}
+
+// Empty commissioning evidence uses one unambiguous HTTPS authority spelling.
+// Other inventory callers keep their existing transport configuration rules.
+func canonicalEmptyOrigin(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || strings.Contains(u.Hostname(), "%") {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if ip := net.ParseIP(host); ip != nil {
+		host = ip.String()
+	}
+	if port := u.Port(); port != "" {
+		host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return raw == "https://"+host
+}

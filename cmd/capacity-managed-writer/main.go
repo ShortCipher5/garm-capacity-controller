@@ -31,6 +31,7 @@ type writerAnchorConfiguration struct {
 }
 
 type configuration struct {
+	DormantStock022SHA256          string                           `json:"dormant_stock_v0_2_2_sha256,omitempty"`
 	AdditionalScopesFile           string                           `json:"additional_scopes_file,omitempty"`
 	SiteCutover                    *siteCutoverConfig               `json:"tier3_site_cutover,omitempty"`
 	SiteAssignments                bool                             `json:"tier3_site_assignments,omitempty"`
@@ -88,7 +89,7 @@ func run(ctx context.Context, args []string) error {
 			return garmmanagement.ErrWriterCustodyUnavailable
 		}
 	}
-	options := managedwriter.Options{ReadOnly: c.ReadOnly}
+	options := managedwriter.Options{ReadOnly: c.ReadOnly, DormantStock022SHA256: c.DormantStock022SHA256}
 	releaseSite := func() {}
 	if c.SiteAssignments {
 		var err error

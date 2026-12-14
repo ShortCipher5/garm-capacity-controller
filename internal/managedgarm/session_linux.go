@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -163,6 +164,10 @@ func dialNamespaceAddress(ctx context.Context, namespace *os.File, address strin
 	return r.connection, r.err
 }
 func (s *Session) exchange(ctx context.Context, method, path, token string, body any) ([]byte, error) {
+	return s.exchangeCollection(ctx, method, path, token, body, false)
+}
+
+func (s *Session) exchangeCollection(ctx context.Context, method, path, token string, body any, complete bool) ([]byte, error) {
 	o, e := s.check(ctx)
 	if e != nil {
 		return nil, ErrBoundary
@@ -197,6 +202,9 @@ func (s *Session) exchange(ctx context.Context, method, path, token string, body
 		return nil, ErrBoundary
 	}
 	defer response.Body.Close()
+	if complete && !dormantCollectionHeaders(response.Header) {
+		return nil, ErrBoundary
+	}
 	raw, e = io.ReadAll(io.LimitReader(response.Body, (4<<20)+1))
 	if e != nil || len(raw) > 4<<20 {
 		return nil, ErrBoundary
@@ -367,4 +375,67 @@ func ValidateSupervisorFilePath(path string) error {
 		return ErrBoundary
 	}
 	return rootControlledAncestors(filepath.Dir(path))
+}
+
+// StockGARM022AMD64SHA256 is the reviewed single garm ELF from the official
+// 0.2.2 linux-amd64 release archive (archive SHA-256: 43daaa4f76af2749beaf962778b031ee5b68f773fdea8c4108548eac1ecd3538).
+const StockGARM022AMD64SHA256 = "88999c32ae07b2be450cdd467c8925721951da1c1d51813f932c663c6e4a37d9"
+
+// ReadDormantStock022 performs a bounded, private two-pool read under the pinned
+// stock executable and managed authority, without disclosing credentials.
+func (s *Session) ReadDormantStock022(ctx context.Context, executable string, pools []string) ([]byte, [][]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.revoked || s.token == "" || executable != StockGARM022AMD64SHA256 || len(pools) != 2 ||
+		!stockUUID(pools[0]) || !stockUUID(pools[1]) || pools[0] >= pools[1] {
+		return nil, nil, ErrBoundary
+	}
+	checkExe := func() (Observation, error) {
+		o, err := s.check(ctx)
+		if err != nil {
+			return Observation{}, ErrBoundary
+		}
+		root, err := os.OpenRoot(fmt.Sprintf("/proc/%d/root", o.garmPID))
+		if err != nil {
+			return Observation{}, ErrBoundary
+		}
+		defer root.Close()
+		image, err := providerExecutable(root, "bin/garm", executable)
+		actual, exeErr := os.Stat(fmt.Sprintf("/proc/%d/exe", o.garmPID))
+		if err != nil || exeErr != nil || !os.SameFile(image, actual) {
+			return Observation{}, ErrBoundary
+		}
+		return o, nil
+	}
+	before, err := checkExe()
+	if err != nil {
+		return nil, nil, err
+	}
+	instances, err := s.exchangeCollection(ctx, http.MethodGet, "/api/v1/instances", s.token, nil, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	facts := make([][]byte, 2)
+	for i, p := range pools {
+		facts[i], err = s.exchangeCollection(ctx, http.MethodGet, "/api/v1/pools/"+p, s.token, nil, true)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	after, err := checkExe()
+	if err != nil || after.garmPID != before.garmPID || after.processStart != before.processStart || after.namespace != before.namespace {
+		return nil, nil, ErrBoundary
+	}
+	return instances, facts, nil
+}
+
+func dormantCollectionHeaders(h http.Header) bool {
+	for k := range h {
+		k = strings.ToLower(k)
+		if k == "link" || k == "content-range" || strings.Contains(k, "page") || strings.Contains(k, "continuation") ||
+			strings.Contains(k, "cursor") || strings.Contains(k, "total-count") || strings.Contains(k, "has-more") {
+			return false
+		}
+	}
+	return true
 }

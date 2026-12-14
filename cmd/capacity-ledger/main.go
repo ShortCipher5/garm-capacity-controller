@@ -25,6 +25,7 @@ const usage = `Usage:
   capacity-ledger refresh-overhead --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY --config PRIVATE_OWNERS_JSON
   capacity-ledger prepare-dir-birth-scope --check-config --config PRIVATE_BIRTH_REGISTRATION_JSON
   capacity-ledger prepare-dir-birth-scope --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY --config PRIVATE_BIRTH_REGISTRATION_JSON
+  capacity-ledger prepare-dir-dormant-group --source NEW_V32_LEDGER --identity-file PRIVATE_IDENTITY --config PRIVATE_TWO_LANE_RECIPE --allow-prospective-dormant-group
   capacity-ledger register-pool-profile --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY --config PRIVATE_REGISTRATION_JSON
   capacity-ledger enroll-native --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY --config PRIVATE_OWNERS_JSON [--bind-initial-hosts]
   capacity-ledger prepare-tier1-journal --source EXISTING_OFFLINE_LEDGER
@@ -65,6 +66,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if len(args) > 0 && args[0] == "prepare-dir-birth-scope" {
 		return prepareDirBirthScope(ctx, args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "prepare-dir-dormant-group" {
+		return prepareDormantBirthGroup(ctx, args[1:], stdout, stderr)
 	}
 	if len(args) > 0 && args[0] == "register-pool-profile" {
 		return registerProfile(ctx, args[1:], stdout, stderr)
