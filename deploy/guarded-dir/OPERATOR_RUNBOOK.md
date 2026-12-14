@@ -730,3 +730,27 @@ pins. A historical receipt check cannot authorize a new release.
 [Writer migration and fencing](../../docs/tier1-production-writer.md) ·
 [SQLite backup and restore](../../docs/backup-restore.md) ·
 [Unattended lane configuration](../../docs/unattended-replenishment-916.md)
+
+### Optional managed guardian stock reader
+
+For a fixed pair of prospective lanes on the same approved managed-writer
+listener, add exactly two `guardian_stock_readers` entries to the root-only
+managed-writer recipe. Each entry contains `client_leaf` (lowercase SHA-256
+of the DER certificate), `certificate_file` (protected absolute path to that
+public certificate), `pool_id`, `repository_id` (the stock GitHub
+repository registration UUID, not the numeric GitHub identifier), and
+`provider_name`. Each pool and each repository must be a different one of
+the two startup pins; providers must be startup pins and may be shared.
+Provision each guardian only its own private TLS key and the existing
+managed server/controller pins; never copy the primary writer client key.
+Use new independent keys rather than issuing sibling certificates from one
+key. Omission preserves existing routes. This pilot role is unavailable
+with site assignments, local custody or dynamic scope additions.
+
+A guardian can read its exact pool's identity facts and its own pool's
+scoped instance list. The repository is verified from exact stock pool
+ownership on both sides of the instance collection. The facade rejects
+ambiguous matching-pool rows and exposes no provider identifier values,
+job records, pool settings, credential metadata, inspection/control endpoint
+or write authority. This uses the existing listener, changes no activation
+or admission logic, and is not commissioning or installed evidence.

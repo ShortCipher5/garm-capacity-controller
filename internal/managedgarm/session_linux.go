@@ -367,6 +367,17 @@ func (s *Session) ReadInstances(ctx context.Context) ([]byte, error) {
 	return s.ReadCollection(ctx, "/api/v1/instances")
 }
 
+// ReadGuardianInstances refuses paginated/truncated stock collections before
+// the host-visible scope is projected. It grants no raw HTTP route.
+func (s *Session) ReadGuardianInstances(ctx context.Context) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.revoked || s.token == "" {
+		return nil, ErrBoundary
+	}
+	return s.exchangeCollection(ctx, http.MethodGet, "/api/v1/instances", s.token, nil, true)
+}
+
 // ValidateSupervisorFilePath rejects rename/symlink authority through writable
 // ancestors. Callers must still use securefiles for owner/mode/no-follow checks
 // on the leaf; this helper confers no runtime authority.

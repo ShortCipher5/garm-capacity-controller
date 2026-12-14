@@ -19,6 +19,9 @@ func (h *Handler) SetSourceInspector(leaf string) error {
 	}
 	v := [32]byte{}
 	copy(v[:], raw)
+	if _, exists := h.guardians[v]; exists {
+		return managedgarm.ErrBoundary
+	}
 	h.inspector = &v
 	return nil
 }
