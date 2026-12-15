@@ -64,8 +64,20 @@ func (s *Server) serveDirLaneReserve(w http.ResponseWriter, r *http.Request, pee
 	template, ok := s.dirLaneTemplates[laneTemplateKey{in.Reservation.Host, in.Reservation.Pool}]
 	s.mu.Unlock()
 	if !ok || template.Route.Allocation.GroupID != in.Reservation.GroupID || template.Route.Allocation.Controller != in.Reservation.Controller || template.Rollout == nil || template.RepositoryNumericID != in.Reservation.RepositoryNumericID ||
-		!slices.Contains(template.AllowedWorkflowIDs, in.Reservation.WorkflowDefinitionID) ||
-		template.Rollout.AuthorizeAdmission(in.Reservation.Host, in.Reservation.RepositoryNumericID, []int64{in.Reservation.WorkflowDefinitionID}) != nil {
+		!slices.Contains(template.AllowedWorkflowIDs, in.Reservation.WorkflowDefinitionID) {
+		failed("dir_held")
+		return
+	}
+	prospective := template.Rollout.AdmittedHosts[in.Reservation.Host].ProspectiveBirth
+	a := in.Reservation
+	wf := []int64{a.WorkflowDefinitionID}
+	if prospective {
+		if role != admission.Tier1RoleBirth || a.Epoch != 1 || a.RequestKey == "" ||
+			template.Rollout.AuthorizeProspectiveBirth(a.Host, a.RepositoryNumericID, wf) != nil {
+			failed("dir_held")
+			return
+		}
+	} else if template.Rollout.AuthorizeAdmission(a.Host, a.RepositoryNumericID, wf) != nil {
 		failed("dir_held")
 		return
 	}
@@ -83,16 +95,28 @@ func (s *Server) serveDirLaneReserve(w http.ResponseWriter, r *http.Request, pee
 			return
 		}
 		b, pending := act.Spec.PendingBirthScope(a.Pool)
-		if pending || act.Spec.ConcurrentDirPools {
+		if pending || act.Spec.ConcurrentDirPools || prospective {
 			if !pending {
 				b, _ = act.Spec.CommissionedBirthScope(a.Pool)
+			}
+			birthKey := b.Scope.RequestKey
+			if in.WaitOnly {
+				birthKey = admission.DirLaneWaitKey(birthKey, a.RepositoryNumericID, a.WorkflowJobID)
+			}
+			if prospective && (birthKey != a.RequestKey || b.Scope.Host != a.Host ||
+				b.Scope.PoolID != a.Pool || b.Scope.Controller != a.Controller || b.Scope.GroupID != a.GroupID ||
+				b.Scope.RepositoryNumericID != a.RepositoryNumericID) {
+				failed("dir_held")
+				return
 			}
 			if b.BirthClientLeaf != peer {
 				failed("dir_held")
 				return
 			}
 			_, committed, err := s.store.LookupActiveTier1Operation(r.Context(), env.OperationID, env.Generation, role, peer, "reserve_guarded_dir_lane", digest)
-			if err != nil {
+			// Once promoted, a prospective host can only recover the exact
+			// original committed reply. New capacity needs full admission.
+			if err != nil || prospective && !pending && !committed {
 				failed("dir_held")
 				return
 			}

@@ -77,7 +77,7 @@ func (e GuardedDirWriterEnrollment) policyPinsReady() bool {
 	return e.Route.PolicyPinned()
 }
 
-func (e GuardedDirWriterEnrollment) authorizeRolloutAdmission() error {
+func (s *Server) authorizeDirLaneRollout(ctx context.Context, e GuardedDirWriterEnrollment) error {
 	if e.Rollout == nil {
 		return nil
 	}
@@ -91,7 +91,17 @@ func (e GuardedDirWriterEnrollment) authorizeRolloutAdmission() error {
 			workflowIDs = e.Provider.AllowedWorkflowIDs
 		}
 	}
-	return e.Rollout.AuthorizeAdmission(e.Route.Allocation.Host, repoID, workflowIDs)
+	host := e.Route.Allocation.Host
+	if err := e.Rollout.AuthorizeAdmission(host, repoID, workflowIDs); err == nil {
+		return nil
+	} else if e.Rollout.AuthorizeProspectiveBirth(host, repoID, workflowIDs) != nil {
+		return err
+	}
+	if e.RetainedOnly || e.Fence == nil || e.Lease == nil || e.Reader == nil || !e.policyPinsReady() {
+		return ErrRolloutHostUnqualified
+	}
+	admitted := e.Rollout.AdmittedHosts[host]
+	return s.store.VerifyPromotedDirBirthRoute(ctx, e.Route, admitted.OnboardingConfigSHA256, repoID)
 }
 
 type GuardedDirGrantRequest struct {
@@ -430,7 +440,7 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 			in.RequestKey, in.LeaseRequest = selected.Route.Allocation.RequestKey, lease
 		}
 		lane := s.dirEntry(in.RequestKey)
-		if lane.Lease == nil || !lane.policyPinsReady() || lane.authorizeRolloutAdmission() != nil || (lane.Fence != nil && lane.Fence.VerifyCurrent(ctx, lane.Route.Allocation) != nil) {
+		if lane.Lease == nil || !lane.policyPinsReady() || s.authorizeDirLaneRollout(ctx, lane) != nil || (lane.Fence != nil && lane.Fence.VerifyCurrent(ctx, lane.Route.Allocation) != nil) {
 			failed()
 			return true
 		}
@@ -463,7 +473,7 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 			return true
 		}
 		lane := s.dirEntry(in.Placement.Key)
-		if lane.Lease == nil || !lane.policyPinsReady() || lane.authorizeRolloutAdmission() != nil || (lane.Fence != nil && lane.Fence.VerifyCurrent(ctx, lane.Route.Allocation) != nil) {
+		if lane.Lease == nil || !lane.policyPinsReady() || s.authorizeDirLaneRollout(ctx, lane) != nil || (lane.Fence != nil && lane.Fence.VerifyCurrent(ctx, lane.Route.Allocation) != nil) {
 			failed()
 			return true
 		}
@@ -497,7 +507,7 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 		}
 		lane := s.dirEntry(in.RequestKey)
 		if lane.Lease == nil || !lane.policyPinsReady() || len(lane.CreateSigner) == 0 || peer != lane.owner.OwnerClientLeaf ||
-			(!afterCreate && lane.authorizeRolloutAdmission() != nil) ||
+			(!afterCreate && s.authorizeDirLaneRollout(ctx, lane) != nil) ||
 			(lane.Fence != nil && lane.Fence.VerifyCurrent(ctx, lane.Route.Allocation) != nil) {
 			failed()
 			return true

@@ -302,6 +302,45 @@ func (h *closeoutFixtureHarness) startRepoA(t *testing.T) string {
 	return recA.Handle
 }
 
+func TestProspectiveBirthPolicyNeverAdmitsRunnableWork(t *testing.T) {
+	p := GuardedDirRolloutPolicy{
+		Mode:                 GuardedDirModeCommissionedLive,
+		AllowedRepositoryIDs: []int64{101},
+		AllowedWorkflowIDs:   []int64{40},
+		AdmittedHosts: map[string]GuardedDirHostAdmission{
+			"host-a": {Host: "host-a", HostMode: dircustody.HostModeDedicated, OnboardingConfigSHA256: strings.Repeat("a", 64), ProspectiveBirth: true},
+		},
+	}
+	if err := p.AuthorizeProspectiveBirth("host-a", 101, []int64{40}); err != nil {
+		t.Fatal(err)
+	}
+	if p.CommissionedLiveReady() || p.AuthorizeAdmission("host-a", 101, []int64{40}) == nil {
+		t.Fatal("prospective scope authorized runnable work")
+	}
+	if !errors.Is(p.AuthorizeProspectiveBirth("host-a", 999, []int64{40}), ErrRolloutRepositoryDenied) ||
+		!errors.Is(p.AuthorizeProspectiveBirth("host-a", 101, []int64{99}), ErrRolloutWorkflowDenied) ||
+		p.AuthorizeProspectiveBirth("host-b", 101, []int64{40}) == nil {
+		t.Fatal("prospective scope broadened identity or allowlists")
+	}
+	h := p.AdmittedHosts["host-a"]
+	h.ProspectiveBirth = false
+	p.AdmittedHosts["host-a"] = h
+	if p.AuthorizeProspectiveBirth("host-a", 101, []int64{40}) == nil {
+		t.Fatal("missing explicit opt-in accepted")
+	}
+	h.ProspectiveBirth, h.Eligible = true, true
+	p.AdmittedHosts["host-a"] = h
+	if p.Validate() == nil {
+		t.Fatal("contradictory rollout states accepted")
+	}
+	h.Eligible = false
+	p.AdmittedHosts["host-a"] = h
+	p.Mode = GuardedDirModeObservationOnly
+	if p.AuthorizeProspectiveBirth("host-a", 101, []int64{40}) == nil {
+		t.Fatal("observation mode allowed a first reservation")
+	}
+}
+
 func TestGuardedDirRolloutControlsAllowlistPauseAndDrain(t *testing.T) {
 	validDigest := strings.Repeat("a", 64)
 	basePolicy := GuardedDirRolloutPolicy{

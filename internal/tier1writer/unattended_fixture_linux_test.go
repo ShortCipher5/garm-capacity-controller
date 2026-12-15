@@ -130,6 +130,25 @@ func NewBirthUnattendedFixture(t *testing.T, firstKey func(controller, group, ho
 	return newUnattendedFixture(t, fixtureLayout{firstKey: firstKey})
 }
 
+// NewBirthOnlyRolloutFixture recreates a newly commissioned empty host:
+// the signed birth receipt exists, but no allocation-specific proof has
+// been recorded and full live eligibility has not been attested.
+func NewBirthOnlyRolloutFixture(t *testing.T, firstKey func(controller, group, host string) string) *UnattendedFixture {
+	t.Helper()
+	x := NewBirthUnattendedFixture(t, firstKey)
+	x.Server.mu.Lock()
+	defer x.Server.mu.Unlock()
+	for _, template := range x.Server.dirLaneTemplates {
+		host := template.Route.Allocation.Host
+		admission := template.Rollout.AdmittedHosts[host]
+		admission.Eligible = false
+		admission.Commissioned = false
+		admission.ProspectiveBirth = true
+		template.Rollout.AdmittedHosts[host] = admission
+	}
+	return x
+}
+
 // NewExpandableBirthFixture activates two guarded hosts and two repositories,
 // and stages a third prospective host and repository for post-activation
 // scope expansion.
