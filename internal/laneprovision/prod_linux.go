@@ -729,6 +729,12 @@ func (p *Provisioner) DriveDemand(ctx context.Context, cfg ProductionConfig, dem
 					reason = Classify(err)
 				}
 				report.Holds[host.Host] = reason
+				if reason == "retry_budget_exhausted" {
+					report.Exhausted = append(report.Exhausted, RetryDiagnostic{
+						LaneID: key.id(), Host: key.Host, Epoch: key.Epoch, Phase: st.HoldPhase,
+						Attempts: st.Attempts[st.HoldPhase], Failure: st.LastEffectFailure,
+					})
+				}
 				continue
 			}
 			report.Ready = &key
@@ -744,10 +750,22 @@ func (p *Provisioner) DriveDemand(ctx context.Context, cfg ProductionConfig, dem
 // At most 630 ms of backoff per lane per poll, excluding fresh observations.
 const maxLaneReplans = 6
 
+// RetryDiagnostic is read-only. A blank failure means the cause was not
+// recorded, for example on a prior version or an interrupted final RPC.
+type RetryDiagnostic struct {
+	LaneID   string
+	Host     string
+	Epoch    uint64
+	Phase    string
+	Attempts int
+	Failure  string
+}
+
 // DriveReport names the lane that reached ready and every host hold reason.
 type DriveReport struct {
-	Ready *LaneKey
-	Holds map[string]string
+	Ready     *LaneKey
+	Holds     map[string]string
+	Exhausted []RetryDiagnostic `json:",omitempty"`
 }
 
 // DemandFileSource is the production DemandSource seam: the operator's
