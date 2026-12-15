@@ -78,6 +78,7 @@ type Event struct {
 	At         time.Time `json:"at"`
 }
 type Overview struct {
+	Incidents                    *IncidentReport         `json:"incidents,omitempty"`
 	FleetSummary                 *admission.FleetSummary `json:"fleet_summary,omitempty"`
 	FleetConsole                 *FleetConsoleCapability `json:"fleet_console,omitempty"`
 	FleetPolicyGeneration        uint64                  `json:"fleet_policy_generation,omitempty"`
@@ -107,6 +108,7 @@ type Overview struct {
 	Events                       []Event                 `json:"events"`
 }
 type Handler struct {
+	incidents                   *IncidentMonitor
 	fleetPolicyGeneration       uint64
 	fleetConsole                *FleetConsoleCapability
 	repositoryIdentityReader    repositoryIdentityReader
@@ -477,6 +479,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		view.CIHealthAvailable = h.ciHealth.Load() != nil
 		view.CIHealthSizingAvailable = h.ciSizing.Load() != nil
 		h.attachRunnerDiskHealth(&view)
+		if h.incidents != nil {
+			r := h.incidents.Report()
+			view.Incidents = &r
+		}
 		data, err := json.Marshal(view)
 		if err != nil || len(data) > 2<<20 {
 			fail(http.StatusServiceUnavailable)

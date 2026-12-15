@@ -23,6 +23,7 @@ import (
 )
 
 type writerFleetDashboardConfig struct {
+	Incidents                  *adminview.IncidentConfig      `json:"incidents,omitempty"`
 	CommissioningConsoleOrigin string                         `json:"commissioning_console_origin,omitempty"`
 	BrokerProfileRecipesFile   string                         `json:"broker_profile_recipes_file,omitempty"`
 	EnrollmentApprovalsFile    string                         `json:"enrollment_approvals_file,omitempty"`
@@ -119,6 +120,14 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		}
 	}
 	// Compare roles against the actual credentials loaded for each listener.
+	var monitor *adminview.IncidentMonitor
+	var dashboard *adminview.Handler
+	if c := cfg.FleetDashboard.Incidents; c != nil {
+		monitor, err = adminview.OpenIncidents(*c, activation.Spec.LineageID)
+		if err != nil {
+			return nil, err
+		}
+	}
 	wrap := func(handler *adminview.Handler, token string) (http.Handler, error) {
 		if len(jobToken) > 0 && subtle.ConstantTimeCompare([]byte(strings.TrimSpace(string(jobToken))), []byte(token)) == 1 {
 			return nil, errConfig
@@ -131,6 +140,8 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 				return nil, err
 			}
 		}
+		dashboard = handler
+		handler.SetIncidents(monitor)
 		read := readOnlyFleetDashboard(handler, token, current)
 		if writeSecret == "" {
 			return read, nil
@@ -186,6 +197,11 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		mux := http.NewServeMux()
 		mux.Handle("/admin/api/v1/fleet-policy", writer)
 		mux.Handle("/admin/api/v1/fleet-policy/receipts/", writer)
+		if monitor != nil {
+			writer.incidents = monitor
+			writer.current = current
+			mux.Handle("/admin/api/v1/incident-action", writer)
+		}
 		mux.Handle("/", read)
 		return mux, nil
 	}
@@ -210,7 +226,22 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		stopEnrollment()
 		return nil, err
 	}
-	return func() { stop(); stopFleetHistory(); stopHistory(); stopEnrollment() }, nil
+	monitorCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if monitor != nil {
+			dashboard.WatchIncidents(monitorCtx, current)
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+		stop()
+		stopFleetHistory()
+		stopHistory()
+		stopEnrollment()
+	}, nil
 }
 
 func readOnlyFleetDashboard(handler http.Handler, token string, current func(context.Context) bool) http.Handler {

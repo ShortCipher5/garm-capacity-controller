@@ -30,6 +30,8 @@ type fleetPolicyStore interface {
 }
 
 type fleetPolicyHandler struct {
+	incidents    *adminview.IncidentMonitor
+	current      func(context.Context) bool
 	remap        func(context.Context, admission.Tier1WriterEnvelope, adminview.BrokerProfileSelection) (int64, bool, error)
 	store        fleetPolicyStore
 	generation   uint64
@@ -98,6 +100,15 @@ func (h *fleetPolicyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || media != "application/json" {
 		w.WriteHeader(http.StatusUnsupportedMediaType)
+		return
+	}
+	if r.URL.Path == "/admin/api/v1/incident-action" {
+		var a adminview.IncidentAction
+		if h.incidents == nil || h.current == nil || !h.current(r.Context()) || gatewayrpc.Decode(http.MaxBytesReader(w, r.Body, 2048), &a) != nil || a.Generation != h.generation || h.incidents.Acknowledge(a, h.operatorLeaf) != nil {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	var req struct {
