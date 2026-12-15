@@ -471,13 +471,18 @@ func activeIdleTargets(view tier1writer.PlanningStateResponse, observed garmapi.
 // when another eligible pool would rank first. Do not mutate the observation
 // used by the next revision or by the independent reservation planner.
 func activeGrantDemand(view tier1writer.PlanningStateResponse, obs garmapi.DemandObservation) garmapi.DemandObservation {
-	if !view.ConcurrentDirPools {
+	if !view.ConcurrentDirPools && len(view.ReadyDirJobs) == 0 {
 		return obs
 	}
 	obs.Jobs = slices.Clone(obs.Jobs)
 	for i, job := range obs.Jobs {
 		obs.Jobs[i].CandidatePoolIDs = slices.DeleteFunc(slices.Clone(job.CandidatePoolIDs), func(pool string) bool {
-			return job.Locked || view.ReadyDirJobs[pool] != job.WorkflowJobID
+			held, bound := view.ReadyDirJobs[pool]
+			// Mixed legacy deployments can also serve ordinary stock pools.
+			if !view.ConcurrentDirPools && !bound {
+				return false
+			}
+			return job.Locked || held <= 0 || held != job.WorkflowJobID
 		})
 	}
 	return obs

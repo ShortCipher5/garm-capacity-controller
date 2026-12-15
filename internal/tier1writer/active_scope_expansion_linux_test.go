@@ -478,7 +478,7 @@ func expansionReconciler(t *testing.T, x *tier1writer.UnattendedFixture) *tier1w
 	}}
 	// A pre-staged reader for a not-yet-enrolled host must not break the
 	// two-host controller's reconciliation.
-	if x.Hosts[2].Spec.Host == "host-c" {
+	if len(x.Hosts) > 2 && x.Hosts[2].Spec.Host == "host-c" {
 		if err := reconciler.RegisterHost("host-c", hostReader(x.Hosts[2])); err != nil {
 			t.Fatal(err)
 		}

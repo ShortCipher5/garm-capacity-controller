@@ -319,3 +319,19 @@ func TestExclusiveJobCannotCoverSecondJobDuringRegistration(t *testing.T) {
 		t.Fatal("unbound spare not matched", normal, err)
 	}
 }
+
+func TestSingleLaneGrantFollowsAttachedJobAcrossCompetingQueues(t *testing.T) {
+	view := tier1writer.PlanningStateResponse{ReadyDirJobs: map[string]int64{"awaiting": 0, "attached": 92}}
+	candidates := []string{"awaiting", "attached", "stock"}
+	obs := garmapi.DemandObservation{Jobs: []garmapi.QueuedJob{
+		{WorkflowJobID: 93, CandidatePoolIDs: candidates},
+		{WorkflowJobID: 92, CandidatePoolIDs: candidates},
+		{WorkflowJobID: 92, Locked: true, CandidatePoolIDs: candidates},
+	}}
+	got := activeGrantDemand(view, obs)
+	for i, want := range [][]string{{"stock"}, {"attached", "stock"}, {"stock"}} {
+		if !reflect.DeepEqual(got.Jobs[i].CandidatePoolIDs, want) || !reflect.DeepEqual(obs.Jobs[i].CandidatePoolIDs, []string{"awaiting", "attached", "stock"}) {
+			t.Fatal(i, got, obs)
+		}
+	}
+}

@@ -61,7 +61,7 @@ func SelectReviewedLane(view tier1writer.PlanningStateResponse, obs garmapi.Dema
 		if birth, pending := state.PendingBirthPools[pool]; pending && birth.Host == route.Host {
 			p.Hosts = []string{birth.Host}
 		}
-		if ok && slices.Contains(p.Hosts, route.Host) {
+		if ok && !route.SuccessorHeld && slices.Contains(p.Hosts, route.Host) {
 			p.Hosts = []string{route.Host}
 		} else {
 			p.Hosts = nil
