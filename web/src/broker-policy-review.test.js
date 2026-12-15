@@ -61,3 +61,14 @@ test('outer scheduling changes are explicit and invalid weights cannot reach rev
    assert.equal(brokerPolicyDraftReview(saved,draft,false).state,'invalid');
  }
 });
+
+test("placement edits are explicit, validated, and survive rebase", async () => {
+  const {differences,reapply}=await import("./policy-scenario.js");
+  const saved=policy(), draft={...saved,placement:"preserve_sole_fits"};
+  assert.deepEqual(brokerPolicyDraftReview(saved,draft,false).rows,[
+    {repository:"Fleet",fields:[{label:"Queued job placement",before:"Default",after:"Preserve sole fits"}]}
+  ]);
+  const current={...saved,revision:saved.revision+1};
+  assert.deepEqual(reapply(current,differences(saved,draft,current)),{...draft,revision:current.revision});
+  assert.equal(brokerPolicyDraftReview(saved,{...draft,placement:"other"},false).state,"invalid");
+});

@@ -9,6 +9,7 @@ export function differences(base,draft,current){
       changes.push({path,field,before:b?.[field],after:d?.[field],current:c?.[field],canApply:!!(b&&c&&d)&&!["hosts","pools","repositories","profile_limits","parent_id"].includes(field)&&!equal(b[field],d[field])});
     }
   }
+  compare(["fleet"],base,draft,current,["placement"]);
   for(const type of ["groups","repositories"]){
     for(const id of new Set([base,draft,current].flatMap(x=>x[type]?.map(r=>r.id)||[]))){
       const [b,d,c]=[base,draft,current].map(p=>byId(p[type],id));
@@ -29,7 +30,7 @@ export function reapply(policy,changes){
   const next=structuredClone(policy);
   for(const change of changes){
     const [type,id,part]=change.path;
-    const parent=byId(next[type],id);
+    const parent=type==="fleet"?next:byId(next[type],id);
     const target=!part?parent:type==="groups"&&part==="limit"?parent?.limit:byId(parent?.pools,part);
     if(!target||!change.canApply)throw Error("Review removed or new resources separately.");
     if(change.after===undefined)delete target[change.field];

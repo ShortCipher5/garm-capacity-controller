@@ -137,6 +137,17 @@ export function BrokerPolicy({ scenario, fleetGeneration, fleetConsole, verified
     {view&&<BrokerStatus status={view.status} stale={comparisonStale} />}
     {readPlan && <AllocatorPlan readPlan={readPlan} policyRevision={savedPolicy?.revision} ledgerSequence={view?.status?.sequence} policyStale={comparisonStale} />}
     {view&&<form onSubmit={save}>{!view.writes_enabled&&<p>Read-only mode: explore unsaved changes locally. No save is available. Allocation previews still use saved policy, not this draft.</p>}<p>Last loaded revision {savedPolicy?.revision}{comparisonStale ? ' (not verified as current; reload required)' : ''}</p><fieldset disabled={busy||blocked}>
+      <label>Queued job placement
+        <select value={view.policy.placement??"default"} onChange={e=>{
+          const placement=e.target.value;
+          setMessage("");
+          setView(v=>({...v,policy:{...v.policy,placement}}));
+        }}>
+          <option value="default">Default</option>
+          <option value="preserve_sole_fits">Preserve sole fits</option>
+        </select>
+      </label>
+      <p>Preserve sole fits prefers equivalent routes that leave more pools with a host for queued work. Priority, fair share and capacity limits still apply. Fixed-route scenarios cannot compare alternative hosts.</p>
       {commissioned
         ? <p>The active writer uses commissioned repository, pool and server assignments. You can edit priorities, weights, caps, shared group ceilings and per-size limits, and create, edit or remove scaling groups within commissioned groups. Membership changes require fresh inventory and zero retained charges on affected hosts and pools. To enroll an additional server, repository or pool, create a new outer group, or detach a drained scope, open <a href="#garm-management">Repositories → Commissioned pools</a>.</p>
         : verifiedNativeLinks ? <p>Review the native registration in Add Server, then open <a href="#garm-management">Repository lifecycle</a> to link its verified pool.</p> : <RegisteredPools read={readGarm} policy={view.policy} disabled={busy||blocked} onAdd={repositories=>edit(()=>repositories)}/>}

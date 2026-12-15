@@ -4,6 +4,7 @@ const uuid = v => typeof v === 'string' && v !== '00000000-0000-0000-0000-000000
 const count = v => Number.isSafeInteger(v) && v >= 0 && v <= 1000000;
 export function validateBrokerPolicy(p) {
   if (!p || !Number.isSafeInteger(p.revision) || p.revision < 0 || p.revision >= Number.MAX_SAFE_INTEGER || !Array.isArray(p.repositories) || p.repositories.length > 1000) throw new Error('Invalid advisory policy.');
+  if (p.placement !== undefined && !["default", "preserve_sole_fits"].includes(p.placement)) throw new Error("Unknown placement strategy.");
   const repos = new Set(), pools = new Set();
   for (const [i, r] of p.repositories.entries()) {
     const at = `Invalid repository policy (row ${i + 1})`;
