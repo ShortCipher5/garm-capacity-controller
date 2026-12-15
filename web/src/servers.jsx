@@ -13,7 +13,7 @@ import { SSHTargetRegistration } from "./ssh-targets.jsx";
 import { SSHInventory } from "./ssh-inventory.jsx";
 import { ConnectionManager } from "./connections.jsx";
 import React, { useEffect, useRef, useState } from "react";
-import { connectedBudgetFits, connectedEnrollmentStatus, fetchProfileDiscovery, enrollHost, matchesEnrollmentReview } from "./discovery-client.js";
+import { EnrollmentOutcomeUnknown, connectedBudgetFits, connectedEnrollmentStatus, fetchProfileDiscovery, enrollHost, matchesEnrollmentReview } from "./discovery-client.js";
 import { hostBudgetGuidance, assessBudget, runnerMix, runnerProfileMaximum, DIMENSIONS, RUNNER_PRESETS, plannedRunnerLimit, reviewedRunnerBudget, runnerPlanningReviewWindow } from "./host-budget.js";
 import { Usage } from "./usage-bars.jsx";
 import { Management } from "./management.jsx";
@@ -461,7 +461,7 @@ export function BudgetPlanner({ result, budget, onChange, allowPlan = true, conn
     <p>Runner count limit is separate. Set it to cover the desired mix; zero CPU, RAM or runner budget blocks new claims. Planning does not transfer or free existing allocations.</p>
   </div>;
 }
-function EnrollForm({ result, connected, busy, allowPlan, existingHosts, onSubmit, onCancel }) {
+function EnrollForm({ result, connected, busy, locked, allowPlan, existingHosts, onSubmit, onCancel }) {
   const [previousHost, setPreviousHost] = useState("");
   const candidates = connected ? existingHosts.filter(host => host.mode === "disabled") : [];
   const existing = candidates.find(host => host.id === previousHost);
@@ -478,6 +478,8 @@ function EnrollForm({ result, connected, busy, allowPlan, existingHosts, onSubmi
       <p className="drain-warning">{connected
         ? "Connected enrollment records a disabled host. Placement and guarded scaling have separate prerequisites."
         : "Enrollment records a disabled or draining host budget. It never adopts or rewrites an existing host, and it is not activation: enabling stays a separate reviewed action after qualification."}</p>
+      {locked && <p className="drain-warning">Enrollment paused. Verify the original receipt below before sending another request.</p>}
+      <fieldset disabled={locked} style={{border:0,padding:0,margin:0,minWidth:0}}>
       {candidates.length>0 && <label>Enrollment target<select value={previousHost} disabled={busy} onChange={e=>setPreviousHost(e.target.value)}>
         <option value="">Enroll a new host</option>
         {candidates.map(host=><option key={host.id} value={host.id}>Re-enroll {host.id}</option>)}
@@ -500,6 +502,7 @@ function EnrollForm({ result, connected, busy, allowPlan, existingHosts, onSubmi
       <button className="primary" type="submit" disabled={busy || (connected && !connectedBudgetFits(
         existing?.budget || Object.fromEntries(Object.entries(budget).map(([key,value])=>[key,Number(value)])), connected.limits))}>{busy ? "Enrolling…" : existing ? "Re-enroll host" : "Enroll host"}</button>
       <button className="quiet" type="button" disabled={busy} onClick={onCancel}>Cancel enrollment</button>
+      </fieldset>
     </form>
   );
 }
@@ -526,11 +529,13 @@ function EnrollmentAction({result,busy,managementEnabled,enrolling,existingHosts
     return <p className="drain-warning">Guided enrollment unavailable. {message} Placement remains disabled.</p>;
   }
   return enrolling
-    ? <EnrollForm result={result} connected={connected} busy={busy || !managementEnabled} allowPlan={managementEnabled} existingHosts={existingHosts} onSubmit={onSubmit} onCancel={onCancel} />
+    ? <EnrollForm result={result} connected={connected} busy={busy} locked={!managementEnabled} allowPlan={managementEnabled} existingHosts={existingHosts} onSubmit={onSubmit} onCancel={onCancel} />
     : <button className="quiet" type="button" disabled={busy || !managementEnabled} onClick={onOpen}>Enroll this host</button>;
 }
 
 export function Servers({ data, scaling=undefined, displayHosts = data.hosts, readOnboarding, readUsage, readFleetHistory, readHostLifecycle, refresh, readOverheadRefresh, readNativeEnrollment }) {
+  const [inventoryHint, setInventoryHint]=useState(null);
+  const [sshObservation, setSSHObservation]=useState(null);
   const [followingHost, setFollowingHost] = useState("");
   const activeFollow = useRef(undefined);
   useEffect(() => {
@@ -597,7 +602,7 @@ export function Servers({ data, scaling=undefined, displayHosts = data.hosts, re
   }
   async function enroll(event, result) {
     event.preventDefault();
-    if (active.current || !data.management_enabled) return;
+    if (active.current || unconfirmedEnrollment || !data.management_enabled) return;
     const form = new FormData(event.currentTarget);
     const credential = String(form.get("token") || "");
     event.currentTarget.elements.token.value = "";
@@ -614,7 +619,6 @@ export function Servers({ data, scaling=undefined, displayHosts = data.hosts, re
     setBusy(true); setMessage("");
     try {
       if (!result.review) throw new Error("Discovery review unavailable. Refresh discovery before enrolling.");
-      setUnconfirmedEnrollment({name, review:result.review});
       await enrollHost(credential, { name, budget, review: result.review, mode: connected ? "disabled" : String(form.get("mode")) }, { signal: controller.signal });
       if (mounted.current && current === generation.current) {
         setEnrolling("");
@@ -626,7 +630,10 @@ export function Servers({ data, scaling=undefined, displayHosts = data.hosts, re
         await refresh();
       }
     } catch (error) {
-      if (mounted.current && current === generation.current) setMessage(error.message);
+      if (mounted.current && current === generation.current) {
+        if(error instanceof EnrollmentOutcomeUnknown) setUnconfirmedEnrollment({name, review:result.review});
+        setMessage(error.message);
+      }
     } finally {
       clearTimeout(timeout); active.current = null;
       if (mounted.current && current === generation.current) setBusy(false);
@@ -641,7 +648,7 @@ export function Servers({ data, scaling=undefined, displayHosts = data.hosts, re
     const timeout = setTimeout(() => controller.abort(), 10000);
     try {
       const status = await readHostLifecycle(name, {signal:controller.signal});
-      if (!mounted.current) return;
+      if (!mounted.current || controller.signal.aborted) return;
       if (status?.host_id !== name || !matchesEnrollmentReview(status.enrollment_review, review)) {
         throw new Error("A matching original enrollment receipt is unavailable.");
       }
@@ -667,8 +674,9 @@ export function Servers({ data, scaling=undefined, displayHosts = data.hosts, re
       </div>
       <ServerProgress data={data} hosts={displayHosts} selected={progressHost} onSelect={setProgressHost} read={readHostLifecycle} onManage={setPolicyTarget}/>
       {data.fleet_console ? <CommissioningHandoff fleet={data.fleet_console}/> : <>
-      <SSHTargetRegistration onDiscoveryHint={acceptDiscoveryHint} />
-      <SSHInventory />
+      <SSHTargetRegistration onDiscoveryHint={acceptDiscoveryHint} sshObservation={sshObservation}
+        onInventoryHint={hint=>{setInventoryHint(hint);setSSHObservation(null);}}/>
+      <SSHInventory key={inventoryHint?.review_digest || "inventory"} hint={inventoryHint} onObservation={setSSHObservation}/>
       <NativeEnrollment read={readNativeEnrollment} onRecorded={refresh}/>
       <OverheadCollection read={readOverheadRefresh} onRecorded={refresh}/>
       {data.management_enabled && <ConnectionManager onChanged={()=>{setResults({});setEnrolling("");setProfiles(null);setLoadedForHint(null)}} />}
@@ -722,7 +730,7 @@ export function Servers({ data, scaling=undefined, displayHosts = data.hosts, re
                           <DiscoveryResultView result={results[entry.id]} />
                           {baselines[entry.id] && <DiscoveryDrift baseline={baselines[entry.id]} result={results[entry.id]}/>}
                           {results[entry.id].identity.stored_binding_class==="match_observed"&&<p>Existing binding observed. Check the original enrollment and monitoring receipts before reviewing any replacement.</p>}
-                          <EnrollmentAction result={results[entry.id]} busy={busy} managementEnabled={data.management_enabled === true} existingHosts={data.hosts}
+                          <EnrollmentAction result={results[entry.id]} busy={busy} managementEnabled={data.management_enabled === true && !unconfirmedEnrollment} existingHosts={data.hosts}
                             enrolling={enrolling === entry.id} onOpen={()=>{setEnrolling(entry.id);setMessage("");setConfirmedHost("");}} onSubmit={enroll} onCancel={()=>setEnrolling("")} />
                         </div>
                       )}
@@ -735,9 +743,17 @@ export function Servers({ data, scaling=undefined, displayHosts = data.hosts, re
         )}
         {message && <p role="status">{message}</p>}
         {confirmedHost && !unconfirmedEnrollment && <a href="#server-progress" onClick={() => setProgressHost(confirmedHost)}>Continue setup for {confirmedHost}</a>}
-        {unconfirmedEnrollment && !busy && readHostLifecycle && <div>
+        {unconfirmedEnrollment && !busy && <div>
           <p>Original discovery review for {unconfirmedEnrollment.name}: <code>{unconfirmedEnrollment.review.id}</code>.</p>
-          <button className="quiet" type="button" onClick={checkEnrollment}>Check original enrollment receipt</button>
+          {readHostLifecycle && <button className="quiet" type="button" onClick={checkEnrollment}>Check original enrollment receipt</button>}
+          <details><summary>Cannot recover this receipt?</summary>
+            <p>Verify the original host and review in the enrollment journal with the administrator before a new discovery. Clearing this local form cannot cancel, undo or confirm an earlier write.</p>
+            <button className="quiet" type="button" onClick={()=>{
+              if(active.current)return;
+              setUnconfirmedEnrollment(null);setResults({});setEnrolling("");setConfirmedHost("");
+              setMessage("Local reviews cleared. Confirm the earlier outcome independently and inspect again before any new enrollment.");
+            }}>Clear local reviews after independent reconciliation</button>
+          </details>
         </div>}
       </div>
       </>}

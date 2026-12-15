@@ -18,7 +18,9 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/hostbootstrap"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/incussetup"
+	"golang.org/x/crypto/ssh"
 )
 
 type IncusSetupTarget struct {
@@ -82,11 +84,27 @@ type setupReview struct {
 	digest string
 	until  time.Time
 }
+
+// The setup application can retain an old target across a gateway restart.
+// Bind its next action to the complete reviewed public configuration. This is
+// a freshness precondition only. All existing authorization checks still run.
+func setupTargetRevision(id string, t IncusSetupTarget) string {
+	b, _ := json.Marshal([]any{"setup-target/v1", id, t.Target, t.Target.Bootstrap, t.Profile, incussetup.RecipeHash(), t.StoragePreflightDriver, t.CleanBaselineReview != nil, t.Bridge != nil, t.EnrollFresh != nil})
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+type setupPhase struct {
+	Step   string    `json:"step"`
+	Since  time.Time `json:"since"`
+	Digest string    `json:"review_digest"`
+}
 type setupHandler struct {
 	hash          [32]byte
 	targets       map[string]IncusSetupTarget
 	mu            sync.Mutex
 	running       map[string]bool
+	phases        map[string]setupPhase
 	reviews       map[string]setupReview
 	bridgeReviews map[string]BridgeSetupReview
 	ctx           context.Context
@@ -120,7 +138,7 @@ func (h *Handler) SetIncusSetup(targets map[string]IncusSetupTarget, token strin
 		owned[id] = t
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &setupHandler{hash: hash, targets: owned, running: map[string]bool{}, reviews: map[string]setupReview{}, bridgeReviews: map[string]BridgeSetupReview{}, ctx: ctx, cancel: cancel}
+	s := &setupHandler{hash: hash, targets: owned, running: map[string]bool{}, phases: map[string]setupPhase{}, reviews: map[string]setupReview{}, bridgeReviews: map[string]BridgeSetupReview{}, ctx: ctx, cancel: cancel}
 	h.incusSetup = s
 	return func() { s.mu.Lock(); s.closed = true; s.cancel(); s.mu.Unlock(); s.wg.Wait() }, nil
 }
@@ -176,6 +194,7 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 			}
 			s.mu.Lock()
 			busy := s.running[id]
+			phase := s.phases[id]
 			fresh, reviewed := s.reviews[id]
 			s.mu.Unlock()
 			currentReview := reviewed && time.Now().Before(fresh.until)
@@ -188,6 +207,16 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 				hasConnector: s.targets[id].Profile != "",
 			})
 			view := map[string]any{"target_id": id, "address": t.Address, "port": t.Port, "connector_profile": s.targets[id].Profile, "admin_user": t.User, "host_key": t.HostKey, "admin_key_fingerprint": t.AdminFingerprint, "recipe_sha256": incussetup.RecipeHash(), "bootstrap": t.Bootstrap, "running": busy, "last_attempt": a, "unresolved_installation_hold": pending}
+			key, err := hostbootstrap.PublicKey(t.HostKey)
+			if err != nil {
+				fail(503, "target identity unavailable")
+				return
+			}
+			view["host_key_fingerprint"] = ssh.FingerprintSHA256(key)
+			view["target_revision"] = setupTargetRevision(id, s.targets[id])
+			if busy && phase.Digest != "" && phase.Digest == a.Digest {
+				view["progress"] = phase
+			}
 			if s.targets[id].CleanBaselineReview != nil {
 				view["clean_baseline_profile"] = true
 			}
@@ -238,10 +267,11 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
 	var q struct {
-		ID      string `json:"target_id"`
-		Action  string `json:"action"`
-		Digest  string `json:"review_digest"`
-		Confirm bool   `json:"confirm_install"`
+		ID       string `json:"target_id"`
+		Revision string `json:"target_revision"`
+		Action   string `json:"action"`
+		Digest   string `json:"review_digest"`
+		Confirm  bool   `json:"confirm_install"`
 	}
 	if e != nil || len(raw) > 2048 || !uniqueJSON(raw) || d.Decode(&q) != nil || d.Decode(new(any)) != io.EOF {
 		fail(400, "invalid setup request")
@@ -250,6 +280,10 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.targets[q.ID]
 	if !ok {
 		fail(400, "unknown setup target")
+		return
+	}
+	if q.Revision != "" && q.Revision != setupTargetRevision(q.ID, t) {
+		fail(http.StatusPreconditionFailed, "Setup target changed. Reload status and independently verify the destination and host key before continuing.")
 		return
 	}
 	if q.Action == "bridge_review" || q.Action == "bridge_apply" || q.Action == "bridge_receipt" {
@@ -464,10 +498,11 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.running[q.ID] = true
+	s.phases[q.ID] = setupPhase{"applying_recipe", time.Now().UTC(), q.Digest}
 	s.wg.Add(1)
 	s.mu.Unlock()
 	go func() {
-		defer func() { s.mu.Lock(); delete(s.running, q.ID); s.mu.Unlock(); s.wg.Done() }()
+		defer func() { s.mu.Lock(); delete(s.phases, q.ID); delete(s.running, q.ID); s.mu.Unlock(); s.wg.Done() }()
 		ctx, cancel := context.WithTimeout(s.ctx, 6*time.Minute)
 		defer cancel()
 		res, e := t.Execute(ctx, &review.r)
@@ -475,6 +510,9 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 			if t.CleanBaselineReview != nil && t.CleanBaselineReview(review.r) != q.Digest {
 				return // An uncertain effect stays held; never publish withdrawn trust.
 			}
+			s.mu.Lock()
+			s.phases[q.ID] = setupPhase{"verifying_connector", time.Now().UTC(), q.Digest}
+			s.mu.Unlock()
 			_ = t.EnrollFresh(ctx, q.Digest, res) // unknown remains durable if mTLS or storage failed
 		} else if e == nil {
 			_ = h.store.FinishIncusSetup(ctx, q.ID, q.Digest, res.Outcome)

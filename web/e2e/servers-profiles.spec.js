@@ -82,6 +82,7 @@ test("read-only discovery, reviewed enrollment and honest duplicate error", asyn
   await discovery.getByRole("button", { name: "Enroll host", exact: true }).click();
   await expect(discovery.getByText(/Enrollment outcome unknown/)).toBeVisible();
   await expect(discovery.getByLabel("Enrollment management token", {exact:true})).toHaveValue("");
+  await expect(discovery.getByRole("button",{name:"Enroll host",exact:true})).toBeDisabled();
   await discovery.getByRole("button", {name:"Check original enrollment receipt"}).click();
   await expect(discovery.getByText(/Verified the original enrollment of host-b using discovery review/)).toBeVisible();
   expect(enrollmentWrites).toHaveLength(1);
@@ -94,6 +95,7 @@ test("read-only discovery, reviewed enrollment and honest duplicate error", asyn
   await discovery.getByLabel("Enrollment management token", { exact: true }).fill(write);
   await discovery.getByRole("button", { name: "Enroll host", exact: true }).click();
   await expect(discovery.getByText(/host already enrolled/)).toBeVisible();
+  await expect(discovery.getByRole("button",{name:"Check original enrollment receipt"})).toHaveCount(0);
 
   await enrolled.getByRole("link", { name: "Manage host-b in Ledger policy management" }).click();
   const controls = page.locator("#management");

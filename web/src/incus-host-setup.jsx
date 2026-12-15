@@ -1,3 +1,4 @@
+import {matchingSetup, setupProgress} from "./ssh-journey.js";
 import {dependencyChanges} from "./server-rehearsal.js";
 import {matchesHandoff, useRepositorySelection} from "./repository-selection.jsx";
 import React, {useEffect, useMemo, useRef, useState} from "react";
@@ -1037,7 +1038,7 @@ function ReviewedDisabledStage({target,blocked,attempt,onAttempt,group=false}) {
   </section>;
 }
 
-export function IncusHostSetup({onDiscoveryHint}) {
+export function IncusHostSetup({onDiscoveryHint,sshObservation}) {
   const [targets, setTargets]=useState([]), [id,setID]=useState(""), [review,setReview]=useState(null), [message,setMessage]=useState(""), [busy,setBusy]=useState(false), [approved,setApproved]=useState(false);
   const previousInspection=useRef(new Map());
   const [linkAttempts,setLinkAttempts]=useState({});
@@ -1062,6 +1063,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
     };
   },[]);
   const target=targets.find(t=>t.target_id===id);
+  const matchingTarget=matchingSetup(targets,sshObservation?.target);
   const [scopeSelection,setScopeSelection]=useState(null);
   const scopeIDs=target?.repository_handoff_ids;
   const selectedRepository=scopeSelection?.target===id && Array.isArray(scopeIDs) && scopeIDs.includes(scopeSelection.repository) ? scopeSelection.repository : "";
@@ -1170,7 +1172,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
         const row=matches[0];
         if(controller.signal.aborted||active.current!==controller)return;
         if(matches.length!==1||row.last_attempt?.target_id!==id||row.last_attempt.review_digest!==digest||
-          ["address","port","admin_user","host_key","admin_key_fingerprint","recipe_sha256","connector_profile"].some(k=>row[k]!==target[k])||
+          ["address","port","admin_user","host_key","admin_key_fingerprint","recipe_sha256","connector_profile","target_revision"].some(k=>row[k]!==target[k])||
           JSON.stringify(row.bootstrap)!==JSON.stringify(target.bootstrap))throw Error();
         if(row.running===false){
           if(row.last_attempt.status!=="verified"||row.unresolved_installation_hold!==false||
@@ -1180,6 +1182,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
           return;
         }
         if(row.running!==true)throw Error();
+        setTargets(prev=>prev.map(t=>t.target_id===id?{...t,running:true,progress:row.progress}:t));
         await new Promise(resolve=>{
           const done=()=>{clearTimeout(delay);controller.signal.removeEventListener("abort",done);resolve();};
           const delay=setTimeout(done,5000);
@@ -1215,6 +1218,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
     const timer=setTimeout(()=>controller.abort(),14000);
     const change=action==="apply";
     const body=action==="list"?null:{target_id:id,action,
+      ...(target.target_revision ? {target_revision:target.target_revision}:{}),
       ...(change||bridgeChange?{review_digest:change?review.review_digest:bridgePlan.digest,confirm_install:true}:{})};
     const recordBridge=status=>setBridgeAttempts(previous=>({...previous,[id]:status}));
     if (bridgeChange) recordBridge("pending");
@@ -1225,6 +1229,10 @@ export function IncusHostSetup({onDiscoveryHint}) {
       const response=await fetch("/admin/api/v1/incus-setup",{method:body?"POST":"GET",signal:controller.signal,redirect:"error",cache:"no-store",credentials:"omit",headers:{Authorization:"Bearer "+secret,Accept:"application/json",...(body?{"Content-Type":"application/json"}:{})},...(body?{body:JSON.stringify(body)}:{})});
       const data=await response.json();
       if(active.current!==controller)return;
+      if(response.status===412){
+        setMessage("The setup destination, recipe or connector changed. Reload targets and verify the host key again.");
+        setTargets([]);setID("");return;
+      }
       if (bridge) {
         const result=data?.bridge_result;
         if (action==="bridge_review") {
@@ -1258,13 +1266,20 @@ export function IncusHostSetup({onDiscoveryHint}) {
       }
       if(!response.ok)throw Error(data.error||"Request unavailable.");
       if(action==="list"){
-        if(!Array.isArray(data.targets))throw Error("Invalid target response.");
+        if(!Array.isArray(data.targets)||data.targets.some(t=>!t?.target_id||
+            t.target_revision!==undefined&&!validReviewDigest(t.target_revision))||
+            new Set(data.targets.map(t=>t.target_id)).size!==data.targets.length)throw Error("Invalid target response.");
+        const candidate=matchingSetup(data.targets,sshObservation?.target);
+        if(target&&data.targets.find(t=>t.target_id===id)?.target_revision!==target.target_revision){
+          setID("");
+          setMessage("The previous target changed. Select it again and verify its identity.");
+        }else if(!id&&candidate)setID(candidate.target_id);
         setTargets(previous=>{
           const heldIDs=new Set(previous.filter(t=>t.unresolved_installation_hold===true).map(t=>t.target_id));
           return data.targets.map(t=>heldIDs.has(t.target_id)&&t.unresolved_installation_hold!==false?
             {...t,unresolved_installation_hold:true}:t);
         });
-        setMessage(!data.targets.length?"No pinned setup targets. Ask the commissioning administrator to configure a setup target and separate administrator credential. Saving an inventory target alone cannot authorize setup.": "Select a target to inspect. List does not contact hosts.");
+        if(!target||data.targets.find(t=>t.target_id===id)?.target_revision===target.target_revision)setMessage(candidate&&!id?"A unique SSH identity matched. Review the administrator pairing before authorizing inspection.":!data.targets.length?"No pinned setup targets. Ask the commissioning administrator to configure a setup target and separate administrator credential. Saving an inventory target alone cannot authorize setup.": "Select a target to inspect. List does not contact hosts.");
         return;
       }
       if(data.target_id!==body.target_id)throw Error("Unexpected target in response.");
@@ -1323,9 +1338,16 @@ export function IncusHostSetup({onDiscoveryHint}) {
      }
     finally{clearTimeout(timer);if(active.current===controller){active.current=null;setBusy(false);}}
   }
-  return <section aria-label="Install or configure Incus"><h4>Install or configure Incus</h4>
+  return <section id="incus-preparation" aria-label="Install or configure Incus"><h4>Install or configure Incus</h4>
     <p>Use a separately approved administrator SSH credential for this step. Supported recipe: Debian 13 with systemd. By default no remote listener or trust is created. A private connector is configured only if explicitly shown below and only during a fresh initialization. This does not enroll capacity or start runners.</p>
     <HardwareGuide/>
+    {sshObservation && <p>Inventory · {sshObservation.target.id} · {new Date(sshObservation.inventory.observed_at).toLocaleString()} · {sshObservation.inventory.logical_cpus??"Unknown"} logical CPUs · {sshObservation.inventory.available_ram_mib??"Unknown"} MiB available memory · {sshObservation.inventory.root_available_mib??"Unknown"} MiB free on root.
+      {" "}{!targets.length?"Load setup targets to compare the SSH destination and public key.":
+      matchingTarget&&target===matchingTarget?"The inspected SSH identity matches this setup target. Review its separate administrator credential.":
+      matchingTarget?"The inspected identity matches "+matchingTarget.target_id+". Select that setup target to continue.":
+      "No unique pinned setup match. The infrastructure administrator must independently configure the destination and key. Do not transfer this observation to another target."}
+      {" "}Discover the verified Incus pool before calculating a runner budget.</p>}
+    <p>Ubuntu or another operating system · Preserve administrator-managed installations. This package recipe requires Debian 13. For an independently prepared compatible Incus daemon, <a href="#server-discovery">inspect the approved connector</a> before reviewing enrollment.</p>
     <details><summary>Choose a setup path</summary>
       <p>Administrator preparation · Confirm the independent host key, noninteractive sudo, Python 3 and access to the local Incus socket. For package installation check python3-apt and the signed Debian package index. Have the administrator review any necessary base OS upgrades separately.</p>
       <p>Inspection only · Load the pinned target and inspect. Stop before approving any change. A monitoring connection cannot accept placements.</p>
@@ -1339,6 +1361,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
     {target.bootstrap&&<p>Fresh host connector: create restricted project <code>{target.bootstrap.project}</code>; attach the verified minimal root pool and managed bridge to its default profile; trust only the client certificate <code>{target.bootstrap.client_certificate_sha256}</code> in this project; then bind the Incus HTTPS listener to <code>{target.bootstrap.listen}</code>. This client can manage resources in the project, not on the entire host. The private key never goes to the server. Existing setups are not modified.</p>}
     {cleanBaseline&&<p>Prepared clean-image target. This route checks for an existing pristine Incus installation and does not install packages.</p>}
     <p>Last installation: {installationStatus(target)}</p>
+    {setupProgress(target)&&<p role="status">{setupProgress(target)}</p>}
     <AttemptHistory target={target}/>
     {following ? <button type="button" onClick={()=>active.current?.abort()}>Stop following receipt</button> :
       (held||target.running) && validReviewDigest(target.last_attempt?.review_digest) &&

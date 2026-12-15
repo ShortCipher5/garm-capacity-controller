@@ -72,7 +72,21 @@ func TestIncusSetupReviewedAPIAndJournal(t *testing.T) {
 	if send("POST", `{"target_id":"server1","action":"inspect","command":"custom"}`, token, "").Code != 400 {
 		t.Fatal("custom input accepted")
 	}
-	obs := send("POST", `{"target_id":"server1","action":"inspect"}`, token, "")
+	var pins struct {
+		Targets []struct {
+			Revision    string `json:"target_revision"`
+			Fingerprint string `json:"host_key_fingerprint"`
+		} `json:"targets"`
+	}
+	if e := json.Unmarshal(send("GET", "", token, "").Body.Bytes(), &pins); e != nil || len(pins.Targets) != 1 || len(pins.Targets[0].Revision) != 64 || !strings.HasPrefix(pins.Targets[0].Fingerprint, "SHA256:") {
+		t.Fatal("missing target pins", e)
+	}
+	changed := targets[targetID]
+	changed.Profile = "another-connector"
+	if send("POST", `{"target_id":"server1","action":"inspect","target_revision":"`+setupTargetRevision(targetID, changed)+`"}`, token, "").Code != http.StatusPreconditionFailed {
+		t.Fatal("stale target accepted")
+	}
+	obs := send("POST", `{"target_id":"server1","action":"inspect","target_revision":"`+pins.Targets[0].Revision+`"}`, token, "")
 	var reply struct {
 		Digest   string             `json:"review_digest"`
 		Workflow incusSetupWorkflow `json:"workflow"`
@@ -94,13 +108,14 @@ func TestIncusSetupReviewedAPIAndJournal(t *testing.T) {
 	<-started
 	var listing struct {
 		Targets []struct {
+			Progress setupPhase                    `json:"progress"`
 			Workflow incusSetupWorkflow            `json:"workflow"`
 			Recent   []admission.IncusSetupAttempt `json:"recent_attempts"`
 		} `json:"targets"`
 	}
 	w := send("GET", "", token, "")
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &listing) != nil || len(listing.Targets) != 1 ||
-		listing.Targets[0].Workflow.Prerequisites.State != "pending" {
+		listing.Targets[0].Workflow.Prerequisites.State != "pending" || listing.Targets[0].Progress.Step != "applying_recipe" || listing.Targets[0].Progress.Digest != reply.Digest || listing.Targets[0].Progress.Since.IsZero() {
 		t.Fatalf("expected approved operation to be visibly pending: %d %s", w.Code, w.Body.String())
 	}
 	if got := listing.Targets[0].Recent; len(got) != 1 || got[0] != (admission.IncusSetupAttempt{Target: targetID, Digest: reply.Digest, Status: "unknown"}) {

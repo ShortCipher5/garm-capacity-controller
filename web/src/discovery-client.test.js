@@ -114,3 +114,14 @@ test("discovery rejects the wrong profile; enrollment emits only the allowed req
     }
   });
 });
+
+test("only uncertain writes require original enrollment readback",async()=>{
+  const {EnrollmentOutcomeUnknown}=await import("./discovery-client.js");
+  const request={name:"candidate",budget:{cpu_millis:1000,ram_mib:2048,disk_mib:4096,runners:1},mode:"disabled"};
+  for(const status of [401,403,409,400,503,201]){
+    const fetcher=async()=>({ok:status===201,status,json:async()=>({})});
+    await assert.rejects(enrollHost(write,request,{fetcher}),e=>
+      (e instanceof EnrollmentOutcomeUnknown)===[503,201].includes(status));
+  }
+  await assert.rejects(enrollHost(write,request,{fetcher:async()=>{throw Error("response lost")}}),EnrollmentOutcomeUnknown);
+});
