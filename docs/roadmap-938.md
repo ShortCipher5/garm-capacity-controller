@@ -1,5 +1,7 @@
 # Fleet operations review
 
+**Integration choice.** The [pilot patch inventory](pilot-integration-948.md) separates the runtime fixes from optional management work. #993–995 now cover a controller and writer restart after planning with three competing jobs. #997–1000 add a broker comparison for overlapping host groups after the winning job is matched. #1001–1004 add ranked history with per-column coverage. #1005–1008 keep unresolved incidents open on partial lifecycle pages. #1013–1020 add a third-server rehearsal and per-host operator guidance.
+
 **#948 / #950 / #993 update.** See [post-#982 turnover](turnover-983.md) for the prospective wait, separate authorization, fresh stock and physical inventory and competing demands. The installed checkpoint stays open.
 
 ## Follow-up implementation · #983

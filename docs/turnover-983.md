@@ -78,3 +78,11 @@ go test ./internal/laneprovision -run '^Test(RetryDiagnosticSurvivesRestartWitho
 ```
 
 The candidate already includes both CJ changes through published main. Do not reapply them.
+
+## Three competing jobs across a restart · #948 local evidence only
+
+Run `go test ./internal/tier1writer -run '^TestThreeWaitingJobsRestartBeforeGrantDispatch$' -v` on either candidate. After A1 releases, A2 is older than B1 and lacks standing approval. B1 reserves. A late delivery adds an even older competing attempt on B's own pool. All three are visible in the stock adapter. Stop the broker immediately before grant dispatch and reopen the writer and journals. Check the exact reservation key, host and job, and compare grant identities to the pre-dispatch set. A consumed historical grant is legitimate. Replan from the writer, start B1 once, withhold the storage receipt, release with evidence and restart before seal. Check B1's sealed allocation digest even when B2 advances the journal to the next epoch on the same poll.
+
+The restart before dispatch uses an unexpired observation. During development a forced physical refresh of this fixture while attached was rejected by the installed inventory join. The disposable adapter produces a legacy staged allocation without the required capsule layout. The installed producer requires that layout in `internal/dircustody/generation_birth_linux.go`. Keep the rejection. The competing test refreshes empty inventory after release. The separate `TestInstalledGuardedDirInventoryFollowsOriginalWithdrawal` uses a local capsule adapter during execution, withdrawal and retirement. These tests leave a combined in-flight capsule refresh with competing queues to be exercised.
+
+`TestInterruptedPlanningReadDoesNotExhaustOriginal` covers a failed planning read before reserve and attach. Only a failure known to precede submission returns that attempt. A prior uncertain write remains pinned. A missing reply after submission still consumes its bounded attempt. An operator must reconcile previously exhausted journals.

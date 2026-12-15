@@ -61,3 +61,9 @@ go build -o "$out/" ./cmd/capacity-tier1-writer ./cmd/capacity-dir-lane-provisio
 go test ./internal/tier1writer -run '^TestTurnover(AfterSeparateApproval|WithoutChangingAdmission)$' -v
 go test ./internal/dircustody ./cmd/capacity-tier1-writer -run '^Test(CompleteBirthSetupRequiresIndependentLiveChecks|ReviewSuccessorOffline)$'
 ```
+
+### Daily handoff walkthrough
+
+Open Overview and inspect server utilization. Compare the writer rollout, observation age and responsible role. Follow the commissioning action for a prospective host. On a missing or unfamiliar policy, check the writer observation before deciding whether the host is eligible. In the job archive open **Where time and memory go**, choose a ranking, check coverage and follow the job number to the timeline. For expansion, compare a third server and then withdraw the old one in rehearsal. Check retained charges before considering a maintenance decision.
+
+[Desktop](continuity/readiness-daily-servers-1440.png) · [Laptop](continuity/readiness-daily-servers-1280.png) · [Tablet](continuity/readiness-daily-servers-820.png) · [Phone](continuity/readiness-daily-servers-390.png). Synthetic Overview captures only.
