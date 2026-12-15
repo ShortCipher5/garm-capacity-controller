@@ -67,6 +67,9 @@ type LaneState struct {
 	// commissioning, ready, held, sealed.
 	Phase      string `json:"phase"`
 	HoldReason string `json:"hold_reason,omitempty"`
+	// Only a classified effect failure, never the raw RPC error. Optional for
+	// existing journals. An exhausted retry budget must not erase the cause.
+	LastEffectFailure string `json:"last_effect_failure,omitempty"`
 	// HoldPhase is the phase a held lane resumes from; empty when running.
 	HoldPhase string                     `json:"hold_phase,omitempty"`
 	Records   map[string]json.RawMessage `json:"records,omitempty"`
@@ -278,12 +281,14 @@ func (p *Provisioner) Drive(ctx context.Context, key LaneKey) (LaneState, error)
 			return p.hold(lk, st, "retry_budget_exhausted")
 		}
 		// Persist the exact work and attempt before the effect can commit.
+		st.LastEffectFailure = ""
 		st.Attempts[phase.name]++
 		if err := writeLane(lk, st); err != nil {
 			return st, err
 		}
 		rec, err := phase.run()
 		if err != nil {
+			st.LastEffectFailure = Classify(err)
 			if phase.name == "reserving" && (Classify(err) == "capacity_in_flight" || Classify(err) == "lane_plan_changed") {
 				// An authoritative refusal made no claim. Re-evaluate the queue
 				// when headroom returns, without exhausting the retry budget.
