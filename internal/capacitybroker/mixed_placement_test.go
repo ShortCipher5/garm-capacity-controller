@@ -112,3 +112,23 @@ func TestPreserveSoleFitsRespectsSharedCapsAndWarmSupply(t *testing.T) {
 		t.Fatalf("warm placement changed %+v %v", warm, err)
 	}
 }
+
+func TestSoleHeavyRouteFourAndTwelveCPU(t *testing.T) {
+	s, o, jobs := mixedPlacementFixture()
+	s.Hosts["worker"] = Host{Budget: Resources{4000, 8192, 4096, 1}, AcceptNew: true}
+	s.Global = Resources{16000, 32768, 16384, 2}
+	s.Groups.Remaining["shared"] = s.Global
+	o.PreserveSoleFits = true
+	plan, err := BuildForJobs(s, o, jobs[:2])
+	if err != nil || len(plan.Assignments) != 2 || plan.Assignments[0].Host != "worker" || plan.Assignments[1].Host != "wide" {
+		t.Fatal(plan, err)
+	}
+	// A held small server cannot receive work just to preserve the heavy fit.
+	small := s.Hosts["worker"]
+	small.AcceptNew = false
+	s.Hosts["worker"] = small
+	plan, err = BuildForJobs(s, o, jobs[:2])
+	if err != nil || len(plan.Assignments) != 1 || plan.Assignments[0].Host != "wide" || len(plan.RemainingJobs) != 1 {
+		t.Fatal(plan, err)
+	}
+}
