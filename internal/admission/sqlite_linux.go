@@ -526,6 +526,12 @@ func openSQLite(path string, initial Config, initializeID, runtimeID string) (*S
 				return err
 			}
 		}
+		// The optional history projection searches a bounded set of original
+		// request keys. Keep this additive access path independent of ledger
+		// version and never prune the immutable audit journal.
+		if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS audit_by_original ON audit(request_key,kind)"); err != nil {
+			return err
+		}
 		// Validate the complete saved policy on first open, including the
 		// freshly migrated group document. Backup and restore also open the
 		// isolated copy here before publishing it as a usable artifact.

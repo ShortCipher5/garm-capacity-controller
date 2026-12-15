@@ -18,11 +18,13 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hostmetrics"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observations"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
 )
 
 type writerFleetDashboardConfig struct {
+	ObservationsDirectory      string                         `json:"observations_directory,omitempty"`
 	Incidents                  *adminview.IncidentConfig      `json:"incidents,omitempty"`
 	CommissioningConsoleOrigin string                         `json:"commissioning_console_origin,omitempty"`
 	BrokerProfileRecipesFile   string                         `json:"broker_profile_recipes_file,omitempty"`
@@ -128,6 +130,19 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			return nil, err
 		}
 	}
+	var archive *observations.Archive
+	started := false
+	if dir := cfg.FleetDashboard.ObservationsDirectory; dir != "" {
+		archive, err = observations.Open(dir, activation.Spec.LineageID, false)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if !started {
+				archive.Close()
+			}
+		}()
+	}
 	wrap := func(handler *adminview.Handler, token string) (http.Handler, error) {
 		if len(jobToken) > 0 && subtle.ConstantTimeCompare([]byte(strings.TrimSpace(string(jobToken))), []byte(token)) == 1 {
 			return nil, errConfig
@@ -142,6 +157,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		}
 		dashboard = handler
 		handler.SetIncidents(monitor)
+		handler.SetObservations(archive)
 		read := readOnlyFleetDashboard(handler, token, current)
 		if writeSecret == "" {
 			return read, nil
@@ -234,7 +250,11 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			dashboard.WatchIncidents(monitorCtx, current)
 		}
 	}()
+	started = true
 	return func() {
+		if archive != nil {
+			defer archive.Close()
+		}
 		cancel()
 		<-done
 		stop()

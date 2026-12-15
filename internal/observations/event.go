@@ -1,0 +1,206 @@
+// Package observations stores retrospective evidence only. It has no admission,
+// provisioning, fencing or reconciliation interface.
+package observations
+
+import (
+	"errors"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+var ErrInvalid = errors.New("invalid fleet observation")
+var ErrConflict = errors.New("observation identity already has different evidence")
+
+// EventID is stable at the producer within Source. The archive assigns Sequence
+// in ingestion order. OccurredAt, not Sequence or ObservedAt, orders a timeline.
+type Event struct {
+	Sequence        int64      `json:"sequence,omitempty"`
+	EventID         string     `json:"event_id"`
+	Source          string     `json:"source"`
+	Confidence      string     `json:"confidence"`
+	Kind            string     `json:"kind"`
+	OccurredAt      time.Time  `json:"occurred_at"`
+	ObservedAt      time.Time  `json:"observed_at"`
+	Until           *time.Time `json:"until,omitempty"`
+	Synthetic       bool       `json:"synthetic"`
+	Repository      string     `json:"repository,omitempty"`
+	Workflow        string     `json:"workflow,omitempty"`
+	Revision        string     `json:"revision,omitempty"`
+	RunID           string     `json:"run_id,omitempty"`
+	Attempt         int64      `json:"attempt,omitempty"`
+	JobID           string     `json:"job_id,omitempty"`
+	LogicalJob      string     `json:"logical_job,omitempty"`
+	Matrix          string     `json:"matrix,omitempty"`
+	Labels          []string   `json:"labels,omitempty"`
+	Profile         string     `json:"profile,omitempty"`
+	ProfileRevision string     `json:"profile_revision,omitempty"`
+	Group           string     `json:"group,omitempty"`
+	Server          string     `json:"server,omitempty"`
+	Pool            string     `json:"pool,omitempty"`
+	RequestID       string     `json:"request_id,omitempty"`
+	Result          string     `json:"result,omitempty"`
+	Resources       *Resources `json:"resources,omitempty"`
+	Sample          *Sample    `json:"sample,omitempty"`
+	Decision        *Decision  `json:"decision,omitempty"`
+}
+
+// Omitted dimensions are unknown. Resource reservations are never samples.
+type Resources struct {
+	CPU     *int64 `json:"cpu_millis,omitempty"`
+	RAM     *int64 `json:"memory_bytes,omitempty"`
+	Disk    *int64 `json:"disk_bytes,omitempty"`
+	Runners *int64 `json:"runners,omitempty"`
+}
+
+type Sample struct {
+	StorageTotalBytes      *int64   `json:"storage_total_bytes,omitempty"`
+	StorageAvailableBytes  *int64   `json:"storage_available_bytes,omitempty"`
+	StorageTotalInodes     *int64   `json:"storage_total_inodes,omitempty"`
+	StorageAvailableInodes *int64   `json:"storage_available_inodes,omitempty"`
+	CPUMillis              *int64   `json:"cpu_millis,omitempty"`
+	CPUSeconds             *float64 `json:"cpu_seconds,omitempty"`
+	MemoryBytes            *int64   `json:"memory_bytes,omitempty"`
+	DiskBytes              *int64   `json:"disk_bytes,omitempty"`
+	TempBytes              *int64   `json:"temp_bytes,omitempty"`
+	Inodes                 *int64   `json:"inodes,omitempty"`
+	RXBytes                *int64   `json:"rx_bytes,omitempty"`
+	TXBytes                *int64   `json:"tx_bytes,omitempty"`
+}
+
+type Decision struct {
+	Refusal        string      `json:"refusal,omitempty"`
+	SnapshotAt     *time.Time  `json:"snapshot_at,omitempty"`
+	PolicyRevision string      `json:"policy_revision"`
+	Priority       *int64      `json:"priority,omitempty"`
+	Weight         *int64      `json:"weight,omitempty"`
+	MinimumIdle    *int64      `json:"minimum_idle,omitempty"`
+	MaximumRunners *int64      `json:"maximum_runners,omitempty"`
+	GroupLimit     *int64      `json:"group_limit,omitempty"`
+	WaitSeconds    *int64      `json:"wait_seconds,omitempty"`
+	Fairness       string      `json:"fairness,omitempty"`
+	Candidates     []Candidate `json:"candidates"`
+	Competitors    []string    `json:"competitors,omitempty"`
+}
+
+type Candidate struct {
+	Server      string     `json:"server"`
+	Pool        string     `json:"pool"`
+	Profile     string     `json:"profile,omitempty"`
+	Eligible    *bool      `json:"eligible,omitempty"`
+	Selected    bool       `json:"selected"`
+	Rank        *int64     `json:"rank,omitempty"`
+	Reasons     []string   `json:"reasons,omitempty"`
+	Capacity    *Resources `json:"capacity,omitempty"`
+	Reserved    *Resources `json:"reserved,omitempty"`
+	Prepared    *int64     `json:"prepared,omitempty"`
+	Idle        *int64     `json:"idle,omitempty"`
+	Assignments []string   `json:"assignments,omitempty"`
+}
+
+func validText(text string) bool {
+	return len(text) <= 256 && utf8.ValidString(text) && strings.TrimSpace(text) == text && strings.IndexFunc(text, unicode.IsControl) < 0
+}
+
+func validList(values []string) bool {
+	if len(values) > 64 {
+		return false
+	}
+	for _, v := range values {
+		if v == "" || !validText(v) {
+			return false
+		}
+	}
+	return true
+}
+
+func validCounts(values ...*int64) bool {
+	for _, n := range values {
+		if n != nil && (*n < 0 || *n > 1<<53-1) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Resources) valid() bool {
+	return r == nil || (*r != Resources{} && validCounts(r.CPU, r.RAM, r.Disk, r.Runners))
+}
+
+func (d *Decision) valid() bool {
+	if d == nil {
+		return true
+	}
+	if !validText(d.Refusal) || d.PolicyRevision == "" || !validText(d.PolicyRevision) || !validText(d.Fairness) || !validList(d.Competitors) || len(d.Candidates) < 1 && d.Refusal == "" || len(d.Candidates) > 64 || !validCounts(d.Priority, d.Weight, d.MinimumIdle, d.MaximumRunners, d.GroupLimit, d.WaitSeconds) {
+		return false
+	}
+	selected := false
+	seen := map[[3]string]bool{}
+	for _, c := range d.Candidates {
+		key := [3]string{c.Server, c.Pool, c.Profile}
+		if seen[key] || c.Server == "" || c.Pool == "" || !validText(c.Server) || !validText(c.Pool) || !validText(c.Profile) || !validList(c.Reasons) || !validList(c.Assignments) || !c.Capacity.valid() || !c.Reserved.valid() || !validCounts(c.Prepared, c.Idle, c.Rank) || c.Rank != nil && *c.Rank == 0 {
+			return false
+		}
+		seen[key] = true
+		if c.Selected {
+			if selected || c.Eligible == nil || !*c.Eligible {
+				return false
+			}
+			selected = true
+		}
+	}
+	return true
+}
+
+var kinds = strings.Fields("queued decision reserved preparing prepared preparation_failed prepared_hit prepared_miss create_requested created started guest_ready registered available assigned execution_started completed cleanup cleanup_failed terminated released preparation_returned sample idle held unavailable withdrawn outage cleanup_verified")
+
+func (e Event) validate(now time.Time) error {
+	if e.Sequence != 0 || e.EventID == "" || e.Source == "" || !slices.Contains(kinds, e.Kind) || !slices.Contains([]string{"provider", "controller", "inferred"}, e.Confidence) {
+		return ErrInvalid
+	}
+	if e.OccurredAt.Year() < 2000 || e.OccurredAt.After(e.ObservedAt) || e.ObservedAt.After(now) || e.Attempt < 0 || e.Attempt > 1_000_000 {
+		return ErrInvalid
+	}
+	if e.Until != nil && (!e.Until.After(e.OccurredAt) || e.Until.After(e.ObservedAt) || !slices.Contains([]string{"prepared", "idle", "held", "unavailable", "assigned", "cleanup", "outage"}, e.Kind)) {
+		return ErrInvalid
+	}
+	if (e.JobID != "" && e.Repository == "") || (e.JobID == "" && e.RequestID == "" && e.Server == "" && e.Repository == "") || (e.Attempt > 0 && e.RunID == "") {
+		return ErrInvalid
+	}
+	if (e.Kind == "decision" || e.Kind == "queued" || e.Kind == "completed" || e.Kind == "execution_started") && e.JobID == "" {
+		return ErrInvalid
+	}
+	if e.Kind == "cleanup_verified" && (e.RequestID == "" || e.Repository == "" || e.Server == "" || e.Pool == "" || e.Confidence != "provider") {
+		return ErrInvalid
+	}
+	for _, s := range []string{e.EventID, e.Source, e.Repository, e.Workflow, e.Revision, e.RunID, e.JobID, e.LogicalJob, e.Matrix, e.Profile, e.ProfileRevision, e.Group, e.Server, e.Pool, e.RequestID, e.Result} {
+		if !validText(s) {
+			return ErrInvalid
+		}
+	}
+	if !validList(e.Labels) || !e.Resources.valid() || !e.Decision.valid() || (e.Kind == "decision") != (e.Decision != nil) || (e.Kind == "sample") != (e.Sample != nil) {
+		return ErrInvalid
+	}
+	if d := e.Decision; d != nil && d.SnapshotAt != nil && (d.SnapshotAt.Year() < 2000 || d.SnapshotAt.After(e.OccurredAt)) {
+		return ErrInvalid
+	}
+	if s := e.Sample; s != nil {
+		if s.StorageTotalBytes != nil || s.StorageAvailableBytes != nil || s.StorageTotalInodes != nil || s.StorageAvailableInodes != nil {
+			if e.Server == "" || e.JobID != "" || !validCounts(s.StorageTotalBytes, s.StorageAvailableBytes, s.StorageTotalInodes, s.StorageAvailableInodes) {
+				return ErrInvalid
+			}
+			for _, pair := range [][2]*int64{{s.StorageTotalBytes, s.StorageAvailableBytes}, {s.StorageTotalInodes, s.StorageAvailableInodes}} {
+				total, available := pair[0], pair[1]
+				if total != nil && *total == 0 || available != nil && (total == nil || *available > *total) {
+					return ErrInvalid
+				}
+			}
+		}
+		if *s == (Sample{}) || !validCounts(s.CPUMillis, s.MemoryBytes, s.DiskBytes, s.TempBytes, s.Inodes, s.RXBytes, s.TXBytes) || s.CPUSeconds != nil && (*s.CPUSeconds < 0 || *s.CPUSeconds > 1<<53-1) {
+			return ErrInvalid
+		}
+	}
+	return nil
+}

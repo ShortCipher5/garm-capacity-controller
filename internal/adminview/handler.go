@@ -31,6 +31,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativebundle"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeplanning"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeregistration"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observations"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/onboarding"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/overheadrefresh"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/retirement"
@@ -78,6 +79,7 @@ type Event struct {
 	At         time.Time `json:"at"`
 }
 type Overview struct {
+	ObservationsAvailable        bool                    `json:"observations_available,omitempty"`
 	Incidents                    *IncidentReport         `json:"incidents,omitempty"`
 	FleetSummary                 *admission.FleetSummary `json:"fleet_summary,omitempty"`
 	FleetConsole                 *FleetConsoleCapability `json:"fleet_console,omitempty"`
@@ -108,6 +110,7 @@ type Overview struct {
 	Events                       []Event                 `json:"events"`
 }
 type Handler struct {
+	observations                *observations.Archive
 	incidents                   *IncidentMonitor
 	fleetPolicyGeneration       uint64
 	fleetConsole                *FleetConsoleCapability
@@ -221,7 +224,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// History and selected stock-pool GET handlers validate their exact query parameters.
 	// Credentials are never accepted in URLs.
 	stockPoolRecipe := strings.HasPrefix(r.URL.Path, "/admin/api/v1/garm/repository-lifecycle/") && strings.HasPrefix(r.URL.RawQuery, "pool_recipe_id=")
-	if r.URL.RawQuery != "" && !((usagePath || fleetHistoryPath || stockPoolRecipe) && r.Method == http.MethodGet) {
+	if r.URL.RawQuery != "" && !((usagePath || fleetHistoryPath || stockPoolRecipe || r.URL.Path == observationPath) && r.Method == http.MethodGet) {
 		fail(http.StatusBadRequest)
 		return
 	}
@@ -430,6 +433,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveUsage(w, r)
 		return
 	}
+	if r.URL.Path == observationPath {
+		h.serveObservations(w, r)
+		return
+	}
 	if fleetHistoryPath {
 		h.serveFleetObservations(w, r)
 		return
@@ -476,10 +483,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		view.RepositoryCatalogAvailable = h.repositoryCatalog != nil
 		view.OnboardingPreflightAvailable = h.onboarding != nil
+		view.ObservationsAvailable = h.observations != nil
 		view.CIHealthAvailable = h.ciHealth.Load() != nil
 		view.CIHealthSizingAvailable = h.ciSizing.Load() != nil
 		h.attachRunnerDiskHealth(&view)
 		if h.incidents != nil {
+			w.Header().Set("X-GARM-Incident-Evaluator", "writer")
 			r := h.incidents.Report()
 			view.Incidents = &r
 		}

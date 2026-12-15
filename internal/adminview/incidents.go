@@ -20,23 +20,31 @@ import (
 // Incident history is an optional local notification sink. It never mutates
 // admission state. Keep this file in a dedicated private site directory.
 type IncidentConfig struct {
-	Directory    string `json:"directory"`
-	QueueSeconds int64  `json:"queue_seconds"`
-	FreePercent  int64  `json:"free_percent"`
+	IntervalSeconds int64               `json:"interval_seconds,omitempty"`
+	StageSeconds    int64               `json:"stage_seconds,omitempty"`
+	TempGrowthMiB   int64               `json:"temp_growth_mib,omitempty"`
+	Maintenance     []MaintenanceWindow `json:"maintenance,omitempty"`
+	Directory       string              `json:"directory"`
+	QueueSeconds    int64               `json:"queue_seconds"`
+	FreePercent     int64               `json:"free_percent"`
 }
 type Incident struct {
-	ID        uint64     `json:"id"`
-	Scope     string     `json:"scope"`
-	Rule      string     `json:"rule"`
-	Version   string     `json:"version"`
-	Opened    time.Time  `json:"opened"`
-	Last      time.Time  `json:"last"`
-	Unknown   bool       `json:"unknown"`
-	Recovered *time.Time `json:"recovered,omitempty"`
-	Prior     uint64     `json:"prior,omitempty"`
-	Ack       string     `json:"ack,omitempty"`
-	Muted     *time.Time `json:"muted,omitempty"`
-	Operator  string     `json:"operator,omitempty"`
+	Severity         string     `json:"severity,omitempty"`
+	Action           string     `json:"action,omitempty"`
+	Evidence         string     `json:"evidence,omitempty"`
+	MaintenanceUntil *time.Time `json:"maintenance_until,omitempty"`
+	ID               uint64     `json:"id"`
+	Scope            string     `json:"scope"`
+	Rule             string     `json:"rule"`
+	Version          string     `json:"version"`
+	Opened           time.Time  `json:"opened"`
+	Last             time.Time  `json:"last"`
+	Unknown          bool       `json:"unknown"`
+	Recovered        *time.Time `json:"recovered,omitempty"`
+	Prior            uint64     `json:"prior,omitempty"`
+	Ack              string     `json:"ack,omitempty"`
+	Muted            *time.Time `json:"muted,omitempty"`
+	Operator         string     `json:"operator,omitempty"`
 }
 type DiskSample struct {
 	Host     string    `json:"host"`
@@ -46,7 +54,15 @@ type DiskSample struct {
 	Inodes   string    `json:"inodes"`
 }
 type IncidentReport struct {
-	Failures map[string]time.Time `json:"failure_observations,omitempty"`
+	LocalPreview    []uint64             `json:"local_preview,omitempty"`
+	IntervalSeconds int64                `json:"interval_seconds"`
+	LastSuccess     *time.Time           `json:"last_success,omitempty"`
+	LastGap         *time.Time           `json:"last_gap,omitempty"`
+	LastFailure     *time.Time           `json:"last_failure,omitempty"`
+	LastSequence    int64                `json:"last_sequence,omitempty"`
+	AuditGap        *time.Time           `json:"audit_gap,omitempty"`
+	Outcomes        map[string]time.Time `json:"native_failures,omitempty"`
+	Failures        map[string]time.Time `json:"failure_observations,omitempty"`
 
 	Omitted int          `json:"omitted,omitempty"`
 	Samples []DiskSample `json:"samples,omitempty"`
@@ -71,17 +87,30 @@ type IncidentMonitor struct {
 }
 
 func OpenIncidents(c IncidentConfig, site string) (*IncidentMonitor, error) {
+	if !c.defaults() {
+		return nil, ErrConfiguration
+	}
 	st, e := os.Lstat(c.Directory)
 	if e != nil || !filepath.IsAbs(c.Directory) || !st.IsDir() || st.Mode().Perm()&0077 != 0 || c.QueueSeconds <= 0 || c.QueueSeconds > 86400 || c.FreePercent < 1 || c.FreePercent > 99 || site == "" {
 		return nil, ErrConfiguration
 	}
 	site = fmt.Sprintf("%x", sha256.Sum256([]byte(site)))
 	m := &IncidentMonitor{config: c, report: IncidentReport{Site: site, Unavailable: true}}
-	b, e := os.ReadFile(filepath.Join(c.Directory, "incidents.json"))
-	if !errors.Is(e, os.ErrNotExist) && (e != nil || json.Unmarshal(b, &m.report) != nil || m.report.Site != site) {
-		return nil, ErrConfiguration
+	path := filepath.Join(c.Directory, "incidents.json")
+	st, e = os.Lstat(path)
+	if !errors.Is(e, os.ErrNotExist) {
+		if e != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 || st.Size() > 32<<20 {
+			return nil, ErrConfiguration
+		}
+		b, readErr := os.ReadFile(path)
+		var saved IncidentReport
+		if readErr != nil || json.Unmarshal(b, &saved) != nil || saved.Site != site || saved.Revision == 0 || saved.Checked.IsZero() {
+			return nil, ErrConfiguration
+		}
+		m.report = saved
 	}
 	m.report.Unavailable = true
+	m.report.IntervalSeconds = c.IntervalSeconds
 	return m, nil
 }
 func (m *IncidentMonitor) Report() IncidentReport {
@@ -89,11 +118,15 @@ func (m *IncidentMonitor) Report() IncidentReport {
 	defer m.mu.Unlock()
 	out := m.report
 	out.Failures = nil
+	out.Outcomes = nil
 	if len(out.Rows) > 256 {
 		out.Omitted = len(out.Rows) - 256
 		out.Rows = out.Rows[out.Omitted:]
 	}
 	out.Rows = append([]Incident{}, out.Rows...)
+	var preview incidentPreview
+	rehearseIncidents(out, time.Now().UTC(), &preview)
+	out.LocalPreview = preview
 	return out
 }
 func (m *IncidentMonitor) save(r IncidentReport) error {
@@ -105,6 +138,12 @@ func (m *IncidentMonitor) save(r IncidentReport) error {
 	}
 	defer os.Remove(f.Name())
 	e = json.NewEncoder(f).Encode(r)
+	if e == nil {
+		info, err := f.Stat()
+		if err != nil || info.Size() > 32<<20 {
+			e = ErrConfiguration
+		}
+	}
 	if e == nil {
 		e = f.Sync()
 	}
@@ -127,7 +166,7 @@ func (m *IncidentMonitor) Acknowledge(a IncidentAction, operator string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r := m.report
-	if r.Unavailable || a.Revision != r.Revision || len(strings.TrimSpace(a.Handoff)) == 0 || len(a.Handoff) > 160 || a.MuteMinutes < 0 || a.MuteMinutes > 1440 {
+	if r.Unavailable || r.Checked.After(time.Now().Add(5*time.Second)) || time.Since(r.Checked) > 2*m.config.interval() || a.Revision != r.Revision || len(strings.TrimSpace(a.Handoff)) == 0 || len(a.Handoff) > 160 || a.MuteMinutes < 0 || a.MuteMinutes > 1440 {
 		return ErrConfiguration
 	}
 	r.Rows = append([]Incident{}, r.Rows...)
@@ -152,13 +191,38 @@ type signal struct{ Scope, Rule string }
 // Open and recovery are the two durable notification records for each
 // occurrence. Missing input cannot close an incident.
 func (m *IncidentMonitor) evaluate(at time.Time, signals map[signal]bool, failures []string, samples ...DiskSample) error {
+	return m.evaluateInput(at, signals, failures, samples, evaluation{})
+}
+
+type evaluation struct {
+	events   []Event
+	evidence map[signal]string
+	failed   bool
+}
+
+func (m *IncidentMonitor) evaluateInput(at time.Time, signals map[signal]bool, failures []string, samples []DiskSample, input evaluation) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r := m.report
 	if at.Before(r.Checked) {
 		return ErrConfiguration
 	}
+	if (input.events != nil || input.failed) && !r.Checked.IsZero() && at.Sub(r.Checked) > 2*m.config.interval() {
+		r.LastGap = &at
+		signals[signal{"Fleet", "Collection gap"}] = true
+	} else if r.LastGap != nil && !input.failed {
+		signals[signal{"Fleet", "Collection gap"}] = false
+	}
 	r.Checked = at
+	signals[signal{"Fleet", "Evaluation failed"}] = input.failed
+	if input.failed {
+		r.LastFailure = &at
+	} else {
+		r.LastSuccess = &at
+		if input.events != nil {
+			r.nativeFailures(at, input.events, signals)
+		}
+	}
 	// An unchanged failed reservation counts once even if both inventory and
 	// reservation state report it. A stale poll cannot prove recovery.
 	recentFailures := map[string]time.Time{}
@@ -185,10 +249,10 @@ func (m *IncidentMonitor) evaluate(at time.Time, signals map[signal]bool, failur
 		recent = append(recent, point)
 	}
 	r.Samples = recent
-	r.Unavailable = false
+	r.Unavailable = input.failed
 	r.Rows = append([]Incident{}, r.Rows...)
 	previous := map[signal]uint64{}
-	version := fmt.Sprintf("v1-q%d-f%d", m.config.QueueSeconds, m.config.FreePercent)
+	version := fmt.Sprintf("v2-q%d-f%d-s%d-t%d", m.config.QueueSeconds, m.config.FreePercent, m.config.StageSeconds, m.config.TempGrowthMiB)
 	var id uint64
 	for i := range r.Rows {
 		row := &r.Rows[i]
@@ -223,6 +287,22 @@ func (m *IncidentMonitor) evaluate(at time.Time, signals map[signal]bool, failur
 		id++
 		r.Rows = append(r.Rows, Incident{ID: id, Scope: k.Scope, Rule: k.Rule, Version: version, Opened: at, Last: at, Prior: previous[k]})
 	}
+	for i := range r.Rows {
+		row := &r.Rows[i]
+		if row.Recovered != nil {
+			continue
+		}
+		row.Severity, row.Action = incidentAdvice(row.Rule)
+		if evidence := input.evidence[signal{row.Scope, row.Rule}]; evidence != "" {
+			row.Evidence = evidence
+		}
+		row.MaintenanceUntil = nil
+		for _, window := range m.config.Maintenance {
+			if window.Host == row.Scope && !at.Before(window.Start) && at.Before(window.End) && (row.MaintenanceUntil == nil || window.End.After(*row.MaintenanceUntil)) {
+				row.MaintenanceUntil = &window.End
+			}
+		}
+	}
 	if len(r.Rows) > 128 {
 		keep := []Incident{}
 		for i, row := range r.Rows {
@@ -248,7 +328,7 @@ func (m *IncidentMonitor) conditions(view Overview, timing []byte) map[signal]bo
 				out[signal{h.ID, "Held capacity"}] = h.RunnerStates.Held > 0
 			}
 			b, a := h.Budget, h.Allocated
-			out[signal{h.ID, "Capacity saturated"}] = a.Runners >= b.Runners || a.CPU >= b.CPU || a.RAM >= b.RAM || b.Disk > 0 && a.Disk >= b.Disk
+			out[signal{h.ID, "Capacity saturated"}] = saturated(a, b)
 			for _, disk := range h.RunnerDiskHealth {
 				if disk.State != "current" {
 					continue
@@ -306,7 +386,7 @@ func (m *IncidentMonitor) conditions(view Overview, timing []byte) map[signal]bo
 }
 func (h *Handler) SetIncidents(m *IncidentMonitor) { h.incidents = m }
 func (h *Handler) WatchIncidents(ctx context.Context, current func(context.Context) bool) {
-	t := time.NewTicker(time.Minute)
+	t := time.NewTicker(h.incidents.config.interval())
 	defer t.Stop()
 	for {
 		func() {
@@ -315,7 +395,12 @@ func (h *Handler) WatchIncidents(ctx context.Context, current func(context.Conte
 			m := h.incidents
 			failed := true
 			defer func() {
-				if failed {
+				if failed && ctx.Err() == nil {
+					check, stop := context.WithTimeout(ctx, 2*time.Second)
+					defer stop()
+					if current(check) && m.evaluateInput(time.Now().UTC(), map[signal]bool{}, nil, nil, evaluation{failed: true}) == nil {
+						return
+					}
 					m.mu.Lock()
 					m.report.Unavailable = true
 					m.mu.Unlock()
@@ -338,7 +423,14 @@ func (h *Handler) WatchIncidents(ctx context.Context, current func(context.Conte
 			if source := h.ciHealth.Load(); source != nil {
 				raw = source.read()
 			}
-			if current(c) {
+			signals := m.conditions(view, raw)
+			if h.ciHealth.Load() != nil {
+				var feed struct{ State string }
+				signals[signal{"Fleet", "Queue feed unavailable"}] = json.Unmarshal(raw, &feed) != nil || feed.State != "observed"
+			}
+			evidence := map[signal]string{}
+			h.monitorSignals(c, now, view, s, signals, evidence)
+			if current(c) && c.Err() == nil {
 				var samples []DiskSample
 				for _, host := range view.Hosts {
 					if !host.Fresh {
@@ -350,7 +442,7 @@ func (h *Handler) WatchIncidents(ctx context.Context, current func(context.Conte
 						}
 					}
 				}
-				failed = m.evaluate(now, m.conditions(view, raw), failedAllocations(s, view), samples...) != nil
+				failed = m.evaluateInput(now, signals, failedAllocations(s, view), samples, evaluation{events: view.Events, evidence: evidence}) != nil
 			}
 		}()
 		select {

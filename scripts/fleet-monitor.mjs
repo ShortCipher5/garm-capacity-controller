@@ -158,6 +158,10 @@ function privateFile(path){
   if(!s.isFile()||s.uid!==process.getuid()||(s.mode&0o077))throw Error("Expected an owner-only file");
   return readFileSync(path,"utf8");
 }
+class WriterMonitorActive extends Error {}
+export function checkEvaluator(data,header){
+  if(data?.incidents || header==="writer")throw new WriterMonitorActive("Use the active writer incident journal");
+}
 async function collect(config){
   const url=new URL(config.origin);
   if(url.protocol!=="https:"||url.origin!==config.origin||!["localhost","127.0.0.1","[::1]"].includes(url.hostname))throw Error("Use a dedicated loopback TLS origin");
@@ -170,7 +174,7 @@ async function collect(config){
       if(r.statusCode!==200){r.resume();reject();return;}
       const chunks=[];let length=0;
       r.on("error",reject).on("data",b=>{length+=b.length;if(length>4194304)r.destroy(Error("Oversize"));else chunks.push(b);});
-      r.on("end",()=>{try{resolve(JSON.parse(Buffer.concat(chunks).toString()));}catch{reject();}});
+      r.on("end",()=>{try{const body=JSON.parse(Buffer.concat(chunks).toString());if(path==="overview")checkEvaluator(body,r.headers["x-garm-incident-evaluator"]);resolve(body);}catch(error){reject(error);}});
     });
     req.on("error",reject);
   });
@@ -226,7 +230,7 @@ async function main([mode,file,id,operator,minutes="0"]){
     if(mode==="ack")return db.respond(Number(id),operator,Number(minutes),Date.now());
     do{
       let sample;
-      try{sample=await collect(config);}catch{sample={metrics:new Map()};}
+      try{sample=await collect(config);}catch(error){if(error instanceof WriterMonitorActive)throw error;sample={metrics:new Map()};}
       const now=Date.now();
       const facts=evaluate(sample.data,sample.timing,sample.metrics,thresholds,now);
       if(!db)return console.log(JSON.stringify(facts));
@@ -236,6 +240,7 @@ async function main([mode,file,id,operator,minutes="0"]){
     }while(mode==="watch");
   }finally{db?.close();}
 }
-if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)main(process.argv.slice(2)).catch(()=>{
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)main(process.argv.slice(2)).catch((error)=>{
+  if(error instanceof WriterMonitorActive){console.error(error.message);process.exitCode=1;return;}
   console.error("Monitor stopped. Check private configuration and local journal access.");process.exitCode=1;
 });
