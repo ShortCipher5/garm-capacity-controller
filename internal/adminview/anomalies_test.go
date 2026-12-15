@@ -32,7 +32,7 @@ func TestWorkloadAnomalyJournal(t *testing.T) {
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	cfg := IncidentConfig{Directory: dir, FreePercent: 10, QueueSeconds: 30}
+	cfg := IncidentConfig{Directory: dir, FreePercent: 10, QueueSeconds: 30, AnomalyPercent: 30}
 	open := func() *IncidentMonitor {
 		m, err := OpenIncidents(cfg, "fixture")
 		if err != nil {
@@ -136,6 +136,25 @@ func TestWorkloadAnomalyPlacementChange(t *testing.T) {
 	for k, v := range signals {
 		if k.Scope != "other" || !v || !strings.Contains(input.evidence[k], "previous host") || !strings.Contains(input.evidence[k], "slow") {
 			t.Fatal(k, input.evidence[k])
+		}
+	}
+}
+
+func TestWorkloadAnomalyOptIn(t *testing.T) {
+	var cfg IncidentConfig
+	if !cfg.defaults() || cfg.AnomalyPercent != 0 {
+		t.Fatal("default writer must not score workloads")
+	}
+	h := Handler{incidents: &IncidentMonitor{config: cfg}, observations: &observations.Archive{}}
+	signals := map[signal]bool{}
+	h.workloadSignals(t.Context(), time.Now(), signals, evaluation{})
+	if len(signals) != 0 {
+		t.Fatal(signals)
+	}
+	for _, percent := range []int{-1, 1, 9, 201} {
+		cfg.AnomalyPercent = percent
+		if cfg.defaults() {
+			t.Fatalf("accepted %d", percent)
 		}
 	}
 }

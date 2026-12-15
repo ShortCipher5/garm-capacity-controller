@@ -13,7 +13,7 @@ import (
 // Keep this read independent of lifecycle pagination. Incomplete history
 // supplies neither an alert nor proof that an existing alert has cleared.
 func (h *Handler) workloadSignals(ctx context.Context, now time.Time, out map[signal]bool, input evaluation) {
-	if h.observations == nil {
+	if h.observations == nil || h.incidents.config.AnomalyPercent == 0 {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)

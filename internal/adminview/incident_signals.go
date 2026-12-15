@@ -20,10 +20,7 @@ type MaintenanceWindow struct {
 }
 
 func (c *IncidentConfig) defaults() bool {
-	if c.AnomalyPercent == 0 {
-		c.AnomalyPercent = 30
-	}
-	if c.AnomalyPercent < 10 || c.AnomalyPercent > 200 {
+	if c.AnomalyPercent != 0 && (c.AnomalyPercent < 10 || c.AnomalyPercent > 200) {
 		return false
 	}
 	if c.IntervalSeconds == 0 {
