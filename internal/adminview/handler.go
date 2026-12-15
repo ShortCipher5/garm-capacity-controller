@@ -46,6 +46,8 @@ type Allocation struct {
 	Allocated admission.Resources `json:"allocated"`
 }
 type Host struct {
+	FairUseParent             string                `json:"fair_use_parent,omitempty"`
+	FairUseOverride           bool                  `json:"fair_use_override,omitempty"`
 	FairUse                   *admission.FairUse    `json:"fair_use,omitempty"`
 	FairStatus                *admission.FairStatus `json:"fair_status,omitempty"`
 	WriterRollout             string                `json:"writer_rollout,omitempty"`
@@ -82,6 +84,8 @@ type Event struct {
 	At         time.Time `json:"at"`
 }
 type Overview struct {
+	FairUseTemplates map[string]admission.FairUse `json:"fair_use_templates,omitempty"`
+
 	ObservationsAvailable        bool                    `json:"observations_available,omitempty"`
 	Incidents                    *IncidentReport         `json:"incidents,omitempty"`
 	FleetSummary                 *admission.FleetSummary `json:"fleet_summary,omitempty"`
@@ -579,7 +583,7 @@ func overview(state admission.SQLiteSnapshot, provision bool, now time.Time) (Ov
 	if err != nil {
 		return Overview{}, err
 	}
-	result := Overview{NonPoolOverhead: overhead, ExecutionPlanCount: state.ExecutionPlanCount, UnplannedReservationCount: state.UnplannedReservationCount, LegacySourcePreparationCount: state.LegacySourcePreparationCount, PolicyRevision: admission.PolicyRevision(state.Config), Mode: "experimental-ledger", Provisioning: provision, Ready: state.Ready, Epoch: state.Epoch, At: now, Global: Allocation{state.Config.Global, state.Allocated.Global}, Hosts: []Host{}, Pools: []Pool{}, States: map[string]int{}, Events: []Event{}}
+	result := Overview{FairUseTemplates: state.Config.FairUseTemplates, NonPoolOverhead: overhead, ExecutionPlanCount: state.ExecutionPlanCount, UnplannedReservationCount: state.UnplannedReservationCount, LegacySourcePreparationCount: state.LegacySourcePreparationCount, PolicyRevision: admission.PolicyRevision(state.Config), Mode: "experimental-ledger", Provisioning: provision, Ready: state.Ready, Epoch: state.Epoch, At: now, Global: Allocation{state.Config.Global, state.Allocated.Global}, Hosts: []Host{}, Pools: []Pool{}, States: map[string]int{}, Events: []Event{}}
 	result.GuardedInventoryHold = state.GuardedInventoryHold
 	for id, host := range state.Config.Hosts {
 		drain, err := retirement.Assess(state, id, now)
@@ -612,7 +616,7 @@ func overview(state admission.SQLiteSnapshot, provision bool, now time.Time) (Ov
 			}
 			fair = &status
 		}
-		result.Hosts = append(result.Hosts, Host{FairUse: host.FairUse, FairStatus: fair, BackendBindingStatus: bindingStatus, MonitoringBindingSequence: monitorSequence, Drain: drain, ID: id, Mode: host.Mode, Healthy: host.Healthy, Fresh: fresh, ObservationValidUntil: validUntil, ObservedAt: host.ObservedAt, AdmissionPaused: fair != nil && fair.Held || bindingStatus != "bound_observation" || !provision || !state.Ready || host.Mode != "enabled" || !host.Healthy || !fresh, CPUCapMillis: host.CPUCapMillis, Detected: host.Detected, Metadata: host.Metadata, RunnerStates: runnerStates, Allocation: Allocation{host.Budget, state.Allocated.Hosts[id]}})
+		result.Hosts = append(result.Hosts, Host{FairUseParent: host.FairUseParent, FairUseOverride: host.FairUseOverride, FairUse: host.FairUse, FairStatus: fair, BackendBindingStatus: bindingStatus, MonitoringBindingSequence: monitorSequence, Drain: drain, ID: id, Mode: host.Mode, Healthy: host.Healthy, Fresh: fresh, ObservationValidUntil: validUntil, ObservedAt: host.ObservedAt, AdmissionPaused: fair != nil && fair.Held || bindingStatus != "bound_observation" || !provision || !state.Ready || host.Mode != "enabled" || !host.Healthy || !fresh, CPUCapMillis: host.CPUCapMillis, Detected: host.Detected, Metadata: host.Metadata, RunnerStates: runnerStates, Allocation: Allocation{host.Budget, state.Allocated.Hosts[id]}})
 	}
 	sort.Slice(result.Hosts, func(i, j int) bool { return result.Hosts[i].ID < result.Hosts[j].ID })
 	for id, pool := range state.Config.Pools {

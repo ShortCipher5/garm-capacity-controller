@@ -45,11 +45,16 @@ func (s *SQLiteStore) MutateActiveRepository(ctx context.Context, env Tier1Write
 	return seq, replayed, err
 }
 
+func (spec *Tier1ActivationSpec) canEditHost(id string) bool {
+	matches := func(sc Tier1ScopePin) bool { return sc.Host == id && !spec.IsPoolDetached(sc.PoolID) }
+	return slices.ContainsFunc(spec.Scopes, matches) || slices.ContainsFunc(spec.BirthScopes, func(b Tier1BirthScope) bool { return b.Scope.Host == id && !spec.IsPoolDetached(b.Scope.PoolID) })
+}
+
 func (s *SQLiteStore) MutateActiveHost(ctx context.Context, env Tier1WriterEnvelope, c PolicyChange) (int64, bool, error) {
 	if env.Role != Tier1RoleOperator {
 		return 0, false, ErrTier1WriterAuthority
 	}
-	if c.RequestID != "" || (c.Action != "host_mode" && c.Action != "host_metadata" && c.Action != "host_budget" && c.Action != "host_fair_use") {
+	if c.RequestID != "" || (c.Action != "host_mode" && c.Action != "host_metadata" && c.Action != "host_budget" && c.Action != "host_fair_use" && c.Action != "host_fair_use_parent" && c.Action != "fair_use_template") {
 		return 0, false, ErrDenied
 	}
 	raw, err := json.Marshal(c)
@@ -63,9 +68,7 @@ func (s *SQLiteStore) MutateActiveHost(ctx context.Context, env Tier1WriterEnvel
 	env.OpKind = "mutate_host_policy"
 	env.RequestDigest = evidenceDigest(raw)
 	_, replayed, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, _ Tier1WriterAuthorityState) ([]byte, error) {
-		if !slices.ContainsFunc(act.Spec.Scopes, func(sc Tier1ScopePin) bool { return sc.Host == frozen.Target && !act.Spec.IsPoolDetached(sc.PoolID) }) && !slices.ContainsFunc(act.Spec.BirthScopes, func(b Tier1BirthScope) bool {
-			return b.Scope.Host == frozen.Target && !act.Spec.IsPoolDetached(b.Scope.PoolID)
-		}) {
+		if !act.Spec.canEditHost(frozen.Target) {
 			return nil, ErrDenied
 		}
 		if frozen.Action == "host_budget" {
@@ -73,7 +76,7 @@ func (s *SQLiteStore) MutateActiveHost(ctx context.Context, env Tier1WriterEnvel
 				return nil, err
 			}
 		}
-		return nil, s.applyPolicyChangeTx(ctx, tx, frozen, true, true, true)
+		return nil, s.applyPolicyChangeTx(ctx, tx, frozen, true, true, &act.Spec)
 	})
 	return seq, replayed, err
 }

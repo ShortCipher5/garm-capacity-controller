@@ -23,6 +23,7 @@ var ErrHostDecommissionBlocked = errors.New("server decommission blocked by acti
 // controller decommission/draft removal. It never contacts Garm or destroys
 // host infrastructure.
 type PolicyChange struct {
+	Parent       string        `json:"parent,omitempty"`
 	FairUse      *FairUse      `json:"fair_use,omitempty"`
 	RequestID    string        `json:"request_id,omitempty"`
 	Revision     string        `json:"revision"`
@@ -42,6 +43,8 @@ type PolicyChange struct {
 // transaction, not in the HTTP handler.
 func PolicyRevision(config Config) string {
 	type hostPolicy struct {
+		Parent       string        `json:"parent,omitempty"`
+		Override     bool          `json:"override,omitempty"`
 		FairUse      *FairUse      `json:"fair_use,omitempty"`
 		Budget       Resources     `json:"budget"`
 		Mode         string        `json:"mode"`
@@ -49,14 +52,15 @@ func PolicyRevision(config Config) string {
 		Metadata     *HostMetadata `json:"metadata,omitempty"`
 	}
 	type policy struct {
-		Global Resources
-		Hosts  map[string]hostPolicy
-		Pools  map[string]Pool
-		MaxAge int64
+		Templates map[string]FairUse `json:"templates,omitempty"`
+		Global    Resources
+		Hosts     map[string]hostPolicy
+		Pools     map[string]Pool
+		MaxAge    int64
 	}
-	value := policy{config.Global, map[string]hostPolicy{}, config.Pools, int64(config.MaxObservationAge)}
+	value := policy{config.FairUseTemplates, config.Global, map[string]hostPolicy{}, config.Pools, int64(config.MaxObservationAge)}
 	for id, host := range config.Hosts {
-		value.Hosts[id] = hostPolicy{host.FairUse, host.Budget, host.Mode, host.CPUCapMillis, host.Metadata}
+		value.Hosts[id] = hostPolicy{host.FairUseParent, host.FairUseOverride, host.FairUse, host.Budget, host.Mode, host.CPUCapMillis, host.Metadata}
 	}
 	data, _ := json.Marshal(value)
 	sum := sha256.Sum256(data)
@@ -92,11 +96,11 @@ func (s *SQLiteStore) ApplyAdminPolicyChange(ctx context.Context, change PolicyC
 
 func (s *SQLiteStore) applyPolicyChange(ctx context.Context, change PolicyChange, managed, provisioning bool) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		return s.applyPolicyChangeTx(ctx, tx, change, managed, provisioning, false)
+		return s.applyPolicyChangeTx(ctx, tx, change, managed, provisioning, nil)
 	})
 }
 
-func (s *SQLiteStore) applyPolicyChangeTx(ctx context.Context, tx *sql.Tx, change PolicyChange, managed, provisioning, activeWriter bool) error {
+func (s *SQLiteStore) applyPolicyChangeTx(ctx context.Context, tx *sql.Tx, change PolicyChange, managed, provisioning bool, activeWriter *Tier1ActivationSpec) error {
 	if change.RequestID != "" && (!managed || !ValidOnboardingRequestID(change.RequestID)) {
 		return ErrDenied
 	}
@@ -115,19 +119,19 @@ func (s *SQLiteStore) applyPolicyChangeTx(ctx context.Context, tx *sql.Tx, chang
 	if change.Revision != before {
 		return ErrPolicyConflict
 	}
-	if change.FairUse != nil && change.Action != "host_fair_use" {
+	if change.FairUse != nil && change.Action != "host_fair_use" && change.Action != "fair_use_template" || change.Parent != "" && change.Action != "host_fair_use_parent" && change.Action != "fair_use_template" {
 		return ErrDenied
 	}
 	var old any
 	switch change.Action {
-	case "host_fair_use":
-		host, ok := config.Hosts[change.Target]
-		if !ok || !managed || change.Budget != nil || change.CPUCapMillis != nil || change.Metadata != nil || change.Mode != "" || change.FairUse != nil && !change.FairUse.Valid() {
+	case "host_fair_use", "host_fair_use_parent", "fair_use_template":
+		if !managed {
 			return ErrDenied
 		}
-		old = host.FairUse
-		host.FairUse = change.FairUse
-		config.Hosts[change.Target] = host
+		old, err = editFairUse(&config, change, activeWriter)
+		if err != nil {
+			return err
+		}
 	case "global_budget":
 		if change.Target != "" || change.Budget == nil || change.Mode != "" || change.CPUCapMillis != nil || change.Metadata != nil {
 			return ErrDenied
@@ -255,7 +259,7 @@ func (s *SQLiteStore) applyPolicyChangeTx(ctx context.Context, tx *sql.Tx, chang
 		return err
 	}
 	update := "UPDATE metadata SET config=?,ready=0,nonce='',began_at='' WHERE id=1"
-	if activeWriter {
+	if activeWriter != nil {
 		// Fleet changes only affect the configured limits and modes of already
 		// commissioned hosts. Prior authoritative observations remain attributable
 		// to the same resources; never promote stale/unready state to ready.
