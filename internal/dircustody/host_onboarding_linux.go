@@ -632,6 +632,14 @@ func runHostSetup(ctx context.Context, cfg OnboardingConfig, apply bool, probe O
 		return out, nil
 	}
 
+	if os.MkdirAll(filepath.Dir(cfg.SetupStateFile), 0700) != nil {
+		return out, ErrHeld
+	}
+	dir, err := lockSetupDirectory(cfg.SetupStateFile)
+	if err != nil {
+		return out, err
+	}
+	defer dir.Close()
 	boot := ""
 	if probe.CheckHostBootID != nil {
 		boot = probe.CheckHostBootID()

@@ -306,3 +306,37 @@ func TestWithdrawalCommissionOnlyRelaxesFreeSpace(t *testing.T) {
 		t.Fatal("missing host enforcement accepted")
 	}
 }
+
+func TestCompleteBirthSetupRequiresIndependentLiveChecks(t *testing.T) {
+	cfg, probe, _ := makeSyntheticOnboardingFixture(t)
+	ctx := t.Context()
+	ready := probe.PreflightReadySummary
+	probe.PreflightReadySummary = func(string) (bool, string) { return false, "missing" }
+	initial, err := runHostSetup(ctx, cfg, true, probe, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(cfg.SetupStateFile)
+	if r, err := completeBirthSetup(ctx, cfg, true, probe); err == nil || r.Applied {
+		t.Fatal(r)
+	}
+	probe.PreflightReadySummary = ready
+	boot := probe.CheckHostBootID
+	probe.CheckHostBootID = func() string { return "changed" }
+	if _, err := completeBirthSetup(ctx, cfg, true, probe); err == nil {
+		t.Fatal("accepted changed boot")
+	}
+	probe.CheckHostBootID = boot
+	if r, err := completeBirthSetup(ctx, cfg, false, probe); err != nil || r.Report.EligibleForSharedScaling || r.Applied {
+		t.Fatal(r, err)
+	}
+	if after, _ := os.ReadFile(cfg.SetupStateFile); string(before) != string(after) {
+		t.Fatal("lost birth state")
+	}
+	for i := range 2 {
+		r, err := completeBirthSetup(ctx, cfg, true, probe)
+		if err != nil || r.Applied != (i == 0) || r.State.StartedAt != initial.State.StartedAt || !r.Report.EligibleForSharedScaling || birthHostReady(ctx, cfg, probe) != nil {
+			t.Fatal(r, err)
+		}
+	}
+}
