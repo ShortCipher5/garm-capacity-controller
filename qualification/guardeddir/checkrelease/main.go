@@ -167,6 +167,9 @@ func check(args []string) error {
 	if len(args) > 0 && args[0] == "--turnover" {
 		return verifyTurnover(args[1:], false)
 	}
+	if len(args) == 1 && args[0] == "--pair-inventory" {
+		return checkInventory(os.Stdin, os.Stdout)
+	}
 	if len(args) > 0 && args[0] == "--pair" {
 		return verifyTurnover(args[1:], true)
 	}

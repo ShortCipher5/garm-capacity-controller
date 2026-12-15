@@ -67,6 +67,7 @@ def profile(raw, expected, revision):
     need(pin(expected) and sha(raw) == expected, "profile_not_approved")
     p = decode(raw)
     need(pin(revision, 40) and revision == p["revision"] and pin(p["witness_key"])
+         and pin(p["control_key"]) and p["control_key"] != p["witness_key"]
          and pin(p["build"]) and pin(p["checker"]) and p["lane"] == "controlled_test_lane"
          and set(p["binaries"]) == set(REQUIRED_BINARIES) and all(pin(x) for x in p["binaries"].values())
          and set(p["targets"]) == {"a", "b"} and positive_id(p["app_id"]), "candidate_not_approved")
@@ -76,7 +77,7 @@ def profile(raw, expected, revision):
         need(positive_id(t["repo_id"])
              and positive_id(t["workflow_id"]) and t["ref"] == TAG and pin(t["identity"]) and pin(t["owner_public_key"])
              and pin(t["custodian_public_key"]) and re.fullmatch("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", t["boot"])
-             and pin(t["boot"].replace("-", ""), 32) and len({t["owner_public_key"], t["custodian_public_key"], p["witness_key"]}) == 3
+             and pin(t["boot"].replace("-", ""), 32) and len({t["owner_public_key"], t["custodian_public_key"], p["witness_key"], p["control_key"]}) == 4
              and all(isinstance(x, str) and x.strip() for x in (t["host"], t["pool"], p["group"], p["controller"])),
              "invalid_target")
     need(all(a[k] != b[k] for k in ("repo_id", "host", "identity", "pool", "boot"))
@@ -99,13 +100,14 @@ def verify_signature(public, raw, signature):
 
 class Control:
     def __init__(self, p, case, scope):
-        self.public, self.case, self.scope = p["witness_key"], case, scope
+        self.public, self.case, self.scope = p["control_key"], case, scope
+        self.witness = p["witness_key"]
         self.transcript = hashlib.sha256()
 
     def __call__(self, op):
         req = dict(op=op, case=self.case, profile=self.scope, nonce=secrets.token_hex(32))
         with socket.socket(socket.AF_UNIX) as s:
-            s.settimeout(10)
+            s.settimeout(45)
             s.connect(str(ROOT/"control.sock"))
             _, uid, _ = struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
             need(uid == 0, "untrusted_control_peer")
@@ -119,7 +121,19 @@ class Control:
              "stale_or_unbound_control")
         self.transcript.update(bytes.fromhex(reply["signature"]))
         need(data.get("inventory") != "blocked", "physical_inventory_not_reconciled")
-        need(data["status"] == "ok", "control_not_ready")
+        detail = data.get("reason")
+        safe = {"observer_unavailable","trial_held","physical_inventory_not_reconciled_a",
+                "physical_inventory_not_reconciled_b","insufficient_connection_lease",
+                "scope_readiness_or_occupancy","revocation_unconfirmed","unexpected_installation",
+                "unexpected_grant","issuer_failed","stale_observation","trial_hold_mismatch"}
+        need(data["status"] == "ok", detail if detail in safe else "control_not_ready")
+        proof = reply["observation"]
+        verify_signature(self.witness, encode(proof["data"]), proof["signature"])
+        observed = proof["data"]
+        need(encode(observed["request"]) == encode(req) and 0 <= age(observed["at"]) <= 20
+             and observed["status"] == "ok" and
+             encode({k: v for k, v in data.items() if k not in ("grants", "token_hashes")}) == encode(observed),
+             "unbound_independent_observation")
         # App installation tokens are transient. Never persist even a signed response.
         tokens = reply.get("tokens", {})
         need({k: sha(v.encode()) for k, v in tokens.items()} == data.get("token_hashes", {}),
@@ -128,6 +142,7 @@ class Control:
 
 
 def ready(p, d, counts, seconds):
+    need(0 <= age(d["at"]) <= 20, "stale_control")
     need(d.get("inventory") == "complete" and set(d["hosts"]) == {"a", "b"},
          "physical_inventory_not_reconciled")
     for slot, t in p["targets"].items():
@@ -154,7 +169,7 @@ def dispatch(t, slot, case, token):
         pass
 
 
-def observe(t, slot, case, get, opened):
+def observe(t, slot, case, get, opened, *, before_dispatch=False):
     repo, wf, commit = t["repo"], t["workflow_id"], t["sha"]
     listing = get(f"/repos/{repo}/actions/workflows/{wf}/runs?event=workflow_dispatch"
                   f"&head_sha={commit}&created=%3E%3D{opened}&per_page=100")
@@ -166,6 +181,7 @@ def observe(t, slot, case, get, opened):
     if not matches:
         return None
     need(len(matches) == 1 and positive_id(matches[0]), "ambiguous_dispatch")
+    need(not before_dispatch, "existing_case")
     stem = f"/repos/{repo}/actions/runs/{matches[0]}"
     run = get(stem)
     need(run["event"] == "workflow_dispatch" and run["head_branch"] == TAG and positive_id(run["workflow_id"]) and
@@ -173,6 +189,7 @@ def observe(t, slot, case, get, opened):
          parse_time(opened) <= parse_time(run["created_at"]) <= now(), "unexpected_run")
     jobs = get(stem+"/attempts/1/jobs?per_page=100")
     if jobs["total_count"] == 0 and jobs["jobs"] == []:
+        need(run.get("status") != "completed", "run_ended_without_job")
         return None
     need(len(jobs["jobs"]) == 1, "unexpected_jobs")
     identity = dict(repo=repo, repo_id=t["repo_id"], run_head_sha=commit, run_id=matches[0],
@@ -189,7 +206,8 @@ def binding(job):
 
 def active(d, a):
     target = d["installed"]["targets"]["a"]
-    need(all(d["placement"][k] == target[k] for k in ("host", "boot", "pool", "repo_id", "workflow_id"))
+    keys = ("host", "boot", "pool", "repo_id", "workflow_id")
+    need(encode([d["placement"][k] for k in keys]) == encode([target[k] for k in keys])
          and positive_id(a["runner_id"]) and encode(d["assigned"]) == encode(binding(a))
          and pin(d["allocation"]) and pin(d["original"]) and d["new_registration"] is True
          and d["charged_slot"] == "a" and d["creates"] == ["a"], "a_not_exclusive")
@@ -231,6 +249,8 @@ def verify_pair(p, jobs, held, queued, final, witness, rows, opened):
         created, registered, retired = (parse_time(e[k]) for k in ("created", "registered", "retired"))
         started, completed = (parse_time(job[k]) for k in ("started_at", "completed_at"))
         released = datetime.fromisoformat(row["released_at"].replace("Z", "+00:00"))
+        need(parse_time(row["started_at"]) == started and parse_time(row["completed_at"]) == completed,
+             "ledger_execution_time_mismatch")
         need(previous < created <= registered <= started < completed <= retired <= released <= now()
              and row["release_sequence"] > row["reserve_sequence"] and pin(row["receipt"]),
              "retirement_or_provisioning_order")
@@ -297,9 +317,12 @@ def trial(p, case, control, report):
                  and (not old["runner_id"] or old["runner_id"] == j["runner_id"]), "job_changed")
         jobs[slot] = j
         report["observed"][slot] = dict(run_id=j["run_id"], job_id=j["id"])
+        if phase == "in_progress" and j["status"] == phase:
+            need(positive_id(j["runner_id"]) and j["started_at"] and not j["completed_at"] and
+                 j["conclusion"] is None, "a_not_assigned")
         if phase == "queued":
             need(j["status"] == phase and type(j["runner_id"]) in (int, type(None))
-                 and j["runner_id"] in (None, 0) and j["completed_at"] is None
+                 and j["runner_id"] in (None, 0) and j["started_at"] is None and j["completed_at"] is None
                  and j["conclusion"] is None, "b_not_queued")
         elif j["status"] != phase:
             need(j["status"] in ("queued", "in_progress", "waiting", "pending"), "unexpected_job_state")
@@ -310,7 +333,7 @@ def trial(p, case, control, report):
 
     for slot in "ab":
         validate(slot)
-        need(observe(p["targets"][slot], slot, case, reader(slot), opened) is None, "existing_case")
+        need(observe(p["targets"][slot], slot, case, reader(slot), opened, before_dispatch=True) is None, "existing_case")
     for slot in "ab":
         validate(slot)
         armed, writes = control("arm_"+slot)
@@ -319,6 +342,8 @@ def trial(p, case, control, report):
         if slot == "b":
             held = armed
             active(held, jobs["a"])
+        if slot == "b":
+            need(read("a", "in_progress") is not None, "a_no_longer_active")
         need(0 <= age(armed["at"]) <= 10, "dispatch_authorization_expired")
         report["attempted"].append(slot)
         dispatch(p["targets"][slot], slot, case, writes.pop(slot))
@@ -344,6 +369,7 @@ def trial(p, case, control, report):
         need(read(slot, "completed") is not None, "completion_changed")
     witness, rows = archived(p, case, final)
     report["jobs"] = verify_pair(p, jobs, held, queued, final, witness, rows, opened)
+    report["contention"] = dict(owned=held["at"], queued=queued["at"], charged=queued["charged_slot"])
     report["snapshot_sha256"] = witness["snapshot_sha256"]
     report["witness_sha256"] = final["witness_sha256"]
 
@@ -353,7 +379,7 @@ def close(control, report):
     need(all(d[k] is True for k in ("dispatch_stopped", "holds_restored", "tokens_revoked",
                                     "uncertain_charges_retained")), "cleanup_unconfirmed")
     report["cleanup"] = "controls_restored"
-    if d["ownership"] != "clear" or encode(d["counts"]) != encode(EMPTY):
+    if d.get("dispatch_reconciled") is not True or d["ownership"] != "clear" or encode(d["counts"]) != encode(EMPTY):
         report["cleanup"] = "operator_reconciliation_required"
         raise Stop("resources_unresolved")
 

@@ -145,7 +145,8 @@ func verifyTurnover(args []string, pair bool) error {
 				if err != nil || gen == 0 || generation != gen || epoch < 1 || (!pair && epoch != int64(1+i/2)) || reserve <= previous || reserve >= seq {
 					return errTurnover
 				}
-				if err := checkJob(db, j, r, reserve, seq, at); err != nil {
+				var completed jobEvent
+				if err := checkJob(db, j, r, reserve, seq, at, &completed); err != nil {
 					return err
 				}
 				if pair {
@@ -164,6 +165,7 @@ func verifyTurnover(args []string, pair bool) error {
 					previous = seq
 					return json.NewEncoder(&report).Encode(map[string]any{
 						"controller": a.Controller, "host": a.Host, "boot": a.BootID, "pool": a.GARMPoolID, "group": a.GroupID,
+						"started_at": completed.Started.UTC(), "completed_at": completed.Completed.UTC(),
 						"reserve_sequence": reserve, "release_sequence": seq, "receipt": digest, "released_at": at,
 						"allocation": a.Digest(), "original": j.Binding.OriginalSHA,
 					})
@@ -193,7 +195,7 @@ func verifyTurnover(args []string, pair bool) error {
 	return nil
 }
 
-func checkJob(db *sql.DB, j witnessJob, r releaseRecord, reserve, release int64, at string) error {
+func checkJob(db *sql.DB, j witnessJob, r releaseRecord, reserve, release int64, at string, completed *jobEvent) error {
 	var raw []byte
 	var digest, source, instance, claimed string
 	var claimSeq int64
@@ -233,5 +235,6 @@ func checkJob(db *sql.DB, j witnessJob, r releaseRecord, reserve, release int64,
 		end.Observed.Before(start.Observed) || end.Observed.Before(end.Completed) || end.Observed.After(released) || !start.Started.Equal(end.Started) || end.Completed.Before(end.Started) || end.Conclusion != "success" {
 		return errTurnover
 	}
+	*completed = end
 	return nil
 }

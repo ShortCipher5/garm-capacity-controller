@@ -25,7 +25,7 @@ class Pair(unittest.TestCase):
     def setUp(self):
         self.p = dict(controller="controller", group="group", revision="1"*40, lane="controlled_test_lane",
                       binaries={s: h(s) for s in q.REQUIRED_BINARIES}, app_id=33,
-                      checker=h("checker"), build=h("build"), witness_key=h("observer"), targets={})
+                      control_key=h("control"), checker=h("checker"), build=h("build"), witness_key=h("observer"), targets={})
         self.events, self.rows = {}, []
         self.witness = dict(revision=self.p["revision"], jobs=[], snapshot_sha256=h("backup"))
         for i, slot in enumerate("ab"):
@@ -37,6 +37,7 @@ class Pair(unittest.TestCase):
             bind = dict(run_id=40+i, job_id=50+i, runner_id=60+i)
             self.witness["jobs"].append(dict(**bind, binding=t, repository_id=10+i, workflow_id=20+i, attempt=1))
             row = dict(controller="controller", group="group", host=t["host"], pool=t["pool"], boot=t["boot"],
+                       started_at=at(3+i*10), completed_at=at(8+i*10),
                        allocation=h(70+i), original=h(80+i), reserve_sequence=2*i+1,
                        release_sequence=2*i+2, receipt=h(i), released_at=at(10+10*i))
             self.rows.append(row)
@@ -51,7 +52,7 @@ class Pair(unittest.TestCase):
         self.edit = lambda op, d: None
         self.early = False
 
-    def observe(self, t, slot, case, get, opened):
+    def observe(self, t, slot, case, get, opened, **kwargs):
         if "arm_a" not in self.ops:
             return None
         i = int(slot == "b")
@@ -87,7 +88,7 @@ class Pair(unittest.TestCase):
             d.update(settled=True, events=self.events, creates=["a","b"], registrations=["a","b"],
                      continuous_custody=True, peaks=q.ONE, witness_sha256=h("w"))
         if op == "close":
-            d.update(holds_restored=True, tokens_revoked=True, dispatch_stopped=True,
+            d.update(dispatch_reconciled=True, holds_restored=True, tokens_revoked=True, dispatch_stopped=True,
                      uncertain_charges_retained=True, ownership="clear")
         self.edit(op, d)
         return d, tokens
@@ -153,6 +154,17 @@ class Pair(unittest.TestCase):
                 read()
             obj[key] = old
 
+    def test_existing_case_before_job_materializes(self):
+        row = dict(display_title=f"garm-qual-{CASE}-a", id=123)
+        with self.assertRaisesRegex(q.Stop, "existing_case"):
+            q.observe(self.p["targets"]["a"],"a",CASE,
+                lambda _:dict(total_count=1,workflow_runs=[row]),at(0),before_dispatch=True)
+
+    def test_missing_dispatch_reconciliation(self):
+        self.edit = lambda op,d: d.update(dispatch_reconciled=False) if op=="close" else None
+        self.assertRaisesRegex(q.Stop,"resources_unresolved",self.exercise)
+        self.assertEqual(self.report["cleanup"],"operator_reconciliation_required")
+
     def test_duplicate_readback(self):
         row = dict(display_title=f"garm-qual-{CASE}-a", id=123)
         with self.assertRaisesRegex(q.Stop, "ambiguous"):
@@ -162,6 +174,11 @@ class Pair(unittest.TestCase):
     def test_early_b(self):
         self.early = True
         with self.assertRaisesRegex(q.Stop, "b_not_queued"):
+            self.exercise()
+
+    def test_disagreeing_ledger_clock(self):
+        self.rows[1]["started_at"] = at(14)
+        with self.assertRaisesRegex(q.Stop, "ledger_execution_time"):
             self.exercise()
 
     def test_missing_retirement(self):

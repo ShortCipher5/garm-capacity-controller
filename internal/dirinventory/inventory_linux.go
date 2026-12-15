@@ -153,38 +153,45 @@ type envelope struct {
 }
 
 func (c *Client) Inventory(ctx context.Context) (Observation, error) {
+	o, _, err := c.InventoryEvidence(ctx)
+	return o, err
+}
+
+// InventoryEvidence retains the exact successful challenge bytes for an
+// independent installed witness. A failed challenge never returns evidence.
+func (c *Client) InventoryEvidence(ctx context.Context) (Observation, []byte, error) {
 	var zero Observation
 	if ctx == nil || c == nil {
-		return zero, ErrIncomplete
+		return zero, nil, ErrIncomplete
 	}
 	var nonce [32]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
-		return zero, err
+		return zero, nil, err
 	}
 	chal := hex.EncodeToString(nonce[:])
 	at := time.Now().UTC()
 	r, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(c.cfg.Endpoint, "/")+Path, nil)
 	if err != nil {
-		return zero, err
+		return zero, nil, err
 	}
 	r.Header.Set("X-Garm-Inventory-Challenge", chal)
 	resp, err := c.http.Do(r)
 	if err != nil {
-		return zero, ErrIncomplete
+		return zero, nil, ErrIncomplete
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil || len(b) > limit || resp.StatusCode != 200 {
-		return zero, ErrIncomplete
+		return zero, nil, ErrIncomplete
 	}
 	var out envelope
 	d := json.NewDecoder(strings.NewReader(string(b)))
 	d.DisallowUnknownFields()
 	if d.Decode(&out) != nil || d.Decode(new(any)) != io.EOF || out.Challenge != chal || out.Observation.Host != c.cfg.Host || out.Observation.HostIdentitySHA256 != c.cfg.HostIdentitySHA256 || !out.Observation.Complete() {
-		return zero, ErrIncomplete
+		return zero, nil, ErrIncomplete
 	}
 	out.Observation.ObservedAt = at
-	return out.Observation, nil
+	return out.Observation, b, nil
 }
 func Handler(readerLeaf string, read func(context.Context) (Observation, error)) (http.Handler, error) {
 	if !digest(readerLeaf) || read == nil {
