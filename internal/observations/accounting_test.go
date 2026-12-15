@@ -64,6 +64,16 @@ func TestAccountingAcrossArchiveRestart(t *testing.T) {
 	if r.Jobs != 5 || r.Measured != 1 || r.Excluded["Overlapping ownership"] != 2 || r.Excluded["Conflicting attempt"] != 1 || r.Usage[0].Group != "historic" || r.Usage[0].Seconds != 60 || r.Hosts[0].Physical != 240 || r.Hosts[0].Matched != 60 {
 		t.Fatalf("%+v", r)
 	}
+	// All three host rows fall outside the workload evaluator's page budget.
+	window, err := reader.Query(ctx, Filter{WorkloadWindow: true, Limit: 20, From: f.From, Until: f.Until, Synthetic: f.Synthetic})
+	if err != nil || len(window.Events) != 20 || window.NextBefore != 0 {
+		t.Fatalf("job window includes unrelated telemetry: %d %v %v", len(window.Events), window.NextBefore, err)
+	}
+	for _, e := range window.Events {
+		if e.JobID == "" {
+			t.Fatal(e)
+		}
+	}
 	f.Repository = "one"
 	if _, err = reader.Query(ctx, f); err != ErrInvalid {
 		t.Fatal("partial fleet scope", err)

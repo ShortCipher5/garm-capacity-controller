@@ -8,6 +8,8 @@ import {
   storage,
   pressureRanking,
   phaseReview,
+  explainPerformance,
+  sizingReviews,
 } from "./workload-study.js";
 export function WorkloadStudy({
   jobs,
@@ -56,8 +58,61 @@ export function WorkloadStudy({
     </button>
   );
   const pressure = storage(events, asOf);
+  const sizing = partial ? [] : sizingReviews(jobs, asOf);
   return (
     <>
+      <details>
+        <summary>Runner sizing opportunities ({sizing.length})</summary>
+        <p>
+          At least six independent, fully measured first successes within 30
+          days on the same server, group, workflow revision, matrix leg and
+          profile. The most recent job is held out. Each percentage compares the
+          highest sampled peak with its recorded reservation.
+        </p>
+        {partial ? (
+          <p>Load all pages to compare sizing.</p>
+        ) : sizing.length ? (
+          <Grid
+            head={[
+              "Workflow / leg",
+              "Host / profile",
+              "Runs",
+              "Peak CPU / RAM / disk",
+              "Next step",
+              "Holdout",
+            ]}
+            rows={sizing
+              .slice(0, 20)
+              .map(({ latest: j, peaks, count, reason }) => [
+                [
+                  j.rows[0]?.synthetic ? "Synthetic" : null,
+                  j.repository,
+                  j.workflow,
+                  j.logical_job,
+                  j.matrix,
+                ]
+                  .filter(Boolean)
+                  .join(" / "),
+                [j.server, j.profile, j.profile_revision].join(" / "),
+                count,
+                peaks.map((p) => number(100 * p) + "%").join(" / "),
+                reason,
+                inspect(j),
+              ])}
+          />
+        ) : (
+          <p>
+            No qualifying opportunities in this selection. Check coverage,
+            headroom and comparable runs.
+          </p>
+        )}
+        <p>
+          Inspect the holdout and compare proposed limits against training peaks
+          before reviewing <a href="#profiles">runner profiles</a>. Short bursts
+          can be missed. Verify duration and failure rates with a matched trial
+          before rollout. No policy is changed here.
+        </p>
+      </details>
       <details>
         <summary>Where time and memory go</summary>
         <label>
@@ -377,5 +432,24 @@ export function Phases({ job, Grid, number }) {
       head={["Phase", "Seconds", "Confidence"]}
       rows={phaseReview(job).map(([k, v, why]) => [k, number(v), why])}
     />
+  );
+}
+
+export function PerformanceSummary({ job, scores }) {
+  const reasons = explainPerformance(job, scores);
+  return (
+    <section aria-label="Review the performance change">
+      {reasons.length > 0 && (
+        <ul>
+          {reasons.map((message) => (
+            <li key={message}>{message}</li>
+          ))}
+        </ul>
+      )}
+      <p>
+        These comparisons cannot establish a cause. Verify the original steps
+        and runner history before changing capacity.
+      </p>
+    </section>
   );
 }

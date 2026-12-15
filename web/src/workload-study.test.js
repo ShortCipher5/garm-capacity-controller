@@ -242,3 +242,95 @@ test("rankings preserve zero, conflicting and absent observations with distinct 
     0,
   );
 });
+
+import { explainPerformance, sizingReviews } from "./workload-study.js";
+import { anomalyReview } from "./anomalies.js";
+
+test("compare registration, cleanup and guest throttling independently, suppress reset counters", () => {
+  const events = [];
+  for (let i = 0; i < 6; i++) {
+    const id = String(i);
+    const base = job(i, { at: end - day + i * 200000 });
+    const add = (kind, offset, extra = {}) =>
+      events.push({
+        ...base,
+        job_id: id,
+        kind,
+        occurred_at: new Date(base.at + offset * 1000).toISOString(),
+        source: "fixture",
+        confidence: "provider",
+        runner_id: "runner-" + id,
+        request_id: "req-" + id,
+        ...extra,
+      });
+    const delay = i === 5 ? 30 : 2;
+    add("guest_ready", -1 - delay);
+    add("registered", -1);
+    add("execution_started", 0);
+    add("completed", 100, { result: "success" });
+    add("cleanup", 100);
+    add("terminated", 100 + delay);
+    add("started_observed", -1 - delay);
+    add("registration_observed", -1);
+    add("released", 100 + delay);
+    for (let n = 0; n <= 10; n++)
+      add("sample", 10 * n, { sample: { throttled_nanos: n * delay * 1e8 } });
+  }
+  const j = jobEvidence(events);
+  const scores = anomalyReview(j, end).get(j[0]);
+  assert.deepEqual(
+    scores.filter((s) => s.flagged).map((s) => s.label),
+    [
+      "Registration s",
+      "Cleanup s",
+      "DIR start to registration s",
+      "Completion to release s",
+      "Guest throttle s",
+    ],
+  );
+  assert.match(
+    explainPerformance(j[0], scores).join(" "),
+    /Guest CPU throttling/,
+  );
+  const prepared=jobEvidence([...events,{...events.at(-1),kind:"prepared_hit",sample:undefined}]);
+  assert.ok(!anomalyReview(prepared,end).get(prepared[0]).some(s=>s.label.includes("egistration")));
+  events.at(-1).sample.throttled_nanos = 1;
+  const reset = jobEvidence(events);
+  assert.equal(
+    anomalyReview(reset, end)
+      .get(reset[0])
+      .some((s) => s.label === "Guest throttle s"),
+    false,
+  );
+});
+
+test("sizing requires independent execution, consistent host, held-out fit and adequate measurements", () => {
+  const list = Array.from({ length: 6 }, (_, i) =>
+    job(i, {
+      at: end - day + i * 200000,
+      resources: { cpu_millis: 1000, memory_bytes: 2000, disk_bytes: 3000 },
+      stats: {
+        cpu_millis: { peak: 400 },
+        memory_bytes: { peak: 700 },
+        disk_bytes: { peak: 400 },
+      },
+    }),
+  );
+  assert.match(sizingReviews(list, end)[0].reason, /smaller/);
+  for (const change of [
+    { server: "other" },
+    { attempt: 2 },
+    { run_id: list[0].run_id },
+    { rows: [{ synthetic: true }] },
+    { adequate: false },
+    { stats: { ...list[5].stats, throttled_nanos: { delta: 1 } } },
+  ]) {
+    assert.equal(
+      sizingReviews([...list.slice(0, 5), { ...list[5], ...change }], end)
+        .length,
+      0,
+    );
+  }
+  for (const j of list.slice(3)) j.stats.memory_bytes.peak = 1900;
+  assert.equal(sizingReviews(list, end)[0].nearMemory, 3);
+});

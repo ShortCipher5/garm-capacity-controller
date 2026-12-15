@@ -14,7 +14,7 @@ func anomalyFixture(at time.Time, i, duration int, cpu int64) []observations.Eve
 	id := fmt.Sprint(i)
 	start := at.Add(time.Duration(i-40) * 10 * time.Minute)
 	event := func(kind string, seconds int) observations.Event {
-		return observations.Event{Kind: kind, OccurredAt: start.Add(time.Duration(seconds) * time.Second), Repository: "fixture", JobID: id, Workflow: "test", Revision: "v1", LogicalJob: "unit", Matrix: "none", Group: "build", Profile: "small", ProfileRevision: "v2", Server: "demo", Attempt: 1, RunID: id, Confidence: "provider"}
+		return observations.Event{Kind: kind, OccurredAt: start.Add(time.Duration(seconds) * time.Second), Repository: "fixture", JobID: id, RunnerID: "runner-" + id, RequestID: "req-" + id, Workflow: "test", Revision: "v1", LogicalJob: "unit", Matrix: "none", Group: "build", Profile: "small", ProfileRevision: "v2", Server: "demo", Attempt: 1, RunID: id, Confidence: "provider"}
 	}
 	completed := event("completed", duration)
 	completed.Result = "success"
@@ -46,7 +46,7 @@ func TestWorkloadAnomalyJournal(t *testing.T) {
 	run := func(events []observations.Event) []Incident {
 		now = now.Add(time.Second)
 		signals := map[signal]bool{}
-		input := evaluation{measured: map[signal]time.Time{}, evidence: map[signal]string{}}
+		input := evaluation{workload: map[signal]*WorkloadReference{}, measured: map[signal]time.Time{}, evidence: map[signal]string{}}
 		m.config.scoreWorkloads(now, events, signals, input)
 		if err := m.evaluateInput(now, signals, nil, nil, input); err != nil {
 			t.Fatal(err)
@@ -60,7 +60,7 @@ func TestWorkloadAnomalyJournal(t *testing.T) {
 		t.Fatal(got)
 	}
 	m = open()
-	if got := run(rows); len(got) != 1 || got[0].Unknown {
+	if got := run(rows); len(got) != 1 || got[0].Workload == nil || got[0].Workload.JobID != "5" || got[0].Unknown {
 		t.Fatal(got)
 	}
 	if got := run(nil); !got[0].Unknown || got[0].Recovered != nil {
@@ -156,5 +156,78 @@ func TestWorkloadAnomalyOptIn(t *testing.T) {
 		if cfg.defaults() {
 			t.Fatalf("accepted %d", percent)
 		}
+	}
+}
+
+func TestWorkloadAnomalyPhaseAndGuestEvidence(t *testing.T) {
+	at := time.Now().UTC()
+	var rows []observations.Event
+	for i := 0; i < 6; i++ {
+		span := 2
+		if i == 5 {
+			span = 20
+		}
+		run := anomalyFixture(at, i, 100, 100)
+		for n := 2; n < len(run); n++ {
+			v := int64(n-2) * int64(span) * 100000000
+			run[n].Sample.ThrottledNanos = &v
+		}
+		for kind, seconds := range map[string]int{"guest_ready": -1 - span, "registered": -1, "cleanup": 100, "terminated": 100 + span, "started_observed": -1 - span, "registration_observed": -1, "released": 100 + span} {
+			e := run[0]
+			e.Kind = kind
+			e.OccurredAt = e.OccurredAt.Add(time.Duration(seconds) * time.Second)
+			run = append(run, e)
+		}
+		hit := run[0]
+		hit.Kind = "prepared_hit"
+		j, ok := workloadEvidence(append(append([]observations.Event{}, run...), hit))
+		if !ok || j.values["Registration s"] != 0 || j.values["DIR start to registration s"] != 0 || j.values["Cleanup s"] == 0 {
+			t.Fatal("prepared standby must not contaminate latency", j)
+		}
+		rows = append(rows, run...)
+	}
+	signals := map[signal]bool{}
+	input := evaluation{measured: map[signal]time.Time{}, evidence: map[signal]string{}, workload: map[signal]*WorkloadReference{}}
+	IncidentConfig{AnomalyPercent: 30}.scoreWorkloads(at, rows, signals, input)
+	found := 0
+	for k, flag := range signals {
+		if !flag {
+			continue
+		}
+		found++
+		ref := input.workload[k]
+		if ref == nil || ref.Repository != "fixture" || ref.JobID != "5" || ref.RunID != "5" || ref.Attempt != 1 || ref.Synthetic || !strings.Contains(input.evidence[k], "+900.0%") {
+			t.Fatal(k, ref, input.evidence[k])
+		}
+	}
+	if found != 5 {
+		t.Fatal(signals)
+	}
+	run := anomalyFixture(at, 10, 100, 100)
+	for n := 2; n < len(run); n++ {
+		v := int64(n % 6)
+		run[n].Sample.ThrottledNanos = &v
+	}
+	j, ok := workloadEvidence(run)
+	if _, known := j.values["Guest throttle s"]; !ok || known || j.values["CPU mCPU"] != 100 {
+		t.Fatal("counter reset should suppress throttle comparison only", j)
+	}
+}
+
+func TestWorkloadAnomalyOverlapExcludesIncompleteForeignJob(t *testing.T) {
+	now := time.Now().UTC()
+	var rows []observations.Event
+	for i := 0; i < 6; i++ {
+		rows = append(rows, anomalyFixture(now, i, 100, 100)...)
+	}
+	foreign := rows[0]
+	foreign.Repository = "unrelated"
+	foreign.Workflow = ""
+	foreign.OccurredAt = foreign.OccurredAt.Add(time.Second)
+	signals := map[signal]bool{}
+	input := evaluation{measured: map[signal]time.Time{}, evidence: map[signal]string{}}
+	IncidentConfig{AnomalyPercent: 30}.scoreWorkloads(now, append(rows, foreign), signals, input)
+	if len(signals) != 0 {
+		t.Fatal("overlapping ownership supplied a baseline", signals)
 	}
 }

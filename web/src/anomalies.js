@@ -24,26 +24,90 @@ const metrics = [
   ["duration", "Execution s", 5],
   ["wait", "Queue s", 5],
   ["startup", "Provisioning s", 5],
+  ["registration", "Registration s", 5],
+  ["cleanup", "Cleanup s", 5],
+  ["dir_registration", "DIR start to registration s", 5],
+  ["release", "Completion to release s", 5],
+  ["throttled_nanos", "Guest throttle s", 1],
   ["cpu_millis", "CPU mCPU", 100],
   ["memory_bytes", "Memory MiB", 64],
   ["disk_bytes", "Disk MiB", 64],
   ["temp_bytes", "Temporary MiB", 64],
 ];
 
-function measured(j, field) {
+function endpoint(j, kind) {
+  const rows = j.rows.filter(
+    (e) => e.kind === kind && e.confidence !== "inferred",
+  );
+  return rows.length === 1 ? time(rows[0]) : undefined;
+}
+
+function measured(j, field, asOf) {
+  if (["registration","dir_registration","startup"].includes(field) &&
+      j.rows.some(e=>e.confidence!=="inferred" && ["prepared","preparing","prepared_hit"].includes(e.kind))) return;
+  if (field === "release") {
+    const at = endpoint(j, "released");
+    if (at >= end(j) && at <= asOf) return (at - end(j)) / 1000;
+    return;
+  }
+  if (field === "dir_registration") {
+    const a = endpoint(j, "started_observed"),
+      b = endpoint(j, "registration_observed");
+    if (b >= a && b <= j.at) return (b - a) / 1000;
+    return;
+  }
+  if (field === "registration") {
+    const start = endpoint(j, "guest_ready"),
+      registered = endpoint(j, "registered");
+    if (registered >= start && registered <= j.at)
+      return (registered - start) / 1000;
+    return;
+  }
+  if (field === "startup")
+    return endpoint(j, "available") <= j.at ? j.startup : undefined;
+  if (field === "cleanup")
+    return endpoint(j, "cleanup") >= end(j) && endpoint(j, "terminated") <= asOf
+      ? j.cleanup
+      : undefined;
   if (field in j) return j[field];
-  const points = j.rows
-    .filter(
-      (e) => e.confidence !== "inferred" && Number.isFinite(e.sample?.[field]),
-    )
-    .map(time)
-    .filter((at) => at >= j.at && at <= end(j));
+  const rows = j.rows.filter(
+    (e) =>
+      e.confidence !== "inferred" &&
+      Number.isFinite(e.sample?.[field]) &&
+      time(e) >= j.at &&
+      time(e) <= end(j),
+  );
+  const points = rows.map(time);
+  if (
+    new Set(rows.map((e) => e.source)).size !== 1 ||
+    new Set(points).size !== points.length
+  )
+    return;
   const bounds = [j.at, ...points, end(j)];
   if (
     new Set(points).size < 10 ||
     bounds.slice(1).some((at, i) => at - bounds[i] > j.duration * 100)
   )
     return;
+  if (field === "throttled_nanos") {
+    const delta = j.stats[field]?.delta;
+    if (
+      !Number.isSafeInteger(delta) ||
+      delta < 0 ||
+      rows.some(
+        (e) =>
+          !Number.isSafeInteger(e.sample[field]) ||
+          e.confidence !== "provider" ||
+          !e.server ||
+          !e.runner_id ||
+          !e.request_id ||
+          !e.run_id ||
+          !e.attempt,
+      )
+    )
+      return;
+    return delta / 1e9;
+  }
   return j.stats[field]?.peak / (field === "cpu_millis" ? 1 : 1048576);
 }
 
@@ -103,7 +167,7 @@ export function anomalyReview(jobs, asOf, percent = 30) {
       ["success", "failure"].includes(outcome(j)),
   );
   const values = new Map(
-    valid.map((j) => [j, metrics.map(([field]) => measured(j, field))]),
+    valid.map((j) => [j, metrics.map(([field]) => measured(j, field, asOf))]),
   );
   const key = (j) => [j.rows[0].synthetic, ...identity.map((k) => j[k])];
   for (const [, group] of grouped(valid, (j) => JSON.stringify(key(j)))) {
@@ -114,7 +178,7 @@ export function anomalyReview(jobs, asOf, percent = 30) {
       const list = previous.get(id) || [];
       const scores = [];
       if (first(j)) {
-        for (const [index, [, label, floor]] of metrics.entries()) {
+        for (const [index, [field, label, floor]] of metrics.entries()) {
           const v = values.get(j)[index];
           if (!Number.isFinite(v)) continue;
           const seen = new Set([j.run_id]),
@@ -124,6 +188,8 @@ export function anomalyReview(jobs, asOf, percent = 30) {
             if (
               !first(r) ||
               end(r) >= j.at ||
+              (field === "cleanup" && !(endpoint(r, "terminated") < j.at)) ||
+              (field === "release" && !(endpoint(r, "released") < j.at)) ||
               seen.has(r.run_id) ||
               !Number.isFinite(values.get(r)[index])
             )
@@ -188,7 +254,7 @@ export function anomalyReview(jobs, asOf, percent = 30) {
         const r = successes[n];
         if (JSON.stringify(placement(r)) !== JSON.stringify(placement(prior)))
           break;
-        if (!seen.has(r.run_id)) block.push(r);
+        if (end(r) < j.at && !seen.has(r.run_id)) block.push(r);
         seen.add(r.run_id);
       }
       const score = comparison(

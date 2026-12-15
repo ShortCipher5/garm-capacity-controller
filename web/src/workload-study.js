@@ -42,6 +42,8 @@ export function coverageReason(j, now) {
   if (!j.adequate || !j.resources) return "Insufficient measurements";
   if (now - (j.at + j.duration * 1000) > 30 * 86400000)
     return "Expired · older than 30 days";
+  if (j.stats.throttled_nanos?.delta > 0)
+    return "Guest CPU throttling observed";
   if (j.stats.memory_stall_bp?.peak > 0 || j.stats.oom_kills?.peak > 0)
     return "Memory pressure observed";
   return "Comparable";
@@ -103,6 +105,7 @@ export function periods(jobs, end, days) {
       j.revision,
       j.logical_job,
       j.matrix,
+      ...(j.rows[0]?.synthetic ? ["Synthetic"] : []),
     ]),
   )
     .map(([k, list]) => {
@@ -158,6 +161,8 @@ export function experiment(jobs, original, alternative, threshold) {
         j.matrix,
         j.run_id,
         j.server,
+        j.group,
+        Boolean(j.rows[0]?.synthetic),
       ]),
   )) {
     const select = (k) =>
@@ -170,7 +175,8 @@ export function experiment(jobs, original, alternative, threshold) {
       a.length !== 1 ||
       b.length !== 1 ||
       a[0].attempt >= b[0].attempt ||
-      a[0].at >= b[0].at
+      a[0].at >= b[0].at ||
+      (complete(a[0]) && a[0].at + a[0].duration * 1000 >= b[0].at)
     )
       continue;
     const x = a[0],
@@ -202,6 +208,12 @@ export function phaseReview(job) {
   const facts = job.rows.filter((e) => e.confidence !== "inferred");
   const phases = [
     ["Guest startup", "started", "guest_ready"],
+    [
+      "DIR start to registration observations",
+      "started_observed",
+      "registration_observed",
+    ],
+    ["Completion to verified release", "completed", "released"],
     ["Registration", "guest_ready", "registered"],
     ["Availability", "registered", "available"],
     ["Awaiting job", "available", "assigned"],
@@ -218,6 +230,9 @@ export function phaseReview(job) {
       b = endpoint(to);
     if (!a || !b) return [label, null, "Missing or ambiguous endpoint"];
     if (time(b) < time(a)) return [label, null, "Clock or order conflict"];
+    if (["guest_ready","started_observed"].includes(from) &&
+        facts.some(e=>["prepared","preparing","prepared_hit"].includes(e.kind)))
+      return [label,(time(b)-time(a))/1000,"Includes possible standby · excluded from latency comparisons"];
     return [
       label,
       (time(b) - time(a)) / 1000,
@@ -385,7 +400,12 @@ export function pressureRanking(jobs, by, metric) {
     by === "workflow"
       ? ["repository", "workflow", "revision", "logical_job", "matrix"]
       : [by];
-  return grouped(jobs, (j) => JSON.stringify(keys.map((k) => j[k] || null)))
+  return grouped(jobs, (j) =>
+    JSON.stringify([
+      ...keys.map((k) => j[k] || null),
+      ...(j.rows[0]?.synthetic ? ["Synthetic"] : []),
+    ]),
+  )
     .map(([key, all]) => {
       const valid = all.filter((j) => !j.conflicts.length);
       const timed = valid.filter((j) => Number.isFinite(j.duration));
@@ -419,4 +439,187 @@ export function pressureRanking(jobs, by, metric) {
       (a, b) =>
         (b[metric] ?? -1) - (a[metric] ?? -1) || a.name.localeCompare(b.name),
     );
+}
+
+// Rank the measured differences without adding overlapping lifecycle phases.
+// Guest throttle counters are cumulative and never represent host CPU usage.
+export function explainPerformance(job, scores) {
+  const flags = scores.filter((s) => s.flagged);
+  const execution = flags.find((s) => s.label.startsWith("Execution s"));
+  const notices = [];
+  if (execution) {
+    const delta =
+      execution.center > 0
+        ? Math.round((100 * execution.delta) / execution.center)
+        : null;
+    notices.push(
+      `Execution took ${+execution.value.toFixed(2)} s versus a median of ${+execution.center.toFixed(2)} s across ${execution.count} prior runs${delta === null ? "" : " (" + (delta > 0 ? "+" : "") + delta + "%)"}. ${execution.confidence} confidence.`,
+    );
+    if (execution.label !== "Execution s")
+      notices.push(
+        "Placement changed. Compare host and profile revisions before attributing the change to workflow code.",
+      );
+    if (execution.delta < 0)
+      notices.push(
+        "This run succeeded unusually quickly. Verify expected steps, artifacts and cache hits before treating the difference as an improvement.",
+      );
+    else if (
+      !flags.some((s) =>
+        ["CPU mCPU", "Memory MiB", "Guest throttle s"].includes(s.label),
+      )
+    )
+      notices.push(
+        "Review build and test step timings. Missing CPU or pressure samples cannot exclude a host constraint.",
+      );
+  }
+  const high = (label) => flags.some((s) => s.label === label && s.delta > 0);
+  if (high("Queue s"))
+    notices.push(
+      "The wait before execution increased. Review competing work and eligible placements. Provisioning may overlap this wait.",
+    );
+  if (high("Provisioning s"))
+    notices.push(
+      "Runner startup took longer. Compare creation and guest readiness events.",
+    );
+  if (high("Registration s"))
+    notices.push(
+      "Registration after guest readiness took longer. Review the runner connection and registration evidence.",
+    );
+  if (high("DIR start to registration s"))
+    notices.push(
+      "More time elapsed between observed start and registration on DIR. This interval includes guest startup and observation delay.",
+    );
+  if (high("Completion to release s"))
+    notices.push(
+      "Capacity remained charged longer after completion. Check retirement and release receipts for this original.",
+    );
+  if (high("Cleanup s"))
+    notices.push(
+      "Cleanup after execution increased. Inspect retirement and release before assuming capacity is free.",
+    );
+  if (high("Guest throttle s"))
+    notices.push(
+      "Guest CPU throttling increased during execution. Compare this job’s allowance with shared server pressure. A longer run also gives the counter more time to increase.",
+    );
+  if (high("Memory MiB") || high("CPU mCPU"))
+    notices.push(
+      "Higher resource peaks coincided with this run. Check the job measurements against the reserved profile.",
+    );
+  if (high("Disk MiB") || high("Temporary MiB"))
+    notices.push(
+      "Storage use increased. Compare artifact and scratch sizes for this leg.",
+    );
+  if (high("Failure %") || high("Retry %"))
+    notices.push(
+      "Review failures and retried attempts separately before changing runner sizes.",
+    );
+  if (job.stats.oom_kills?.peak > 0 || job.stats.memory_stall_bp?.peak > 0)
+    notices.push(
+      "Memory pressure was observed. Inspect the guest memory limit before testing a smaller profile.",
+    );
+  return notices;
+}
+
+// Compare only like-for-like executions within a loaded period. The most
+// recent independent completion tests the direction seen in training.
+export function sizingReviews(jobs, asOf) {
+  const dimensions = [
+    "repository",
+    "workflow",
+    "revision",
+    "logical_job",
+    "matrix",
+    "server",
+    "group",
+    "profile",
+    "profile_revision",
+  ];
+  const groupedRuns = grouped(
+    jobs.filter(
+      (j) =>
+        j.at >= asOf - 30 * 86400000 &&
+        j.at <= asOf &&
+        dimensions.every((k) => j[k]),
+    ),
+    (j) =>
+      JSON.stringify([
+        Boolean(j.rows[0]?.synthetic),
+        ...dimensions.map((k) => j[k]),
+      ]),
+  );
+  const result = [];
+  for (const [, list] of groupedRuns) {
+    if (
+      list.length < 6 ||
+      new Set(list.map((j) => j.run_id)).size !== list.length
+    )
+      continue;
+    const ordered = list.slice().sort((a, b) => a.at - b.at);
+    const latest = ordered.at(-1);
+    if (
+      !ordered.every(
+        (j, i) =>
+          j.run_id &&
+          !j.conflicts.length &&
+          j.attempt === 1 &&
+          j.adequate &&
+          outcome(j) === "success" &&
+          j.duration > 0 &&
+          j.at + j.duration * 1000 <=
+            (i + 1 === list.length ? asOf : ordered[i + 1].at),
+      )
+    )
+      continue;
+    const fields = ["cpu_millis", "memory_bytes", "disk_bytes"];
+    if (
+      !fields.every(
+        (field) =>
+          latest.resources?.[field] > 0 &&
+          ordered.every(
+            (j) =>
+              j.resources?.[field] === latest.resources[field] &&
+              Number.isFinite(j.stats[field]?.peak),
+          ),
+      )
+    )
+      continue;
+    const ratios = fields.map((field) =>
+      ordered.map((j) => j.stats[field].peak / j.resources[field]),
+    );
+    const memory = ratios[1];
+    const throttle = (j) => j.stats.throttled_nanos?.delta > 0;
+    const nearMemory = memory.filter((x) => x >= 0.9).length;
+    const throttled = ordered.filter(throttle).length;
+    const row = {
+      latest,
+      count: ordered.length,
+      nearMemory,
+      throttled,
+      peaks: ratios.map((xs) => Math.max(...xs)),
+    };
+    if (nearMemory >= 3 && memory.at(-1) >= 0.9) {
+      result.push({
+        ...row,
+        reason: "Review RAM headroom · at least 90% in " + nearMemory + " jobs",
+      });
+    } else if (throttled >= 3 && throttle(latest)) {
+      result.push({
+        ...row,
+        reason: "Check CPU limits · guest throttling in " + throttled + " jobs",
+      });
+    } else if (
+      ordered.every((j) => coverageReason(j, asOf) === "Comparable") &&
+      ratios.every(
+        (xs) => xs.at(-1) <= 1.5 * percentile(xs.slice(0, -1), 0.5),
+      ) &&
+      row.peaks.every((v) => v <= 0.5)
+    ) {
+      result.push({
+        ...row,
+        reason:
+          "Preview a smaller profile · every sampled peak fits half the current reservation",
+      });
+    }
+  }
+  return result.sort((a, b) => b.latest.at - a.latest.at);
 }

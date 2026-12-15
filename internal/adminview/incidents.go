@@ -29,24 +29,35 @@ type IncidentConfig struct {
 	QueueSeconds    int64               `json:"queue_seconds"`
 	FreePercent     int64               `json:"free_percent"`
 }
+
+// WorkloadReference is captured with the same anomaly measurement that
+// opened or updated the incident. It never resolves via current pool membership.
+type WorkloadReference struct {
+	Repository string `json:"repository"`
+	JobID      string `json:"job_id"`
+	RunID      string `json:"run_id"`
+	Attempt    int64  `json:"attempt"`
+	Synthetic  bool   `json:"synthetic"`
+}
 type Incident struct {
-	Measured         *time.Time `json:"measured,omitempty"`
-	Severity         string     `json:"severity,omitempty"`
-	Action           string     `json:"action,omitempty"`
-	Evidence         string     `json:"evidence,omitempty"`
-	MaintenanceUntil *time.Time `json:"maintenance_until,omitempty"`
-	ID               uint64     `json:"id"`
-	Scope            string     `json:"scope"`
-	Rule             string     `json:"rule"`
-	Version          string     `json:"version"`
-	Opened           time.Time  `json:"opened"`
-	Last             time.Time  `json:"last"`
-	Unknown          bool       `json:"unknown"`
-	Recovered        *time.Time `json:"recovered,omitempty"`
-	Prior            uint64     `json:"prior,omitempty"`
-	Ack              string     `json:"ack,omitempty"`
-	Muted            *time.Time `json:"muted,omitempty"`
-	Operator         string     `json:"operator,omitempty"`
+	Workload         *WorkloadReference `json:"workload,omitempty"`
+	Measured         *time.Time         `json:"measured,omitempty"`
+	Severity         string             `json:"severity,omitempty"`
+	Action           string             `json:"action,omitempty"`
+	Evidence         string             `json:"evidence,omitempty"`
+	MaintenanceUntil *time.Time         `json:"maintenance_until,omitempty"`
+	ID               uint64             `json:"id"`
+	Scope            string             `json:"scope"`
+	Rule             string             `json:"rule"`
+	Version          string             `json:"version"`
+	Opened           time.Time          `json:"opened"`
+	Last             time.Time          `json:"last"`
+	Unknown          bool               `json:"unknown"`
+	Recovered        *time.Time         `json:"recovered,omitempty"`
+	Prior            uint64             `json:"prior,omitempty"`
+	Ack              string             `json:"ack,omitempty"`
+	Muted            *time.Time         `json:"muted,omitempty"`
+	Operator         string             `json:"operator,omitempty"`
 }
 type DiskSample struct {
 	Host     string    `json:"host"`
@@ -202,6 +213,7 @@ func (m *IncidentMonitor) evaluate(at time.Time, signals map[signal]bool, failur
 }
 
 type evaluation struct {
+	workload map[signal]*WorkloadReference
 	measured map[signal]time.Time
 	events   []Event
 	evidence map[signal]string
@@ -318,6 +330,7 @@ func (m *IncidentMonitor) evaluateInput(at time.Time, signals map[signal]bool, f
 		row.Severity, row.Action = incidentAdvice(row.Rule)
 		if evidence := input.evidence[signal{row.Scope, row.Rule}]; evidence != "" {
 			row.Evidence = evidence
+			row.Workload = input.workload[signal{row.Scope, row.Rule}]
 			if when, ok := input.measured[signal{row.Scope, row.Rule}]; ok {
 				row.Measured = &when
 			}
@@ -456,7 +469,7 @@ func (h *Handler) WatchIncidents(ctx context.Context, current func(context.Conte
 			}
 			evidence := map[signal]string{}
 			h.monitorSignals(c, now, view, s, signals, evidence)
-			input := evaluation{events: view.Events, evidence: evidence, measured: map[signal]time.Time{}}
+			input := evaluation{events: view.Events, evidence: evidence, measured: map[signal]time.Time{}, workload: map[signal]*WorkloadReference{}}
 			h.workloadSignals(c, now, signals, input)
 			if current(c) && c.Err() == nil {
 				var samples []DiskSample

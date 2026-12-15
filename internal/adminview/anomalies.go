@@ -22,7 +22,7 @@ func (h *Handler) workloadSignals(ctx context.Context, now time.Time, out map[si
 	gap := signal{"Fleet", "Workload history coverage gap"}
 	out[gap] = true
 	synthetic := false
-	f := observations.Filter{Limit: observations.MaxBatch, From: now.Add(-30 * 24 * time.Hour), Until: now, Synthetic: &synthetic}
+	f := observations.Filter{WorkloadWindow: true, Limit: observations.MaxBatch, From: now.Add(-30 * 24 * time.Hour), Until: now, Synthetic: &synthetic}
 	var events []observations.Event
 	for range 32 {
 		p, err := h.observations.Query(ctx, f)
@@ -48,17 +48,17 @@ func (h *Handler) workloadSignals(ctx context.Context, now time.Time, out map[si
 		}
 		f.Before = p.NextBefore
 	}
-	input.evidence[gap] = "More than 8192 retained events in 30 days. Workload comparisons withheld."
+	input.evidence[gap] = "More than 8192 retained job events in 30 days. Workload comparisons withheld."
 }
 
 type workloadKey struct{ repo, workflow, revision, leg, matrix, group, server, profile, version string }
 type workloadRun struct {
-	key        workloadKey
-	id, run    string
-	attempt    int64
-	success    bool
-	start, end time.Time
-	values     map[string]float64
+	key                              workloadKey
+	id, run                          string
+	attempt                          int64
+	success                          bool
+	start, end, terminated, released time.Time
+	values                           map[string]float64
 }
 
 func workloadEvidence(events []observations.Event) (workloadRun, bool) {
@@ -112,18 +112,42 @@ func workloadEvidence(events []observations.Event) (workloadRun, bool) {
 		return j, false
 	}
 	j.values = map[string]float64{"Execution s": j.end.Sub(j.start).Seconds()}
-	for name, pair := range map[string][2]string{"Queue s": {"queued", "execution_started"}, "Provisioning s": {"create_requested", "available"}} {
+	for name, pair := range map[string][2]string{
+		"Queue s":                     {"queued", "execution_started"},
+		"Provisioning s":              {"create_requested", "available"},
+		"Registration s":              {"guest_ready", "registered"},
+		"DIR start to registration s": {"started_observed", "registration_observed"},
+		"Completion to release s":     {"completed", "released"},
+		"Cleanup s":                   {"cleanup", "terminated"},
+	} {
 		a, b := pair[0], pair[1]
-		if counts[a] == 1 && counts[b] == 1 && !times[b].Before(times[a]) {
-			j.values[name] = times[b].Sub(times[a]).Seconds()
+		// An intentional pre-registration wait can span a prepared hit.
+		// Preserve the lifecycle timestamps without scoring that wait as latency.
+		if (a == "create_requested" || a == "guest_ready" || a == "started_observed") && (counts["prepared_hit"] > 0 || counts["prepared"] > 0 || counts["preparing"] > 0) {
+			continue
 		}
+		if counts[a] != 1 || counts[b] != 1 || times[b].Before(times[a]) {
+			continue
+		}
+		if name == "Completion to release s" {
+			j.released = times[b]
+		} else if name == "Cleanup s" {
+			if times[a].Before(j.end) {
+				continue
+			}
+			j.terminated = times[b]
+		} else if times[b].After(j.start) {
+			continue
+		}
+		j.values[name] = times[b].Sub(times[a]).Seconds()
 	}
 	// Each resource must independently cover the execution interval.
-	for _, name := range []string{"CPU mCPU", "Memory MiB", "Disk MiB", "Temporary MiB"} {
+	for _, name := range []string{"CPU mCPU", "Memory MiB", "Disk MiB", "Temporary MiB", "Guest throttle s"} {
 		previous := j.start
 		maxGap := j.end.Sub(j.start) / 10
 		n := 0
-		var peak int64
+		var peak, first, last int64
+		var source string
 		for _, e := range events {
 			if e.Sample == nil || e.OccurredAt.Before(j.start) || e.OccurredAt.After(j.end) {
 				continue
@@ -134,25 +158,38 @@ func workloadEvidence(events []observations.Event) (workloadRun, bool) {
 				v = e.Sample.MemoryBytes
 			case "Disk MiB":
 				v = e.Sample.DiskBytes
+			case "Guest throttle s":
+				v = e.Sample.ThrottledNanos
 			case "Temporary MiB":
 				v = e.Sample.TempBytes
 			}
 			if v == nil {
 				continue
 			}
-			if e.OccurredAt.Sub(previous) > maxGap {
+			// Mixed sources and duplicate timestamps cannot prove continuous
+			// consumption. A counter reset invalidates this dimension only.
+			if n == 0 {
+				first = *v
+				source = e.Source
+			}
+			if name == "Guest throttle s" && (e.Confidence != "provider" || e.RunnerID == "" || e.RequestID == "" || e.Server == "" || e.Attempt == 0 || e.RunID == "") {
 				n = 0
 				break
 			}
-			if n == 0 || e.OccurredAt.After(previous) {
-				n++
+			if e.OccurredAt.Sub(previous) > maxGap || name == "Guest throttle s" && n > 0 && e.OccurredAt.Sub(previous) > 2*time.Minute || source != e.Source || n > 0 && (!e.OccurredAt.After(previous) || name == "Guest throttle s" && *v < last) {
+				n = 0
+				break
 			}
+			last = *v
+			n++
 			previous = e.OccurredAt
 			peak = max(peak, *v)
 		}
 		if n >= 10 && j.end.Sub(previous) <= maxGap {
 			value := float64(peak)
-			if name != "CPU mCPU" {
+			if name == "Guest throttle s" {
+				value = float64(last-first) / 1e9
+			} else if name != "CPU mCPU" {
 				value /= 1 << 20
 			}
 			j.values[name] = value
@@ -167,6 +204,61 @@ func workloadMedian(values []float64) float64 {
 	return (values[(n-1)/2] + values[n/2]) / 2
 }
 
+// Incomplete executions still occupy their original. Exclude both jobs
+// when the same runner or request has overlapping execution intervals,
+// even if one job lacks the dimensions required for a baseline.
+func overlappingWorkloads(jobs map[[2]string][]observations.Event) map[[2]string]bool {
+	type interval struct {
+		key        [2]string
+		start, end time.Time
+	}
+	owners := map[[2]string][]interval{}
+	for key, rows := range jobs {
+		var start, end time.Time
+		ids := map[[2]string]bool{}
+		for _, e := range rows {
+			if e.Kind == "decision" {
+				continue
+			}
+			if e.RunnerID != "" {
+				ids[[2]string{"runner", e.RunnerID}] = true
+			}
+			if e.RequestID != "" {
+				ids[[2]string{"request", e.RequestID}] = true
+			}
+			if e.Kind == "execution_started" && (start.IsZero() || e.OccurredAt.Before(start)) {
+				start = e.OccurredAt
+			}
+			if e.Kind == "completed" && e.OccurredAt.After(end) {
+				end = e.OccurredAt
+			}
+		}
+		if start.IsZero() {
+			continue
+		}
+		if end.Before(start) {
+			end = time.Time{}
+		}
+		for id := range ids {
+			owners[id] = append(owners[id], interval{key, start, end})
+		}
+	}
+	excluded := map[[2]string]bool{}
+	for _, list := range owners {
+		sort.Slice(list, func(i, j int) bool { return list[i].start.Before(list[j].start) })
+		prior := list[0]
+		for _, j := range list[1:] {
+			if prior.end.IsZero() || prior.end.After(j.start) {
+				excluded[prior.key], excluded[j.key] = true, true
+			}
+			if !prior.end.IsZero() && (j.end.IsZero() || j.end.After(prior.end)) {
+				prior = j
+			}
+		}
+	}
+	return excluded
+}
+
 func (c IncidentConfig) scoreWorkloads(now time.Time, events []observations.Event, out map[signal]bool, input evaluation, overlap ...func(workloadRun) string) {
 	jobs := map[[2]string][]observations.Event{}
 	for _, e := range events {
@@ -178,7 +270,11 @@ func (c IncidentConfig) scoreWorkloads(now time.Time, events []observations.Even
 	}
 	groups := map[workloadKey][]workloadRun{}
 	across := map[workloadKey][]workloadRun{}
-	for _, rows := range jobs {
+	excluded := overlappingWorkloads(jobs)
+	for id, rows := range jobs {
+		if excluded[id] {
+			continue
+		}
 		if j, ok := workloadEvidence(rows); ok {
 			groups[j.key] = append(groups[j.key], j)
 			if j.success && j.attempt == 1 {
@@ -250,8 +346,21 @@ func (c IncidentConfig) scoreWorkloads(now time.Time, events []observations.Even
 					direction = "fast"
 				}
 			}
+			if input.workload != nil {
+				input.workload[key] = &WorkloadReference{Repository: k.repo, JobID: j.id, RunID: j.run, Attempt: j.attempt}
+			}
 			input.measured[key] = j.end
 			input.evidence[key] = fmt.Sprintf("Job %q · %s · %s %.2f · median %.2f · P95 %.2f · deviation %+.2f · limit ±%.2f · n=%d · %s confidence", j.id, j.end.UTC().Format(time.RFC3339), direction, value, median, p95, delta, threshold, len(history), confidence) + placement
+			if out[key] && median > 0 {
+				input.evidence[key] += fmt.Sprintf(" · %+.1f%% vs median", 100*delta/median)
+			}
+			if out[key] && name == "Execution s" {
+				for _, label := range []string{"Queue s", "Provisioning s", "Registration s", "Guest throttle s", "Cleanup s"} {
+					if v, ok := j.values[label]; ok {
+						input.evidence[key] += fmt.Sprintf(" · %s %.2f", label, v)
+					}
+				}
+			}
 			if out[key] && name == "Execution s" && len(overlap) > 0 {
 				input.evidence[key] += overlap[0](j)
 			}
@@ -275,7 +384,7 @@ func (c IncidentConfig) scoreWorkloads(now time.Time, events []observations.Even
 			seen := map[string]bool{j.run: true}
 			for _, r := range list[1:] {
 				v, ok := r.values[name]
-				if ok && r.success && r.attempt == 1 && r.end.Before(j.start) && !seen[r.run] {
+				if ok && r.success && r.attempt == 1 && r.end.Before(j.start) && (name != "Cleanup s" || r.terminated.Before(j.start)) && (name != "Completion to release s" || r.released.Before(j.start)) && !seen[r.run] {
 					history = append(history, v)
 					seen[r.run] = true
 					if len(history) == 30 {
@@ -285,7 +394,9 @@ func (c IncidentConfig) scoreWorkloads(now time.Time, events []observations.Even
 			}
 			floor := 64.
 			switch name {
-			case "Execution s", "Queue s", "Provisioning s":
+			case "Guest throttle s":
+				floor = 1
+			case "Execution s", "Queue s", "Provisioning s", "Registration s", "Cleanup s", "Completion to release s", "DIR start to registration s":
 				floor = 5
 			case "CPU mCPU":
 				floor = 100

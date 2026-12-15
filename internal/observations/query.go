@@ -9,6 +9,9 @@ import (
 
 type Filter struct {
 	Accounting bool
+	// WorkloadWindow is internal to background comparisons. Remove unrelated
+	// host telemetry before pagination so collector cadence cannot displace jobs.
+	WorkloadWindow bool
 	// IncidentWindow is an internal read projection. High-frequency allocation
 	// counters and unrelated planning events must not exhaust the monitor's
 	// bounded lifecycle page budget. Never set from an HTTP query parameter.
@@ -84,6 +87,12 @@ func (a *Archive) Query(ctx context.Context, f Filter) (Page, error) {
 		args = append(args, filter.value)
 	}
 
+	if f.WorkloadWindow {
+		if f.Until.IsZero() || f.Accounting || f.IncidentWindow || f.Coverage {
+			return Page{}, ErrInvalid
+		}
+		query += " AND job_id!='' AND confidence!='inferred'"
+	}
 	if f.Accounting {
 		if !f.From.Before(now) || !f.From.Before(f.Until) || f.Synthetic == nil || f.Until.IsZero() || f.Until.Sub(f.From) > 31*24*time.Hour || f.Before != 0 || f.IncidentWindow || f.Coverage || f.Kind+f.Server+f.Repository+f.Workflow+f.Group+f.JobID+f.Profile+f.RequestID != "" {
 			return Page{}, ErrInvalid
