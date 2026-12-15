@@ -5,6 +5,7 @@ import { OccupancyReview } from "./occupancy.jsx";
 import { RecordedReplay } from "./recorded-replay.jsx";
 import React, { useEffect, useRef, useState } from "react";
 import {
+  workflowRoutes,
   fitReview,
   grouped,
   jobEvidence,
@@ -155,6 +156,7 @@ function Decision({ event }) {
       <h4>
         Policy {d.policy_revision} · {stamp(time(event))} UTC
       </h4>
+      <p>Requested labels · {Array.isArray(event.labels) && event.labels.join(", ") || "Unavailable"}</p>
       {d.refusal && (
         <p role="alert">
           {d.refusal}. Check pool eligibility and workflow approval.
@@ -292,6 +294,7 @@ function Analysis({ events, asOf, partial }) {
       (servers.size > 1 ? " · multiple physical hosts" : "")
     );
   };
+  const routes = React.useMemo(() => workflowRoutes(events), [events]);
   const selected = job?.rows.filter((e) => e.decision).reverse() || [];
   const changed = jobs.filter(
     (j) =>
@@ -303,6 +306,14 @@ function Analysis({ events, asOf, partial }) {
   const distinct = new Set(cohort.map((j) => j.run_id).filter(Boolean));
   return (
     <>
+      <details>
+        <summary>Workflow labels and runner profile suggestions ({routes.length})</summary>
+        <p>Latest observed planning decision per job in loaded pages. A past fit requires a current eligibility check. Review the workflow and pool before changing <a href="#broker-policy">scaling groups</a>.</p>
+        {routes.length ? <Grid head={["Repository / workflow", "Revision", "Requested labels", "Jobs without verified fit", "Previously eligible routes", "Next step"]}
+          rows={routes.map(r => [(r.synthetic ? "Synthetic · " : "") + r.repository + " / " + r.workflow, r.revision || "Unknown", r.labels.join(", ") || "Unknown",
+            r.unrouted + " of " + r.jobs, r.routes.map(c => [c.server,c.pool,c.profile].filter(Boolean).join(" / ")).join(" · ") || "None observed",r.suggestion])} />
+          : <p>No archived stock placement decisions in this selection. Verify observation capture and the workflow allowlist.</p>}
+      </details>
       <p>
         {jobs.length} jobs in loaded pages ·{" "}
         {jobs.filter((j) => j.adequate).length} with sustained CPU, RAM and disk

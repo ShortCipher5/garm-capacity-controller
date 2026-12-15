@@ -111,7 +111,7 @@ try {
   };
   if(shared){
     hosts[0].fair_use={mode:"enforce",accounting:"executing",heavy_cpu_millis:3000,heavy_max:2,instant_bp:10000,preferred_bp:8000,burst_seconds:60,windows:[{minutes:180,limit_bp:5000}],warning_bp:8500,reserve_bp:500}
-    hosts[0].fair_status={runtime:{applied_millis:1500,ceiling_millis:3500,managed_millis:1300,other_millis:320,throttled_us:280000,at_ms:Date.now(),reason:"Synthetic runner boundary"},breakdown:{executing_bp:4050,system_bp:202,iowait_bp:26,steal_bp:0},held:false,warning:true,reason:"Approaching CPU allowance",observed_ms:Date.now(),windows:[{minutes:180,limit_bp:5000,average_bp:4520,remaining_seconds:518.4}]}
+    hosts[0].fair_status={runtime:{dir_slices:[{name:"garmdira.slice",pools:["example-a"]},{name:"garmdirb.slice",pools:["example-b"]}],applied_millis:1500,ceiling_millis:3500,managed_millis:1300,other_millis:320,throttled_us:280000,at_ms:Date.now(),reason:"Synthetic runner boundary"},breakdown:{executing_bp:4050,system_bp:202,iowait_bp:26,steal_bp:0},held:false,warning:true,reason:"Approaching CPU allowance",observed_ms:Date.now(),windows:[{minutes:180,limit_bp:5000,average_bp:4520,remaining_seconds:518.4}]}
   }
   const summary = {
     hosts,
@@ -346,6 +346,8 @@ try {
     await page.getByLabel("Windows · minutes=percent").fill("15=80, 180=50")
     await page.locator("#management input[name=reason]").fill("Review sustained capacity")
     await page.locator("#management").getByText(/Runner quota readback/).first().evaluate(el=>el.scrollIntoView())
+    await page.getByText(/2 commissioned DIR slices/).first().click()
+    await page.getByText(/garmdira.slice · 750 mCPU/).first().waitFor()
     await page.screenshot({path:output+"runtime-tablet.png"})
     await control.locator("xpath=ancestor::form").getByText("Review change").click()
     await page.getByText(/Proposed · .*90 full-host minutes/).waitFor()

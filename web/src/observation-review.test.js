@@ -236,3 +236,23 @@ test("attempt rates count failures and retries separately from successful run ba
   jobs.at(-1).rows[0].synthetic = true;
   assert.deepEqual(anomalyReview(jobs, Date.parse(at(6000))).get(jobs[0]), []);
 });
+
+test("workflow route suggestions use latest observed job labels and positive eligibility", async () => {
+  const {workflowRoutes} = await import("./observation-review.js");
+  const decision = {source:"stock-lane-planner",kind:"decision",confidence:"controller",repository:"1",workflow:"2",
+    labels:["Linux","self-hosted"],job_id:"10",occurred_at:"2026-02-01T00:00:00Z",sequence:1,
+    decision:{candidates:[{eligible:true,server:"server",pool:"pool",profile:"medium"},
+      {eligible:false,server:"other",pool:"pool2",profile:"heavy"}]}};
+  const blocked = {...decision, job_id:"11",decision:{candidates:[]},labels:["self-hosted","linux"]};
+  const independent = {...decision,repository:"9"};
+  const routes = workflowRoutes([blocked,decision,decision,independent,{...blocked,sequence:2,job_id:"10"}]);
+  assert.equal(routes.length,2);
+  assert.equal(routes[0].unrouted,2);
+  assert.equal(routes[0].routes.length,0);
+  assert.equal(routes[1].suggestion,"Review medium");
+  assert.equal(routes[1].jobs,1);
+  const partial = workflowRoutes([decision, {...decision,synthetic:true,labels:null,decision:{}}]);
+  assert.equal(partial.length,2);
+  assert.equal(partial[0].synthetic,true);
+  assert.equal(partial[0].suggestion,"Check requested labels");
+});

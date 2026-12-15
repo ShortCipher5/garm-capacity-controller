@@ -41,6 +41,7 @@ export function readFairUse(form) {
   const mode = form.get("cpuMode"),
     accounting = form.get("cpuAccounting");
   if (mode) value.mode = mode;
+  if (form.get("preferDedicated") === "on") value.prefer_dedicated = true;
   if (accounting) value.accounting = accounting;
   for (const [key, label, max] of controls) {
     const n = Number(form.get(key) ?? 0),

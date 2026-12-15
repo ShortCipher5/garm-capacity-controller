@@ -108,7 +108,7 @@ function ServerMetrics({data,hosts,read,percent,interrupted,cycle}){
         <small>{!h.observation_fresh||h.backend_binding_status!=="bound_observation"?"Health unknown":!h.last_observed_healthy?"Unhealthy":"Healthy"}
         {h.new_claims_paused&&" · Claims paused"}</small>
         <small>{rolloutLabel(h.writer_rollout)}</small>
-        {h.fair_status?.runtime&&<small>Runner quota {h.fair_status.runtime.applied_millis} / {h.fair_status.runtime.ceiling_millis} mCPU</small>}
+        {h.fair_status?.runtime&&<small>{h.fair_status.runtime.dir_slices?.length ? "DIR aggregate" : "Service only"} · {h.fair_status.runtime.applied_millis} / {h.fair_status.runtime.ceiling_millis} mCPU</small>}
         {h.fair_use&&<small>{h.fair_status?.reason||"CPU allowance unavailable"}{h.fair_status?.windows?.map(w=><span key={w.minutes}> · {w.minutes}m {Math.round(w.average_bp/100)}% / {w.limit_bp/100}% · {Math.max(0,w.remaining_seconds/60).toFixed(1)} host-min left{w.recovery_seconds!=null&&" · estimated crossing in "+Math.ceil(w.recovery_seconds/60)+" min"}</span>)}</small>}
         {samples&&<small>{usage.some(Number.isFinite)?(usage.some(n=>n>=percent)?"Pressure":"Metrics")+" · "+clock(os.observed_unix_ms):"No fresh metrics"}</small>}</td>
         {[0,1,2].map(i=><td key={i} data-field={["CPU","RAM","Root disk"][i]}><Meter percent={percent} value={usage[i]}/></td>)}

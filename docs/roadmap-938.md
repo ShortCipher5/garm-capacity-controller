@@ -90,3 +90,17 @@ Follow the [guarded DIR runbook](../deploy/guarded-dir/OPERATOR_RUNBOOK.md). ZFS
 * #988 and #1013–1016 link [server preparation and enrollment](../web/src/server-progress.jsx) to policy and maintenance controls. Existing authorization and separately managed dependencies remain required.
 * #986–987 and #1001–1008 correlate the [historical throttle counters](../internal/adminview/anomalies.go) with anomalous runs. These are sampled co-occurrences within a shared boundary.
 * [Three-server exercise](../internal/runnercpu/fleet_linux_test.go) uses synthetic CPU and service inputs. It verifies a three-size workload across two overlapping groups and five repositories with an overflow route. At exhaustion two jobs fit, one fits during dedicated-host drain, and four including two heavy jobs fit after restoration and credit expiry. [Restart and response loss](../internal/runnercpu/control_linux_test.go), browser onboarding, SQLite grants, anomaly history and turnover are separate fixtures. No single installed or end-to-end 22-step run is claimed.
+
+### Guarded DIR guest enforcement and placement · #983 / #1031
+
+The host service can split a reviewed CPU ceiling across dedicated capsule slices. The native owner can require pool-specific readback and compile an individual guest bandwidth ceiling. See [installation and recovery](../deploy/runner-cpu/README.md#alternative-for-guarded-dir-capsules). The broker hashes the snapshot after pressure exclusions and shared-host preferences. Existing reservations retain their charges. No new database schema or automatic activation. Preserve consistent SQLite snapshots, owner journals and CPU history. Upgrade inventory readers, writer, owner, host service and console together before opting in. Drain and remove new policy fields and evidence before rolling back strict readers.
+
+Reproduce the separate local exercises on Linux with CGO and the repository Go toolchain.
+
+```sh
+go test -count=1 ./internal/runnercpu ./internal/nativecapsule ./internal/brokerinput ./internal/tier1writer -run '^(TestDIRBudgetRestart|TestDIRScopeAndLayout|TestDIRNewBootRequiresNewWindow|TestGuestQuotaReadback|TestRunnerFleetRecovery|TestLedgerBindsHostPolicyToPlacement|TestThreeWaitingJobsRestartBeforeGrantDispatch|TestCapsuleStandingTurnover|TestUnattendedMixedSizeSlotsTransferExactCharges|TestPreparedOriginalRequiresPositiveProofAndExactDemand|TestPreparationCompetingDemandRequestsPositiveWithdrawal)$'
+```
+
+The cap-one writer fixture exercises A1 → B → A2 with standing authority. Separate tests cover concurrent reservations and positive withdrawal of unregistered preparation. Guarded registered idle remains disabled. The five-repository scheduler exercise uses synthetic counters, two shared slice adapters and a serialized journal restart at minute 179. At 90 full-host CPU minutes in three hours it placed two jobs, falling to one with the dedicated host draining. At minute 181 it placed four including two heavy jobs. These are placement counts. No guest throughput was measured. [Desktop](strategy-review/runtime-desktop.png) and [tablet](strategy-review/runtime-tablet.png) show disposable evidence.
+
+Keep installed turnover under #948, commissioning inputs under #904, owner decisions under #939, ZFS under #892 and production approval under #53. The separate #1032 workflow covers A → B only. It cannot establish repeated turnover, reboot recovery or effective guest CPU isolation.

@@ -64,3 +64,10 @@ test("enforcement policy records CPU definition, physical heavy limit and recove
   draft.delete("heavy_max");
   assert.throws(() => readFairUse(draft));
 });
+
+test("dedicated-first preference requires an explicit selection", () => {
+  const form = new Map([["windowRules", "180=50"]]);
+  assert.equal(readFairUse(form).prefer_dedicated, undefined);
+  form.set("preferDedicated", "on");
+  assert.equal(readFairUse(form).prefer_dedicated, true);
+});

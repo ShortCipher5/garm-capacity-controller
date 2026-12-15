@@ -542,3 +542,44 @@ export function cleanupEvidence(events) {
       };
     });
 }
+
+// Each GitHub job may be planned many times. Use its latest complete
+// decision in the loaded pages and never borrow today's pool membership.
+export function workflowRoutes(events) {
+  const latest = new Map(), groups = new Map();
+  for (const event of events) {
+    if (event?.source !== "stock-lane-planner" || event.kind !== "decision" ||
+        event.confidence !== "controller" || !event.repository || !event.workflow ||
+        !event.job_id || !event.decision || !Number.isFinite(time(event))) continue;
+    const id = JSON.stringify([event.synthetic, event.repository, event.job_id]);
+    const previous = latest.get(id);
+    if (!previous || time(event) > time(previous) ||
+        (time(event) === time(previous) && event.sequence > previous.sequence)) latest.set(id, event);
+  }
+  for (const e of latest.values()) {
+    const labels = Array.isArray(e.labels) && e.labels.every(l => typeof l === "string")
+      ? [...new Set(e.labels.map(l => l.toLowerCase()))].sort() : [];
+    const key = JSON.stringify([e.synthetic, e.repository, e.workflow, e.revision, labels]);
+    if (!groups.has(key)) groups.set(key, {
+      synthetic:e.synthetic === true, repository:e.repository, workflow:e.workflow, revision:e.revision, labels,
+      jobs:0, unrouted:0, routes:new Map(), profiles:new Set(),
+    });
+    const row = groups.get(key);
+    row.jobs++;
+    const choices = (Array.isArray(e.decision.candidates) ? e.decision.candidates : []).filter(c =>
+      c?.eligible === true && c.pool && c.server);
+    if (!choices.length) row.unrouted++;
+    for (const c of choices) {
+      row.routes.set(JSON.stringify([c.pool,c.server,c.profile]), c);
+      row.profiles.add(c.profile || "");
+    }
+  }
+  return [...groups.values()].map(r => ({
+    ...r, routes:[...r.routes.values()],
+    suggestion: !r.labels.length ? "Check requested labels"
+      : !r.routes.size ? "Review workflow approval, labels and blocked routes"
+      : r.unrouted ? "Check jobs without a verified fit"
+      : r.profiles.size === 1 && !r.profiles.has("") ? "Review " + [...r.profiles][0]
+      : "Compare eligible profiles and measured use",
+  })).sort((a,b) => b.unrouted-a.unrouted || b.jobs-a.jobs);
+}

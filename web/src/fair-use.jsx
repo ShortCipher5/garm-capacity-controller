@@ -67,6 +67,21 @@ export function FairStatus({ host }) {
           <strong>
             Runner quota readback · {v.applied_millis} / {v.ceiling_millis} mCPU
           </strong>
+          {v.dir_slices?.length ? (
+            <details>
+              <summary>
+                {v.dir_slices.length} commissioned DIR slices · includes capsule overhead
+              </summary>
+              <p>Verified aggregate ceiling at sample time. Check the original runner for guest limits and execution.</p>
+              {v.dir_slices.map((slice, i) => (
+                <p key={slice.name}>
+                  {slice.name} · {Math.floor((v.applied_millis + v.dir_slices.length - i - 1) / v.dir_slices.length)} mCPU · {slice.pools?.join(", ") || "Unknown pools"}
+                </p>
+              ))}
+            </details>
+          ) : (
+            <p>Service boundary only. No verified DIR guest coverage.</p>
+          )}
           <p>
             Managed {v.managed_millis ?? "—"} · other accounted load{" "}
             {v.other_millis ?? "—"} mCPU · aggregate throttle counter change{" "}
@@ -141,6 +156,10 @@ export function FairUseFields({ selected, hosts }) {
                   </option>
                 ))}
               </select>
+            </label>
+            <label style={{display:"flex",gap:"0.5rem",alignItems:"center"}}>
+              <input type="checkbox" name="preferDedicated" style={{width:"auto"}}
+                defaultChecked={rule?.prefer_dedicated === true} /> Shared host · prefer equivalent dedicated capacity first
             </label>
             <label>
               Count CPU as
