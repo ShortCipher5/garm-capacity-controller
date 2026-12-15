@@ -1,5 +1,7 @@
 # Stock GARM scaling release boundary
 
+This document covers ordinary stock settings. See the [guarded lifecycle and evidence boundary](commissioning-handoff.md) for the distinct reservation, physical custody and release path.
+
 GitHub owns job queuing. Stock GARM owns runner creation, assignment and
 retirement. This controller compares demand and capacity across pools. The
 current optional maximum preview is advice, not a change to GARM or a fleet

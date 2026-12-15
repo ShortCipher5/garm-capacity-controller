@@ -18,6 +18,7 @@ import (
 // describes its last recorded assignment, never current runner occupancy.
 type DirJobHistoryRow struct {
 	Job                                cihealth.JobKey
+	CreateToStartClaim                 *time.Duration
 	ObservedAt, StartedAt, CompletedAt time.Time
 	RunnerID                           int64
 	Host, Profile                      string
@@ -101,6 +102,10 @@ func (s *SQLiteStore) GuardedDirJobHistory(ctx context.Context, scope cihealth.T
 			return err
 		}
 		limited = incomplete
+		timings, err := dirProvisioningIntervals(ctx, tx, keys, through)
+		if err != nil {
+			return err
+		}
 		var countersInstalled bool
 		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='guarded_dir_counter_points')").Scan(&countersInstalled); err != nil {
 			return err
@@ -143,7 +148,7 @@ func (s *SQLiteStore) GuardedDirJobHistory(ctx context.Context, scope cihealth.T
 			if err != nil || plan.Request.Host != a.Host || plan.Request.Pool != a.GARMPoolID {
 				return ErrGuardedDirLifecycle
 			}
-			row := DirJobHistoryRow{Job: fact.Job, ObservedAt: fact.ObservedAt, StartedAt: fact.StartedAt, CompletedAt: fact.CompletedAt, RunnerID: fact.RunnerID, Host: a.Host, Conclusion: fact.Conclusion, Resources: plan.Request.Resources}
+			row := DirJobHistoryRow{CreateToStartClaim: timings[key], Job: fact.Job, ObservedAt: fact.ObservedAt, StartedAt: fact.StartedAt, CompletedAt: fact.CompletedAt, RunnerID: fact.RunnerID, Host: a.Host, Conclusion: fact.Conclusion, Resources: plan.Request.Resources}
 			// A profile may since have been edited or retired. Select the immutable
 			// revision in force when this exact consumed grant was issued.
 			var raw, hash string
@@ -223,4 +228,50 @@ ORDER BY a.assigned_order DESC LIMIT ?`, scope.Source, scope.RepositoryID, scope
 		keys = append(keys, key)
 	}
 	return keys, limited, rows.Err()
+}
+
+// dirProvisioningIntervals measures a single writer clock between two unique,
+// durable decisions. It never infers registration or boot from job timestamps.
+func dirProvisioningIntervals(ctx context.Context, tx *sql.Tx, keys []string, through time.Time) (map[string]*time.Duration, error) {
+	result := map[string]*time.Duration{}
+	if len(keys) == 0 {
+		return result, nil
+	}
+	args := []any{dirCreateClaimAudit, dirStartClaimAudit}
+	for _, key := range keys {
+		args = append(args, key)
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT request_key, kind, recorded_at FROM audit
+ WHERE kind IN (?,?) AND request_key IN (`+strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",")+`) ORDER BY sequence`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	first := map[string]time.Time{}
+	count := map[string]int{}
+	for rows.Next() {
+		var key, kind, raw string
+		if err = rows.Scan(&key, &kind, &raw); err != nil {
+			return nil, err
+		}
+		count[key]++
+		at, e := time.Parse(time.RFC3339Nano, raw)
+		if count[key] > 2 {
+			delete(result, key)
+			continue
+		}
+		if e != nil || at.IsZero() || at.After(through) {
+			continue
+		}
+		if count[key] == 1 && kind == dirCreateClaimAudit {
+			first[key] = at
+		}
+		if start, ok := first[key]; ok && count[key] == 2 && kind == dirStartClaimAudit && !at.Before(start) {
+			elapsed := at.Sub(start)
+			if start.Add(elapsed).Equal(at) {
+				result[key] = &elapsed
+			}
+		}
+	}
+	return result, rows.Err()
 }

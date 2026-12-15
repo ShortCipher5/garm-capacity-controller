@@ -78,3 +78,52 @@ func TestDirJobJournalRetainsCompletionAcrossLateAssignmentAndRecordsConflict(t 
 		t.Fatal(err)
 	}
 }
+
+func TestProvisioningIntervalsRequireOneOrderedOriginalPair(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec("CREATE TABLE audit(sequence INTEGER PRIMARY KEY, kind TEXT, request_key TEXT, recorded_at TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	keys := []string{"ok", "future", "missing", "duplicate", "backwards", "reverse"}
+	for _, k := range keys {
+		a, b := dirCreateClaimAudit, dirStartClaimAudit
+		if k == "reverse" {
+			a, b = b, a
+		}
+		if err = sqliteAudit(tx, a, k, now); err != nil {
+			t.Fatal(err)
+		}
+		end := now.Add(time.Second)
+		if k == "future" {
+			end = now.Add(time.Hour)
+		}
+		if k == "backwards" {
+			end = now.Add(-time.Minute)
+		}
+		if k == "missing" {
+			continue
+		}
+		if err = sqliteAudit(tx, b, k, end); err != nil {
+			t.Fatal(err)
+		}
+		if k == "duplicate" {
+			if err = sqliteAudit(tx, b, k, end); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	got, err := dirProvisioningIntervals(t.Context(), tx, keys, now.Add(time.Minute))
+	if err != nil || len(got) != 1 || got["ok"] == nil || *got["ok"] != time.Second {
+		t.Fatalf("%v %v", got, err)
+	}
+}

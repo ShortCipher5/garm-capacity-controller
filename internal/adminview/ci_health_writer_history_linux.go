@@ -47,29 +47,30 @@ func (s *CISizingSnapshot) PublishDirFleetSizing(source *demandobserver.CIHealth
 }
 
 type ciRecordedJob struct {
-	Conclusion      cihealth.Conclusion    `json:"conclusion,omitempty"`
-	Source          string                 `json:"source"`
-	Repository      string                 `json:"repository_id"`
-	Workflow        string                 `json:"workflow_id"`
-	Run             string                 `json:"run_id"`
-	Attempt         string                 `json:"attempt"`
-	Job             string                 `json:"job_id"`
-	ObservedAt      string                 `json:"observed_at"`
-	StartedAt       string                 `json:"started_at"`
-	CompletedAt     string                 `json:"completed_at,omitempty"`
-	Execution       *ciSpanView            `json:"execution,omitempty"`
-	Runner          string                 `json:"runner_id"`
-	Server          string                 `json:"server"`
-	Profile         string                 `json:"profile,omitempty"`
-	Revision        string                 `json:"revision,omitempty"`
-	CPU             string                 `json:"allocated_millicpu"`
-	RAM             string                 `json:"allocated_ram_mib"`
-	Disk            string                 `json:"allocated_disk_mib"`
-	RunHandle       string                 `json:"run_link_handle,omitempty"`
-	JobHandle       string                 `json:"job_link_handle,omitempty"`
-	AllocationUsage *cihealth.MeasuredWire `json:"measured_runner_allocation,omitempty"`
-	FirstCounterAt  string                 `json:"first_sample_at,omitempty"`
-	LastCounterAt   string                 `json:"last_sample_at,omitempty"`
+	CreateToStartClaim *ciSpanView            `json:"create_to_start_claim,omitempty"`
+	Conclusion         cihealth.Conclusion    `json:"conclusion,omitempty"`
+	Source             string                 `json:"source"`
+	Repository         string                 `json:"repository_id"`
+	Workflow           string                 `json:"workflow_id"`
+	Run                string                 `json:"run_id"`
+	Attempt            string                 `json:"attempt"`
+	Job                string                 `json:"job_id"`
+	ObservedAt         string                 `json:"observed_at"`
+	StartedAt          string                 `json:"started_at"`
+	CompletedAt        string                 `json:"completed_at,omitempty"`
+	Execution          *ciSpanView            `json:"execution,omitempty"`
+	Runner             string                 `json:"runner_id"`
+	Server             string                 `json:"server"`
+	Profile            string                 `json:"profile,omitempty"`
+	Revision           string                 `json:"revision,omitempty"`
+	CPU                string                 `json:"allocated_millicpu"`
+	RAM                string                 `json:"allocated_ram_mib"`
+	Disk               string                 `json:"allocated_disk_mib"`
+	RunHandle          string                 `json:"run_link_handle,omitempty"`
+	JobHandle          string                 `json:"job_link_handle,omitempty"`
+	AllocationUsage    *cihealth.MeasuredWire `json:"measured_runner_allocation,omitempty"`
+	FirstCounterAt     string                 `json:"first_sample_at,omitempty"`
+	LastCounterAt      string                 `json:"last_sample_at,omitempty"`
 }
 type ciRecordedHistory struct {
 	Expires time.Time       `json:"expires_at"`
@@ -137,6 +138,9 @@ func (s *CIHealthSnapshot) PublishDirFleetTiming(ctx context.Context, cycle cihe
 			job := ciRecordedJob{Source: key.Source, Repository: ciInt(key.RepositoryID), Workflow: ciInt(key.WorkflowID), Run: ciInt(key.RunID), Attempt: ciInt(key.Attempt),
 				Job: ciInt(row.Job.JobID), ObservedAt: ciObservationTime(row.ObservedAt), StartedAt: ciObservationTime(row.StartedAt), CompletedAt: ciObservationTime(row.CompletedAt),
 				Runner: ciInt(row.RunnerID), Server: row.Host, Profile: row.Profile, CPU: ciInt(row.Resources.CPU), RAM: ciInt(row.Resources.RAM), Disk: ciInt(row.Resources.Disk)}
+			if row.CreateToStartClaim != nil {
+				job.CreateToStartClaim = ciSpan(cihealth.Span{Basis: cihealth.ObservedEndpoints, Duration: *row.CreateToStartClaim})
+			}
 			if row.Usage != nil {
 				job.AllocationUsage = row.Usage.MeasuredAllocationWire()
 				job.FirstCounterAt = ciObservationTime(row.StartedAt.Add(row.Usage.Sampling.BeforeFirstSample))
