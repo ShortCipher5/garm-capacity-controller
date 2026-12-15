@@ -2,7 +2,7 @@ import {retainRoutes,compareOriginals} from "./withdrawal.js";
 import {WithdrawalReadback} from "./withdrawal.jsx";
 import {FleetViews,matchesRoute} from "./fleet-views.jsx";
 import {PrivatePlan} from "./private-plan.jsx";
-import {Incidents,Pressure} from "./operations.jsx";
+import {Incidents,Pressure,JobEvidenceLink} from "./operations.jsx";
 import React,{useEffect,useRef,useState} from "react";
 import {elapsed,forecast,matchWait,readings,routes} from "./operations.js";
 import {hostPauseReasons} from "./lifecycle.js";
@@ -202,6 +202,7 @@ export function Daily({onHandoff,readRepositoryLifecycle,readHostLifecycle,refre
   const shown=jobs.filter(j=>j.state===phase);
   const waits=data.fleet_summary?.recent_waits;
   const status=activity?"Observed subset · "+clock(activity.observed_at):history?"Load workflow observations":"Timing source unavailable";
+  const unusual=(data.incidents?.rows||[]).filter(r=>r.workload&&!r.recovered);
   const counts=[["Queued",activity?.queued,"daily-jobs",()=>setPhase("queued")],["Running",activity?.running,"daily-jobs",()=>setPhase("running")],
     ["Longest reported wait",oldest?.span?elapsed(oldest.span):null,"daily-jobs",()=>setPhase("queued")],
     ["Health checks",healthy+" / "+hosts.length,"daily-servers"],["Slots charged",data.global.allocated.runners+" / "+data.global.budget.runners,"scaling-limits"],
@@ -210,6 +211,13 @@ export function Daily({onHandoff,readRepositoryLifecycle,readHostLifecycle,refre
     <div className="daily-title"><span>{data.fleet_console?"Active fleet console":"Management console"} · {typeof window==="undefined"||["localhost","127.0.0.1","[::1]"].includes(window.location.hostname)?"local":window.location.host} · revision {data.policy_revision?.slice(0,8)??"unknown"}</span>
       <a href={history?"#ci-health":"#jobs"}>{status}</a></div>
     <div className="daily-counts">{counts.map(([label,n,id,fn])=><a key={String(label)} href={"#"+id} onClick={typeof fn==="function"?fn:undefined}>{label}<b>{n??"—"}</b></a>)}</div>
+    <p>Uncharged global budget · {["cpu_millis","ram_mib","disk_mib"].map((k,i)=>{
+      const limit=data.global.budget[k], charged=data.global.allocated[k];
+      return [i?" · ":"",["CPU ","RAM ","Disk "][i],limit>0&&Number.isFinite(charged)?Math.max(0,limit-charged).toLocaleString()+(i?" MiB":" mCPU"):"—"].join("");
+    }).join("")}. Check host and profile fit before starting work. {data.observations_available&&<a href="#observation-review" onClick={()=>document.getElementById("observation-review")?.setAttribute("open","")}>Compare measured usage</a>}</p>
+    {unusual.length>0&&<section className="daily-card"><strong>Workflow changes · {unusual.length} unresolved</strong>
+      {unusual.slice(0,3).map(row=><p key={row.id}>{row.evidence||row.rule} {data.observations_available&&<JobEvidenceLink row={row}/>}</p>)}
+      <a href="#incidents">Check incident history and freshness</a></section>}
     {(alerts.length>0||held||healthy<hosts.length||data.guarded_inventory_hold)?<a className="attention-strip" href="#fleet-attention">
       Review · {[...alerts,held?held+" held":null,healthy<hosts.length?"Check host observations":null,data.guarded_inventory_hold?"Inventory paused":null].filter(Boolean).join(" · ")} →</a>:null}
     <Incidents data={data} refresh={refresh}/>

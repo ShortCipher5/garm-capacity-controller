@@ -256,3 +256,17 @@ test("workflow route suggestions use latest observed job labels and positive eli
   assert.equal(partial[0].synthetic,true);
   assert.equal(partial[0].suggestion,"Check requested labels");
 });
+
+test("job disk I/O excludes resets and overlapping originals",()=>{
+  const a=run(1);
+  const samples=a.filter(e=>e.sample);
+  samples.forEach((e,i)=>{e.sample.disk_read_bytes=i*20;e.sample.disk_write_bytes=i*30;});
+  assert.equal(jobEvidence(a)[0].stats.disk_read_bytes.delta,200);
+  samples[5].sample.disk_write_bytes=0;
+  assert.equal(jobEvidence(a)[0].stats.disk_write_bytes.delta,undefined);
+  const b=run(1).map(e=>({...e,job_id:"other",repository:"another"}));
+  for(const j of jobEvidence([...a,...b])){
+    assert.ok(j.conflicts.includes("overlapping ownership"));
+    assert.deepEqual(j.stats,{});
+  }
+});

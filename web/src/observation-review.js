@@ -30,7 +30,7 @@ const dimensions = [
   "runner_id",
 ];
 export function jobEvidence(events) {
-  return grouped(
+  const jobs = grouped(
     events.filter((e) => e.repository && e.job_id),
     (e) => JSON.stringify([e.synthetic, e.repository, e.job_id]),
   )
@@ -91,6 +91,8 @@ export function jobEvidence(events) {
         "disk_bytes",
         "temp_bytes",
         "inodes",
+        "disk_read_bytes",
+        "disk_write_bytes",
         "rx_bytes",
         "tx_bytes",
         "cpu_seconds",
@@ -105,7 +107,9 @@ export function jobEvidence(events) {
         if (!values.length) continue;
         const counter = [
           "cpu_seconds",
-          "rx_bytes",
+          "disk_read_bytes",
+        "disk_write_bytes",
+        "rx_bytes",
           "tx_bytes",
           "throttled_nanos",
         ].includes(field);
@@ -117,6 +121,8 @@ export function jobEvidence(events) {
             (e, i) =>
               !i ||
               (time(e) > time(observations[i - 1]) &&
+                time(e)-time(observations[i-1]) <= 120000 &&
+                e.source===observations[i-1].source &&
                 values[i] >= values[i - 1]),
           );
           stats[field] = {
@@ -190,6 +196,23 @@ export function jobEvidence(events) {
       };
     })
     .sort((a, b) => b.at - a.at);
+  // An overlapping original cannot justify two sets of workload readings.
+  for (const key of ["runner_id","request_id"]) {
+    for (const [,list] of grouped(jobs.filter(j=>j[key] && j.rows.some(e=>e.kind==="execution_started"&&e.confidence!=="inferred")),
+      j=>JSON.stringify([j.rows[0].synthetic,j[key]]))) {
+      let last;
+      for(const j of list.reverse()){
+        if(last && (last.duration==null || last.at+last.duration*1000>j.at)){
+          for(const row of [last,j]){
+            if(!row.conflicts.includes("overlapping ownership"))row.conflicts.push("overlapping ownership");
+            row.stats={}; row.growth={};row.adequate=false;
+          }
+        }
+        if(!last || (last.duration!=null && (j.duration==null || j.at+j.duration*1000>last.at+last.duration*1000)))last=j;
+      }
+    }
+  }
+  return jobs;
 }
 
 // Avoid pooling unlike revisions, retries, incomplete jobs or drifting usage.

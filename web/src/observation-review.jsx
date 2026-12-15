@@ -1,5 +1,6 @@
 import { anomalyReview, median } from "./anomalies.js";
-import { WorkloadStudy, Phases } from "./workload-study.jsx";
+import { ResourceAccounting } from "./resource-accounting.jsx";
+import { WorkloadStudy, Phases, PerformanceSummary } from "./workload-study.jsx";
 import { coverageReason } from "./workload-study.js";
 import { OccupancyReview } from "./occupancy.jsx";
 import { RecordedReplay } from "./recorded-replay.jsx";
@@ -235,6 +236,8 @@ const metrics = {
   disk_bytes: "Disk bytes",
   temp_bytes: "Temporary bytes",
   inodes: "Inodes",
+  disk_read_bytes: "Disk read bytes",
+  disk_write_bytes: "Disk written bytes",
   rx_bytes: "Received bytes",
   tx_bytes: "Sent bytes",
   memory_stall_bp: "Memory stall bp",
@@ -243,7 +246,7 @@ const metrics = {
   throttled_nanos: "Throttling ns",
   cpu_seconds: "CPU seconds",
 };
-function Analysis({ events, asOf, partial }) {
+function Analysis({ events, asOf, partial, focusJob, changeScope, single }) {
   const jobs = React.useMemo(() => jobEvidence(events), [events]);
   const [sensitivity, setSensitivity] = useState("30");
   const review = React.useMemo(
@@ -255,19 +258,21 @@ function Analysis({ events, asOf, partial }) {
   const flagged = jobs.filter((j) => highlights(j).length);
   const [axis, setAxis] = useState("repository"),
     [metric, setMetric] = useState("wait"),
-    [id, pick] = useState(""),
+    [id, pick] = useState(focusJob),
     [limits, setLimits] = useState(["1000", "2048", "10240"]);
   const value = (j) =>
     j.stats[metric]?.peak ?? j.stats[metric]?.delta ?? j[metric];
   const groups = grouped(jobs, (j) =>
     axis === "UTC day" ? stamp(j.at).slice(0, 10) : (j[axis] ?? "Unknown"),
   );
-  const job = jobs.find((j) => j.key === id) || jobs[0];
+  const job = id ? jobs.find((j) => j.key === id) : jobs[0];
   const max = Math.max(1, ...jobs.map((j) => value(j) || 0));
   const complete = jobs.filter((j) => j.result);
   const comparable = job
     ? jobs.filter((j) =>
         [
+          "server",
+          "group",
           "repository",
           "workflow",
           "revision",
@@ -283,6 +288,7 @@ function Analysis({ events, asOf, partial }) {
   );
   const target = limits.map((v, i) => Number(v) * (i ? 1048576 : 1));
   const screen = (target) => {
+    if(partial || !job?.server || !job?.group)return "Require complete history with host and group";
     const excluded = cohort.find(
       (j) => coverageReason(j, asOf) !== "Comparable",
     );
@@ -304,6 +310,7 @@ function Analysis({ events, asOf, partial }) {
       j.revision !== job?.revision,
   );
   const distinct = new Set(cohort.map((j) => j.run_id).filter(Boolean));
+  if (id && !job) return <p role="status">{partial?"Load older events to find the original job.":"The original job is outside the retained range. No substitute selected."}</p>;
   return (
     <>
       <details>
@@ -388,7 +395,9 @@ function Analysis({ events, asOf, partial }) {
               three scaled median absolute deviations and a floor of 5 seconds,
               100 mCPU, 64 MiB or 20 percentage points. Confidence reflects
               sample count, with moderate at ten and high at twenty. Placement
-              changes always have limited confidence.
+              changes always have limited confidence. Registration, cleanup and
+              execution throttle comparisons require ordered evidence. A throttle
+              delta alone cannot establish the cause of a slower execution.
             </p>
           </details>
           <label>
@@ -400,6 +409,8 @@ function Analysis({ events, asOf, partial }) {
                 "revision",
                 "logical_job",
                 "matrix",
+                "run_id",
+                "runner_id",
                 "attempt",
                 "profile",
                 "profile_revision",
@@ -486,13 +497,16 @@ function Analysis({ events, asOf, partial }) {
             {job.repository} / {job.workflow} · job {job.job}
           </h3>
           <p>
-            Run {job.run_id ?? "—"} · attempt {job.attempt ?? "—"} ·{" "}
+            Runner {job.runner_id ?? "Unknown"} · Run {job.run_id ?? "—"} · attempt {job.attempt ?? "—"} ·{" "}
             {job.revision ?? "Revision unknown"} ·{" "}
             {job.logical_job ?? "Job name unknown"} /{" "}
             {job.matrix ?? "Matrix unknown"} · {job.server ?? "Host unknown"} ·{" "}
             {job.group ?? "Group unknown"} · {job.profile ?? "Profile unknown"}{" "}
             {job.profile_revision}
           </p>
+          <button type="button" className="quiet" onClick={()=>changeScope(job)}>
+            {single?"Compare with 30 days of repository history":"Inspect only this job"}
+          </button>
           <h4>Comparison with earlier jobs</h4>
           {review.get(job)?.length ? (
             <>
@@ -529,13 +543,7 @@ function Analysis({ events, asOf, partial }) {
                   </details>,
                 ])}
               />
-              {!!highlights(job).length && (
-                <p>
-                  Check step coverage, cache hits, host contention and changes
-                  in runner configuration. These comparisons cannot establish a
-                  cause.
-                </p>
-              )}
+              <PerformanceSummary job={job} scores={review.get(job)} />
             </>
           ) : (
             <p>
@@ -755,7 +763,9 @@ export function ObservationReview({ read }) {
     [busy, setBusy] = useState(false),
     [error, setError] = useState(false);
   const [query, setQuery] = useState({ synthetic: "false" });
+  const [focusJob,setFocusJob]=useState("");
   function reset(next) {
+    setFocusJob("");
     current.current?.abort();
     current.current = null;
     setBusy(false);
@@ -765,11 +775,9 @@ export function ObservationReview({ read }) {
   }
   useEffect(() => {
     const route = (e) => {
-      reset({
-        synthetic: "false",
-        repository: e.detail.repository,
-        job_id: e.detail.job_id,
-      });
+      const {repository,job_id}=e.detail||{};
+      if(!repository||!job_id)return;
+      inspect({synthetic:"false",repository,job_id},e.detail);
       root.current.open = true;
       root.current.scrollIntoView();
     };
@@ -779,7 +787,11 @@ export function ObservationReview({ read }) {
       current.current?.abort();
     };
   }, []);
-  async function load(older = false) {
+  function inspect(next,expected=null){
+    reset(next);
+    load(false,next,expected);
+  }
+  async function load(older = false, filters=query,expected=null) {
     current.current?.abort();
     const op = new AbortController();
     current.current = op;
@@ -788,12 +800,14 @@ export function ObservationReview({ read }) {
     if (!older) setPage(null);
     try {
       const archive = Object.fromEntries(
-        Object.entries(query).filter(([, v]) => v),
+        Object.entries(filters).filter(([, v]) => v),
       );
       if (older) archive.before = String(page.next_before);
       else archive.coverage = "true";
       archive.limit = "256";
       const p = await read("", { archive, signal: op.signal });
+      if (expected?.run_id && p.events.some(e=>e.repository!==expected.repository || e.job_id!==expected.job_id ||
+        (e.run_id && e.run_id!==expected.run_id) || (e.attempt && e.attempt!==expected.attempt))) throw Error();
       if (!op.signal.aborted)
         setPage(
           older
@@ -821,6 +835,7 @@ export function ObservationReview({ read }) {
         contain late reports. Historical records never change current
         placements.
       </p>
+      <ResourceAccounting key={query.synthetic} read={read} synthetic={query.synthetic} Grid={Grid} inspect={inspect}/>
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -859,6 +874,10 @@ export function ObservationReview({ read }) {
             />
           </label>
         ))}
+        <label>Retained range<select aria-label="Retained range" value="" onChange={e=>{
+          const end=Date.now(), days=Number(e.target.value);
+          reset({...query,from:days?new Date(end-days*86400000).toISOString():"",until:days?new Date(end).toISOString():""});
+        }}><option value="">Choose dates</option><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="30">Last 30 days</option><option value="0">All retained</option></select></label>
         <button disabled={busy}>
           {busy ? "Reading history…" : "Read archive"}
         </button>
@@ -904,6 +923,14 @@ export function ObservationReview({ read }) {
           ) : (
             <Analysis
               events={page.events}
+              focusJob={focusJob}
+              single={Boolean(query["job_id"])}
+              changeScope={job=>{
+                const end=Date.now();
+                const scope=query["job_id"]?{from:new Date(end-30*86400000).toISOString(),until:new Date(end).toISOString()}:{job_id:job.job};
+                inspect({repository:job.repository,synthetic:query.synthetic,...scope});
+                setFocusJob(job.key);
+              }}
               partial={!!page.next_before}
               asOf={Date.parse(page.as_of)}
             />

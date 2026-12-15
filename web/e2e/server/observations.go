@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
@@ -30,23 +31,37 @@ func fixtureArchive(root string, h *adminview.Handler) (func() error, error) {
 	defer a.Close()
 	now := time.Now().UTC().Truncate(time.Second)
 	var events []observations.Event
+	seen := map[string]bool{}
 	n := func(x int64) *int64 { return &x }
 	budget := func(cpu int64) *observations.Resources {
 		return &observations.Resources{CPU: n(cpu * 1000), RAM: n(cpu * 2 << 30), Disk: n(cpu * 20 << 30), Runners: n(cpu)}
 	}
 	repo := []string{"Koryun", "KorFlow", "Parrotific", "DocAIO", "RobotechBridge", "Examples"}
 	s := capacitybroker.Snapshot{Complete: true, ObservedAt: now, Revision: "demo-v3", Global: capacitybroker.Resources{16000, 32768, 327680, 16}, Hosts: map[string]capacitybroker.Host{"birch": {Budget: capacitybroker.Resources{4000, 8192, 81920, 4}, AcceptNew: true}, "atlas": {Budget: capacitybroker.Resources{12000, 24576, 245760, 12}, AcceptNew: true}}, Repositories: map[string]capacitybroker.Repository{}, Pools: map[string]capacitybroker.Pool{}}
+	s.Hosts["cedar"] = capacitybroker.Host{Budget: capacitybroker.Resources{2000, 4096, 40960, 2}, AcceptNew: true}
+	s.Global = capacitybroker.Resources{18000, 36864, 368640, 18}
+	s.Restricted = map[string]bool{"atlas": true}
+	s.Groups = &capacitybroker.GroupHeadroom{Remaining: map[string]capacitybroker.Resources{"Shared builds": s.Global, "Docs": {3000, 6144, 61440, 3}}, SharedHosts: map[string][]string{}, ByPool: map[string]string{}}
+	for name := range s.Hosts {
+		s.Groups.SharedHosts[name] = []string{"Shared builds", "Docs"}
+	}
 	var queue []capacitybroker.QueuedDemand
 	profiles := []string{"medium", "heavy", "small", "small", "heavy", "medium"}
 	sizes := []int64{2, 6, 1, 1, 6, 2}
 	for i, name := range repo {
 		cpu := sizes[i]
 		s.Repositories[name] = capacitybroker.Repository{Weight: uint32(i + 1), Priority: uint32(i % 3), MaxRunners: int64(2 + i)}
-		s.Pools[name] = capacitybroker.Pool{Repository: name, Hosts: []string{"atlas", "birch"}, Size: capacitybroker.Resources{cpu * 1000, cpu * 2048, cpu * 20480, 1}, SizeProfile: profiles[i], MaxRunners: int64(2 + i)}
+		hosts := []string{"atlas", "birch"}
+		s.Groups.ByPool[name] = "Shared builds"
+		if cpu == 1 {
+			hosts = append(hosts, "cedar")
+			s.Groups.ByPool[name] = "Docs"
+		}
+		s.Pools[name] = capacitybroker.Pool{Repository: name, Hosts: hosts, Size: capacitybroker.Resources{cpu * 1000, cpu * 2048, cpu * 20480, 1}, SizeProfile: profiles[i], MaxRunners: int64(2 + i)}
 		queue = append(queue, capacitybroker.QueuedDemand{ID: name, Candidates: []string{name}, CreatedAt: now.Add(-time.Duration(300+i) * time.Second)})
 	}
 	var review capacitybroker.Review
-	plan, err := capacitybroker.BuildForJobs(s, capacitybroker.Options{Now: now, MaxAge: time.Minute, MaxAssignments: 3, Review: &review}, queue)
+	plan, err := capacitybroker.BuildForJobs(s, capacitybroker.Options{Now: now, MaxAge: time.Minute, MaxAssignments: 3, PreserveSoleFits: true, Review: &review}, queue)
 	if err != nil {
 		return nil, err
 	}
@@ -55,9 +70,9 @@ func fixtureArchive(root string, h *adminview.Handler) (func() error, error) {
 		name := repo[k]
 		cpu := sizes[k]
 		start := now.Add(-time.Duration(15-i) * time.Hour)
-		host := []string{"atlas", "birch"}[i%2]
+		host := "atlas"
 		id := strconv.Itoa(101 + i)
-		base := observations.Event{Source: "fixture", Synthetic: true, Confidence: "provider", Repository: name, Workflow: "build", JobID: id, RunID: "run-" + id, Attempt: 1, Revision: "build-v2", LogicalJob: "compile", Matrix: "linux-amd64", Profile: profiles[k], ProfileRevision: "v1", Group: "Shared builds", Server: host, Pool: name, RequestID: "runner-" + id}
+		base := observations.Event{Source: "fixture", Synthetic: true, Confidence: "provider", Repository: name, Workflow: "build", JobID: id, RunID: "run-" + id, Attempt: 1, Revision: "build-v2", LogicalJob: "compile", Matrix: "linux-amd64", Profile: profiles[k], ProfileRevision: "v1", RunnerID: "guest-" + id, Group: s.Groups.ByPool[name], Server: host, Pool: name, RequestID: "runner-" + id}
 		emit := func(kind string, offset int) *observations.Event {
 			e := base
 			e.Kind = kind
@@ -76,7 +91,7 @@ func fixtureArchive(root string, h *adminview.Handler) (func() error, error) {
 			e.RequestID = ""
 			d := &observations.Decision{PolicyRevision: s.Revision, MinimumIdle: n(0), MaximumRunners: n(int64(2 + k)), Priority: n(int64(k % 3)), GroupLimit: n(3), Weight: n(int64(1 + k)), Fairness: "First-round rank · weighted share", WaitSeconds: n(int64(300 + k))}
 			e.Decision = d
-			for _, candidate := range []string{"atlas", "birch"} {
+			for _, candidate := range s.Pools[name].Hosts {
 				eligible := cpu*1000 <= s.Hosts[candidate].Budget[0]
 				c := observations.Candidate{Server: candidate, Pool: name, Profile: profiles[k], Rank: n(review[name].Rank), Eligible: &eligible, Capacity: budget(s.Hosts[candidate].Budget[0] / 1000), Reserved: budget(0)}
 				if review[name].Rank == 0 {
@@ -137,8 +152,23 @@ func fixtureArchive(root string, h *adminview.Handler) (func() error, error) {
 		emit("assigned", -4)
 		emit("execution_started", 0)
 		duration := 120 + 12*k
+		if i == 6 {
+			duration = 300
+		}
+		for sec := 0; sec <= duration+60; sec += 60 {
+			at := start.Add(time.Duration(sec) * time.Second)
+			tick := int64(at.Sub(now.Add(-24*time.Hour)) / time.Second)
+			cores := s.Hosts[base.Server].Budget[0] / 1000
+			key := fmt.Sprint(base.Server, tick)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			events = append(events, observations.Event{Source: "signed-os-cpu-1", Synthetic: true, Confidence: "provider", EventID: fmt.Sprintf("cpu-%s-%d", id, sec), Kind: "sample", Server: base.Server, OccurredAt: at, ObservedAt: now, Sample: &observations.Sample{HostBootSHA256: strings.Repeat("a", 64), OnlineCPUs: n(cores), HostTicksTotal: n(tick * 100 * cores), HostTicksExecuting: n(tick * 90)}})
+		}
 		for j := 0; j < 11; j++ {
-			emit("sample", j*duration/10).Sample = &observations.Sample{CPUMillis: n(int64(380 + j*12 + i)), MemoryBytes: n(900 << 20), DiskBytes: n(3 << 30), Inodes: n(980), TempBytes: n(int64(20+k*j*40) << 20), RXBytes: n(int64(j * 15000))}
+			seconds := float64(j*duration/10) * 0.44
+			emit("sample", j*duration/10).Sample = &observations.Sample{CPUSeconds: &seconds, DiskReadBytes: n(int64(j * 2400)), DiskWriteBytes: n(int64(j * 31337)), CPUMillis: n(int64(380 + j*12 + i)), MemoryBytes: n(900 << 20), DiskBytes: n(3 << 30), Inodes: n(980), TempBytes: n(int64(20+k*j*40) << 20), RXBytes: n(int64(j * 15000))}
 		}
 		result := "success"
 		if k == 2 {

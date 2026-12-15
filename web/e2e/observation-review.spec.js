@@ -39,6 +39,18 @@ test("real archive, recorded fleet, holdout, costs and retention on reconnect", 
         path: prefix + "-" + key + "-" + width + ".png",
       });
   };
+  await archive.getByRole("button",{name:"Compare 24 hours"}).click();
+  const account=archive.getByRole("region",{name:"Fleet CPU accounting"});
+  await expect(account).toContainText("10 of 13 job identities measured");
+  await expect(account).toContainText("Matched jobs");
+  await expect(account).toContainText("Koryun");
+  await shot(account,"accounting",1440);
+  await shot(account,"accounting",820);
+  await expect(archive).toContainText("Slow Execution s");
+  await archive.getByRole("button", { name: "#107", exact: true }).first().click();
+  const performance=archive.getByRole("region",{name:"Review the performance change"});
+  await expect(performance).toBeVisible();
+  await shot(archive.locator("#selected-original"),"slow-job",1440);
   await shot(archive, "archive", 1440);
   await shot(archive.locator("h3").first(), "ranking", 820);
   await archive
@@ -82,6 +94,15 @@ test("real archive, recorded fleet, holdout, costs and retention on reconnect", 
     "planning",
     1440,
   );
+  await account.getByLabel("Group measured usage by").selectOption("group");
+  await account.getByRole("button",{name:"Shared builds"}).click();
+  await expect(archive.getByLabel('Archive group')).toHaveValue("Shared builds");
+  await archive.locator(".history-bars button").filter({hasText:"Koryun / build #107"}).click();
+  await archive.getByRole("button",{name:"Inspect only this job"}).click();
+  await expect(archive.getByLabel("Archive job_id")).toHaveValue("107");
+  await archive.getByRole("button",{name:"Compare with 30 days of repository history"}).click();
+  await expect(archive.locator("#selected-original")).toContainText("job 107");
+  await expect(performance).toBeVisible();
   await page.reload();
   await connect();
   expect(errors).toEqual([]);
