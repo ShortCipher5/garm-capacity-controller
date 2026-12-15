@@ -8,7 +8,7 @@ A lightweight Go control plane **above [Garm](https://github.com/cloudbase/garm)
 
 ## Operator console and unattended runner candidate
 
-Start with the [operator handbook, screenshots and CJ commissioning handoff](docs/operator-handbook.md). Open **Commissioning** to compare setup progress, placement holds and writer readback.
+Start with the [operator handbook, screenshots and CJ commissioning handoff](docs/operator-handbook.md). Use [daily fleet operations](docs/fleet-operations-938.md) to review waiting jobs and measured pressure. Open **Commissioning** to compare setup progress, placement holds and writer readback.
 
 Use **Servers** to inspect and enroll hosts, **Repositories** for native GARM links and lifecycle, **Scaling groups** for shared budgets and **Runner profiles** for runner sizes. **Jobs** and **Analytics** use CI Health to display authorized workflow history and links when its source is configured. The overview distinguishes stale connections, declared capacity and held runners. Notification thresholds are local browser preferences.
 

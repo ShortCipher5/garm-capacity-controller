@@ -57,7 +57,16 @@ const workflowStates={
 
 function SetupWorkflow({workflow}) {
   if(!workflow || typeof workflow!=="object" || Array.isArray(workflow))return null;
+  const next=workflowSteps.find(([key])=>!["verified","complete"].includes(workflow[key]?.state));
+  const guidance={
+    verify:"Check the pinned target and inspect without installing.",
+    prerequisites:"Review package and connector requirements with the host operator. Preserve an existing installation.",
+    enrollment:"Check discovery and existing disabled enrollment before requesting any change.",
+    linkage:"Read back the native repository and pool before linking."
+  };
   return <><h5>Reported setup progress</h5>
+    {next?<p><strong>Resume at {next[1]}</strong> · {guidance[next[0]]} Resolve held or uncertain operations from their original receipts first.</p>
+      :<p>Check current inventory and commissioned routes separately. Setup alone cannot authorize placements.</p>}
     <p>These are separate checks. This status does not authorize host changes, repository links or placement.</p>
     <dl>{workflowSteps.map(([key,label])=>{
       const state=Object.hasOwn(workflow,key)?workflow[key]?.state:undefined;
@@ -1204,6 +1213,11 @@ export function IncusHostSetup({onDiscoveryHint}) {
   }
   return <section aria-label="Install or configure Incus"><h4>Install or configure Incus</h4>
     <p>Use a separately approved administrator SSH credential for this step. Supported recipe: Debian 13 with systemd. By default no remote listener or trust is created. A private connector is configured only if explicitly shown below and only during a fresh initialization. This does not enroll capacity or start runners.</p>
+    <details><summary>Choose a setup path</summary>
+      <p>Inspection only · Load the pinned target and inspect. Stop before approving any change. A monitoring connection cannot accept placements.</p>
+      <p>Fresh host · Inspect first. Review supported package and initialization changes with the host administrator. After an interruption, reload status and verify receipts before continuing.</p>
+      <p>Existing Incus · Preserve the installation. Match the connector to the observed daemon and read the existing enrollment before adding a server.</p>
+    </details>
     <label>Incus setup token <input type="password" autoComplete="off" ref={token} disabled={busy}/></label>
     <button type="button" disabled={busy} onClick={()=>send("list")}>Load targets and installation status</button>
     <label>Incus setup target <select value={id} disabled={busy} onChange={e=>{setID(e.target.value);setReview(null);setBridgePlan(null);setBridgeRefusal(null);setBridgeApproved(false);setApproved(false);setMessage("");onDiscoveryHint?.(null);}}><option value="">Choose a pinned server</option>{targets.map(t=><option key={t.target_id}>{t.target_id}</option>)}</select></label>

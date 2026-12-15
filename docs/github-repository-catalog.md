@@ -78,8 +78,10 @@ the catalog is unavailable; it is not reported as an empty healthy list.
    excludes changed, archived or disabled repositories. For individual details,
    select a row, **Review repository**, verify owner and repository IDs, then
    **Add to onboarding checklist**.
-   This list stays in the current view only. A changed identity needs a new
-   listing. Resolve archived or disabled status before proceeding.
+   The working list clears on reload. **Save or resume onboarding** optionally
+   stores seven-day fingerprints in this browser. Resume reads a new listing,
+   selects unchanged matches for review and flags renamed or unavailable
+   entries. Check the matches again. No receipt, token or approval is restored. Resolve archived or disabled status before proceeding.
 3. Verify current access and the exact registration in stock GARM. If new,
    register through GARM with its approved credential and retain the returned
    UUID. Stock v0.2.2 cannot issue the immutable request-keyed receipt needed
@@ -108,7 +110,8 @@ the catalog is unavailable; it is not reported as an empty healthy list.
    select the corresponding pools under the commissioned parent.
 7. Configure shared ceilings, repository and pool caps, priorities and
    fairness weights. Review the draft and save with the management credential.
-   Removing a checklist entry leaves an existing draft unchanged. Reload
+   Removing an entry preserves its bulk assignment but blocks saving until
+   you uncheck the affected pool. Verify the link before reassigning. Reload
    policy to discard edits. On the active writer, **Load commissioned pools**
    and review each eligible pool before enabling placements. Follow the
    native GARM handoff shown for first-generation capacity. Confirm readiness

@@ -1,5 +1,7 @@
 # Operator handbook and CJ commissioning handoff
 
+For routine work start on **Overview**. See the [daily workflow, screenshots and evidence limits](fleet-operations-938.md) and the [CJ handoff](fleet-operations-938.md#cj-handoff).
+
 Use **Commissioning** after connecting to the TLS admin listener. The gateway
 prepares the installation. The active writer controls admission. Never run
 both as owners of the same ledger. A browser draft grants no capacity.
@@ -20,8 +22,10 @@ See the [installed sequence and evidence register](commissioning-handoff.md) bef
 2. **Repository catalog → Load repository catalog**. Search and tick multiple
    rows, then **Check and add selected**. Each choice gets a fresh identity,
    archive and disabled check. Inspect blocked entries individually. Compare
-   numeric IDs before continuing. The checklist is temporary. Refreshing the
-   catalog clears it. A read failure clears it too.
+   numeric IDs before continuing. Refreshing the catalog or losing access
+   clears the working checklist. On a private device, **Save or resume
+   onboarding** keeps a seven-day selection reference. Resume, check the
+   matches and verify registrations again. Review renamed entries manually.
 3. Check stock GARM for the existing repository first. If absent, have the
    GARM administrator register it once using the approved native credential.
    Record the returned UUID. In **Servers → Add an SSH server configuration**
@@ -148,7 +152,7 @@ repeat release and sealing of the original. Neither test runs real GitHub jobs.
 The [last #907 checkpoint](https://github.com/ShortCipher5/garm-capacity-controller/issues/907#issuecomment-7692820284)
 postdates closure. It records two disposable hosts with image and role
 artifacts, isolated peer connectivity and test-role TLS. It explicitly records
-no workflow execution. Carry the outstanding acceptance criteria forward.
+no workflow execution. Use [#948](https://github.com/ShortCipher5/garm-capacity-controller/issues/948) for outstanding installed DIR evidence.
 Use existing evidence where valid and coordinate with the current site operator.
 
 1. Confirm [#904](https://github.com/ShortCipher5/garm-capacity-controller/issues/904)

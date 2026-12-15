@@ -948,3 +948,67 @@ main :is(.ci-health,.commissioning) th { letter-spacing: normal; }
 main .ci-health table[aria-label="Filtered workload comparison"] thead th{overflow-wrap:normal}
 main .ci-health .workload-rank{display:block;height:5px;width:100%;max-width:135px;margin-top:7px;accent-color:#96d6ed}
 .commissioning .no-match:not(:only-child){display:none}
+/* Daily operations */
+main#overview .topline { min-height: 48px; height: auto; padding-block: 8px; }
+main#overview > header { padding-block: 14px 6px; margin: 0; }
+main#overview > header :is(.eyebrow,.subtitle) { display:none; }
+main#overview h1 { font-size: 26px; margin: 0; }
+.daily-tools,.daily-title { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; }
+.daily-tools { margin: 8px 0 14px; font-size: 12px; }
+.daily-tools strong { margin-right:auto; color:#f4c881; }
+.daily-tools a,#daily a:not(.daily-counts a,.attention-strip) { color:#9edbf9; text-decoration:underline; text-underline-offset:3px; }
+#daily { margin-bottom:20px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.daily-title { color:#adb7ce; font-size:12px; }
+.daily-title h2,.daily-card h2 { color:#edf2fb; font-size:16px; }
+.daily-title select { background:#121621; color:#ecf3ff; border:1px solid #434c63; padding:6px 8px; border-radius:6px; }
+.daily-counts { display:grid; grid-template-columns:repeat(6,1fr); border:1px solid #30394c; background:#191f2c; border-radius:10px; margin:12px 0; }
+.daily-counts a { padding:15px; font-size:12px; color:#bcc7dd; }
+.daily-counts a:hover { background:#242e40; }
+.daily-counts b { display:block; font-size:23px; letter-spacing:-.5px; color:#edf4ff; }
+.daily-counts a:nth-child(2) b { color:#85e1c3; }
+.daily-counts a:nth-child(3) b { color:#ffcb82; }
+.attention-strip { display:block; padding:10px 16px; border-left:3px solid #efab6d; color:#ffca96; background:#2a221f; }
+.daily-grid { display:grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.22fr); gap:14px; margin:14px 0; }
+.daily-card { padding:17px 19px; background:#191d27; border:1px solid #2a3141; border-radius:10px; font-size:13px; }
+.daily-card small,.daily-card p { display:block; margin:5px 0; color:#b2bed1; font-size:12px; }
+.daily-card h3 { margin:12px 0 4px; }
+.daily-card details,.daily-card label { display:block; margin-top:8px; }
+.job-list { max-height:238px; overflow:auto; }
+.job-list>div,.route-row { border-top:1px solid #30394b; padding-top:9px; margin-top:10px; }
+#daily table { min-width:420px; width:100%; margin:10px 0; }
+#daily :is(td,th) { padding:8px 6px; font-size:12px; }
+#daily th { text-transform:none; letter-spacing:0; }
+.meter { display:grid; gap:4px; }
+#daily progress { width:60px; height:5px; accent-color:#83dcca; }
+#daily progress::-webkit-progress-value { background:#83dcca; }
+#daily .spark progress { width:42%; margin-inline:12px; }
+@media(min-width:761px) {
+  .sidebar nav a[href="#ci-health"],.sidebar nav a[href="#hosts"],.sidebar nav a[href="#github-repository-catalog"] { font-size:12px; padding-block:5px; }
+}
+@media(max-width:1220px) {
+  .daily-grid { grid-template-columns:minmax(0,1fr); }
+  .daily-counts { grid-template-columns: repeat(3,1fr); }
+}
+@media(max-width:760px) {
+  .daily-tools strong { flex-basis:100%; }
+  main#overview h1 { font-size:20px; }
+  main#overview > header { flex-direction:row; align-items:center; }
+  .daily-counts a { padding:9px; font-size:11px; }
+  .daily-counts b { font-size:18px; }
+  .daily-card { padding:14px; }
+}
+#daily .pressure { color:#ffc88d; }
+#daily .pressure progress::-webkit-progress-value { background:#f8ad69; }
+#daily .job-list { max-height:330px; }
+#daily .spark progress { display:inline-block; vertical-align:middle; }
+#daily .table-wrap table { margin-bottom:6px; }
+@media(max-width:560px) {
+  #daily #daily-servers table { min-width:0; display:block; }
+  #daily-servers tbody { display:block; }
+  #daily-servers thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+  #daily-servers tbody tr { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); }
+  #daily #daily-servers td { padding:6px 2px 10px; min-width:0; }
+  #daily #daily-servers td:first-child { grid-column:1/-1; display:flex; flex-wrap:wrap; gap:6px; align-items:center; justify-content:space-between; border:0; padding-bottom:0; }
+  #daily-servers td[data-field]::before { display:block; content:attr(data-field); color:#adb7ce; font-size:11px; margin-bottom:5px; }
+  #daily #daily-servers progress { max-width:90%; }
+}

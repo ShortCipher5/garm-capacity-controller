@@ -39,6 +39,7 @@ test('local validation preserves editable policy draft; dispatched unknown block
  await expect(panel.getByText('Saved revision 0 is not verified as current',{exact:false})).toBeVisible();
  await expect(panel.getByRole('table')).toHaveCount(0);
  await expect(panel.getByLabel('GARM repository UUID').first()).toBeDisabled();
+ await expect(panel.getByText("Check concurrent edits")).toBeDisabled();
  await expect(panel.getByLabel('Separate management token')).toHaveValue('');
  expect(calls).toBe(1);
 });
@@ -146,4 +147,28 @@ test('prepared minimum requires independent commissioning and keeps unconfirmed 
  await panel.getByLabel('Pool runner cap').first().fill('0');
  await panel.getByRole('button',{name:'Clear prepared minimum'}).click();
  await expect(target).toHaveValue('0');
+});
+
+test("policy conflict retains the local weight and takes a newer cap without retrying",async({page})=>{
+  let writes=0;
+  await page.route("**/admin/api/v1/broker-policy",route=>{
+    if(route.request().method()!=="GET"){writes++;return route.fulfill({status:409});}
+    return route.fulfill({json:{advisory_only:true,writes_enabled:true,policy:{revision:3+writes,repositories:[
+      {id:"11111111-1111-4111-8111-111111111111",weight:1,max_runners:4+writes,pools:[]}]}}});
+  });
+  await page.goto("/");
+  await page.getByLabel("Admin read token").fill("a".repeat(64));
+  await page.getByRole("button",{name:"Connect read-only"}).click();
+  const panel=page.locator("#broker-policy");
+  await panel.getByLabel("Fairness weight").fill("2");
+  await panel.getByLabel("Separate management token").fill("c".repeat(64));
+  await panel.getByText("Save capacity policy",{exact:true}).click();
+  await expect(panel.getByText(/Policy changed. Reload/)).toBeVisible();
+  await panel.getByText("Check concurrent edits").click();
+  await panel.getByRole("checkbox",{name:/weight · original/}).check();
+  await panel.getByText("Replace draft with current policy and chosen edits").click();
+  await expect(panel.getByLabel("Fairness weight")).toHaveValue("2");
+  await expect(panel.getByLabel("Repository runner cap")).toHaveValue("5");
+  await expect(panel.getByLabel("Separate management token")).toHaveValue("");
+  expect(writes).toBe(1);
 });

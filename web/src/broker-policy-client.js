@@ -69,13 +69,14 @@ export function validateBrokerSaveInput(token, policy) {
   validateBrokerPolicy(policy);
   if (!/^[0-9a-f]{64}$/.test(token)) throw new Error('Enter the separate 64-character management token.');
 }
+export class PolicyConflict extends Error {}
 export async function saveBrokerPolicy(token, policy, /** @type {import("./client.js").FetchOptions & {fleetGeneration?: number}} */ { signal, fleetGeneration, fetcher = globalThis.fetch } = {}) {
   validateBrokerSaveInput(token, policy);
   if (fleetGeneration) return saveFleetChange(token, fleetGeneration, { policy }, { signal, fetcher });
   let response;
   try { response = await fetcher('/admin/api/v1/broker-policy', { method:'PUT', headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(policy),credentials:'omit',cache:'no-store',redirect:'error',signal }); }
   catch { throw new Error('Save outcome unknown. Reload policy before another edit. No automatic retry was made.'); }
-  if (response.status === 409) throw new Error('Policy changed. Reload and review before saving.');
+  if (response.status === 409) throw new PolicyConflict('Policy changed. Reload and review before saving.');
   if (response.status === 422) throw new Error('Membership not changed. Affected members need a fresh reconciliation and no retained charges. Reload and review.');
   if (!response.ok) throw new Error('Policy save not confirmed. Reload before another edit.');
   let result; try { result = await response.json(); } catch { throw new Error('Save outcome unknown. Reload policy.'); }

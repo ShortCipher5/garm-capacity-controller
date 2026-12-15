@@ -20,6 +20,8 @@ npm run build
 
 Set the gateway's optional admin asset directory to the absolute path of `web/dist`. See [backend admin configuration](read-only-admin.md#optional-configuration) for listener, TLS and read-token setup. The built page uses self-hosted JavaScript and CSS only; it works with the admin handler's strict Content Security Policy. No external fonts, analytics, CDN scripts or inline scripts are required; no provider credentials are bundled. There is no standalone demo server or external backend URL setting. The Vite development server alone does not supply the admin API.
 
+See [everyday operations](fleet-operations-938.md) for dashboard reads, personal filters, offline planning and the optional independent monitor.
+
 ## Connect and disconnect
 
 Enter the admin service's 64-character lowercase hexadecimal read token. It grants only read access to this admin API, not provisioning permission. The client sends it in the Authorization header, never in a URL, cookie, localStorage or sessionStorage. The input clears immediately on submission. The token and rendered ledger data are discarded on disconnect, cancel, request failure, rejected authentication, or page exit. Reloading requires reconnection. The browser or a password manager may have its own behavior; client-side memory is not an operating-system secret vault.

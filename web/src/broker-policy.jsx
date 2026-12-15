@@ -1,3 +1,4 @@
+import {Scenario,Rebase} from "./policy-scenario.jsx";
 import {RegisteredPools} from "./registered-pools.jsx";
 import {ServerGroups} from './server-groups.jsx';
 import {AllocatorPlan} from "./allocator-plan.jsx";
@@ -6,20 +7,47 @@ import {BrokerPolicyReview} from './broker-policy-review.jsx';
 import {BrokerStatus} from "./broker-status.jsx";
 import {useRepositorySelection} from "./repository-selection.jsx";
 import React, { useEffect, useRef, useState } from 'react';
-import { saveBrokerPolicy, validateBrokerSaveInput } from './broker-policy-client.js';
-export function BrokerPolicy({ fleetGeneration, fleetConsole, verifiedNativeLinks, readPolicy, readPlan, readGarm }) {
+import { PolicyConflict, saveBrokerPolicy, validateBrokerSaveInput } from './broker-policy-client.js';
+export function BrokerPolicy({ scenario, fleetGeneration, fleetConsole, verifiedNativeLinks, readPolicy, readPlan, readGarm }) {
   const {plan} = useRepositorySelection();
   const commissioned = Boolean(fleetConsole || fleetGeneration);
   const fixedAssignments=commissioned || verifiedNativeLinks;
   const [comparisonStale,setComparisonStale]=useState(false), [savedPolicy,setSavedPolicy]=useState(null);
   const [view,setView]=useState(null), [message,setMessage]=useState(''), [busy,setBusy]=useState(false), [blocked,setBlocked]=useState(true);
+  const [assigned,setAssigned]=useState([]);
+  const [current,setCurrent]=useState(null);
+  const [conflict,setConflict]=useState(false);
+  const [checking,setChecking]=useState(false);
+  const dirty=view&&JSON.stringify(view.policy)!==JSON.stringify(savedPolicy);
+  useEffect(()=>{
+    if(!dirty)return;
+    const warn=e=>{e.preventDefault();e.returnValue=true;};
+    window.addEventListener("beforeunload",warn);
+    return ()=>window.removeEventListener("beforeunload",warn);
+  },[dirty]);
+  const retained=assigned.filter(a=>view?.policy.groups?.some(g=>g.id===a.group&&g.pools.includes(a.pool)));
+  const staleLinks=retained.filter(a=>!plan.includes(a.origin)||!view.policy.repositories.some(r=>r.id===a.origin.registration&&r.pools.some(p=>p.id===a.pool)));
+  async function compare(){
+    if(active.current||checking||(blocked&&!conflict))return;
+    setChecking(true);setCurrent(null);
+    try{
+      const next=await readPolicy();
+      if(!alive.current)return;
+      if(next.policy.revision!==savedPolicy.revision){
+        setConflict(false);setBlocked(true);setComparisonStale(true);setCurrent(next);
+        if(token.current)token.current.value="";
+      }else if(conflict)setMessage("Conflict still unresolved. Check the latest revision before another edit.");
+      else setMessage("Saved revision still matches. Check the scenario and review changes.");
+    }catch{setMessage("Unable to check revision. Keep this draft and retry.");}
+    finally{if(alive.current)setChecking(false);}
+  }
   const active=useRef(null), alive=useRef(true), token=useRef(null);
   useEffect(()=>{alive.current=true;return()=>{alive.current=false;active.current?.abort();if(token.current)token.current.value='';};},[]);
   async function load(){
     if(active.current || !readPolicy)return;
-    const controller=new AbortController();active.current=controller;setBusy(true);setBlocked(true);setComparisonStale(true);setMessage('');
-    try { const next=await readPolicy();if(alive.current&&!controller.signal.aborted){setSavedPolicy(next.policy);setView(next);setComparisonStale(false);setBlocked(false);} }
-    catch(e){if(alive.current){setMessage(e.message);setComparisonStale(true);}}
+    const controller=new AbortController();active.current=controller;setBusy(true);setConflict(false);setCurrent(null);setBlocked(true);setComparisonStale(true);setMessage('');
+    try { const next=await readPolicy();if(alive.current&&!controller.signal.aborted){setAssigned([]);setCurrent(null);setSavedPolicy(next.policy);setView(next);setComparisonStale(false);setBlocked(false);} }
+    catch(e){if(alive.current){setConflict(e instanceof PolicyConflict);setMessage(e.message);setComparisonStale(true);}}
     finally{active.current=null;if(alive.current)setBusy(false);}
   }
   useEffect(()=>{void load();},[]);
@@ -27,7 +55,7 @@ export function BrokerPolicy({ fleetGeneration, fleetConsole, verifiedNativeLink
   const repo=(i,k,value)=>edit(rows=>rows.map((r,j)=>j===i?{...r,[k]:value}:r));
   const pool=(i,j,k,value)=>edit(rows=>rows.map((r,x)=>x===i?{...r,pools:r.pools.map((p,y)=>y===j?{...p,[k]:value}:p)}:r));
   async function save(e){
-    e.preventDefault();if(active.current||blocked||view?.writes_enabled!==true)return;
+    e.preventDefault();if(active.current||checking||staleLinks.length||blocked||view?.writes_enabled!==true)return;
     const credential = token.current?.value || '';
     // Proven pre-dispatch failures must not discard or lock an editable draft.
     try { validateBrokerSaveInput(credential, view.policy); }
@@ -35,15 +63,19 @@ export function BrokerPolicy({ fleetGeneration, fleetConsole, verifiedNativeLink
     const controller=new AbortController();active.current=controller;setBusy(true);setBlocked(true);setComparisonStale(true);
     const timer=setTimeout(()=>controller.abort(),15000);
     try{await saveBrokerPolicy(credential,view.policy,{signal:controller.signal, fleetGeneration});if(alive.current)setMessage('Capacity policy saved. If the managed cap reconciler is enabled, lower positive pool caps may asynchronously reduce GARM maxima. No runner drain or capacity release is implied. Reload before further edits.');}
-    catch(e){if(alive.current){setMessage(e.message);setComparisonStale(true);}}
+    catch(e){if(alive.current){setConflict(e instanceof PolicyConflict);setMessage(e.message);setComparisonStale(true);}}
     finally{clearTimeout(timer);active.current=null;if(token.current)token.current.value='';if(alive.current)setBusy(false);}
   }
   return <section id="broker-policy"><h2>Repository capacity policy</h2><div className="card">
     <p>Saved allocation inputs, not an activation switch. The grant planner consumes saved policy only when its separate runtime prerequisites permit. Saving alone does not enroll pools, reserve capacity, drain runners or change existing charges.</p>
     <p>If the deployment enables managed saved-cap reconciliation, saving a lower positive pool cap may asynchronously lower that GARM pool maximum. It never raises the maximum; zero caps and values below current idle minimums are skipped. <a href="#garm-management">Read actual reconciler status and journal</a> before relying on remote changes. This policy page alone cannot establish whether the service is configured or running.</p>
     <p>Higher priority repositories receive available capacity first. Jobs waiting 30 minutes take precedence in queue order when they fit. Equal priority uses weighted fair sharing. Equal fairness uses weight 1. Caps are ceilings, not guarantees; zero means no new capacity. Warm idle is a soft spare-runner target per pool. Pool ownership is not yet verified here.</p>
-    <button type="button" disabled={busy||!readPolicy} onClick={load}>Reload policy (discard edits)</button>
+    <button type="button" disabled={busy||checking||!readPolicy} onClick={load}>Reload policy (discard edits)</button>
     {message&&<p role="status">{message}</p>}
+    {view&&dirty&&<button type="button" disabled={busy||(blocked&&!conflict)||checking||!readPolicy} onClick={compare}>Check concurrent edits</button>}
+    {current&&<Rebase base={savedPolicy} draft={view.policy} current={current} apply={policy=>{
+      setSavedPolicy(current.policy);setView({...current,policy});setCurrent(null);setComparisonStale(false);setBlocked(false);setMessage("Recheck the updated draft. Nothing submitted.");
+    }}/>}
     {view&&<BrokerStatus status={view.status} stale={comparisonStale} />}
     {readPlan && <AllocatorPlan readPlan={readPlan} policyRevision={savedPolicy?.revision} ledgerSequence={view?.status?.sequence} policyStale={comparisonStale} />}
     {view&&<form onSubmit={save}>{!view.writes_enabled&&<p>Read-only mode: explore unsaved changes locally. No save is available. Allocation previews still use saved policy, not this draft.</p>}<p>Last loaded revision {savedPolicy?.revision}{comparisonStale ? ' (not verified as current; reload required)' : ''}</p><fieldset disabled={busy||blocked}>
@@ -83,10 +115,14 @@ export function BrokerPolicy({ fleetGeneration, fleetConsole, verifiedNativeLink
           : <button type="button" disabled={fixedAssignments} onClick={()=>edit(rows=>rows.filter((_,j)=>j!==i))}>Remove repository from draft policy</button>}
       </div>;})}
       <button type="button" disabled={fixedAssignments} onClick={()=>edit(rows=>[...rows,{id:'',weight:1,max_runners:0,pools:[]}])}>Add repository</button>
-      <ServerGroups commissioned={commissioned} view={view} savedPolicy={savedPolicy} stale={comparisonStale} change={groups=>{setMessage('');setView(v=>({...v,policy:{...v.policy,groups}}));}}/>
+      <ServerGroups onAssigned={added=>setAssigned(prev=>[...prev.filter(a=>!added.some(b=>b.group===a.group&&b.pool===a.pool)),...added])} commissioned={commissioned} view={view} savedPolicy={savedPolicy} stale={comparisonStale} change={groups=>{setMessage('');setView(v=>({...v,policy:{...v.policy,groups}}));}}/>
+      {scenario&&<Scenario {...scenario} base={savedPolicy} draft={view.policy}/>}
+      {retained.length>0&&<section><h3>Selected assignments still in this draft</h3>
+        {retained.map(a=><p key={a.group+a.pool}>{a.origin.owner}/{a.origin.name} · {a.pool} → {a.group} · {staleLinks.includes(a)?"Selection changed. Uncheck this pool, verify the link again and explicitly reassign it.":"Matched to current checklist"}</p>)}
+        <p>Other membership edits are preserved. Check current commissioning and access before confirming.</p></section>}
       <BrokerPolicyReview saved={savedPolicy} draft={view.policy} stale={comparisonStale}/>
       {view.writes_enabled&&<><label>Separate management token<input type="password" autoComplete="off" ref={token}/></label>
-      <button type="submit">Save capacity policy</button></>}
+      <button type="submit" disabled={checking||!!staleLinks.length}>Save capacity policy</button></>}
     </fieldset></form>}
   </div></section>;
 }

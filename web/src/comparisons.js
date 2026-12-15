@@ -46,6 +46,11 @@ export function compareJobs(attempts, recorded, filter, byWorkflow) {
     }
     row.assignment_observed_at = a.observed_at;
     row.create_to_start_claim_ns = a.create_to_start_claim?.nanoseconds;
+    row.server=a.server;
+    row.started_at=a.started_at;
+    row.completed_at=a.completed_at;
+    row.allocated_ram_mib=a.allocated_ram_mib;
+    row.allocated_disk_mib=a.allocated_disk_mib;
     row.profile = a.profile;
     row.revision = a.revision;
     row.allocated_millicpu = a.allocated_millicpu;

@@ -1,3 +1,4 @@
+import {savePlan,savedPlan,discardPlan,resumePlan} from "./operator-preferences.js";
 import {useRepositorySelection} from "./repository-selection.jsx";
 import React, { useEffect, useRef, useState } from "react";
 
@@ -14,6 +15,8 @@ export function RepositoryCatalog({ read }) {
   const [failed, setFailed] = useState(false);
   const {plan, setPlan} = useRepositorySelection();
   const [query, setQuery] = useState("");
+  const [saved,setSaved]=useState(savedPlan);
+  const [resume,setResume]=useState("");
   const [picked, setPicked] = useState([]);
   const [progress, setProgress] = useState("");
   const visible = rows?.filter(r => (r.owner+"/"+r.name).toLowerCase().includes(query.trim().toLowerCase()));
@@ -25,6 +28,29 @@ export function RepositoryCatalog({ read }) {
     running.current = null;
   }, []);
 
+  async function restore(){
+    if(running.current)return;
+    const op=new AbortController();
+    running.current=op;
+    setBusy(true);setPicked([]);setProgress("");setPlan([]);setReview(null);setRows(null);setSelected("");setQuery("");setFailed(false);
+    try{
+      const plan=savedPlan();
+      if(!plan)throw Error();
+      const listing=await read({signal:op.signal});
+      const diff=await resumePlan(listing.repositories,plan);
+      if(op.signal.aborted)return;
+      setRows(listing.repositories);
+      setPicked(diff.matches);
+      setResume(diff.matches.length+" unchanged. "+diff.unavailable+" unavailable. Changed identities requiring review: "+
+        (diff.changed.map(r=>r.owner+"/"+r.name).join(", ")||"none")+". Previously linked: "+diff.previous+
+        ". Check and add the selected rows, then verify every native link again in Servers.");
+    }catch{
+      if(!op.signal.aborted){setSaved(savedPlan());setFailed(true);}
+    }finally{
+      if(running.current===op){running.current=null;setBusy(false);}
+    }
+  }
+
   async function request(id, batch = false) {
     if (running.current) return;
     const controller = new AbortController();
@@ -34,6 +60,7 @@ export function RepositoryCatalog({ read }) {
     setReview(null);
     setProgress("");
     if (!batch && id === undefined) {
+      setResume("");
       setPicked([]);
       setQuery("");
       setPlan([]);
@@ -61,7 +88,7 @@ export function RepositoryCatalog({ read }) {
       if (running.current !== controller || controller.signal.aborted) return;
       if (id === undefined) setRows(result.repositories);
       else {
-        if (!matchesListing(candidate, result) || result.archived || result.disabled) {
+        if (!matchesListing(rows?.find(row=>row.id===id), result) || result.archived || result.disabled) {
           setPlan(previous => previous.filter(row => row.id !== id));
         }
         setReview(result);
@@ -87,6 +114,18 @@ export function RepositoryCatalog({ read }) {
     <button type="button" className="secondary" disabled={busy} onClick={() => void request(undefined)}>
       {rows === null ? "Load repository catalog" : "Refresh repository catalog"}
     </button>
+    <details><summary>Save or resume onboarding</summary>
+      <p>Private browser only. Save identity fingerprints and previous link progress for seven days on this origin. Anyone with access to this browser and catalog can resume. No approvals or credentials are saved.</p>
+      <button disabled={!plan.length||busy} onClick={async()=>{
+        try{await savePlan(plan);setSaved(savedPlan());setResume("Saved this selection. Recheck access when resuming.");}
+        catch{setResume("Storage unavailable. Continue in this tab.");}
+      }}>Save local checklist</button>
+      {saved&&<>
+        <button disabled={busy} onClick={restore}>Resume saved checklist</button>
+        <button disabled={busy} onClick={()=>{try{discardPlan();setSaved(null);setResume("Saved checklist discarded. Current draft unchanged.");}catch{setResume("Clear site data to remove saved progress.");}}}>Discard saved checklist</button>
+      </>}
+    </details>
+    {resume&&<p role="status">{resume}</p>}
     {busy && <button type="button" className="quiet" onClick={() => {
       running.current?.abort();
       running.current = null;
@@ -144,6 +183,7 @@ export function RepositoryCatalog({ read }) {
       <ul>{plan.map(row => <li key={row.id}>
         <strong>{row.owner}/{row.name}</strong> · GitHub repository {row.id} · owner {row.owner_id}{" "}
         {row.registration ? <>· Verified GARM registration <code>{row.registration}</code>{" "}</> : "· Awaiting verified registration "}
+        <button type="button" disabled={busy} onClick={()=>{setSelected(row.id);void request(row.id);}}>Recheck {row.name}</button>
         <button type="button" className="quiet" disabled={busy} onClick={() => setPlan(plan.filter(item => item.id !== row.id))}>Remove {row.name} from checklist</button>
       </li>)}</ul>
       <ol>

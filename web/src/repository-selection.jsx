@@ -41,7 +41,7 @@ export function SelectedPools({group, groups, repositories, saved, change}) {
     <p>Selected repositories: {plan.map(row => row.owner + "/" + row.name).join(", ")}</p>
     {issue ? <p>{issue}</p> : additions.length ? <>
       <p>Include these current pools only: {additions.join(", ")}. Review servers and ceilings before saving.</p>
-      <button type="button" onClick={() => change([...group.pools, ...additions])}>Assign selected pools to this draft group</button>
+      <button type="button" onClick={() => change([...group.pools, ...additions], additions.map(pool=>({pool,group:group.id,origin:plan[selected.findIndex(r=>r.pools.some(p=>p.id===pool))]})))}>Assign selected pools to this draft group</button>
     </> : <p>All selected pools are in this draft group.</p>}
   </div>;
 }

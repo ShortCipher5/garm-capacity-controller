@@ -1,3 +1,5 @@
+import {Continuity} from "./continuity.jsx";
+import {Daily} from "./daily.jsx";
 import { FleetAttention, FleetNavigation, FleetSummary, SetupGuide, useWarningPreferences } from "./operator-overview.jsx";
 import {useOverviewMonitor} from "./overview-monitor.js";
 import {Overhead} from "./overhead.jsx";
@@ -79,6 +81,8 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
   const showCIHealth = ciHealthNavigationAvailable(ciHealthAvailable, readCIHealth);
   const showCISizing = ciSizingNavigationAvailable(ciHealthSizingAvailable, readCISizing);
   const showRepositoryCatalog = repositoryCatalogNavigationAvailable(data.repository_catalog_available, readRepositoryCatalog);
+  const currentActivity=!monitor.interrupted && activity?.read===readCIHealth ? activity : null;
+  const currentScaling=!monitor.interrupted && groupObservation?.overview===data && groupObservation.summary?.policy_revision===data.policy_revision ? groupObservation.summary : null;
   return (
     <MixPrefillProvider>
       <RepositorySelection enabled={showRepositoryCatalog}>
@@ -113,6 +117,14 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
             {busy ? "Refreshing…" : "Refresh snapshot"}
           </button>
         </header>
+        <div className="daily-tools">
+          <strong>Experimental · Not production qualified</strong>
+          {showCIHealth&&<button className="quiet" onClick={()=>document.getElementById("read-timing")?.click()}>Read jobs</button>}
+          {readScalingSummary&&<button className="quiet" onClick={()=>summaryReader.current?.load()}>Read capacity</button>}
+          <a href="#commissioning">Commissioning →</a>
+        </div>
+        <Daily hosts={monitor.hosts} data={data} activity={currentActivity} history={showCIHealth} settings={settings}
+          read={readFleetHistory} scaling={currentScaling} interrupted={monitor.interrupted}/>
         <div className="overview-monitor">
           <label><input type="checkbox" checked={monitor.enabled} onChange={e => monitor.toggle(e.target.checked)} /> Refresh overview every minute</label>
           <span>Snapshot <time dateTime={data.observed_at}>{date(data.observed_at)}</time> · {monitor.age ? monitor.age + " min old" : "less than a minute old"}</span>
@@ -121,7 +133,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
           {monitor.interrupted && <p className="drain-warning" role="status">{monitor.paused || "Monitoring interrupted"}. Showing recorded values only.
             {monitor.enabled ? " A new read is due when online and visible." : " Refresh the snapshot to check current status."}</p>}
         </div>
-        <Notice />
+        <p className="muted">Reserved resources · Existing idle runners can receive jobs after placement pauses.</p>
         <div className="metrics">
           <Usage allocation={data.global} metric />
         </div>
@@ -129,6 +141,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         <Commissioning status={summaryStatus} requestSummary={() => summaryReader.current?.load()} scopes={!monitor.interrupted && scopeObservation?.overview===data ? scopeObservation.view : null}
           writer={data.fleet_console && typeof readFleetScopes==="function"} data={data} hosts={monitor.hosts} catalog={showRepositoryCatalog} interrupted={monitor.interrupted}
           canRead={typeof readScalingSummary === "function"} scaling={!monitor.interrupted && groupObservation?.overview === data ? groupObservation.summary : null} />
+        <Continuity data={data} hosts={monitor.hosts} summary={currentScaling} scopes={!monitor.interrupted && scopeObservation?.overview===data ? scopeObservation.view : null}/>
         <SetupGuide data={data} />
         <FleetAttention hosts={monitor.hosts} groupReaderAvailable={typeof readScalingSummary === "function"} data={data} settings={settings} setSettings={setSettings} scaling={!monitor.interrupted && groupObservation?.overview === data ? groupObservation.summary : null} />
         {data.guarded_inventory_hold && <div className="notice" role="status"><strong>Admission paused for inventory</strong><span>{({
@@ -279,7 +292,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         <Servers displayHosts={monitor.hosts} data={data} readOnboarding={readOnboarding} readUsage={readUsage} readFleetHistory={readFleetHistory} readHostLifecycle={readHostLifecycle} refresh={refresh} readOverheadRefresh={readOverheadRefresh} readNativeEnrollment={readNativeEnrollment} />
         <Profiles fleetGeneration={data.fleet_policy_generation} managementEnabled={data.management_enabled === true} readProfiles={readProfiles} readMix={readMix} hosts={data.hosts} />
         {!data.fleet_console && <DemandObserverStatus read={readDemandObserverStatus} />}
-        <BrokerPolicy fleetConsole={data.fleet_console} verifiedNativeLinks={Boolean(data.stock_repository_handoff_ids?.length)} readGarm={data.garm_management_available ? readGarm : undefined} fleetGeneration={data.fleet_policy_generation} readPolicy={readBrokerPolicy} readPlan={data.fleet_console ? undefined : readAllocatorPlan} />
+        <BrokerPolicy scenario={{data,hosts:monitor.hosts,scaling:currentScaling,activity:currentActivity}} fleetConsole={data.fleet_console} verifiedNativeLinks={Boolean(data.stock_repository_handoff_ids?.length)} readGarm={data.garm_management_available ? readGarm : undefined} fleetGeneration={data.fleet_policy_generation} readPolicy={readBrokerPolicy} readPlan={data.fleet_console ? undefined : readAllocatorPlan} />
         <StockApplyControllerView />
         <div className="bottom-grid">
           <CapacityStates read={readCapacityStates} />

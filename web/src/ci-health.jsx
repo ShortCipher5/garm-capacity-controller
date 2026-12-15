@@ -1,3 +1,5 @@
+import {PersonalView} from "./personal-view.jsx";
+import {activeRows} from "./operations.js";
 import {Comparisons} from "./comparisons.jsx";
 import React, {useEffect, useId, useRef, useState} from "react";
 import {ciAttemptKey, ciHealthExpiry, ciHealthLease, ciHealthLeaseRemaining, ciHistoryLease, ciRetainedUsageLease, ciUsageLease, ciUsageExpiry, ciJobKey, ciStepKey, qualifiedCIJobURL, qualifiedCIRunURL, validateCIHealthSnapshot} from "./ci-health-client.js";
@@ -333,6 +335,7 @@ export function CIHealthTiming({snapshot, now = Date.now(), canNavigate, canExpo
           : <p className="muted">Per-job CPU, memory, and disk usage are unavailable: no documented source proves the runner's original provider allocation. Timing alone cannot show resource use.</p>)}
       <div id="analytics" />
       {(live.length > 0 || archived.length > 0 || snapshot.recorded_jobs) && <WorkflowFilters recorded={snapshot.recorded_jobs?.jobs} attempts={[...safeLive, ...archived]} filter={filter} setFilter={setFilter} />}
+      <PersonalView attempts={[...safeLive,...archived]} recorded={snapshot.recorded_jobs?.jobs || []} filter={filter} setFilter={setFilter}/>
       <Comparisons attempts={[...saved,...attempts]} recorded={snapshot.recorded_jobs?.jobs || []} filter={filter}
         observed={snapshot.observed_at} duration={displayDuration} allowed={canExport} />
       {live.length === 0 && <p>No attempts were included in this snapshot.</p>}
@@ -412,7 +415,12 @@ export function CIHealthPanel({enabled, read, onActivity = undefined}) {
     if (!onActivity) return;
     if (available && snapshot && ciHealthLeaseRemaining(snapshot, lease) > 0) {
       const counts = observedActiveJobs(snapshot.timing.attempts);
-      onActivity({read, observed_at:snapshot.observed_at, queued: counts.queued.observed, running: counts.running.observed});
+      const days=new Map();
+      for(const a of snapshot.timing.attempts)for(const j of a.jobs)if(j.status==="completed"){
+        const day=a.observed_at.slice(0,10);
+        days.set(day,(days.get(day)||0)+1);
+      }
+      onActivity({read,rows:activeRows(snapshot.timing.attempts),trend:[...days].sort().slice(-5), observed_at:snapshot.observed_at, queued: counts.queued.observed, running: counts.running.observed});
     } else {
       onActivity(null);
     }
@@ -556,7 +564,7 @@ export function CIHealthPanel({enabled, read, onActivity = undefined}) {
       {!snapshot && <div id="analytics" />}
       <div className="section-heading">
         <h2 id="ci-health-heading">CI Health</h2>
-        <button type="button" disabled={state === "loading"} onClick={refresh}>{snapshot ? "Refresh timing snapshot" : "Load timing snapshot"}</button>
+        <button type="button" id="read-timing" disabled={state === "loading"} onClick={refresh}>{snapshot ? "Refresh timing snapshot" : "Load timing snapshot"}</button>
       </div>
       <p className="muted">Read-only workflow, job and step timings and outcomes. Exact job resource readings appear when verified evidence is available.</p>
       <p className="muted">Loading checks the latest available observation; it does not start a GitHub collection or automatically update the view. A fresh observation may not be available between collections.</p>

@@ -1,0 +1,53 @@
+import React,{useState} from "react";
+import {differences,reapply,replay} from "./policy-scenario.js";
+import {validateBrokerPolicy} from "./broker-policy-client.js";
+import {routes} from "./operations.js";
+
+export function Rebase({base,draft,current,apply}){
+  const [selected,setSelected]=useState([]);
+  const [issue,setIssue]=useState("");
+  const rows=differences(base,draft,current.policy);
+  return <section><h3>Review concurrent edits · revision {current.policy.revision}</h3>
+    <p>Choose local edits to copy into the newly read revision. New or removed resources require separate review. This replaces the local draft only.</p>
+    {rows.map((r,i)=><label key={i}><input type="checkbox" disabled={!r.canApply} checked={selected.includes(i)}
+      onChange={e=>setSelected(e.target.checked?[...selected,i]:selected.filter(n=>n!==i))}/>
+      {r.path.join(" / ")} · {r.field} · original {JSON.stringify(r.before)??"absent"} · current {JSON.stringify(r.current)??"absent"} · draft {JSON.stringify(r.after)??"absent"}</label>)}
+    <button type="button" onClick={()=>{
+      try{
+        const next=reapply(current.policy,selected.map(i=>rows[i]));
+        validateBrokerPolicy(next);apply(next);
+      }catch{setIssue("Selected edits conflict with current membership or limits. Revise the selection.");}
+    }}>Replace draft with current policy and chosen edits</button>
+    {issue&&<p role="alert">{issue}</p>}</section>;
+}
+export function Scenario({data,hosts,scaling,base,draft,activity}){
+  const [extra,setExtra]=useState(false);
+  if(!scaling||scaling.broker_policy_revision!==base.revision)return <p><a href="#scaling-limits">Load matching scaling limits</a> to compare placement order.</p>;
+  const available=routes(data,scaling,hosts,Date.now());
+  const demand=available.flatMap(route=>{
+    const waits=(data.fleet_summary?.recent_waits||[]).filter(w=>w.pool===route.p.pool_id&&w.host===route.id);
+    const holds=route.reasons.filter(r=>!r.endsWith(" limit")&&!["Repository cap","Pool cap"].includes(r));
+    const item={pool:route.p.pool_id,host:route.id,holds};
+    return [...waits.map(w=>{
+      const match=activity?.rows.filter(j=>j.state==="queued"&&j.job===w.job_id&&j.repo===w.repository_id&&j.workflow===w.workflow_id);
+      const timing=match?.length===1?match[0].span:null;
+      return {...item,label:"Reported job "+w.job_id,age:timing?.basis==="observed_endpoints"?Number(timing.nanoseconds)/1e9:0};
+    }),...(extra?[{...item,label:"Example "+route.p.size_profile+" on "+route.id,age:0}]:[])];
+  });
+  let rows;
+  try{
+    validateBrokerPolicy(draft);
+    if(demand.length<=64)rows=[replay(base,scaling,demand),replay(draft,scaling,demand)];
+  }catch{}
+  return <details><summary>Preview queue order and capacity</summary>
+    <p>Fixed snapshot {scaling.observed_at} · recorded refusals can be historical. Only exact waits age at 30 minutes when priorities are configured. Unknown ages compare as new. Weight 2 targets twice the dominant resource share of 1 at equal priority, without guaranteeing two jobs. Existing charges stay reserved.</p>
+    <label><input type="checkbox" checked={extra} onChange={e=>setExtra(e.target.checked)}/> Include one hypothetical request per mapped host and pool</label>
+    {!rows?<p>Check draft validity and snapshot coverage. Preview supports up to 64 requests.</p>:!demand.length?<p>No matching placement decisions. Try example demand.</p>:
+      <div className="table-wrap"><table><thead><tr><th>Request</th><th>Saved</th><th>Draft</th></tr></thead><tbody>
+        {demand.map((d,i)=><tr key={i}><td>{d.label} · {d.pool}</td>{rows.map((run,j)=>{
+          const c=run.find(r=>r.index===i);
+          return <td key={j}>{c.position?"Rank "+c.position:c.reasons.join(", ")} · weighted share {(100*c.share).toFixed(1)}%{c.aged&&" · aged"}</td>;
+        })}</tr>)}</tbody></table></div>}
+    <p>Simulated starts only. Candidate routes, retained inventory holds and physical ceilings stay fixed. No preemption, new eligibility, idle transfers or release is assumed.</p>
+  </details>;
+}

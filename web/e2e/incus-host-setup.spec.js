@@ -149,6 +149,7 @@ test("Add Server distinguishes a reported setup workflow from absent authority a
   await expect(panel.getByText(/Stopped — the host changed since review/)).toBeVisible();
   await inspect(panel);
   const progress=panel.locator("dl").filter({has:page.getByRole("term").filter({hasText:/^Host verification$/})});
+  await expect(panel.getByText("Resume at Package and setup prerequisites")).toBeVisible();
   await expect(progress.getByRole("term")).toHaveText(["Host verification","Package and setup prerequisites","Host enrollment","Repository and pool linkage"]);
   await expect(progress.getByRole("definition")).toHaveText(["Verified.","Stopped for review.","Held; do not retry until resolved.","Not reported."]);
   await expect(panel.getByText("Never expose raw command output")).toHaveCount(0);
@@ -1189,4 +1190,8 @@ test("selected GitHub repositories reach a group draft only through matching nat
   await assign.click();
   for (const pool of pools) await expect(policy.getByLabel("Pool "+pool,{exact:true})).toBeChecked();
   await expect(policy.getByText("All selected pools are in this draft group.")).toBeVisible();
+  await catalog.getByText("Remove alpha from checklist").click();
+  await expect(policy.getByText(/Selection changed\./)).toBeVisible();
+  await expect(policy.getByText("Save capacity policy",{exact:true})).toBeDisabled();
+  for(const pool of pools) await expect(policy.getByLabel("Pool "+pool,{exact:true})).toBeChecked();
 });

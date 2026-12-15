@@ -1,0 +1,141 @@
+import React,{useEffect,useRef,useState} from "react";
+import {elapsed,forecast,matchWait,readings,routes} from "./operations.js";
+import {describeWait} from "./operator-overview.jsx";
+import {completeRunnerStates} from "./server-runner-states.jsx";
+import {downloadHistory} from "./comparisons.js";
+
+const clock=t=>new Date(t).toLocaleTimeString();
+function Meter({value,percent}){
+  if(!Number.isFinite(value))return <>—</>;
+  return <div className={value>=percent?"meter pressure":"meter"}><progress max="100" value={value}/>{value.toFixed(1)}%</div>;
+}
+function ServerMetrics({data,hosts,read,percent,interrupted}){
+  const [view,setView]=useState(null);
+  const [busy,setBusy]=useState(false);
+  const active=useRef(null);
+  useEffect(()=>()=>{active.current?.abort();active.current=null;},[]);
+  async function load(){
+    const op=new AbortController();
+    active.current=op;
+    setBusy(true);setView(null);
+    const samples=new Map();
+    const todo=hosts.slice();
+    async function next(){
+      while(todo.length&&!op.signal.aborted){
+        const host=todo.shift().id;
+        try{samples.set(host,await read(host,{limit:120,signal:op.signal}));}
+        catch{samples.set(host,[]);}
+      }
+    }
+    await Promise.all(Array.from({length:4},next));
+    if(active.current===op){setView({data,samples});setBusy(false);}
+  }
+  return <article className="daily-card" id="daily-servers">
+    <div className="daily-title"><h2>Server utilization</h2><button type="button" className="quiet" onClick={load} disabled={busy||!read||!hosts.length||interrupted}>{busy?"Reading…":"Read server metrics"}</button></div>
+    <div className="table-wrap"><table><thead><tr>{["Server","CPU","RAM","Root disk","Charged"].map(t=><th key={t}>{t}</th>)}</tr></thead>
+    <tbody>{hosts.map(h=>{
+      const samples=!interrupted&&view?.data===data?view.samples.get(h.id):null;
+      const os=samples?.at(-1)?.os;
+      const usage=readings(os,Date.now());
+      return <tr key={h.id}><td><a href={"#server-"+encodeURIComponent(h.id)}>{h.id}</a>
+        <small>{!h.observation_fresh||h.backend_binding_status!=="bound_observation"?"Unverified":!h.last_observed_healthy?"Unhealthy":h.new_claims_paused?"Paused":usage.some(n=>n>=percent)?"Pressure":"Connected"}
+        {samples&&(usage.length?" · "+clock(os.observed_unix_ms):" · No fresh metrics")}</small></td>
+        {[0,1,2].map(i=><td key={i} data-field={["CPU","RAM","Root disk"][i]}><Meter percent={percent} value={usage[i]}/></td>)}
+        <td data-field="Charged">{h.allocated.runners} / {h.budget.runners}</td></tr>;
+    })}</tbody></table></div>
+    {!hosts.length&&<a href="#servers">Inspect your first server</a>}
+    <p>Measured Linux usage · — means unavailable. Charged slots include holds.</p>
+    {hosts.map(h=>{
+      const rows=h.diskRows||[];
+      const samples=!interrupted&&view?.data===data?view.samples.get(h.id):null;
+      const trend=readings(samples?.at(-1)?.os,Date.now()).length&&forecast((samples||[]).map(s=>[s.os?.observed_unix_ms,s.os?.root_kib-s.os?.available_root_kib]),samples?.at(-1)?.os?.root_kib,180000);
+      return <details key={h.id}><summary>{h.id} · Storage and reserves</summary>
+        <p>Detected / budget / charged · CPU mCPU, RAM and disk MiB</p>
+        {["cpu_millis","ram_mib","disk_mib"].map(k=><p key={k}>{k.replace("_"," ")} · {h.detected?.[k]??"—"} / {k==="disk_mib"&&!h.budget[k]?"uncapped":h.budget[k]} / {h.allocated[k]??"—"}
+          {h.detected?.[k]>=h.budget[k]&&h.budget[k]>0&&" · "+(h.detected[k]-h.budget[k])+" outside budget"}</p>)}
+        {!rows.length&&<p>Verify runner filesystem monitoring before relying on free space.</p>}
+        {rows.map(d=><p key={d.pool}>{d.pool} · {d.state==="current"?String(d.availableBytes)+" bytes and "+d.availableInodes+" inodes free at "+clock(d.observed)+". Review below "+(100-percent)+"% free. Check prepared and held originals before investigating other growth.":"Stale reading. Inspect the monitor."}</p>)}
+        <p>{trend?"Root growth at recent pace · "+Math.round(trend.remaining/60000)+" minutes to saturation. Last prediction error "+Math.round(trend.error)+" KiB.":"No reliable root growth estimate. Collect consecutive increasing readings."}</p>
+      </details>;
+    })}
+  </article>;
+}
+
+function Impact({hosts,scaling,options,activity,data}){
+  const [excluded,setExcluded]=useState([]);
+  const [removed,setRemoved]=useState("");
+  const selected=options.filter(o=>o.repo.repository_id===removed||excluded.includes(o.id));
+  const waits=data.fleet_summary?.recent_waits||[];
+  const affected=selected.map(o=>({pool:o.p.pool_id,repository:o.repo.repository_id,host:o.id,group:o.groups.map(g=>g.name),
+    preparation:o.p.preparation_state||"unobserved",charged:o.p.live_allocated_runners,
+    queue:activity?.rows.filter(j=>j.state==="queued"&&matchWait(j,waits,activity.rows).some(w=>w.pool===o.p.pool_id&&w.host===o.id)).map(j=>j.job),
+    otherRoutes:options.filter(a=>a.repo===o.repo&&a.p.size_profile===o.p.size_profile&&a.fit>0&&!excluded.includes(a.id)&&a.repo.repository_id!==removed).map(a=>a.id)}));
+  const report={observed_at:data.observed_at,affected:affected.map(({queue,...route})=>({...route,linked_waits:queue?.length})),stop:"Cancel if inventory changes, any original is uncertain or alternate routing is unverified."};
+  return <details className="daily-card"><summary>Maintenance and repository removal preview</summary>
+    <p>Model overlapping server withdrawals or one repository removal. No jobs move. Confirm any alternate with the writer.</p>
+    {hosts.map(h=><label key={h.id}><input type="checkbox" checked={excluded.includes(h.id)} onChange={e=>setExcluded(e.target.checked?[...excluded,h.id]:excluded.filter(id=>id!==h.id))}/> {h.id} · {h.mode} · {h.budget.runners} configured slots · {h.allocated.runners} charged · {h.runner_states?.idle??"?"} idle · {h.runner_states?.retiring??"?"} retiring</label>)}
+    <label>Repository to remove <select value={removed} onChange={e=>setRemoved(e.target.value)}><option value="">None</option>
+      {scaling?.repositories?.map(r=><option key={r.repository_id} value={r.repository_id}>{r.name||r.repository_id}</option>)}</select></label>
+    {!scaling&&<a href="#scaling-limits">Read route membership first</a>}
+    {affected.map((r,i)=><p key={i}>{r.repository} · {r.pool} on {r.host||"unassigned"} · {r.group.join(", ")} · {r.charged} pool charges · preparation {r.preparation}
+      {" · "}linked waits {r.queue?.join(", ")||"unknown"} · {r.otherRoutes.length?"Review other routes on "+r.otherRoutes.join(", "):"No confirmed alternative"}</p>)}
+    <p>Jobs without a recorded route remain unattributed. Pause, drain registered idle runners and reconcile every original before detaching. Check sibling pools and complete native removal separately. {report.stop}</p>
+    <button type="button" className="quiet" disabled={!affected.length} onClick={()=>downloadHistory("impact.json",report)}>Export impact review</button>
+  </details>;
+}
+
+export function Daily({data,hosts,activity,scaling,read,settings,interrupted,history}){
+  const [phase,setPhase]=useState("queued");
+  const jobs=activity?.rows||[];
+  const queued=jobs.filter(j=>j.state==="queued");
+  const oldest=queued[0];
+  const complete=hosts.length>0&&hosts.every(completeRunnerStates);
+  const held=complete?hosts.reduce((n,h)=>n+h.runner_states.held,0):null;
+  const healthy=hosts.filter(h=>h.backend_binding_status==="bound_observation"&&h.observation_fresh&&h.last_observed_healthy).length;
+  const alerts=hosts.flatMap(h=>(h.diskRows||[]).flatMap(d=>d.state==="current"?["Bytes","Inodes"].filter(k=>d["available"+k]*100n<=d["total"+k]*BigInt(100-settings.percent)).map(k=>h.id+" · "+d.pool+" · "+(k==="Inodes"?"Inode":"Byte")+" pressure"):[]));
+  const options=routes(data,scaling,hosts,Date.now());
+  const shown=jobs.filter(j=>j.state===phase);
+  const waits=data.fleet_summary?.recent_waits;
+  const status=activity?"Observed subset · "+clock(activity.observed_at):history?"Load workflow observations":"Timing source unavailable";
+  const counts=[["Queued",activity?.queued,"daily-jobs",()=>setPhase("queued")],["Running",activity?.running,"daily-jobs",()=>setPhase("running")],
+    ["Longest reported wait",oldest?.span?elapsed(oldest.span):null,"daily-jobs",()=>setPhase("queued")],
+    ["Health checks",healthy+" / "+hosts.length,"daily-servers"],["Slots charged",data.global.allocated.runners+" / "+data.global.budget.runners,"scaling-limits"],
+    ["Held",held,"lifecycle"]];
+  return <section id="daily" aria-label="Daily operations">
+    <div className="daily-title"><span>{data.fleet_console?"Active fleet console":"Management console"} · revision {data.policy_revision.slice(0,8)}</span>
+      <a href={history?"#ci-health":"#jobs"}>{status}</a></div>
+    <div className="daily-counts">{counts.map(([label,n,id,fn])=><a key={String(label)} href={"#"+id} onClick={typeof fn==="function"?fn:undefined}>{label}<b>{n??"—"}</b></a>)}</div>
+    {(alerts.length>0||held||healthy<hosts.length||data.guarded_inventory_hold)?<a className="attention-strip" href="#fleet-attention">
+      Review · {[...alerts,held?held+" held":null,healthy<hosts.length?"Check host observations":null,data.guarded_inventory_hold?"Inventory paused":null].filter(Boolean).join(" · ")} →</a>:null}
+    <div className="daily-grid">
+      <article className="daily-card" id="daily-jobs">
+        <div className="daily-title"><h2>{phase==="queued"?"Waiting for runners":"Running jobs"}</h2>
+          <select aria-label="Job phase" value={phase} onChange={e=>setPhase(e.target.value)}><option value="queued">Queued</option><option value="running">Running</option></select></div>
+        {!shown.length&&<p>{activity?"None reported in this observation. Other jobs may exist.":"No current job observation."} <a href="#jobs">Inspect job timing</a></p>}
+        <div className="job-list">{shown.map((j,i)=>{
+          const decisions=matchWait(j,waits,jobs);
+          return <div key={i}><strong>Job {j.job} · {elapsed(j.span)}</strong><small>{j.source} · repo {j.repo} / workflow {j.workflow} · run {j.run} #{j.attempt}</small>
+            {phase==="queued"&&(!decisions.length?<p>Cause unverified. <a href="#scaling-limits">Check workflow authorization, pool availability and priority.</a></p>:
+              decisions.map(w=><p key={w.operation_id}>{w.host} · {clock(w.observed_at)} · {describeWait(w.reason)} <a href="#fleet-inventory">Check recorded decision</a></p>))}</div>;
+        })}</div>
+        <p>Selected jobs only. ≥ indicates a minimum wait. Writer decisions may predate this snapshot.</p>
+      </article>
+      <ServerMetrics data={data} hosts={hosts} read={read} interrupted={interrupted} percent={settings.percent}/>
+      <article className="daily-card"><div className="daily-title"><h2>Repository capacity</h2><a href="#scaling-limits">{scaling?"Check limits":"Load limits"}</a></div>
+        {!scaling&&<p>Load the scaling summary to compare charges and profile limits.</p>}
+        {scaling?.repositories?.map(r=><div key={r.repository_id} className="route-row"><strong>{r.owner?r.owner+"/"+r.name:r.repository_id}</strong> · {r.live_allocated_runners} / {r.controller_max_runners} charged
+          {!r.pools?.length&&<small>No mapped pools. Verify enrollment.</small>}
+          {options.filter(o=>o.repo===r).map((o,i)=><small key={i}>{o.p.size_profile||"Size unknown"} · {o.id||"No server"} · {o.fit===null?o.reasons.join(" · "):"up to "+o.fit+" additional by budget"}</small>)}</div>)}
+        <p>Each route considered alone. Shared headroom overlaps. Actual usable slots require a fresh writer decision.</p>
+      </article>
+      <article className="daily-card"><h2>Recent changes</h2>
+        {[...data.events].sort((a,b)=>b.sequence-a.sequence).slice(0,4).map(e=><p key={e.sequence}>{clock(e.at)} · {e.kind.replaceAll("_"," ")} {e.host}</p>)}
+        {!data.events.length&&<p>No changes included.</p>}<a href="#events">Review audit history</a>
+        <h3>Observed completions</h3>
+        {activity?.trend?.length?<div className="spark">{activity.trend.map(([day,n])=><div key={day}>{day} UTC <progress value={n} max={Math.max(...activity.trend.map(t=>t[1]))}/> {n}</div>)}</div>:<p>Load timing to inspect completed jobs.</p>}
+        <a href="#analytics">Compare workflow history</a>
+      </article>
+    </div>
+    <Impact key={data.policy_revision} hosts={hosts} options={options} data={data} activity={activity} scaling={scaling}/>
+  </section>;
+}

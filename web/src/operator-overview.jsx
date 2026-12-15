@@ -106,7 +106,7 @@ export function FleetNavigation({ catalog, history, sizing, managesRepos }) {
     ["overview", "Overview"], ["servers", "Servers"], [managesRepos ? "garm-management" : catalog ? "catalog-start" : "pools", "Repositories"],
     ["broker-policy", "Scaling groups"], ["profiles", "Runner profiles"],
     ["jobs", "Jobs"], ["analytics", "Analytics"], ["notification-settings", "Settings"],
-    ["commissioning", "Commissioning"],
+    ["commissioning", "Commissioning"], ["continuity","Continuity"],
     ...(history ? [["ci-health", "CI Health"]] : []), ...(sizing ? [["ci-health-sizing", "Runner sizing"]] : []),
     ...(catalog ? [["github-repository-catalog", "Repository catalog"]] : []),
     ["hosts", "Hosts"], ["events", "Audit events"],
@@ -136,7 +136,7 @@ const waitReason = {
   repository_or_pool_limit: "The repository or pool could not accept another runner of this size. Review the configured runner limits.",
 };
 
-function describeWait(reason, subject = "The job") {
+export function describeWait(reason, subject = "The job") {
   if (Object.hasOwn(waitReason, reason)) return waitReason[reason];
   const match = /^(global|host|pool|group|repository|profile)_(cpu|ram|disk|runners)$/.exec(reason);
   if (!match) return "Review the placement decision.";
@@ -196,7 +196,7 @@ export function FleetSummary({ data, historyAvailable, activity }) {
   ];
   const counts = ["active", "idle", "provisioning", "retiring", "held", "reserved", "other"];
   const covered = data.hosts.length > 0 && data.hosts.every(completeRunnerStates);
-  return <section className="card fleet-summary" aria-label="Fleet inventory">
+  return <section id="fleet-inventory" className="card fleet-summary" aria-label="Fleet inventory">
     <dl>{sections.map(([label,value,href]) => <div key={label}><dt><a href={href} aria-label={`Inspect ${label.toLowerCase()}`}>{label}</a></dt>
       <dd>{Number.isSafeInteger(value) && value >= 0 ? value : "Unavailable"}</dd></div>)}</dl>
     {historyAvailable && (activity
