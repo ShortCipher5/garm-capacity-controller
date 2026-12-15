@@ -203,7 +203,7 @@ func sharedCapacityTotalsMatch(state admission.BrokerGrantState, held allocatorH
 		}
 	}
 	for id := range state.Config.Hosts {
-		if hosts[id] != resources(state.Allocated.Hosts[id]) {
+		if held.heavy[id] != state.Allocated.Heavy[id] || hosts[id] != resources(state.Allocated.Hosts[id]) {
 			return false
 		}
 	}
@@ -230,7 +230,7 @@ func sharedCapacityBlocker(s capacitybroker.Snapshot, post allocatorHeldView, id
 			continue
 		}
 		h := s.Hosts[host]
-		if h.AcceptNew && allocatorFits(post.hosts[host], p.Size, h.Budget) {
+		if h.AcceptNew && h.AllowsHeavy(post.heavy[host], p.Size) && allocatorFits(post.hosts[host], p.Size, h.Budget) {
 			return ""
 		}
 	}

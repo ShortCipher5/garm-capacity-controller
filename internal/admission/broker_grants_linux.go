@@ -276,7 +276,7 @@ func sqliteAllocationsForPurpose(tx *sql.Tx, c Config, r map[string]Reservation,
 		if _, ok := c.Pools[g.Spec.Authority.PoolID]; !ok {
 			return Allocations{}, ErrBrokerGrant
 		}
-		if !out.addPoolCharge(g.Spec.Host, g.Spec.Authority.PoolID, g.Spec.Resources) {
+		if !out.addPoolCharge(c, g.Spec.Host, g.Spec.Authority.PoolID, g.Spec.Resources) {
 			return Allocations{}, ErrBrokerGrant
 		}
 	}
@@ -305,7 +305,7 @@ func sqliteAllocationsForPurpose(tx *sql.Tx, c Config, r map[string]Reservation,
 			}
 		}
 	} else {
-		if err := addReservedDirLaneCharges(tx, &out); err != nil {
+		if err := addReservedDirLaneCharges(tx, c, &out); err != nil {
 			return Allocations{}, err
 		}
 	}
@@ -801,7 +801,7 @@ func (s *SQLiteStore) issueBrokerGrantsObservedTx(tx *sql.Tx, b BrokerGrantBatch
 		if !brokerGrantPlacementFits(g, config, scoped, allocated, now) {
 			return nil, ErrDenied
 		}
-		if !allocated.addPoolCharge(g.Host, g.Authority.PoolID, g.Resources) {
+		if !allocated.addPoolCharge(config, g.Host, g.Authority.PoolID, g.Resources) {
 			return nil, ErrBrokerGrant
 		}
 		if shared != nil {
@@ -845,7 +845,7 @@ func brokerGrantPlacementFits(g BrokerGrantSpec, config Config, bindings map[str
 	binding, bok := bindings[g.Host]
 	return ok && pok && bok && binding.Sequence == g.HostBindingSequence && contains(pool.Hosts, g.Host) &&
 		host.Mode == "enabled" && host.Healthy && g.ExpiresAt.After(now) && !g.ExpiresAt.After(now.Add(24*time.Hour)) &&
-		fits(allocated.Global, g.Resources, config.Global) && fits(allocated.Hosts[g.Host], g.Resources, host.Budget) &&
+		allocated.fitsHeavy(g.Host, host, g.Resources) && fits(allocated.Global, g.Resources, config.Global) && fits(allocated.Hosts[g.Host], g.Resources, host.Budget) &&
 		fits(allocated.Pools[g.Authority.PoolID], g.Resources, pool.Budget)
 }
 

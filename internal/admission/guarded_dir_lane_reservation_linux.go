@@ -452,6 +452,8 @@ func (s *SQLiteStore) checkDirLaneCapacity(tx *sql.Tx, act Tier1ActivationRecord
 		switch {
 		case !shared.permitsHost(r.Pool, r.Host, g.HostBindingSequence, config):
 			return laneWaitReason("host_eligibility")
+		case !allocated.fitsHeavy(r.Host, config.Hosts[r.Host], p.Resources):
+			return laneWaitReason("host_heavy_limit")
 		case !brokerGrantPlacementFits(g, config, bindings, allocated, now):
 			return explainLaneRefusal(r, p.Resources, config, allocated, shared, "placement_budget")
 		case !shared.permitsGroup(r.Pool, r.Host, allocated, p.Resources):
@@ -501,6 +503,8 @@ func pendingBirthCapacity(r DirLaneReservation, size Resources, cfg Config, a Al
 	switch {
 	case !hostExists || !poolExists || !contains(p.Hosts, r.Host) || h.Mode != "enabled" || !h.Healthy:
 		return laneWaitReason("host_eligibility")
+	case !a.fitsHeavy(r.Host, h, size):
+		return laneWaitReason("host_heavy_limit")
 	case cfg.Global.Disk <= 0 || h.Budget.Disk <= 0 || p.Budget.Disk <= 0 || !fits(a.Global, size, cfg.Global) || !fits(a.Hosts[r.Host], size, h.Budget) || !fits(a.Pools[r.Pool], size, p.Budget):
 		return explainLaneRefusal(r, size, cfg, a, shared, "placement_budget")
 	case !shared.permitsGroup(r.Pool, r.Host, a, size):
@@ -649,13 +653,13 @@ func (s *SQLiteStore) DirLaneForGrant(ctx context.Context, batchID, host, pool s
 // Reserved storage consumes its full immutable runner profile before any host effect.
 // Grant redemption changes the lane to consumed before accounting the grant in
 // the same transaction. A predecessor missing its charge data fails closed.
-func addReservedDirLaneCharges(tx *sql.Tx, a *Allocations) error {
+func addReservedDirLaneCharges(tx *sql.Tx, c Config, a *Allocations) error {
 	preps, err := readDirPreparations(tx)
 	if err != nil {
 		return err
 	}
 	for _, p := range preps {
-		if !a.addPoolCharge(p.Host, p.Pool, p.Size) {
+		if !a.addPoolCharge(c, p.Host, p.Pool, p.Size) {
 			return ErrDenied
 		}
 	}
@@ -681,7 +685,7 @@ func addReservedDirLaneCharges(tx *sql.Tx, a *Allocations) error {
 		if err := rows.Scan(&host, &pool, &size.CPU, &size.RAM, &size.Disk, &size.Runners); err != nil {
 			return err
 		}
-		if size.CPU <= 0 || size.RAM <= 0 || size.Disk <= 0 || size.Runners != 1 || !a.addPoolCharge(host, pool, size) {
+		if size.CPU <= 0 || size.RAM <= 0 || size.Disk <= 0 || size.Runners != 1 || !a.addPoolCharge(c, host, pool, size) {
 			return ErrGuardedDirLifecycle
 		}
 	}

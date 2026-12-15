@@ -278,6 +278,9 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 		stockGrant = &selectedGrant
 		// Replace exactly one existing grant charge, never add a second or
 		// ignore other unused grants. Rollback retains it on any later error.
+		if n := heavyCharge(config.Hosts[stockGrant.Spec.Host], stockGrant.Spec.Resources); n > 0 {
+			allocated.Heavy[stockGrant.Spec.Host] -= n
+		}
 		allocated.Global = subtractGrant(allocated.Global, stockGrant.Spec.Resources)
 		allocated.Hosts[stockGrant.Spec.Host] = subtractGrant(allocated.Hosts[stockGrant.Spec.Host], stockGrant.Spec.Resources)
 		allocated.Pools[request.Pool] = subtractGrant(allocated.Pools[request.Pool], stockGrant.Spec.Resources)
@@ -311,7 +314,7 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 		if !exists {
 			return deny("placement_denied_unknown_host", ErrExecutionPlan)
 		}
-		if fairStatus(tx, config, id, now).Held || !contains(pool.Hosts, id) || host.Mode != "enabled" || !host.Healthy || !fits(allocated.Hosts[id], request.Resources, host.Budget) {
+		if fairStatus(tx, config, id, now).Held || !contains(pool.Hosts, id) || host.Mode != "enabled" || !host.Healthy || !allocated.fitsHeavy(id, host, request.Resources) || !fits(allocated.Hosts[id], request.Resources, host.Budget) {
 			continue
 		}
 		if binding, ok := bindings[id]; !ok || binding.Sequence <= 0 || !shared.permitsGroup(request.Pool, id, allocated, request.Resources) || !shared.permitsHost(request.Pool, id, binding.Sequence, config) {

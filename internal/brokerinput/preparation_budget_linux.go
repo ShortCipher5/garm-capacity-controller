@@ -65,6 +65,9 @@ func preparationBudget(state admission.BrokerGrantState, snap capacitybroker.Sna
 		mark(func(admission.DirPreparation) bool { return true })
 	}
 	for _, p := range state.DirPreparations {
+		if h := state.Config.Hosts[p.Host].FairUse; h != nil && h.HeavyCPU > 0 && usage.Heavy[p.Host] > h.HeavyMax {
+			mark(func(row admission.DirPreparation) bool { return row.Host == p.Host && row.Size.CPU >= h.HeavyCPU })
+		}
 		if exceeds(usage.Hosts[p.Host], state.Config.Hosts[p.Host].Budget) {
 			mark(func(row admission.DirPreparation) bool { return row.Host == p.Host })
 		}

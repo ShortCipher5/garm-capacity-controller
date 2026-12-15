@@ -18,9 +18,29 @@ var ErrSnapshot = errors.New("capacity broker snapshot invalid or unavailable")
 type Resources [4]int64
 
 type Host struct {
+	HeavyCPU  int64 `json:",omitempty"`
+	HeavyMax  int64 `json:",omitempty"`
 	Budget    Resources
 	AcceptNew bool
 }
+
+// HeavyCharge classifies a charge before host usage is aggregated.
+func (h Host) HeavyCharge(size Resources) int64 {
+	if h.HeavyCPU > 0 && size[0] >= h.HeavyCPU {
+		return size[3]
+	}
+	return 0
+}
+
+// AllowsHeavy checks an increment against all groups on this host.
+func (h Host) AllowsHeavy(used int64, size Resources) bool {
+	n := h.HeavyCharge(size)
+	return n == 0 || used <= h.HeavyMax-n
+}
+func (h Host) fits(used Resources, heavy int64, size Resources) bool {
+	return h.AllowsHeavy(heavy, size) && fits(used, size, h.Budget)
+}
+
 type Repository struct {
 	// Weight zero defaults to equal weight (one). MaxRunners zero stops new work.
 	Priority   uint32 `json:",omitempty"`
@@ -421,13 +441,14 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 	}
 	global := Resources{}
 	hosts := map[string]Resources{}
+	heavy := map[string]int64{}
 	repos := map[string]Resources{}
 	pools := map[string]int64{}
 	poolResources := map[string]Resources{}
 	ids := map[string]bool{}
 	keys := []string{}
 	for id, h := range s.Hosts {
-		if id == "" || !valid(h.Budget) {
+		if id == "" || !valid(h.Budget) || h.HeavyCPU < 0 || h.HeavyMax < 0 || (h.HeavyCPU == 0) != (h.HeavyMax == 0) {
 			return Plan{}, ErrSnapshot
 		}
 	}
@@ -470,6 +491,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 		if !ok {
 			return Plan{}, ErrSnapshot
 		}
+		heavy[c.Host] += s.Hosts[c.Host].HeavyCharge(c.Resources)
 		if c.Pool != "" {
 			p, exists := s.Pools[c.Pool]
 			if !exists {
@@ -549,7 +571,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 					}
 					if len(p.Hosts) == 1 {
 						h := p.Hosts[0]
-						review.Reasons = append(review.Reasons, hostReasons(s.Hosts[h], hosts[h], p.Size, groupFits(id, h, p.Size))...)
+						review.Reasons = append(review.Reasons, hostReasons(s.Hosts[h], hosts[h], heavy[h], p.Size, groupFits(id, h, p.Size))...)
 					}
 				}
 				if !profileFits(id) || (p.Budget != nil && !fits(poolResources[id], p.Size, *p.Budget)) || pools[id] >= p.MaxRunners || repos[p.Repository][3] >= r.MaxRunners || !fits(global, p.Size, s.Global) {
@@ -560,7 +582,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 				placement := ""
 				fitCount := 0
 				for _, h := range p.Hosts {
-					if s.Hosts[h].AcceptNew && groupFits(id, h, p.Size) && fits(hosts[h], p.Size, s.Hosts[h].Budget) {
+					if s.Hosts[h].AcceptNew && groupFits(id, h, p.Size) && s.Hosts[h].fits(hosts[h], heavy[h], p.Size) {
 						if placement == "" {
 							placement = h
 						}
@@ -624,7 +646,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 				if explain {
 					review = *opt.Review
 				}
-				selected = preferTemplate(s, jobs, selected, ranks, constrained, hosts, review)
+				selected = preferTemplate(s, jobs, selected, ranks, constrained, hosts, heavy, review)
 				host = s.Pools[selected].Hosts[0]
 			}
 			if explain {
@@ -659,7 +681,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 							group := s.Groups.ByPool[id]
 							sub := s.Groups.Subdivisions[id]
 							if group != "" && s.Groups.AllowsPool(id, h) && (sub == "" || fits(plannedByGroup[sub], p.Size, s.Groups.Remaining[sub])) && s.Hosts[h].AcceptNew &&
-								fits(hosts[h], p.Size, s.Hosts[h].Budget) {
+								s.Hosts[h].fits(hosts[h], heavy[h], p.Size) {
 								headroom := s.Groups.Remaining[group]
 								withoutRunnerCap := headroom
 								withoutRunnerCap[3] = p.Size[3]
@@ -698,9 +720,9 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 			for _, candidate := range p.Hosts {
 				target, used := s.Hosts[candidate], hosts[candidate]
 				allowed := groupFits(selected, candidate, p.Size)
-				if !target.AcceptNew || !allowed || !fits(used, p.Size, target.Budget) {
+				if !target.AcceptNew || !allowed || !target.fits(used, heavy[candidate], p.Size) {
 					if destinations != nil {
-						destinations[candidate] = HostReview{Reasons: hostReasons(target, used, p.Size, allowed)}
+						destinations[candidate] = HostReview{Reasons: hostReasons(target, used, heavy[candidate], p.Size, allowed)}
 					}
 					continue
 				}
@@ -720,7 +742,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 							soleHostDemand[candidate]--
 							continue
 						}
-						if !fits(after, s.Pools[other].Size, target.Budget) {
+						if !target.fits(after, heavy[candidate]+target.HeavyCharge(p.Size), s.Pools[other].Size) {
 							loss++
 						}
 					}
@@ -760,6 +782,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 			}
 			global, _ = add(global, p.Size)
 			hosts[host], _ = add(hosts[host], p.Size)
+			heavy[host] += s.Hosts[host].HeavyCharge(p.Size)
 			repos[p.Repository], _ = add(repos[p.Repository], p.Size)
 			pools[selected]++
 			poolResources[selected], _ = add(poolResources[selected], p.Size)
@@ -775,8 +798,11 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 	return out, nil
 }
 
-func hostReasons(target Host, used, size Resources, allowed bool) []string {
+func hostReasons(target Host, used Resources, heavy int64, size Resources, allowed bool) []string {
 	var reasons []string
+	if !target.AllowsHeavy(heavy, size) {
+		reasons = append(reasons, "Host heavy runner limit reached")
+	}
 	if !target.AcceptNew {
 		reasons = append(reasons, "Host unavailable for new placements")
 	}
@@ -794,7 +820,7 @@ func hostReasons(target Host, used, size Resources, allowed bool) []string {
 // Commissioned lanes use separate single-host templates. Compare only
 // equally ranked, equally sized direct matches for the exact winning job.
 // Paths requiring reassignment retain the ordinary pool choice.
-func preferTemplate(s Snapshot, jobs *jobQueue, selected string, ranks map[string]placementRank, constrained map[string][]string, used map[string]Resources, review Review) string {
+func preferTemplate(s Snapshot, jobs *jobQueue, selected string, ranks map[string]placementRank, constrained map[string][]string, used map[string]Resources, heavy map[string]int64, review Review) string {
 	path := jobs.path(selected)
 	if len(path) != 1 {
 		return selected
@@ -822,7 +848,7 @@ func preferTemplate(s Snapshot, jobs *jobQueue, selected string, ranks map[strin
 		if !seen {
 			after, _ := add(used[h], p.Size)
 			for _, pool := range constrained[h] {
-				if fits(after, s.Pools[pool].Size, s.Hosts[h].Budget) {
+				if s.Hosts[h].fits(after, heavy[h]+s.Hosts[h].HeavyCharge(p.Size), s.Pools[pool].Size) {
 					continue
 				}
 				// Alternative templates of this job alone create no independent

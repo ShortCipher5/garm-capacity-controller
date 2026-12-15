@@ -85,9 +85,13 @@ func TestPlacementFiveRepositoriesTwoHosts(t *testing.T) {
 		{admission.PlacementDefault, "host", 4, 0},
 		{admission.PlacementPreserveSoleFits, "host", 1, 180},
 		{admission.PlacementPreserveSoleFits, "worker", 5, 181},
+		{admission.PlacementPreserveSoleFits, "worker", 4, 182},
 	} {
 		if test.elapsed > 0 {
 			worker.FairUse = &admission.FairUse{Windows: []pressurepolicy.CPUWindow{{Minutes: 180, Limit: 5000}}}
+			if test.elapsed == 182 {
+				worker.FairUse.HeavyCPU, worker.FairUse.HeavyMax = 1500, 1
+			}
 			var samples []pressurepolicy.Counter
 			for i := 0; i <= test.elapsed; i++ {
 				samples = append(samples, pressurepolicy.Counter{At: opt.Now.Add(time.Duration(i-test.elapsed) * time.Minute).UnixMilli(), Boot: "boot", Online: 4, Ticks: [8]uint64{uint64(min(i, 90)) * 24000, 0, 0, uint64(max(i-90, 0)) * 24000}})

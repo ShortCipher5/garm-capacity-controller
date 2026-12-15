@@ -261,6 +261,8 @@ func preparationSummary(snapshot *SQLiteSnapshot, spec Tier1ActivationSpec, shar
 		out.Reason = "evidence_unavailable"
 	case shared.accounting(pool.ID).Resources != out.Size || shared.accounting(pool.ID).SizeProfile != out.Profile || out.Host != b.Scope.Host:
 		out.Reason = "profile_mismatch"
+	case heavyCharge(host, out.Size) > 0 && a.Heavy[out.Host] > host.FairUse.HeavyMax:
+		out.Reason = "host_heavy_limit"
 	case row.State != "":
 		// Existing charges are included in the ledger totals. Check for
 		// lowered ceilings with a zero increment, never a second original.
