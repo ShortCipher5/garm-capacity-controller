@@ -14,9 +14,13 @@ Perform these steps only through the established installation roles. The command
 4. Compare original and proposal offline. Save the output alongside the owner decision and check reports, with matching file digests.
 
    ```sh
+   umask 077
    capacity-tier1-writer review-successor --host "$HOST" \
-     --current "$ORIGINAL" --proposed "$PROPOSAL" --onboarding-report "$REPORT"
+     --current "$ORIGINAL" --proposed "$PROPOSAL" --onboarding-report "$REPORT" \
+     --decision-record "$DECISION" > "$NEW_RECEIPT"
    ```
+
+   Use a new private receipt path. To resume, repeat the comparison with the same original files and decision record, adding `--resume-review "$NEW_RECEIPT" --config-copy "$READBACK"` and omitting output redirection. A changed decision or unexpected configuration stops the comparison. `original_file` and `proposed_file` refer only to the supplied offline copy. Neither establishes what is running.
 
    The command reads private files only. It does not verify signatures, grant authorization, open a ledger or install a file. A changed hash requires review again. Separately run the existing writer `serve --check-config` with the intended approved flags and proposal. Retain the independent writer approval and evidence in the installation record. A restart without the changed approved policy remains prospective.
 5. Use the existing pause and maintenance procedure. Preserve all unresolved obligations. Confirm the installed file still matches the reviewed original, then have the authorized operator apply the approved file and restart the canonical writer under its existing identity and lineage. A recognized proposed digest on resumption calls for readback, never a duplicate operation. Recheck active readers and fresh inventory, pool ownership and normal pause state before separately approved resumption. Verify successor reservation, original identity and terminal release using the authorized workload. An approval on A cannot commission B.
@@ -40,4 +44,4 @@ git merge-base --is-ancestor origin/main origin/work/fleet-turnover-983
 git diff --stat origin/main...origin/work/fleet-turnover-983
 ```
 
-The gateway's aggregate lane readiness is a service gate. **Overview → Server utilization** shows the separate writer policy for each known host. First launch only means the initial scope remains pending. Successor approval required means the original was promoted and the host policy is still prospective. Full host policy configured still requires current inventory, an eligible route and independent evidence for each operation. A missing label means the listener supplied no matching policy observation.
+The gateway's aggregate lane readiness is a service gate. **Overview → Server utilization** shows the separate writer policy for each known host. First launch only means the initial scope remains pending. Successor approval required means the original was promoted and the host policy is still prospective. Full host policy configured still requires current inventory, an eligible route and independent evidence for each operation. **Writer policy unknown** means no recognized matching policy observation was available.

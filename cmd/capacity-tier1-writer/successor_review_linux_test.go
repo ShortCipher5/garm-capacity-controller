@@ -48,6 +48,37 @@ func TestReviewSuccessorOffline(t *testing.T) {
 	if err := review(); err != nil {
 		t.Fatal(err)
 	}
+	decision := write("decision", "disposable observation only")
+	args := []string{"review-successor", "--current", before, "--proposed", proposed, "--host", host, "--onboarding-report", write("report", report), "--decision-record", decision}
+	var receipt bytes.Buffer
+	if err := run(t.Context(), args, &receipt, &receipt); err != nil {
+		t.Fatal(err)
+	}
+	saved := write("saved", json.RawMessage(receipt.Bytes()))
+	resume := func(path string) (string, error) {
+		var result bytes.Buffer
+		err := run(t.Context(), append(args, "--resume-review", saved, "--config-copy", path), &result, &result)
+		if bytes.Contains(result.Bytes(), []byte("disposable observation")) {
+			t.Fatal("disclosed decision contents")
+		}
+		var view successorReview
+		if err == nil && (json.Unmarshal(result.Bytes(), &view) != nil || view.Applied) {
+			t.Fatal(result.String())
+		}
+		return view.Readback, err
+	}
+	for path, want := range map[string]string{before: "original_file", proposed: "proposed_file"} {
+		if got, err := resume(path); err != nil || got != want {
+			t.Fatal(got, err)
+		}
+	}
+	if _, err := resume(write("other", "different")); err == nil {
+		t.Fatal("accepted third version")
+	}
+	write("decision", "superseded")
+	if _, err := resume(proposed); err == nil {
+		t.Fatal("accepted changed decision")
+	}
 	report.Checks[0].Passed = false
 	if review() == nil {
 		t.Fatal("failed preflight")

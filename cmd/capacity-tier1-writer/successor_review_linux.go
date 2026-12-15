@@ -17,6 +17,15 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 )
 
+type successorReview struct {
+	Host     string            `json:"host"`
+	SHA256   map[string]string `json:"sha256"`
+	State    string            `json:"state"`
+	Applied  bool              `json:"applied"`
+	Next     string            `json:"next"`
+	Readback string            `json:"readback,omitempty"`
+}
+
 // reviewSuccessor compares private files offline. A review is neither signed
 // evidence nor a command to modify a file, contact a host or reload a writer.
 func reviewSuccessor(fs *flag.FlagSet, args []string, out io.Writer) error {
@@ -24,10 +33,13 @@ func reviewSuccessor(fs *flag.FlagSet, args []string, out io.Writer) error {
 	after := fs.String("proposed", "", "separately reviewed candidate configuration")
 	report := fs.String("onboarding-report", "", "private output of capacity-dir-onboard check")
 	host := fs.String("host", "", "one host under review")
+	decision := fs.String("decision-record", "", "private independent decision record to fingerprint only")
+	prior := fs.String("resume-review", "", "previously saved private comparison")
+	copyPath := fs.String("config-copy", "", "offline configuration copy for readback against a saved review")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if fs.NArg() != 0 || *host == "" {
+	if fs.NArg() != 0 || *host == "" || *copyPath != "" && *prior == "" {
 		return errConfig
 	}
 	var current, proposed writerServeConfig
@@ -48,7 +60,40 @@ func reviewSuccessor(fs *flag.FlagSet, args []string, out io.Writer) error {
 	if err := compareSuccessor(*host, current, proposed, checks); err != nil {
 		return err
 	}
-	return printJSON(out, map[string]any{"host": *host, "sha256": hashes, "state": "scope_compared", "applied": false, "next": "Verify independent evidence, owner decision and service configuration. Recheck hashes before approved maintenance."})
+	// Bind an optional external record by content. Its validity, meaning,
+	// signatory and expiry are independently checked by the owner.
+	if *decision != "" {
+		raw, err := securefiles.Read(*decision, 2<<20)
+		if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+			return errors.New("cannot fingerprint private decision record")
+		}
+		hashes["decision"] = fmt.Sprintf("%x", sha256.Sum256(raw))
+	}
+	result := successorReview{Host: *host, SHA256: hashes, State: "scope_compared", Next: "Verify independent evidence, owner decision and service configuration. Recheck hashes before approved maintenance."}
+	if *prior != "" {
+		raw, err := securefiles.Read(*prior, 8192)
+		var saved successorReview
+		if err != nil || gatewayrpc.Decode(bytes.NewReader(raw), &saved) != nil || saved.Applied || saved.State != result.State || saved.Host != result.Host || !maps.Equal(saved.SHA256, hashes) {
+			return errors.New("saved review or inputs changed. Compare the original scope again")
+		}
+		if *copyPath != "" {
+			raw, err := securefiles.Read(*copyPath, 2<<20)
+			if err != nil {
+				return errors.New("cannot read private configuration copy")
+			}
+			switch fmt.Sprintf("%x", sha256.Sum256(raw)) {
+			case hashes["current"]:
+				result.Readback = "original_file"
+				result.Next = "Original file observed. Verify any pending maintenance and approval before proceeding."
+			case hashes["proposed"]:
+				result.Readback = "proposed_file"
+				result.Next = "Proposal already present in this copy. Verify writer revision, rollout and fresh inventory independently before resuming. Do not repeat the write."
+			default:
+				return errors.New("configuration copy differs from both reviewed versions. Stop and reconcile the intervening change")
+			}
+		}
+	}
+	return printJSON(out, result)
 }
 
 func compareSuccessor(host string, current, proposed writerServeConfig, checks dircustody.OnboardingReport) error {
