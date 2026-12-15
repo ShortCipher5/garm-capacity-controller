@@ -138,7 +138,7 @@ func (s *Server) createGuardedDirProvider(ctx context.Context, peer string, req 
 			!lane.policyPinsReady() ||
 			a.Host != grant.Spec.Host || a.RepositoryID != profile.Repository || a.GARMPoolID != authority.PoolID ||
 			runtime.Metadata.ConfiguredSourceIdentity() != profile.SourceIdentity ||
-			lane.authorizeRolloutAdmission() != nil ||
+			s.authorizeDirLaneRollout(ctx, lane) != nil ||
 			s.store.CheckGuardedDirCurrentGeneration(ctx, lane.Route) != nil ||
 			(lane.Fence != nil && lane.Fence.VerifyCurrent(ctx, a) != nil) {
 			continue

@@ -184,7 +184,7 @@ export function Daily({onHandoff,readRepositoryLifecycle,readHostLifecycle,refre
         {[...data.events].sort((a,b)=>b.sequence-a.sequence).slice(0,4).map(e=><p key={e.sequence}>{clock(e.at)} · {e.kind.replaceAll("_"," ")} {e.host}</p>)}
         {!data.events.length&&<p>No changes included.</p>}<a href="#events">Review audit history</a>
         <details><summary>Configuration activity</summary>
-          <p>Snapshot revision {data.policy_revision.slice(0,12)} · saved policy {scaling?.broker_policy_revision??"unread"}. Recent audit events only. Check original receipts for outcomes.</p>
+          <p>Snapshot revision {data.policy_revision?.slice(0,12)??"unknown"} · saved policy {scaling?.broker_policy_revision??"unread"}. Recent audit events only. Check original receipts for outcomes.</p>
           {[...data.events].filter(e=>/policy|config|enroll|host_mode|group|profile|budget/.test(e.kind)).sort((a,b)=>b.sequence-a.sequence)
             .map(e=><p key={e.sequence}>#{e.sequence} · {new Date(e.at).toLocaleString()} · {e.kind.replaceAll("_"," ")} {e.host}</p>)}
         </details>

@@ -16,7 +16,7 @@ test("read-only discovery, reviewed enrollment and honest duplicate error", asyn
   await page.getByRole("link", { name: "Servers", exact: true }).click();
   const discovery = page.locator("#server-discovery");
   await discovery.getByRole("button", { name: "Load discovery profiles", exact: true }).click();
-  await expect(discovery.getByText("candidate-discover", { exact: true })).toBeVisible();
+  await expect(discovery.getByRole("listitem").getByText("candidate-discover", { exact: true })).toBeVisible();
   await discovery.getByLabel("Discovery management token", { exact: true }).fill(write);
   await discovery.getByRole("button", { name: "Discover candidate-discover", exact: true }).click();
   await expect(discovery.getByText(/Backend-reported totals \(complete\): CPU 8,000 millicores · Memory 32,768 MiB · Disk 524,288 MiB \(131,072 MiB used\)/)).toBeVisible();
