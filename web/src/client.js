@@ -836,10 +836,20 @@ export class ReadSession {
   usageHistory(host, options) {
     return this.#hostHistory("usage", validateUsageHistory, host, options);
   }
+  observations(params, options) {
+    const query = new URLSearchParams(params);
+    return this.#hostHistory("observations", body => {
+      if(!Array.isArray(body?.events)||body.events.length>256||!Number.isFinite(Date.parse(body.as_of))||
+        body.events.some(e=>!Number.isSafeInteger(e?.sequence)||typeof e.synthetic!=="boolean"||String(e.synthetic)!==params.synthetic||
+          typeof e.kind!=="string"||typeof e.source!=="string"||!Number.isFinite(Date.parse(e.occurred_at))||
+          !Number.isFinite(Date.parse(e.observed_at))||e.decision&&!Array.isArray(e.decision.candidates)))throw Error();
+      return body;
+    }, "", {signal:options.signal}, query);
+  }
   fleetHistory(host, options) {
     return this.#hostHistory("server-observations", validateFleetHistory, host, options);
   }
-  async #hostHistory(route, validate, host, /** @type {ReadOptions & {since?: Date|string, until?: Date|string, limit?: number, order?: string}} */ { since, until, limit, order, signal } = {}) {
+  async #hostHistory(route, validate, host, /** @type {ReadOptions & {since?: Date|string, until?: Date|string, limit?: number, order?: string}} */ { since, until, limit, order, signal } = {}, query = new URLSearchParams()) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     // Concurrent calls are independent: every host card owns its request.
     // A shared single-flight abort here would strand every card but the last
@@ -854,14 +864,13 @@ export class ReadSession {
       deadlineExpired = true;
       abort();
     }, 15000);
-    const query = new URLSearchParams();
     if (since !== undefined) query.set("since", since instanceof Date ? since.toISOString() : String(since));
     if (until !== undefined) query.set("until", until instanceof Date ? until.toISOString() : String(until));
     if (limit !== undefined) query.set("limit", String(limit));
     if (order !== undefined) query.set("order", order);
     const suffix = query.size ? `?${query}` : "";
     try {
-      const response = await this.fetcher(`/admin/api/v1/${route}/${encodeURIComponent(host)}${suffix}`, { method: "GET", headers: { Authorization: `Bearer ${this.#token}`, Accept: "application/json" }, credentials: "omit", cache: "no-store", redirect: "error", signal: controller.signal });
+      const response = await this.fetcher(`/admin/api/v1/${route}${route==="observations"?"":"/"+encodeURIComponent(host)}${suffix}`, { method: "GET", headers: { Authorization: `Bearer ${this.#token}`, Accept: "application/json" }, credentials: "omit", cache: "no-store", redirect: "error", signal: controller.signal });
       if (controller.signal.aborted) throw new SessionEnded();
       if (response.status === 401) { this.disconnect(); throw new SessionEnded("Read authorization ended. Reconnect to the admin service."); }
       if (!response.ok) throw new Error("Usage history is unavailable. No automatic retry was made.");

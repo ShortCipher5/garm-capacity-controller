@@ -60,6 +60,7 @@ type configuration struct {
 }
 
 type garmDemandConfig struct {
+	History              *decisionHistory     `json:"decision_history,omitempty"`
 	AdditionalDemandFile string               `json:"additional_demand_file,omitempty"`
 	Endpoint             string               `json:"endpoint"`
 	Token                string               `json:"token_file,omitempty"`
@@ -271,6 +272,14 @@ func run(ctx context.Context, cfg configuration, checkOnly bool) error {
 				}
 				return provisioner.ReadyLaneBindings(ctx)
 			},
+		}
+		if gd.History != nil {
+			closeHistory, err := gd.History.open()
+			if err != nil {
+				return err
+			}
+			defer closeHistory()
+			gd.History.attach(&baseDemand)
 		}
 		demand = baseDemand
 		if extend != nil {

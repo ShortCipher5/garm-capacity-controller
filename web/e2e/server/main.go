@@ -106,6 +106,13 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	if os.Getenv("GARM_E2E_OBSERVATIONS") == "synthetic" {
+		closeArchive, err := fixtureArchive(dir, handler)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer closeArchive()
+	}
 	if err := handler.EnableManagement(strings.Repeat("c", 64)); err != nil {
 		log.Fatal(err)
 	}

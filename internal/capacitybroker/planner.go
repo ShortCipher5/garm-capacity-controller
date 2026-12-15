@@ -119,7 +119,18 @@ type Snapshot struct {
 	// Complete is an adapter assertion, not proof of external writer fencing.
 	Complete bool
 }
+
+// CandidateReview describes the first queued round before any new placement.
+// Rank is a pool rank. An augmenting path can change the final job correlation.
+type CandidateReview struct {
+	Rank    int64
+	Reasons []string
+	Idle    int64
+}
+type Review map[string]*CandidateReview
+
 type Options struct {
+	Review         *Review `json:"-"`
 	Now            time.Time
 	MaxAge         time.Duration
 	MaxAssignments int
@@ -481,9 +492,51 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 			selected, host := "", ""
 			var best placementRank
 			soleHostDemand := map[string]int{}
+			var ranks map[string]placementRank
+			if opt.Review != nil && phase == 0 && len(out.Assignments) == 0 {
+				*opt.Review = Review{}
+				ranks = map[string]placementRank{}
+			}
 			for _, id := range keys {
 				p := s.Pools[id]
 				r := s.Repositories[p.Repository]
+				if ranks != nil {
+					review := &CandidateReview{Idle: p.AvailableIdle}
+					(*opt.Review)[id] = review
+					block := func(reason string) { review.Reasons = append(review.Reasons, reason) }
+					if !profileFits(id) {
+						block("Group profile ceiling")
+					}
+					if p.Budget != nil && !fits(poolResources[id], p.Size, *p.Budget) {
+						block("Pool resource budget")
+					}
+					if pools[id] >= p.MaxRunners {
+						block("Pool stopped or at its effective maximum")
+					}
+					if repos[p.Repository][3] >= r.MaxRunners {
+						block("Repository maximum")
+					}
+					if !fits(global, p.Size, s.Global) {
+						block("Fleet budget")
+					}
+					if len(p.Hosts) == 0 {
+						block("No approved destination")
+					}
+					if len(p.Hosts) == 1 {
+						h := p.Hosts[0]
+						if !s.Hosts[h].AcceptNew {
+							block("Host unavailable for new placements")
+						}
+						if !groupFits(id, h, p.Size) {
+							block("Group membership or shared ceiling")
+						}
+						for i, axis := range []string{"CPU", "memory", "storage", "runner slots"} {
+							if p.Size[i] > s.Hosts[h].Budget[i]-hosts[h][i] {
+								block("Host " + axis)
+							}
+						}
+					}
+				}
 				if !profileFits(id) || (p.Budget != nil && !fits(poolResources[id], p.Size, *p.Budget)) || pools[id] >= p.MaxRunners || repos[p.Repository][3] >= r.MaxRunners || !fits(global, p.Size, s.Global) {
 					continue
 				}
@@ -539,10 +592,25 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 					rank.oldest = oldest
 					rank.aged = hasPriorities && !oldest.IsZero() && !oldest.After(opt.Now.Add(-priorityAgingWindow))
 				}
+				if ranks != nil {
+					ranks[id] = rank
+				}
 				if selected == "" || rank.precedes(best) {
 					selected = id
 					host = placement
 					best = rank
+				}
+			}
+			if ranks != nil {
+				ordered := make([]string, 0, len(ranks))
+				for _, id := range keys {
+					if _, ok := ranks[id]; ok {
+						ordered = append(ordered, id)
+					}
+				}
+				sort.SliceStable(ordered, func(i, j int) bool { return ranks[ordered[i]].precedes(ranks[ordered[j]]) })
+				for i, id := range ordered {
+					(*opt.Review)[id].Rank = int64(i + 1)
 				}
 			}
 			if selected == "" {

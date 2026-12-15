@@ -208,7 +208,13 @@ func TestCapsuleCommandRendersPrivateConfigurationAndRefusesForeignHost(t *testi
 	}
 	// The production loader rejects the usual /tmp directory because it is
 	// writable by other users. This directory holds only synthetic config.
-	dir, err := os.MkdirTemp("/run", "capsule-command-test-")
+	// An isolated root-owned parent can replace /run in restricted test environments.
+	// The production private-path checks still apply to every ancestor.
+	parent := os.Getenv("GARM_TEST_PRIVATE_ROOT")
+	if parent == "" {
+		parent = "/run"
+	}
+	dir, err := os.MkdirTemp(parent, "capsule-command-test-")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -16,7 +16,7 @@ export function elapsed(span){
 export function matchWait(row,waits,rows) {
   const same = r=>r.job===row.job && r.repo===row.repo && r.workflow===row.workflow;
   if(rows.filter(same).length!==1)return [];
-  return (waits||[]).filter(w=>w.job_id===row.job && w.workflow_id===row.workflow && w.repository_id===row.repo);
+  return (waits||[]).filter(w=>w.job_id===row.job && w.workflow_id===row.workflow && w.repository_id===row.repo).sort((a,b)=>Date.parse(b.observed_at)-Date.parse(a.observed_at));
 }
 export function readings(sample,now){
   if(!sample || sample.observed_unix_ms>now || now-sample.observed_unix_ms>180000)return [];

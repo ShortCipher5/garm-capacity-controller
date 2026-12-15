@@ -200,7 +200,7 @@ function validRecordedJobs(view, observed, scopes, handles) {
   for (const j of view.jobs) {
     const ids = ["repository_id", "workflow_id", "run_id", "attempt", "job_id", "runner_id"];
     if (!exactKeys(j, ["source", ...ids, "observed_at", "started_at", "server", "allocated_millicpu", "allocated_ram_mib", "allocated_disk_mib"],
-        ["timeline","group_id","create_to_start_claim", "completed_at", "conclusion", "execution", "profile", "revision", "run_link_handle", "job_link_handle", "measured_runner_allocation", "first_sample_at", "last_sample_at"]) ||
+        ["timeline","group_id","placement_to_create","bootstrap_claim_to_receipt","start_to_assignment_record","completion_record_to_release","stop_to_release","placement_to_release","create_to_start_claim", "completed_at", "conclusion", "execution", "profile", "revision", "run_link_handle", "job_link_handle", "measured_runner_allocation", "first_sample_at", "last_sample_at"]) ||
         !ids.every(k => decimal(j[k])) || !scopes.has([j.source, j.repository_id, j.workflow_id].join(":")) ||
         typeof j.server !== "string" || !j.server.length || j.server.length > 256 || /[\u0000-\u001f\u007f]/.test(j.server) ||
         !["allocated_millicpu", "allocated_ram_mib", "allocated_disk_mib"].every(k => decimal(j[k], true)) ||
@@ -216,7 +216,7 @@ function validRecordedJobs(view, observed, scopes, handles) {
       if(!exactKeys(j.timeline,[],stages)||Object.values(j.timeline).some(t=>!timestamp(t)||timestamp(t).exact>observed.exact))return false;
       for(const k of ["queued_at","first_queued_observed_at"])if(j.timeline[k]&&timestamp(j.timeline[k]).exact>start.exact)return false;
     }
-    if (!validSpan(j,"create_to_start_claim",true)) return false;
+    if (!["placement_to_create","bootstrap_claim_to_receipt","start_to_assignment_record","completion_record_to_release","stop_to_release","placement_to_release","create_to_start_claim"].every(k=>validSpan(j,k,true))) return false;
     if (Object.hasOwn(j, "completed_at") !== Object.hasOwn(j, "execution")) return false;
     if (Object.hasOwn(j, "completed_at")) {
       const end = timestamp(j.completed_at);

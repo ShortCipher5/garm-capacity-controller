@@ -168,7 +168,13 @@ func TestExistingHostMonitorCommissioningPrepareAdoptAndRevoke(t *testing.T) {
 	serverPin, _ := observerDashboardTLSLocalPin(mustLoadTLS(t, serverFiles))
 	clientPin, _ := observerDashboardTLSLocalPin(mustLoadTLS(t, tsClientFiles))
 
-	dir, err := os.MkdirTemp("/run", "garm-existing-monitor-test-")
+	// An isolated root-owned parent can replace /run in restricted test environments.
+	// The production private-path checks still apply to every ancestor.
+	parent := os.Getenv("GARM_TEST_PRIVATE_ROOT")
+	if parent == "" {
+		parent = "/run"
+	}
+	dir, err := os.MkdirTemp(parent, "garm-existing-monitor-test-")
 	if err != nil {
 		t.Fatal(err)
 	}
