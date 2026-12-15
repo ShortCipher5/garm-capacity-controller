@@ -2,11 +2,12 @@ package adminview
 
 import (
 	"encoding/json"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 )
 
 func TestIncidentJournalWithoutBrowser(t *testing.T) {
@@ -24,7 +25,7 @@ func TestIncidentJournalWithoutBrowser(t *testing.T) {
 	q := []byte(`{"state":"observed","timing":{"attempts":[{"source":"demo","repository_id":"101","run_id":"1","attempt":"1","jobs":[{"id":"301","status":"queued","waiting":{"nanoseconds":"1900000000000"}}]}]}}`)
 	run := func() {
 		t.Helper()
-		if err := m.evaluate(now, m.conditions(v, q)); err != nil {
+		if err := m.evaluate(now, m.conditions(v, q), nil); err != nil {
 			t.Fatal(err)
 		}
 		now = now.Add(time.Second)
@@ -75,5 +76,31 @@ func TestIncidentJournalWithoutBrowser(t *testing.T) {
 	}
 	if _, e := OpenIncidents(c, "other"); e == nil {
 		t.Fatal("cross-site history")
+	}
+}
+
+func TestIncidentJournalSequentialFailures(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := IncidentConfig{Directory: dir, FreePercent: 10, QueueSeconds: 60}
+	now := time.Now().UTC()
+	for i, keys := range [][]string{{"one"}, {"one"}, {"two"}, nil, {}} {
+		m, e := OpenIncidents(cfg, "test")
+		if e != nil {
+			t.Fatal(e)
+		}
+		if i == 3 {
+			now = now.Add(20 * time.Minute)
+		}
+		if e := m.evaluate(now, map[signal]bool{}, keys); e != nil {
+			t.Fatal(e)
+		}
+		rows := m.Report().Rows
+		if i < 2 && len(rows) != 0 || i >= 2 && (len(rows) != 1 || rows[0].Unknown != (i == 3) || (rows[0].Recovered != nil) != (i == 4)) {
+			t.Fatal(i, rows)
+		}
+		now = now.Add(time.Minute)
 	}
 }

@@ -47,9 +47,11 @@ func (s *CISizingSnapshot) PublishDirFleetSizing(source *demandobserver.CIHealth
 }
 
 type ciRecordedJob struct {
+	Assignment         *ciSpanView            `json:"start_to_assignment_record,omitempty"`
+	Retirement         *ciSpanView            `json:"completion_record_to_release,omitempty"`
 	Charged            *ciSpanView            `json:"placement_to_release,omitempty"`
 	Cleanup            *ciSpanView            `json:"stop_to_release,omitempty"`
-	Bootstrap          *ciSpanView            `json:"start_to_bootstrap,omitempty"`
+	Bootstrap          *ciSpanView            `json:"bootstrap_claim_to_receipt,omitempty"`
 	Authorization      *ciSpanView            `json:"placement_to_create,omitempty"`
 	CreateToStartClaim *ciSpanView            `json:"create_to_start_claim,omitempty"`
 	Conclusion         cihealth.Conclusion    `json:"conclusion,omitempty"`
@@ -142,6 +144,12 @@ func (s *CIHealthSnapshot) PublishDirFleetTiming(ctx context.Context, cycle cihe
 			job := ciRecordedJob{Source: key.Source, Repository: ciInt(key.RepositoryID), Workflow: ciInt(key.WorkflowID), Run: ciInt(key.RunID), Attempt: ciInt(key.Attempt),
 				Job: ciInt(row.Job.JobID), ObservedAt: ciObservationTime(row.ObservedAt), StartedAt: ciObservationTime(row.StartedAt), CompletedAt: ciObservationTime(row.CompletedAt),
 				Runner: ciInt(row.RunnerID), Server: row.Host, Profile: row.Profile, CPU: ciInt(row.Resources.CPU), RAM: ciInt(row.Resources.RAM), Disk: ciInt(row.Resources.Disk)}
+			if row.Assignment != nil {
+				job.Assignment = ciSpan(cihealth.Span{Basis: cihealth.ObservedEndpoints, Duration: *row.Assignment})
+			}
+			if row.Retirement != nil {
+				job.Retirement = ciSpan(cihealth.Span{Basis: cihealth.ObservedEndpoints, Duration: *row.Retirement})
+			}
 			if row.Authorization != nil {
 				job.Authorization = ciSpan(cihealth.Span{Basis: cihealth.ObservedEndpoints, Duration: *row.Authorization})
 			}

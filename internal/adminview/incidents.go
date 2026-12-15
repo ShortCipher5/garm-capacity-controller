@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 )
 
 // Incident history is an optional local notification sink. It never mutates
@@ -44,6 +46,9 @@ type DiskSample struct {
 	Inodes   string    `json:"inodes"`
 }
 type IncidentReport struct {
+	Failures map[string]time.Time `json:"failure_observations,omitempty"`
+
+	Omitted int          `json:"omitted,omitempty"`
 	Samples []DiskSample `json:"samples,omitempty"`
 
 	Site        string     `json:"site"`
@@ -83,6 +88,11 @@ func (m *IncidentMonitor) Report() IncidentReport {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := m.report
+	out.Failures = nil
+	if len(out.Rows) > 256 {
+		out.Omitted = len(out.Rows) - 256
+		out.Rows = out.Rows[out.Omitted:]
+	}
 	out.Rows = append([]Incident{}, out.Rows...)
 	return out
 }
@@ -141,7 +151,7 @@ type signal struct{ Scope, Rule string }
 
 // Open and recovery are the two durable notification records for each
 // occurrence. Missing input cannot close an incident.
-func (m *IncidentMonitor) evaluate(at time.Time, signals map[signal]bool, samples ...DiskSample) error {
+func (m *IncidentMonitor) evaluate(at time.Time, signals map[signal]bool, failures []string, samples ...DiskSample) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r := m.report
@@ -149,6 +159,21 @@ func (m *IncidentMonitor) evaluate(at time.Time, signals map[signal]bool, sample
 		return ErrConfiguration
 	}
 	r.Checked = at
+	// An unchanged failed reservation counts once even if both inventory and
+	// reservation state report it. A stale poll cannot prove recovery.
+	recentFailures := map[string]time.Time{}
+	for key, seen := range r.Failures {
+		if at.Sub(seen) <= 15*time.Minute {
+			recentFailures[key] = seen
+		}
+	}
+	for _, key := range failures {
+		recentFailures[key] = at
+	}
+	r.Failures = recentFailures
+	if failures != nil {
+		signals[signal{"Fleet", "Repeated failed allocations in 15 min"}] = len(recentFailures) >= 2
+	}
 	recent := make([]DiskSample, 0)
 	for _, point := range append(append([]DiskSample{}, r.Samples...), samples...) {
 		if point.Observed.Before(at.Add(-15*time.Minute)) || point.Observed.After(at) {
@@ -238,7 +263,7 @@ func (m *IncidentMonitor) conditions(view Overview, timing []byte) map[signal]bo
 			}
 		}
 	}
-	out[signal{"Fleet", "Multiple failed allocations"}] = view.States["failed"] >= 2
+
 	var ci struct {
 		State  string
 		Timing struct {
@@ -325,7 +350,7 @@ func (h *Handler) WatchIncidents(ctx context.Context, current func(context.Conte
 						}
 					}
 				}
-				failed = m.evaluate(now, m.conditions(view, raw), samples...) != nil
+				failed = m.evaluate(now, m.conditions(view, raw), failedAllocations(s, view), samples...) != nil
 			}
 		}()
 		select {
@@ -334,4 +359,34 @@ func (h *Handler) WatchIncidents(ctx context.Context, current func(context.Conte
 		case <-t.C:
 		}
 	}
+}
+
+// Track only exact reservation identities. Unlinked inventory and generic
+// state changes do not establish a provisioning failure.
+func failedAllocations(snapshot admission.SQLiteSnapshot, view Overview) []string {
+	if len(view.Hosts) == 0 || snapshot.GuardedInventoryHold != "" {
+		return nil
+	}
+	for _, h := range view.Hosts {
+		if !h.Fresh {
+			return nil
+		}
+	}
+	physical := map[string]string{}
+	for _, r := range snapshot.Inventory {
+		if r.ReservationKey != "" {
+			physical[r.ReservationKey] = r.State
+		}
+	}
+	keys := []string{}
+	for key, r := range snapshot.Reservations {
+		state := r.State
+		if actual, ok := physical[key]; ok {
+			state = actual
+		}
+		if state == "failed" {
+			keys = append(keys, fmt.Sprintf("%x", sha256.Sum256([]byte(key))))
+		}
+	}
+	return keys
 }

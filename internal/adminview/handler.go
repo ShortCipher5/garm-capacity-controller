@@ -484,6 +484,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			view.Incidents = &r
 		}
 		data, err := json.Marshal(view)
+		if view.Incidents != nil && len(data) > 2<<20 {
+			view.Incidents.Samples = nil
+			data, err = json.Marshal(view)
+			if len(data) > 2<<20 {
+				view.Incidents = nil
+				data, err = json.Marshal(view)
+			}
+		}
 		if err != nil || len(data) > 2<<20 {
 			fail(http.StatusServiceUnavailable)
 			return

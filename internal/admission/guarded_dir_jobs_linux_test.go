@@ -122,8 +122,25 @@ func TestProvisioningIntervalsRequireOneOrderedOriginalPair(t *testing.T) {
 			}
 		}
 	}
-	got, err := dirProvisioningIntervals(t.Context(), tx, keys, now.Add(time.Minute))
-	if err != nil || len(got) != 1 || got["ok"] == nil || *got["ok"] != time.Second {
-		t.Fatalf("%v %v", got, err)
+	phases := []string{dirCreateClaimAudit, dirBootstrapClaimAudit, dirBootstrapRetainedAudit, dirStartClaimAudit, "dir_job_assigned", "dir_job_completed", "dir_original_stop_claim_issued", dirReleaseAudit}
+	for i, kind := range phases {
+		if err := sqliteAudit(tx, kind, "complete", now.Add(time.Second*time.Duration(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := dirAuditTimings(t.Context(), tx, append(keys, "complete"), now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range keys {
+		d := got[key].interval(dirCreateClaimAudit, dirStartClaimAudit)
+		if key == "ok" && (d == nil || *d != time.Second) || key != "ok" && d != nil {
+			t.Fatalf("unexpected interval %s %v", key, d)
+		}
+	}
+	for i, kind := range phases[1:] {
+		if d := got["complete"].interval(phases[i], kind); d == nil || *d != time.Second {
+			t.Fatal(kind, d)
+		}
 	}
 }
