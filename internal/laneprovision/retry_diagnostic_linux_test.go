@@ -42,3 +42,23 @@ func TestRetryDiagnosticSurvivesRestartWithoutReset(t *testing.T) {
 		}
 	}
 }
+
+func TestSuccessorWaitPreservesPriorUncertainAttempt(t *testing.T) {
+	root := t.TempDir()
+	cfg := prodTestConfig(root, "host-a")
+	key := cfg.Hosts[0].key(cfg.Controller, "88888888-8888-4888-8888-888888888888")
+	key.Epoch = 1
+	fx := newFakeEffects()
+	fx.fail["reserving"] = errors.New("lost reply")
+	for i := range 5 {
+		p, err := NewProvisioner(root, fx, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := p.Drive(t.Context(), key)
+		if !errors.Is(err, ErrHeld) || st.Demand == nil || st.Attempts["reserving"] != 1 || i > 0 && st.HoldReason != SuccessorAdmissionRequired {
+			t.Fatalf("prior operation was displaced: %+v %v", st, err)
+		}
+		fx.fail["reserving"] = HoldError{Class: SuccessorAdmissionRequired, Err: ErrHeld}
+	}
+}
