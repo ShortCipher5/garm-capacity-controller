@@ -54,3 +54,26 @@ For withdrawal pause admission, drain or account for every existing job, stop th
 ## Installed verification still required
 
 On a separately authorized disposable host establish a baseline under the approved ceiling. With bounded CPU-bound tasks in distinct pinned runner services, compare parent and child counters, quota readback, throughput and throttled time before and after restriction. Confirm a separate workload outside the slice is untouched. Check lost response, restart, drift refusal, expiration and gradual recovery. Record exact membership and time windows. No kernel-write qualification is claimed from the synthetic tests.
+
+## Alternative for guarded DIR capsules
+
+A stock GARM pool selects a repository-specific runner. The writer reserves the original allocation and the private Incus daemon creates its container inside a commissioned nspawn capsule. Limiting the writer or its launcher leaves the workflow outside that limit. This mode instead uses the stable device-fenced slice selected by each capsule's `daemon_slice`. Review [the guardian prerequisites](../guarded-dir/INSTALL_HANDOFF.md) first.
+
+1. Pause new work and drain before changing enrollment. Keep the host CPU service outside the managed slices. Require exclusive root-controlled top-level cgroup v2 slices with finite bandwidth and zero burst as above. Each must be empty or contain just its original machine scope. Reject other workloads, unpinned slices and conflicting quota managers. Verify control delegation down to the Incus container.
+2. In the host approval above omit `service_inodes` and substitute these **illustrative** fields. Use the actual boot digest, kernel inodes and pool UUIDs. Sort slices by name and each pool list by ID. The encoded list is limited to 1536 bytes for signed inventory. Pin the first slice as the boundary.
+
+```json
+{
+  "boundary_inode": 111,
+  "dir_slices": [
+    {"name":"garmdira.slice","inode":111,"pools":["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"]},
+    {"name":"garmdirb.slice","inode":112,"pools":["bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"]}
+  ]
+}
+```
+
+3. Split the initial ceiling in mCPU equally, with one extra mCPU for each leading slice until the remainder is exhausted. Each slice gets at least 10 mCPU at the floor. Set each initial `cpu.max` to its share times 100 over a 100000 µs period. Review [the example unit override](dir-slices.conf.example) against the exact paths. Keep activation separate. The aggregate includes capsule overhead. An empty lane's share can go unused.
+4. Upgrade readers first. Enroll matching reviewed native DIR pool policies on writer and owner. Set `require_dir_quota: true` for mandatory coverage and optionally `guest_cpu_millis: 750` for an individual hard ceiling. Use a multiple of 10 up to the CPU reservation. This changes the policy digest. Renew its bindings before admitting new jobs. The example compiles to Incus `limits.cpu.allowance=75ms/100ms`. Check the retained guest PID under the exact machine scope and `guests/<runner>/payload`, and verify the parent guest's kernel quota, memory, swap, process count and CPU set. A configured allowance alone proves nothing about a running job.
+5. After explicit approval, apply the service activation and signed inventory steps above. Verify every permitted pool and review the effective enforcement policy before enabling scheduling. Loss of quota evidence blocks new protected work. Keep retirement and reconciliation available. Preserve the journal. On interruption, only recorded old or intended shares can be reconciled to the lower total. A different value, changed pins during a pending write or new boot requires custodian review. After reboot obtain new boot and inode evidence and allow the accounting window to refill.
+
+For installed acceptance capture actual busy guest CPU deltas, each ancestor's readback and throttling, and an independent unrelated workload baseline across two pools. Repeat across guest replacement, service restart and a rolling hold. Confirm unchanged unrelated quotas, stepwise recovery and retirement under missing readback. Host activity outside these slices can exceed a provider limit. Storage uses the existing bounded DIR backing and inode headroom checks. There is no dynamic per-job inode throttle. These controls do not qualify ZFS or arbitrary host-wide Incus deployments.

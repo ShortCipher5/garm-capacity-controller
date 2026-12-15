@@ -98,6 +98,9 @@ func (r LaneReview) Events(view tier1writer.PlanningStateResponse, obs garmapi.D
 					c.Rank = &cr.Rank
 				}
 			}
+			if !dirQuotaReady(view, route.Host, pool) {
+				c.Reasons = append(c.Reasons, "No current DIR CPU quota for this pool. Check the host's enrolled capsule slices and inventory readback.")
+			}
 			if status := view.State.FairUse[route.Host]; status.Held && status.Reason != "" {
 				c.Reasons = append(c.Reasons, status.Reason)
 			}
@@ -118,7 +121,7 @@ func (r LaneReview) Events(view tier1writer.PlanningStateResponse, obs garmapi.D
 			}
 			if cr := r.Pools[pool]; cr != nil && eligible {
 				if r.Snapshot.Restricted[route.Host] {
-					c.Reasons = append(c.Reasons, "Near CPU allowance or above preferred load. Prefer an equivalent server when scarce capacity is preserved.")
+					c.Reasons = append(c.Reasons, "Shared server preference or CPU pressure. Prefer an equivalent dedicated server when scarce capacity is preserved.")
 				}
 				if destination, ok := cr.Hosts[route.Host]; ok {
 					c.Reasons = append(c.Reasons, fmt.Sprintf("Other pools losing their only host in round one · %d", destination.LostSoleFits))

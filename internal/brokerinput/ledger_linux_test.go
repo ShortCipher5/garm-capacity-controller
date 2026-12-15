@@ -170,3 +170,28 @@ func TestLedgerOutstandingReuseRequiresCurrentExactGrantBinding(t *testing.T) {
 		})
 	}
 }
+
+func TestLedgerBindsHostPolicyToPlacement(t *testing.T) {
+	s, profiles, opt := ledgerFixture()
+	snapshot := func() capacitybroker.Snapshot {
+		got, err := ledgerSnapshot(s, nil, profiles, opt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	original := snapshot()
+	h := s.Config.Hosts["host"]
+	h.FairUse = &admission.FairUse{Shared: true, Mode: "restrict"}
+	s.Config.Hosts["host"] = h
+	s.FairUse = map[string]admission.FairStatus{"host": {}}
+	shared := snapshot()
+	if !shared.Restricted["host"] || !shared.Hosts["host"].AcceptNew || shared.Revision == original.Revision {
+		t.Fatal("shared preference did not bind or forbade borrowing")
+	}
+	s.FairUse["host"] = admission.FairStatus{Held: true}
+	held := snapshot()
+	if held.Revision == shared.Revision || held.Hosts["host"].AcceptNew {
+		t.Fatal("stale preference reused after a hold")
+	}
+}

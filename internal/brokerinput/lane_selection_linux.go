@@ -61,7 +61,7 @@ func SelectReviewedLane(view tier1writer.PlanningStateResponse, obs garmapi.Dema
 		if birth, pending := state.PendingBirthPools[pool]; pending && birth.Host == route.Host {
 			p.Hosts = []string{birth.Host}
 		}
-		if ok && !route.SuccessorHeld && slices.Contains(p.Hosts, route.Host) {
+		if ok && dirQuotaReady(view, route.Host, pool) && !route.SuccessorHeld && slices.Contains(p.Hosts, route.Host) {
 			p.Hosts = []string{route.Host}
 		} else {
 			p.Hosts = nil
@@ -115,4 +115,9 @@ func SelectReviewedLane(view tier1writer.PlanningStateResponse, obs garmapi.Dema
 		return capacitybroker.JobPlan{}, time.Time{}, capacitybroker.ErrSnapshot
 	}
 	return plan, expires, nil
+}
+
+func dirQuotaReady(view tier1writer.PlanningStateResponse, host, pool string) bool {
+	p := view.State.Config.Hosts[host].FairUse
+	return p == nil || p.Mode != "enforce" || view.State.FairUse[host].Runtime.CoversDIR(pool, "")
 }

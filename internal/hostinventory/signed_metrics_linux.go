@@ -61,6 +61,9 @@ type OSMetrics struct {
 
 func (m OSMetrics) Valid() bool {
 	if c := m.Counters; c != nil {
+		if r := c.Runtime; r != nil && len(r.DIR) > 0 && (r.Boot != c.Boot || !pressurepolicy.ValidDIR(r.DIR, r.Boundary) || r.Applied < 10*int64(len(r.DIR)) || r.Applied > r.Ceiling || r.Ceiling > 4096000) {
+			return false
+		}
 		if c.Execution != nil && *c.Execution > 10000 || c.At <= 0 || c.At > m.ObservedUnixMillis || m.ObservedUnixMillis-c.At > 5000 || c.Online < 1 || c.Online > 4096 || !validMetricsChallenge(c.Boot) || c.Boot == strings.Repeat("0", 64) || m.CPUNonIdleBP == nil {
 			return false
 		}

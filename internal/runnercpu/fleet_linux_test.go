@@ -1,21 +1,23 @@
 package runnercpu
 
 import (
+	"encoding/json"
 	"fmt"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/capacitybroker"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/pressurepolicy"
 	"testing"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/capacitybroker"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/pressurepolicy"
 )
 
 // The boundary is disposable. The quota controller, policy evaluation and
 // physical scheduler are production code. No host or runner is created.
 func TestRunnerFleetRecovery(t *testing.T) {
-	a := approved()
+	a := dirApproval()
 	a.Policy.HeavyCPU = 3000
 	a.Policy.HeavyMax = 2
 	var j journal
-	f := &testBoundary{Reading: Reading{Limit: a.Ceiling}}
+	f := lanes{&testBoundary{Reading: Reading{Limit: a.Ceiling / 2}}, &testBoundary{Reading: Reading{Limit: a.Ceiling / 2}}}
 	now := time.Unix(2100000000, 0)
 	var rows []pressurepolicy.Counter
 	tick := func(i int) pressurepolicy.FairStatus {
@@ -74,6 +76,13 @@ func TestRunnerFleetRecovery(t *testing.T) {
 	var status pressurepolicy.FairStatus
 	for i := 0; i <= 180; i++ {
 		status = tick(i)
+		if i == 179 {
+			raw, err := json.Marshal(j)
+			j = journal{}
+			if err != nil || json.Unmarshal(raw, &j) != nil {
+				t.Fatal("governor restart")
+			}
+		}
 	}
 	if n, h := plan(status, false); n != 2 || h != 0 {
 		t.Fatal(n, h, status)

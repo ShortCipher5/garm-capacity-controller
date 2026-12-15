@@ -316,8 +316,8 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 			return deny("placement_denied_unknown_host", ErrExecutionPlan)
 		}
 		status := fairStatus(tx, config, id, now)
-		restricted := host.FairUse != nil && (host.FairUse.Mode == "redirect" || host.FairUse.Mode == "enforce") && status.Warning
-		if status.Held || !contains(pool.Hosts, id) || host.Mode != "enabled" || !host.Healthy || !allocated.fitsHeavy(id, host, request.Resources) || !fits(allocated.Hosts[id], request.Resources, host.Budget) {
+		restricted := host.FairUse != nil && (host.FairUse.Shared || (host.FairUse.Mode == "redirect" || host.FairUse.Mode == "enforce") && status.Warning)
+		if !host.FairUse.AllowsPool(status, request.Pool) || !contains(pool.Hosts, id) || host.Mode != "enabled" || !host.Healthy || !allocated.fitsHeavy(id, host, request.Resources) || !fits(allocated.Hosts[id], request.Resources, host.Budget) {
 			continue
 		}
 		if binding, ok := bindings[id]; !ok || binding.Sequence <= 0 || !shared.permitsGroup(request.Pool, id, allocated, request.Resources) || !shared.permitsHost(request.Pool, id, binding.Sequence, config) {

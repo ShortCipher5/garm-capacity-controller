@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/pressurepolicy"
 )
 
 func TestSignedOSMetricsRejectsWrongKeyChallengeTimeAndNoncanonicalWire(t *testing.T) {
@@ -98,6 +100,21 @@ func TestSignedOSMetricsCounterIdentity(t *testing.T) {
 	if _, err := VerifySignedMetrics(changed, n, pub, now.Add(-time.Second), now); err == nil {
 		t.Fatal("altered counter accepted")
 	}
+	id := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	c.Runtime = &pressurepolicy.RuntimeReport{Boot: c.Boot, Boundary: 17, At: c.At, Applied: 1000, Ceiling: 2000, DIR: []pressurepolicy.DIRSlice{{Name: "garmdira.slice", Inode: 17, Pools: []string{id}}}}
+	raw, err = EncodeSignedMetrics(n, m, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sample, err = VerifySignedMetrics(raw, n, pub, now.Add(-time.Second), now)
+	if err != nil || !sample.Counters.Runtime.CoversDIR(id, "garmdira.slice") {
+		t.Fatal("signed DIR evidence lost", err)
+	}
+	c.Runtime.DIR[0].Inode++
+	if m.Valid() {
+		t.Fatal("unbound quota readback")
+	}
+	c.Runtime = nil
 	c.At -= 6000
 	if m.Valid() {
 		t.Fatal("unrelated counter reading accepted")

@@ -1018,7 +1018,7 @@ func (s *SQLiteStore) Admit(ctx context.Context, req Request) (Decision, error) 
 				return deny("denied_shared_policy", ErrDenied)
 			}
 		}
-		if fairStatus(tx, config, req.Host, s.now()).Held || !fits(allocated.Global, req.Resources, config.Global) || !allocated.fitsHeavy(req.Host, host, req.Resources) || !fits(allocated.Hosts[req.Host], req.Resources, host.Budget) || !fits(allocated.Pools[req.Pool], req.Resources, pool.Budget) {
+		if !host.FairUse.AllowsPool(fairStatus(tx, config, req.Host, s.now()), req.Pool) || !fits(allocated.Global, req.Resources, config.Global) || !allocated.fitsHeavy(req.Host, host, req.Resources) || !fits(allocated.Hosts[req.Host], req.Resources, host.Budget) || !fits(allocated.Pools[req.Pool], req.Resources, pool.Budget) {
 			return deny("denied_capacity", ErrDenied)
 		}
 		_, err = tx.Exec("INSERT INTO reservations(request_key,pool,host,cpu,ram,disk,runners,state,created_at,accounting_version) VALUES(?,?,?,?,?,?,?,'creating',?,27)", req.Key, req.Pool, req.Host, req.Resources.CPU, req.Resources.RAM, req.Resources.Disk, req.Resources.Runners, now.UTC().Format(time.RFC3339Nano))

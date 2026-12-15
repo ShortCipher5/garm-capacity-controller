@@ -733,15 +733,19 @@ func (s *SQLiteStore) issueBrokerGrantsObservedTx(tx *sql.Tx, b BrokerGrantBatch
 	}
 	perPoolBindings := map[string]map[string]HostBinding{}
 	expires := b.Grants[0].ExpiresAt
-	checkedCPU := map[string]bool{}
+	checkedCPU := map[string]FairStatus{}
 	for _, g := range b.Grants {
 		if g.ExpiresAt.Before(expires) {
 			expires = g.ExpiresAt
 		}
-		if !checkedCPU[g.Host] && fairStatus(tx, config, g.Host, now).Held {
+		status, seen := checkedCPU[g.Host]
+		if !seen {
+			status = fairStatus(tx, config, g.Host, now)
+			checkedCPU[g.Host] = status
+		}
+		if !config.Hosts[g.Host].FairUse.AllowsPool(status, g.Authority.PoolID) {
 			return nil, ErrBrokerGrant
 		}
-		checkedCPU[g.Host] = true
 		id := g.Authority.PoolID
 		scoped, loaded := perPoolBindings[id]
 		if !loaded {

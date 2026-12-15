@@ -1,6 +1,9 @@
 package jobcounters
 
-import "testing"
+import (
+	"os"
+	"testing"
+)
 
 func TestParseRiskCountersDistinguishesZeroFromUnavailable(t *testing.T) {
 	files := map[string]string{
@@ -40,5 +43,20 @@ func TestParseRiskCountersDistinguishesZeroFromUnavailable(t *testing.T) {
 		return "", nil
 	}); err == nil {
 		t.Fatal("duplicate oom_kill accepted")
+	}
+}
+
+func TestGuestRiskRejectsOrdinaryDirectory(t *testing.T) {
+	d := t.TempDir() + "/payload"
+	if err := os.Mkdir(d, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := ReadGuestRisk(t.Context(), f, 1); err == nil {
+		t.Fatal("accepted unrelated directory")
 	}
 }

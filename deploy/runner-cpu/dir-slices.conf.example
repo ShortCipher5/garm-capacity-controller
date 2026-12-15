@@ -1,0 +1,11 @@
+# Example only. Substitute exactly the approved, device-fenced DIR slices.
+# Activation remains disabled in the base unit.
+[Unit]
+ConditionPathExists=
+ConditionPathExists=/etc/garm-capacity/runner-cpu.json
+ConditionPathExists=/sys/fs/cgroup/garmdira.slice/cpu.max
+ConditionPathExists=/sys/fs/cgroup/garmdirb.slice/cpu.max
+
+[Service]
+ReadWritePaths=
+ReadWritePaths=/sys/fs/cgroup/garmdira.slice/cpu.max /sys/fs/cgroup/garmdirb.slice/cpu.max

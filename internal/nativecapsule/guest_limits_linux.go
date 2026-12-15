@@ -11,6 +11,20 @@ import (
 func validGuestLimits(v nativeboundary.Limits) bool {
 	return v.MemoryBytes > 0 && v.CPUMilli > 0 && v.CPUMilli%1000 == 0 && v.CPUMilli/1000 <= 1<<20 && v.Tasks == 4096
 }
+
+// The workload lives under payload. Incus sets limits on its immediate
+// parent, which is held across both reads of the guest PID and namespace.
+func readGuestBudget(fd int, want nativeboundary.Limits, cpu int64) error {
+	if cpu != 0 {
+		value, e := cgRead(fd, "cpu.max")
+		burst, b := cgRead(fd, "cpu.max.burst")
+		if e != nil || b != nil || burst != "0" || cpu < 10 || cpu > want.CPUMilli || value != strconv.FormatInt(cpu*100, 10)+" 100000" {
+			return ErrCapsule
+		}
+	}
+	return readGuestLimits(fd, want)
+}
+
 func readGuestLimits(fd int, want nativeboundary.Limits) error {
 	if !validGuestLimits(want) {
 		return ErrCapsule

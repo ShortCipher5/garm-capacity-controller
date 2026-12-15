@@ -101,6 +101,17 @@ func TestProtectedPolicyPinsImageAndCanonicalBootPayload(t *testing.T) {
 	if set, err := NewGuardedDirPolicy(multi); err != nil || set.Digest() == dirPolicy.Digest() {
 		t.Fatal("commissioned pool identities omitted from native policy", err)
 	}
+	bounded := dirSpec
+	dirPool.GuestCPU = 750
+	bounded.Pools = map[string]Pool{a.Pool: dirPool}
+	limited, err := NewGuardedDirPolicy(bounded)
+	if err != nil || limited.Digest() == dirPolicy.Digest() {
+		t.Fatal("missing quota policy binding", err)
+	}
+	quotaPayload, err := limited.Compile(a, string(body))
+	if err != nil || !strings.Contains(string(quotaPayload.Body()), `"limits.cpu.allowance":"75ms/100ms"`) || quotaPayload.pool.GuestCPU != 750 {
+		t.Fatal("missing hard CPU allowance", err)
+	}
 	dirPrepared, err := dirPolicy.Compile(a, string(body))
 	if err != nil {
 		t.Fatal(err)

@@ -15,3 +15,7 @@ func (c *GuardedDirClient) OpenCounterGroup(ctx context.Context, p Prepared, gue
 	}
 	return guest.kernel.OpenGuardedDirCounterGroup(ctx)
 }
+
+// GuestCPUQuota returns the bandwidth setting embedded in the canonical
+// native policy. Zero means only the original CPU placement was requested.
+func (p Prepared) GuestCPUQuota() int64 { return p.pool.GuestCPU }

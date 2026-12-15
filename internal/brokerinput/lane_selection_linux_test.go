@@ -3,7 +3,6 @@ package brokerinput
 import (
 	"context"
 	"encoding/json"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/observations"
 	"os"
 	"reflect"
 	"strings"
@@ -15,6 +14,8 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/laneprovision"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observations"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/pressurepolicy"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
 )
 
@@ -290,6 +291,25 @@ func TestPendingBirthPoolsRankRealJobsWithoutGrantDomains(t *testing.T) {
 	if err != nil || len(plan.Assignments) != 1 || plan.Assignments[0].Pool != scPoolA {
 		t.Fatalf("first eligible lane: %+v %v", plan, err)
 	}
+	// A service quota cannot qualify an Incus route. The other repository
+	// can borrow the shared slot while the first is not covered.
+	old := view.State.Config.Hosts["host-a"]
+	constrained := old
+	constrained.FairUse = &admission.FairUse{Mode: "enforce", Windows: []pressurepolicy.CPUWindow{{Minutes: 180, Limit: 5000}}}
+	view.State.Config.Hosts["host-a"] = constrained
+	report := &pressurepolicy.RuntimeReport{Boundary: 111, Applied: 1000, Ceiling: 2000, Policy: constrained.FairUse.Digest()}
+	view.State.FairUse = map[string]admission.FairStatus{"host-a": {Runtime: report}}
+	for _, tc := range []struct{ pin, want string }{{"", scPoolB}, {scPoolB, scPoolB}, {scPoolA, scPoolA}} {
+		if tc.pin != "" {
+			report.DIR = []pressurepolicy.DIRSlice{{Name: "garmdira.slice", Inode: 111, Pools: []string{tc.pin}}}
+		}
+		pick, _, e := SelectStockLane(view, obs, defs, opt.Now)
+		if e != nil || len(pick.Assignments) != 1 || pick.Assignments[0].Pool != tc.want {
+			t.Fatalf("quota route %q: %+v %v", tc.pin, pick.Assignments, e)
+		}
+	}
+	view.State.Config.Hosts["host-a"] = old
+	view.State.FairUse = nil
 	_, batch, err := enrolledCycle(view.State, view.Charges, obs, obs.SourceIdentity(), opt, time.Minute)
 	if err != nil || len(batch.Grants) != 0 {
 		t.Fatalf("unborn route produced a stock grant %+v %v", batch, err)

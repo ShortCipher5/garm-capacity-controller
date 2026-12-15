@@ -13,14 +13,15 @@ import (
 var ErrBoundary = errors.New("runner CPU boundary, authorization or readback mismatch")
 
 type Approval struct {
-	Boot     string                 `json:"boot_sha256"`
-	Boundary uint64                 `json:"boundary_inode"`
-	Services map[string]uint64      `json:"service_inodes"`
-	Ceiling  int64                  `json:"ceiling_millis"`
-	Floor    int64                  `json:"minimum_millis"`
-	Step     int64                  `json:"restore_step_millis"`
-	Reserve  int64                  `json:"reserved_millis"`
-	Policy   pressurepolicy.FairUse `json:"policy"`
+	DIR      []pressurepolicy.DIRSlice `json:"dir_slices,omitempty"`
+	Boot     string                    `json:"boot_sha256"`
+	Boundary uint64                    `json:"boundary_inode"`
+	Services map[string]uint64         `json:"service_inodes"`
+	Ceiling  int64                     `json:"ceiling_millis"`
+	Floor    int64                     `json:"minimum_millis"`
+	Step     int64                     `json:"restore_step_millis"`
+	Reserve  int64                     `json:"reserved_millis"`
+	Policy   pressurepolicy.FairUse    `json:"policy"`
 }
 type Reading struct{ Limit, Usage, Throttled int64 }
 type boundary interface {
@@ -28,6 +29,7 @@ type boundary interface {
 	write(from, to int64) error
 }
 type journal struct {
+	Layout           string
 	Boot             string
 	Boundary         uint64
 	Applied, Pending int64
@@ -36,7 +38,7 @@ type journal struct {
 }
 
 func (a Approval) valid() bool {
-	return a.Policy.Valid() && a.Policy.Mode == "enforce" && len(a.Boot) == 64 && a.Boundary > 0 && len(a.Services) > 0 && len(a.Services) <= 256 && a.Floor >= 10 && a.Floor < a.Ceiling && a.Ceiling <= 4096000 && a.Step > 0 && a.Step <= a.Ceiling && a.Reserve >= 0 && a.Reserve < 4096000
+	return a.Policy.Valid() && a.Policy.Mode == "enforce" && len(a.Boot) == 64 && a.Boundary > 0 && a.validLayout() && a.Floor >= 10 && a.Floor < a.Ceiling && a.Ceiling <= 4096000 && a.Step > 0 && a.Step <= a.Ceiling && a.Reserve >= 0 && a.Reserve < 4096000
 }
 
 // A restart can observe either side of a durable intent. A third value
@@ -50,16 +52,24 @@ func (a Approval) cycle(now time.Time, c pressurepolicy.Counter, b boundary, j *
 	if err != nil || before.Usage < 0 || before.Throttled < 0 || before.Limit < a.Floor || before.Limit > a.Ceiling {
 		return empty, ErrBoundary
 	}
+	// A reviewed new boot must supply fresh slice pins. Never replay
+	// an old write or treat missing history as unused credit on this boot.
+	if len(a.DIR) > 0 && j.Boundary != 0 && j.Boot != a.Boot && j.Pending == 0 {
+		if before.Limit != a.Ceiling || len(j.Samples) == 0 || j.Samples[len(j.Samples)-1].At >= c.At {
+			return empty, ErrBoundary
+		}
+		*j = journal{Layout: a.layout(), Boot: a.Boot, Boundary: a.Boundary, Applied: a.Ceiling, Samples: j.Samples}
+	}
 	if j.Boundary == 0 {
 		if before.Limit != a.Ceiling {
 			return empty, ErrBoundary
 		}
-		*j = journal{Boot: a.Boot, Boundary: a.Boundary, Applied: a.Ceiling}
+		*j = journal{Layout: a.layout(), Boot: a.Boot, Boundary: a.Boundary, Applied: a.Ceiling}
 	}
-	if j.Boot != a.Boot || j.Boundary != a.Boundary || before.Limit != j.Applied && before.Limit != j.Pending {
+	if j.Layout != a.layout() || j.Boot != a.Boot || j.Boundary != a.Boundary || before.Limit != j.Applied && before.Limit != j.Pending {
 		return empty, ErrBoundary
 	}
-	r := pressurepolicy.RuntimeReport{Boot: c.Boot, At: c.At, Policy: a.Policy.Digest(), Boundary: a.Boundary, Ceiling: a.Ceiling}
+	r := pressurepolicy.RuntimeReport{DIR: a.DIR, Boot: c.Boot, At: c.At, Policy: a.Policy.Digest(), Boundary: a.Boundary, Ceiling: a.Ceiling}
 	capacity := c.Online * 1000
 	if a.Policy.Capacity > 0 {
 		capacity = min(capacity, a.Policy.Capacity)
@@ -68,10 +78,10 @@ func (a Approval) cycle(now time.Time, c pressurepolicy.Counter, b boundary, j *
 	if n := len(j.Samples); n > 0 {
 		prev := j.Samples[n-1]
 		delta = c.At - prev.At
-		if delta <= 0 || prev.Boot != a.Boot {
+		if delta <= 0 {
 			return empty, ErrBoundary
 		}
-		if delta <= pressurepolicy.MaxCounterGap.Milliseconds() && c.Online == prev.Online && before.Usage >= j.Last.Usage && before.Throttled >= j.Last.Throttled {
+		if prev.Boot == a.Boot && delta <= pressurepolicy.MaxCounterGap.Milliseconds() && c.Online == prev.Online && before.Usage >= j.Last.Usage && before.Throttled >= j.Last.Throttled {
 			managed := (before.Usage - j.Last.Usage) / delta
 			throttle := before.Throttled - j.Last.Throttled
 			if managed <= c.Online*1000+100 {

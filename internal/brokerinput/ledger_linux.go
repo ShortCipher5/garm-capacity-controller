@@ -254,6 +254,37 @@ func ledgerSnapshot(state admission.BrokerGrantState, charges []admission.Broker
 			s.Pools[g.Spec.Authority.PoolID] = p
 		}
 	}
+	// Retain charges above even for pools no longer covered by an
+	// active DIR quota. Only future assignments lose this destination.
+	for id, pool := range s.Pools {
+		eligible := pool.Hosts[:0]
+		for _, host := range pool.Hosts {
+			status := state.FairUse[host]
+			if p := state.Config.Hosts[host].FairUse; p != nil && p.Mode == "enforce" && status.Runtime != nil && len(status.Runtime.DIR) > 0 && !p.AllowsPool(status, id) {
+				continue
+			}
+			eligible = append(eligible, host)
+		}
+		pool.Hosts = eligible
+		s.Pools[id] = pool
+	}
+	// A pressure hold affects only the next award. Existing grants above
+	// stay in the snapshot and continue to consume physical capacity.
+	for id, h := range state.Config.Hosts {
+		if h.FairUse != nil {
+			status, ok := state.FairUse[id]
+			if (!ok && h.FairUse.Mode != "observe" && h.FairUse.Mode != "warn") || status.Held {
+				host := s.Hosts[id]
+				host.AcceptNew = false
+				s.Hosts[id] = host
+			} else if h.FairUse.Shared || status.Warning && (h.FairUse.Mode == "redirect" || h.FairUse.Mode == "enforce" || h.FairUse.Mode == "" && state.Policy.Placement == admission.PlacementPreserveSoleFits) {
+				if s.Restricted == nil {
+					s.Restricted = map[string]bool{}
+				}
+				s.Restricted[id] = true
+			}
+		}
+	}
 	raw, err := json.Marshal(struct {
 		Sequence int64
 		Policy   admission.BrokerPolicy
@@ -269,23 +300,6 @@ func ledgerSnapshot(state admission.BrokerGrantState, charges []admission.Broker
 	// Discard the advisory assignments; this function never issues grants.
 	if _, err := capacitybroker.Build(s, opt); err != nil {
 		return fail()
-	}
-	// A pressure hold affects only the next award. Existing grants above
-	// stay in the snapshot and continue to consume physical capacity.
-	for id, h := range state.Config.Hosts {
-		if h.FairUse != nil {
-			status, ok := state.FairUse[id]
-			if (!ok && h.FairUse.Mode != "observe" && h.FairUse.Mode != "warn") || status.Held {
-				host := s.Hosts[id]
-				host.AcceptNew = false
-				s.Hosts[id] = host
-			} else if status.Warning && (h.FairUse.Mode == "redirect" || h.FairUse.Mode == "enforce" || h.FairUse.Mode == "" && state.Policy.Placement == admission.PlacementPreserveSoleFits) {
-				if s.Restricted == nil {
-					s.Restricted = map[string]bool{}
-				}
-				s.Restricted[id] = true
-			}
-		}
 	}
 	return s, nil
 }

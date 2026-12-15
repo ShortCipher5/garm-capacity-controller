@@ -21,14 +21,21 @@ const approval = "/etc/garm-capacity/runner-cpu.json"
 
 var service = regexp.MustCompile(`^garm-runner-[a-z0-9][a-z0-9-]{0,80}\.service$`)
 
-type kernel struct{ Approval }
+type kernel struct {
+	Approval
+	slice string
+}
 
 func (k kernel) open() (*os.File, error) {
-	fd, e := unix.Open(root, unix.O_DIRECTORY|unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	path := root
+	if k.slice != "" {
+		path = "/sys/fs/cgroup/" + k.slice
+	}
+	fd, e := unix.Open(path, unix.O_DIRECTORY|unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if e != nil {
 		return nil, e
 	}
-	f := os.NewFile(uintptr(fd), root)
+	f := os.NewFile(uintptr(fd), path)
 	var fs unix.Statfs_t
 	var st unix.Stat_t
 	fail := func() (*os.File, error) { f.Close(); return nil, ErrBoundary }
@@ -49,13 +56,17 @@ func (k kernel) open() (*os.File, error) {
 			return fail()
 		}
 		if st.Mode&unix.S_IFMT == unix.S_IFDIR {
-			if !service.MatchString(name) || st.Uid != 0 || st.Mode&0022 != 0 || st.Ino != k.Services[name] {
+			if k.slice != "" {
+				if found != 0 || !dirScope.MatchString(name) {
+					return fail()
+				}
+			} else if !service.MatchString(name) || st.Uid != 0 || st.Mode&0022 != 0 || st.Ino != k.Services[name] {
 				return fail()
 			}
 			found++
 		}
 	}
-	if found == 0 || found != len(k.Services) {
+	if k.slice == "" && (found == 0 || found != len(k.Services)) {
 		return fail()
 	}
 	return f, nil
@@ -201,6 +212,24 @@ func ReadReport(boot string) *pressurepolicy.RuntimeReport {
 	var r pressurepolicy.RuntimeReport
 	if load(report, &r) != nil || r.Boot != boot || r.At > time.Now().UnixMilli() || time.Now().UnixMilli()-r.At > 90000 {
 		return nil
+	}
+	if len(r.DIR) > 0 {
+		if !pressurepolicy.ValidDIR(r.DIR, r.Boundary) || r.Applied < 10*int64(len(r.DIR)) || r.Applied > r.Ceiling || r.Ceiling > 4096000 {
+			return nil
+		}
+		for i, p := range r.DIR {
+			k := kernel{Approval: Approval{Boundary: p.Inode}, slice: p.Name}
+			f, err := k.open()
+			if err != nil {
+				return nil
+			}
+			q, err := quota(int(f.Fd()))
+			f.Close()
+			if err != nil || q != share(r.Applied, len(r.DIR), i) {
+				return nil
+			}
+		}
+		return &r
 	}
 	var st unix.Stat_t
 	var fs unix.Statfs_t

@@ -53,10 +53,18 @@ func Run(ctx context.Context, collect func() (pressurepolicy.Counter, error)) er
 		if ctx.Err() != nil {
 			return nil
 		}
-		if load(approval, &current) != nil || !reflect.DeepEqual(a, current) {
+		if c.Boot != a.Boot || c.At > time.Now().UnixMilli() || time.Now().UnixMilli()-c.At > 5000 || load(approval, &current) != nil || !reflect.DeepEqual(a, current) {
 			return ErrBoundary
 		}
-		r, err := a.cycle(time.Now(), c, kernel{a}, &j, save)
+		var b boundary = kernel{Approval: a}
+		if len(a.DIR) > 0 {
+			lanes := a.lanes()
+			if err := a.reconcile(lanes, &j, save); err != nil {
+				return err
+			}
+			b = lanes
+		}
+		r, err := a.cycle(time.Now(), c, b, &j, save)
 		if err != nil {
 			return err
 		}

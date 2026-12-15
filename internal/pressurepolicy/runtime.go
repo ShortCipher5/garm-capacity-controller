@@ -10,10 +10,11 @@ import (
 // RuntimeReport covers only the dedicated runner subtree. It is carried by
 // the existing signed metrics channel, never accepted as mutation authority.
 type RuntimeReport struct {
-	Preferred int64  `json:"preferred_bp,omitempty"`
-	Window    int64  `json:"window_minutes,omitempty"`
-	Limit     int64  `json:"limit_bp,omitempty"`
-	Average   *int64 `json:"average_bp,omitempty"`
+	DIR       []DIRSlice `json:"dir_slices,omitempty"`
+	Preferred int64      `json:"preferred_bp,omitempty"`
+	Window    int64      `json:"window_minutes,omitempty"`
+	Limit     int64      `json:"limit_bp,omitempty"`
+	Average   *int64     `json:"average_bp,omitempty"`
 
 	Since   int64 `json:"since_ms,omitempty"`
 	Limited bool  `json:"hold_admission,omitempty"`

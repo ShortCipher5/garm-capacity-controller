@@ -12,6 +12,7 @@ type CPUWindow struct {
 	Limit   int64 `json:"limit_bp"`
 }
 type FairUse struct {
+	Shared     bool   `json:"prefer_dedicated,omitempty"`
 	Mode       string `json:"mode,omitempty"`
 	Accounting string `json:"accounting,omitempty"`
 	HeavyCPU   int64  `json:"heavy_cpu_millis,omitempty"`

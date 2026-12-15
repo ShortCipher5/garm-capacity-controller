@@ -401,7 +401,11 @@ func (s *SQLiteStore) checkDirLaneCapacity(tx *sql.Tx, act Tier1ActivationRecord
 	if (!pending && scope.Host == "") || err != nil || !ready || !sqliteObservationsFresh(config, now) {
 		return ErrGuardedDirLifecycle
 	}
-	if fairStatus(tx, config, r.Host, now).Held {
+	status := fairStatus(tx, config, r.Host, now)
+	if policy := config.Hosts[r.Host].FairUse; policy != nil && policy.Mode == "enforce" && !status.Runtime.CoversDIR(r.Pool, "") {
+		return laneWaitReason("dir_cpu_boundary_unverified")
+	}
+	if status.Held {
 		return laneWaitReason("host_resource_policy")
 	}
 	reserved, err := sqliteReservations(tx)
