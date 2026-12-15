@@ -8,7 +8,8 @@ From the repository root on Linux with CGO and the pinned Go toolchain, run the 
 
 ```sh
 go test -count=1 -v ./internal/runnercpu ./internal/tier1writer ./deploy/runner-cpu/observe -run '^(TestDisposableCapture|TestWeightedBorrowAndRecovery|TestWeightedJournalAndReset|TestTransferRequiresPositiveReductionAndExactRecovery|TestThreeLaneLenderDoesNotBiasPeer|TestRunnerFleetRecovery|TestCapsuleStandingTurnover)$'
-go build -trimpath -o /tmp/dir-cpu-observe ./deploy/runner-cpu/observe
+build_dir=$(mktemp -d)
+go build -trimpath -o "$build_dir/dir-cpu-observe" ./deploy/runner-cpu/observe
 ```
 
 The tests exercise the writer with disposable storage and separately exercise production scheduling and the governor against synthetic counters. They cannot attest to kernel placement or throughput.
@@ -16,10 +17,10 @@ The tests exercise the writer with disposable storage and separately exercise pr
 ### Separately authorized host observation
 
 1. Follow [guarded DIR enrollment](README.md#alternative-for-guarded-dir-capsules). Record the reviewed binary identities, deployment policy digest, boot and pins, expected quotas, pool assignments and ownership. Require two independent test workloads and a baseline for unrelated activity. Use real workflow process IDs in the host PID namespace, matched to the original job, runner and instance by the independent operator. Do not use launcher PIDs.
-2. The host owner can collect the following snapshot with read access to cgroup v2, the service report and the two process records. The four variables are local approved evidence. Guest quotas are integer mCPU. Do not use this observer for a guest without a configured fixed ceiling.
+2. The host owner can collect the following snapshot with read access to cgroup v2, the service report and the two process records. Set `approved_observer` to the independently verified local binary path. The four workload variables are local approved evidence. Guest quotas are integer mCPU. Do not use this observer for a guest without a configured fixed ceiling.
 
 ```sh
-/tmp/dir-cpu-observe --approved-disposable "${PID_A},${GUEST_A_MCPU}" "${PID_B},${GUEST_B_MCPU}"
+"$approved_observer" --approved-disposable "${PID_A},${GUEST_A_MCPU}" "${PID_B},${GUEST_B_MCPU}"
 ```
 
 3. Collect samples before and after a stable interval of at least 30 seconds for each load pattern. The observer checks process liveness, distinct covered slices, boot, quota readback and guest paths. A missing or changing report blocks the sample. Keep the signed host inventory separately. These local counter extracts are unsigned. They confer no authority.

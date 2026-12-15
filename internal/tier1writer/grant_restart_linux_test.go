@@ -281,10 +281,44 @@ func TestThreeWaitingJobsRestartBeforeGrantDispatch(t *testing.T) {
 // Standing authority is supplied once at fixture construction. No policy
 // changes, journal edits, substitute runners or service restarts between jobs.
 func TestCapsuleStandingTurnover(t *testing.T) {
-	x, ds, _, refresh := openCapsulePair(t, false)
+	x, ds, open, refresh := openCapsulePair(t, false)
 	ctx := t.Context()
+	original := map[int64]string{}
 	for i, idx := range []int{0, 1, 0} {
 		job := int64(91 + i)
+		if i == 2 {
+			// Restart both authorities at zero, reconcile an idle observation,
+			// then admit fresh work without replacing any commissioning marker.
+			x.Restart()
+			open()
+			refresh()
+			idle, err := x.Server.Store().ReadBrokerGrantState(ctx)
+			if err != nil || !idle.Ready || len(idle.ReadyDirCharges) > 0 || idle.Allocated.Global != (admission.Resources{}) {
+				t.Fatal("idle recovery", idle.Ready, idle.Allocated.Global, err)
+			}
+			// Consumed grants are retained as audit evidence after physical release.
+			for _, g := range idle.Grants {
+				if g.State != "consumed" || g.RequestKey == "" {
+					t.Fatal("unexpected idle grant", g.State)
+				}
+				if !idle.Released[g.RequestKey] {
+					t.Fatal("grant missing verified release")
+				}
+			}
+			// Lane allocation IDs and consumed stock request keys are distinct.
+			lanes, err := x.Server.Store().ReadDirLaneReservations(ctx, x.Group)
+			if err != nil || len(lanes) != 2 || len(idle.Grants) != 2 {
+				t.Fatal("idle history", len(lanes), len(idle.Grants), err)
+			}
+			for _, lane := range lanes {
+				if lane.State != "released" || lane.RequestKey == "" || original[lane.WorkflowJobID] != lane.RequestKey {
+					t.Fatal("lane release lost", lane.State)
+				}
+			}
+			if demand, err := x.Demand.Observe(ctx); err != nil || len(demand.Jobs) != 0 {
+				t.Fatal("phantom demand", err)
+			}
+		}
 		x.Queue(idx, job)
 		refresh()
 		key := ds[idx].drive(t).Ready
@@ -318,6 +352,7 @@ func TestCapsuleStandingTurnover(t *testing.T) {
 		if err != nil || ledger.Allocated.Global != (admission.Resources{}) {
 			t.Fatal("outstanding charge", job, err)
 		}
+		original[job] = key.AllocationID()
 		t.Logf("job %d released and sealed on %s epoch %d", job, key.Host, key.Epoch)
 	}
 }
