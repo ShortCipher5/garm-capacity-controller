@@ -1,3 +1,4 @@
+import {dependencyChanges} from "./server-rehearsal.js";
 import {matchesHandoff, useRepositorySelection} from "./repository-selection.jsx";
 import React, {useEffect, useMemo, useRef, useState} from "react";
 
@@ -992,6 +993,7 @@ function ReviewedDisabledStage({target,blocked,attempt,onAttempt,group=false}) {
 
 export function IncusHostSetup({onDiscoveryHint}) {
   const [targets, setTargets]=useState([]), [id,setID]=useState(""), [review,setReview]=useState(null), [message,setMessage]=useState(""), [busy,setBusy]=useState(false), [approved,setApproved]=useState(false);
+  const previousInspection=useRef(new Map());
   const [linkAttempts,setLinkAttempts]=useState({});
   const [originAttempts,setOriginAttempts]=useState({});
   const [stockAttempts,setStockAttempts]=useState({});
@@ -1199,7 +1201,18 @@ export function IncusHostSetup({onDiscoveryHint}) {
         epoch===previewEpoch.current&&startedAt&&receivedAt?
         {target,startedAt,receivedAt,remainingMs:cleanReviewLimitMs}:null;
       const cleanReviewWindow=windowDraft&&bridgePreviewRemaining(windowDraft,receivedAt,startedAt)>0?windowDraft:null;
-      setReview({...data,bridgePreview,cleanReviewWindow});
+      // Keep only fixed labels for comparison, never remote command output or approval material.
+      const snapshot={
+        Incus:preflightRow(data.host_preflight,"incus",incusPreflight,data.report.state).join(" "),
+        ZFS:preflightRow(data.host_preflight,"zfs",zfsPreflight,data.report.state).join(" "),
+        Monitor:preflightRow(data.host_preflight,"monitor",monitorPreflight,data.report.state).join(" "),
+        Backend:["dir","zfs"].includes(data.report.root_storage_driver)?data.report.root_storage_driver:"unverified",
+        Bridge:data.report.state==="pristine_missing_dnsmasq"?"missing":"check current inspection"
+      };
+      const previous=previousInspection.current.get(id);
+      const changed=dependencyChanges(previous,snapshot);
+      previousInspection.current.set(id,snapshot);
+      setReview({...data,bridgePreview,cleanReviewWindow,dependencyReview:previous?changed:null});
     }catch(e){
        if(active.current===controller){
          if(change)latchHold(body.target_id);
@@ -1232,6 +1245,9 @@ export function IncusHostSetup({onDiscoveryHint}) {
     {!review&&<SetupWorkflow workflow={target.workflow}/>}
     <button type="button" disabled={busy||target.running} onClick={()=>send("inspect")}>Inspect host without installing</button></>}
     {review&&<><h5>Read-only host observation</h5><SetupWorkflow workflow={review.workflow}/><p>{(cleanBaseline?cleanBaselineSummary:states)[review.report.state]} {(!cleanBaseline||review.report.state!=="missing")&&review.report.server_version&&(review.report.state==="missing"?"Debian package candidate: ":"Daemon version: ")+review.report.server_version+"."}</p>
+    {review.dependencyReview&&<p role="status">{review.dependencyReview.length?
+      "Changed since previous inspection · "+review.dependencyReview.join(", ")+". Review current prerequisites with the host operator. Prior approvals cannot be reused.":
+      "No change in the reported dependency categories. Recheck current evidence before any action."}</p>}
     <HostPreflight preflight={review.host_preflight} incusState={review.report.state} rootDriver={review.report.root_storage_driver}/>
     {review.report.state!=="configured"&&!held&&<p>
       <strong>Next step.</strong> {reviewAvailable

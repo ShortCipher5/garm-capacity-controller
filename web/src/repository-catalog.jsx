@@ -1,3 +1,4 @@
+import {repositoryTransitions} from "./broker-policy-assistance.js";
 import {downloadHistory} from "./comparisons.js";
 import {validatePlan,savePlan,savedPlan,discardPlan,resumePlan} from "./operator-preferences.js";
 import {useRepositorySelection} from "./repository-selection.jsx";
@@ -8,7 +9,8 @@ function matchesListing(row, review) {
     field => review.repository[field] === row[field]);
 }
 
-export function RepositoryCatalog({ read }) {
+export function RepositoryCatalog({ read, scenario = undefined }) {
+  const [transitions,track]=useState([]);
   const [rows, setRows] = useState(null);
   const [selected, setSelected] = useState("");
   const [review, setReview] = useState(null);
@@ -33,7 +35,7 @@ export function RepositoryCatalog({ read }) {
     if(running.current)return;
     const op=new AbortController();
     running.current=op;
-    setBusy(true);setPicked([]);setProgress("");setPlan([]);setReview(null);setRows(null);setSelected("");setQuery("");setFailed(false);
+    track([]);setBusy(true);setPicked([]);setProgress("");setPlan([]);setReview(null);setRows(null);setSelected("");setQuery("");setFailed(false);
     try{
       if(file&&file.size>250000)throw Error();
       const plan=file?validatePlan(JSON.parse(await file.text())):savedPlan();
@@ -89,7 +91,17 @@ export function RepositoryCatalog({ read }) {
       }
       const result = await read({id, signal: controller.signal});
       if (running.current !== controller || controller.signal.aborted) return;
-      if (id === undefined) setRows(result.repositories);
+      if (id === undefined) {
+        setRows(result.repositories);
+        track(repositoryTransitions(plan,result.repositories).filter(change=>change.state!=="unchanged").map(change=>{
+          const origin=plan.find(row=>row.id===change.id);
+          const linked=origin?.registration&&scenario?.scaling?.repositories?.find(row=>row.repository_id===origin.registration);
+          const pools=new Set(linked?.pools?.map(p=>p.pool_id)||[]);
+          return {...change,charged:linked?.live_allocated_runners,
+            groups:scenario?.scaling?.groups?.filter(g=>g.pools?.some(p=>pools.has(p))).map(g=>g.name),
+            jobs:scenario?.activity?.rows?.filter(j=>String(j.repo)===String(change.id)).map(j=>[j.workflow,j.job,j.state].join(" / "))};
+        }));
+      }
       else {
         if (!matchesListing(rows?.find(row=>row.id===id), result) || result.archived || result.disabled) {
           setPlan(previous => previous.filter(row => row.id !== id));
@@ -140,6 +152,12 @@ export function RepositoryCatalog({ read }) {
       setProgress("Read cancelled. No new selections added.");
     }}>Cancel read</button>}
     {failed && <p role="alert">GitHub repository information is unavailable. No changes were made. Check the installation, selected access and gateway pins, then reload the catalog.</p>}
+    {rows&&transitions.length>0&&<section aria-label="Changed repository identities">
+      <h3>Changes since the prior checklist</h3>
+      {transitions.map(row=><p key={row.id}>Original repository {row.id} · {row.state} · {row.linked?"previously linked":"link unverified"} · earlier group snapshot {row.groups?.join(", ")||"unknown"} · charged {row.charged??"unknown"} · earlier workflow / job / state {row.jobs?.join(", ")||"unobserved"}.
+        {row.state==="renamed"?" Review the new name and verify the original UUID.":" Ask the App owner to verify access and the registration operator to review the original obligations. Never reuse assignments by name."}</p>)}
+      <p>Current App selection grants no authority to change original jobs. Review the <a href="#garm-management">original registration and drain status</a> before withdrawal.</p>
+    </section>}
     {rows?.length === 0 && <p role="status">No repositories were observed in the configured installation. Check the repository selection in GitHub.</p>}
     {rows?.length > 0 && <>
       <p role="status">{rows.length} repositories observed. Review reads the selected repository again.</p>
@@ -190,6 +208,8 @@ export function RepositoryCatalog({ read }) {
       <ul>{plan.map(row => <li key={row.id}>
         <strong>{row.owner}/{row.name}</strong> · GitHub repository {row.id} · owner {row.owner_id}{" "}
         {row.registration ? <>· Verified GARM registration <code>{row.registration}</code>{" "}</> : "· Awaiting verified registration "}
+        <p>{!row.registration?"Next · GARM administrator verifies registration in Servers.":"Next · capacity operator verifies the commissioned workflow, pool and group in Scaling groups."}
+        {scenario?.activity?.rows?.some(j=>String(j.repo)===String(row.id)&&j.state==="running")?" Execution observed. Confirm its original assignment separately.":" No current execution observed. Check eligibility with the workflow owner."}</p>
         <button type="button" disabled={busy} onClick={()=>{setSelected(row.id);void request(row.id);}}>Recheck {row.name}</button>
         <button type="button" className="quiet" disabled={busy} onClick={() => setPlan(plan.filter(item => item.id !== row.id))}>Remove {row.name} from checklist</button>
       </li>)}</ul>

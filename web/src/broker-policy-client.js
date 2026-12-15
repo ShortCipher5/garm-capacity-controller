@@ -70,9 +70,9 @@ export function validateBrokerSaveInput(token, policy) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new Error('Enter the separate 64-character management token.');
 }
 export class PolicyConflict extends Error {}
-export async function saveBrokerPolicy(token, policy, /** @type {import("./client.js").FetchOptions & {fleetGeneration?: number}} */ { signal, fleetGeneration, fetcher = globalThis.fetch } = {}) {
+export async function saveBrokerPolicy(token, policy, /** @type {import("./client.js").FetchOptions & {fleetGeneration?: number, operationId?:string}} */ { signal, fleetGeneration, operationId, fetcher = globalThis.fetch } = {}) {
   validateBrokerSaveInput(token, policy);
-  if (fleetGeneration) return saveFleetChange(token, fleetGeneration, { policy }, { signal, fetcher });
+  if (fleetGeneration) return saveFleetChange(token, fleetGeneration, { policy }, { signal, operationId, fetcher });
   let response;
   try { response = await fetcher('/admin/api/v1/broker-policy', { method:'PUT', headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(policy),credentials:'omit',cache:'no-store',redirect:'error',signal }); }
   catch { throw new Error('Save outcome unknown. Reload policy before another edit. No automatic retry was made.'); }

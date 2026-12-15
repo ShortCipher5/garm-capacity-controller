@@ -1,3 +1,5 @@
+import {ReplacementReview} from "./server-rehearsal.jsx";
+import {profileBottleneck} from "./server-rehearsal.js";
 import {discoveryBaseline,discoveryChanges} from "./continuity.js";
 import {PrivatePlan} from "./private-plan.jsx";
 import {CommissioningHandoff} from "./commissioning-handoff.jsx";
@@ -430,11 +432,18 @@ export function BudgetPlanner({ result, budget, onChange, allowPlan = true, conn
     </div>
     <ul className="warning-list">{guidance.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul>
     {warnings.length > 0 && <div role="status"><strong>Budget needs review</strong><ul>{warnings.map(warning => <li key={warning}>{warning}</li>)}</ul></div>}
-    <p>{result.proposal?.size_source === "saved-profiles" ? "Saved runner-size profiles from this discovery review are shown below; edits elsewhere require fresh discovery." : result.proposal?.size_source === "unavailable" ? "Saved runner-size profiles are unavailable. Refresh discovery before planning a mix." : "Illustrative runner sizes below are planning presets, not saved profiles."} Each maximum uses one size alone and only the budget named in that column. The entered budget may exceed the reviewed recommendation; copying a total requires fitting both. Mix planning does not save counts, change profiles or provision runners. Manage custom sizes in Runner-size profiles.</p>
+    <p>{result.proposal?.size_source === "saved-profiles" ? "Saved runner-size profiles from this discovery review are shown below; edits elsewhere require fresh discovery." : result.proposal?.size_source === "unavailable" ? "Saved runner-size profiles are unavailable. Refresh discovery before planning a mix." : "Illustrative runner sizes below are planning presets, not saved profiles."} Each maximum uses one size alone and only the budget named in that column. The entered budget may exceed the reviewed recommendation; copying a total requires fitting both. Mix planning does not save counts, change profiles or provision runners. Manage custom sizes in Runner profiles.</p>
     {sizes.some(size => size.disk_mib === 0) && <p className="drain-warning">A saved profile has unconstrained disk. Define a positive disk size before using it for a bounded mix estimate.</p>}
     <div className="table-wrap"><table><thead><tr><th>Size</th><th>CPU / RAM / disk</th><th>Maximum under entered budget</th><th>Maximum under reviewed recommendation alone</th><th>Planned count</th></tr></thead><tbody>
       {sizes.map((profile,index) => <tr key={profile.name}><td>{profile.name}</td><td>{profile.cpu_millis / 1000} vCPU / {profile.ram_mib / 1024} GiB / {profile.disk_mib / 1024} GiB</td><td>{mix.fits?.[index] ?? "unknown"}</td><td>{runnerProfileMaximum(reviewedBudget, profile) ?? "Unavailable"}</td><td><input aria-label={`${profile.name} planned count`} type="number" min="0" step="1" value={counts[index]} onChange={event => setCounts(counts.map((count,i) => i === index ? event.target.value : count))} /></td></tr>)}
     </tbody></table></div>
+    <details><summary>What limits each size?</summary>
+      <p>Entered budget including slot limit, before a mix. Discovery recommendations include guest and reserve allowances. Confirm filesystem headroom and inodes separately before commissioning.</p>
+      {sizes.map(p=>{
+        const fit=profileBottleneck(budget,{...p,runners:1});
+        return <p key={p.name}>{p.name} · {fit?fit.count+" theoretical slots · "+fit.axes.join(", ")+" binds first":"Unknown until all dimensions are bounded"}</p>;
+      })}
+    </details>
     <p role="status">{mix.unknown ? "Mix unavailable: enter explicit positive CPU, RAM and disk budgets." : mix.invalid ? "Enter valid whole-number counts." : `Combined mix: ${mix.totals.cpu_millis} millicores, ${mix.totals.ram_mib} MiB RAM, ${mix.totals.disk_mib} MiB disk. ${mix.exceeds.length ? "Exceeds shared budget: " + mix.exceeds.join(", ") : "Within the entered resource budget; not an admission guarantee."}`}</p>
     {reviewedExceeded.length > 0 && <p className="drain-warning">The mix exceeds the reviewed recommendation: {reviewedExceeded.join(", ")}. Reduce the mix before copying its count.</p>}
     {Number(budget.runners) < counts.reduce((sum,count) => sum + Number(count),0) && <p className="drain-warning">Planned count exceeds the entered runner count limit.</p>}
@@ -518,7 +527,7 @@ function EnrollmentAction({result,busy,managementEnabled,enrolling,existingHosts
     : <button className="quiet" type="button" disabled={busy || !managementEnabled} onClick={onOpen}>Enroll this host</button>;
 }
 
-export function Servers({ data, displayHosts = data.hosts, readOnboarding, readUsage, readFleetHistory, readHostLifecycle, refresh, readOverheadRefresh, readNativeEnrollment }) {
+export function Servers({ data, scaling=undefined, displayHosts = data.hosts, readOnboarding, readUsage, readFleetHistory, readHostLifecycle, refresh, readOverheadRefresh, readNativeEnrollment }) {
   const [followingHost, setFollowingHost] = useState("");
   const activeFollow = useRef(undefined);
   useEffect(() => {
@@ -722,6 +731,7 @@ export function Servers({ data, displayHosts = data.hosts, readOnboarding, readU
       </div>
       </>}
       <Management data={{...data, hosts:displayHosts}} refresh={refresh} hostRequest={policyTarget} readHostLifecycle={readHostLifecycle} />
+      {data.hosts.length>1&&<ReplacementReview data={data} scaling={scaling}/>}
       {data.hosts.length === 0 ? (
         <p className="empty">No hosts configured in this ledger.</p>
       ) : (

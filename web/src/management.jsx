@@ -1,3 +1,4 @@
+import {HostBudgetDraft} from "./host-budget-draft.jsx";
 import {saveFleetChange} from "./fleet-policy-client.js";
 import {PolicyReceipt,pendingPolicyRequest,rememberPolicyRequest,newFleetOperationID} from "./policy-receipt.jsx";
 import React, { useEffect, useRef, useState } from "react";
@@ -35,6 +36,8 @@ export function Management({ data, refresh, hostRequest, readHostLifecycle }) {
   const scope = generation ? "fleet-host" : "gateway";
   const [pendingReceipt,setPendingReceipt] = useState(()=>pendingPolicyRequest(scope));
   const [budgetDraft,setBudgetDraft] = useState(null);
+  const budgetForm=useRef(null);
+  const [confirmedHostReceipt,setConfirmedHostReceipt]=useState("");
   const [lifecycle,setLifecycle] = useState(null), [lifecycleMessage,setLifecycleMessage] = useState("");
   const lifecycleReader = useRef(readHostLifecycle);
   lifecycleReader.current = readHostLifecycle;
@@ -158,7 +161,18 @@ export function Management({ data, refresh, hostRequest, readHostLifecycle }) {
     {action === "host_mode" && selected?.backend_binding_status === "legacy_scope_import_required" && <p className="error">This host has a legacy scope exclusion. A mode change cannot import, reset or clear it. Qualified scope import is not implemented.</p>}
     <p className="drain-warning">Pause and request drain close new ledger claims. Already admitted work can finish and existing idle runners may still receive jobs. Drain confirmation and removal of placed servers require authoritative retirement evidence.</p>
     {blockers.length > 0 && <div aria-label="Server placement prerequisites"><p>Activation is blocked.</p><ul>{blockers.map(blocker => <li key={blocker}>{blocker}</li>)}</ul></div>}
-    {!review ? <form key="edit-policy" onSubmit={prepare} onChange={event=>{if(budgetAction){try{setBudgetDraft({key:`${action}:${target}:${data.policy_revision}`,value:readProposedBudget(new FormData(event.currentTarget))});}catch{setBudgetDraft(null);}}}}>
+    {!review&&selected&&(headroomAction||action==="host_budget")&&<HostBudgetDraft key={JSON.stringify([action,target,generation])}
+      target={target} generation={generation} action={action} base={selected.budget} totals={detectedTotals}
+      revision={data.policy_revision} draft={budgetDraft?.key===`${action}:${target}:${data.policy_revision}`?budgetDraft.value:null}
+      pending={pendingReceipt&&pendingReceipt!==confirmedHostReceipt} restore={value=>{
+        const form=budgetForm.current;
+        if(!form||active.current)return;
+        for(const k of ["cpu_millis","ram_mib","disk_mib","runners"])
+          form.elements.namedItem(k).value=String(headroomAction&&k!=="runners"?detectedTotals[k]-value[k]:value[k]);
+        setBudgetDraft({key:`${action}:${target}:${data.policy_revision}`,value});
+        setMessage("Recovered proposed budget. Review current commitments and enter a new audit reason.");
+      }}/>}
+    {!review ? <form ref={budgetForm} key="edit-policy" onSubmit={prepare} onChange={event=>{if(budgetAction){try{setBudgetDraft({key:`${action}:${target}:${data.policy_revision}`,value:readProposedBudget(new FormData(event.currentTarget))});}catch{setBudgetDraft(null);}}}}>
       <label>Policy control<select value={action} onChange={(e) => changeAction(e.target.value)}>{Object.entries(labels).filter(([value])=>!generation || ["host_mode","host_headroom","host_budget","host_metadata"].includes(value)).map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
       {action !== "global_budget" && <label>Policy target<select value={target} onChange={(e) => {setBudgetDraft(null);setTarget(e.target.value);}}>{choices.map((v) => <option key={v.id} value={v.id}>{v.id}</option>)}</select></label>}
       {action === "host_mode" ? <label>New host mode<select key={target} name="mode" defaultValue="disabled"><option value="disabled">Pause new claims</option><option value="draining">Request drain</option><option value="enabled" disabled={blockers.length > 0}>Enable placement after reconciliation</option></select></label> : action === "host_metadata" ? <div className="metadata-fields" key={`meta:${target}:${data.policy_revision}`}>
@@ -219,7 +233,7 @@ export function Management({ data, refresh, hostRequest, readHostLifecycle }) {
     </form>}
     {message && <p role="status">{message}</p>}
     <PolicyReceipt generation={generation} kind="mutate_host_policy" pending={pendingReceipt} onConfirmed={id=>{
-      if (id===pendingReceipt) rememberPolicyRequest("",scope);
+      if (id===pendingReceipt) {rememberPolicyRequest("",scope);setConfirmedHostReceipt(id);}
       if (review?.request_id===id) setReview(null);
     }}/>
   </section>;
