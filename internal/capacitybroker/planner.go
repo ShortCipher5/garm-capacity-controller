@@ -123,17 +123,32 @@ type Snapshot struct {
 // CandidateReview describes the first queued round before any new placement.
 // Rank is a pool rank. An augmenting path can change the final job correlation.
 type CandidateReview struct {
+	// Hosts explains the first queued winner's destinations when PreserveSoleFits is enabled.
+	Hosts   map[string]HostReview `json:",omitempty"`
 	Rank    int64
 	Reasons []string
 	Idle    int64
 }
+
+// HostReview records placement constraints before any new assignment.
+// LostSoleFits counts other demand-bearing pools losing their only physical
+// fit, only for feasible destinations. Several pools can represent one job.
+type HostReview struct {
+	Reasons      []string
+	LostSoleFits int
+	Selected     bool
+}
+
 type Review map[string]*CandidateReview
 
 type Options struct {
-	Review         *Review `json:"-"`
-	Now            time.Time
-	MaxAge         time.Duration
-	MaxAssignments int
+	// PreserveSoleFits prefers destinations that strand fewer sole-host
+	// candidates. This advisory experiment affects queued host choice only.
+	PreserveSoleFits bool    `json:"-"`
+	Review           *Review `json:"-"`
+	Now              time.Time
+	MaxAge           time.Duration
+	MaxAssignments   int
 }
 type Assignment struct {
 	Pool, Host string
@@ -492,6 +507,10 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 			selected, host := "", ""
 			var best placementRank
 			soleHostDemand := map[string]int{}
+			var constrained map[string][]string
+			if opt.PreserveSoleFits && phase == 0 {
+				constrained = map[string][]string{}
+			}
 			var ranks map[string]placementRank
 			if opt.Review != nil && phase == 0 && len(out.Assignments) == 0 {
 				*opt.Review = Review{}
@@ -524,17 +543,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 					}
 					if len(p.Hosts) == 1 {
 						h := p.Hosts[0]
-						if !s.Hosts[h].AcceptNew {
-							block("Host unavailable for new placements")
-						}
-						if !groupFits(id, h, p.Size) {
-							block("Group membership or shared ceiling")
-						}
-						for i, axis := range []string{"CPU", "memory", "storage", "runner slots"} {
-							if p.Size[i] > s.Hosts[h].Budget[i]-hosts[h][i] {
-								block("Host " + axis)
-							}
-						}
+						review.Reasons = append(review.Reasons, hostReasons(s.Hosts[h], hosts[h], p.Size, groupFits(id, h, p.Size))...)
 					}
 				}
 				if !profileFits(id) || (p.Budget != nil && !fits(poolResources[id], p.Size, *p.Budget)) || pools[id] >= p.MaxRunners || repos[p.Repository][3] >= r.MaxRunners || !fits(global, p.Size, s.Global) {
@@ -575,6 +584,9 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 				}
 				if fitCount == 1 {
 					soleHostDemand[placement]++
+					if constrained != nil {
+						constrained[placement] = append(constrained[placement], id)
+					}
 				}
 				rank := placementRank{repo: p.Repository, priority: r.Priority, stockPriority: p.StockPriority, share: share(repos[p.Repository], s.Global, weight(r))}
 				if s.Groups != nil && len(s.Groups.Ranking) > 0 {
@@ -649,13 +661,43 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 			// for demand-bearing pool candidates. These are not distinct job counts;
 			// candidate pools may overlap. Never move or discount existing charges.
 			// This bounded tie-break is not a maximum-packing guarantee.
+			var destinations map[string]HostReview
+			if constrained != nil && ranks != nil {
+				destinations = make(map[string]HostReview, len(p.Hosts))
+				(*opt.Review)[selected].Hosts = destinations
+			}
+			bestLoss := math.MaxInt
 			for _, candidate := range p.Hosts {
-				if !s.Hosts[candidate].AcceptNew || !groupFits(selected, candidate, p.Size) || !fits(hosts[candidate], p.Size, s.Hosts[candidate].Budget) {
+				target, used := s.Hosts[candidate], hosts[candidate]
+				allowed := groupFits(selected, candidate, p.Size)
+				if !target.AcceptNew || !allowed || !fits(used, p.Size, target.Budget) {
+					if destinations != nil {
+						destinations[candidate] = HostReview{Reasons: hostReasons(target, used, p.Size, allowed)}
+					}
 					continue
 				}
-				if soleHostDemand[candidate] < soleHostDemand[host] || (soleHostDemand[candidate] == soleHostDemand[host] && candidate < host) {
-					host = candidate
+				// Each constrained pool appears under only one host, so this
+				// lookahead adds at most one fit check per pool per round.
+				loss := 0
+				if len(constrained[candidate]) > 0 {
+					after, _ := add(used, p.Size) // already verified to fit
+					for _, other := range constrained[candidate] {
+						if other != selected && !fits(after, s.Pools[other].Size, target.Budget) {
+							loss++
+						}
+					}
 				}
+				if destinations != nil {
+					destinations[candidate] = HostReview{LostSoleFits: loss}
+				}
+				lessDemand := soleHostDemand[candidate] < soleHostDemand[host] ||
+					(soleHostDemand[candidate] == soleHostDemand[host] && candidate < host)
+				if loss < bestLoss || (loss == bestLoss && lessDemand) {
+					host, bestLoss = candidate, loss
+				}
+			}
+			if destinations != nil {
+				destinations[host] = HostReview{LostSoleFits: bestLoss, Selected: true}
 			}
 			if s.Groups != nil {
 				if weightedGroups {
@@ -696,4 +738,20 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 		out.runnerCapProposal = nil
 	}
 	return out, nil
+}
+
+func hostReasons(target Host, used, size Resources, allowed bool) []string {
+	var reasons []string
+	if !target.AcceptNew {
+		reasons = append(reasons, "Host unavailable for new placements")
+	}
+	if !allowed {
+		reasons = append(reasons, "Group membership or shared ceiling")
+	}
+	for i, axis := range []string{"CPU", "memory", "storage", "runner slots"} {
+		if size[i] > target.Budget[i]-used[i] {
+			reasons = append(reasons, "Host "+axis)
+		}
+	}
+	return reasons
 }
