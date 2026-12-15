@@ -94,6 +94,12 @@ type HoldError struct {
 func (e HoldError) Error() string { return fmt.Sprintf("%s: %v", e.Class, e.Err) }
 func (e HoldError) Unwrap() error { return e.Err }
 
+// beforeMutation marks only a local read that failed before an effect was
+// sent. A failed mutation RPC must never acquire this classification.
+type beforeMutation struct{ HoldError }
+
+func (e beforeMutation) Unwrap() error { return e.HoldError }
+
 func Classify(err error) string {
 	if errors.Is(err, admission.ErrDirLaneUpgradeRequired) {
 		return "legacy_lane_reconciliation_required"
@@ -291,11 +297,11 @@ func (p *Provisioner) Drive(ctx context.Context, key LaneKey) (LaneState, error)
 		rec, err := phase.run()
 		if err != nil {
 			st.LastEffectFailure = Classify(err)
-			if phase.name == "reserving" && st.LastEffectFailure == SuccessorAdmissionRequired {
+			if _, unsent := err.(beforeMutation); unsent || (phase.name == "reserving" && st.LastEffectFailure == SuccessorAdmissionRequired) {
 				// Refund only this definite pre-mutation refusal. Preserve an
 				// older uncertain attempt and the exact demand it identifies.
 				st.Attempts[phase.name]--
-				if st.Attempts[phase.name] == 0 {
+				if phase.name == "reserving" && st.Attempts[phase.name] == 0 {
 					st.Demand = nil
 				}
 			}
