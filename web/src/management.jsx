@@ -1,3 +1,5 @@
+import {FairUseFields,FairReview} from "./fair-use.jsx";
+import {readFairUse} from "./fair-use.js";
 import {HostBudgetDraft} from "./host-budget-draft.jsx";
 import {saveFleetChange} from "./fleet-policy-client.js";
 import {PolicyReceipt,pendingPolicyRequest,rememberPolicyRequest,newFleetOperationID} from "./policy-receipt.jsx";
@@ -7,6 +9,7 @@ import { applyPolicyChange } from "./client.js";
 
 const labels = {
   global_budget: "Global budget",
+  host_fair_use: "Shared server resource policy",
   host_budget: "Host budget",
   host_headroom: "Reserved server headroom",
   host_mode: "Server lifecycle",
@@ -98,7 +101,9 @@ export function Management({ data, refresh, hostRequest, readHostLifecycle }) {
   function prepare(event) {
     event.preventDefault();
     const form = new FormData(event.currentTarget), change = { revision: data.policy_revision, action, target: action === "global_budget" ? "" : target, reason: String(form.get("reason")).trim() };
-    if (action === "host_mode") {
+    if (action === "host_fair_use") {
+      try { change.fair_use = readFairUse(form); } catch (error) { setMessage(error.message); return; }
+    } else if (action === "host_mode") {
       change.mode = String(form.get("mode"));
       if (change.mode === "enabled" && blockers.length) return;
     } else if (action === "host_metadata") {
@@ -173,9 +178,9 @@ export function Management({ data, refresh, hostRequest, readHostLifecycle }) {
         setMessage("Recovered proposed budget. Review current commitments and enter a new audit reason.");
       }}/>}
     {!review ? <form ref={budgetForm} key="edit-policy" onSubmit={prepare} onChange={event=>{if(budgetAction){try{setBudgetDraft({key:`${action}:${target}:${data.policy_revision}`,value:readProposedBudget(new FormData(event.currentTarget))});}catch{setBudgetDraft(null);}}}}>
-      <label>Policy control<select value={action} onChange={(e) => changeAction(e.target.value)}>{Object.entries(labels).filter(([value])=>!generation || ["host_mode","host_headroom","host_budget","host_metadata"].includes(value)).map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
+      <label>Policy control<select value={action} onChange={(e) => changeAction(e.target.value)}>{Object.entries(labels).filter(([value])=>!generation || ["host_mode","host_headroom","host_budget","host_metadata","host_fair_use"].includes(value)).map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
       {action !== "global_budget" && <label>Policy target<select value={target} onChange={(e) => {setBudgetDraft(null);setTarget(e.target.value);}}>{choices.map((v) => <option key={v.id} value={v.id}>{v.id}</option>)}</select></label>}
-      {action === "host_mode" ? <label>New host mode<select key={target} name="mode" defaultValue="disabled"><option value="disabled">Pause new claims</option><option value="draining">Request drain</option><option value="enabled" disabled={blockers.length > 0}>Enable placement after reconciliation</option></select></label> : action === "host_metadata" ? <div className="metadata-fields" key={`meta:${target}:${data.policy_revision}`}>
+      {action === "host_fair_use" ? <FairUseFields key={target} selected={selected} hosts={data.hosts}/> : action === "host_mode" ? <label>New host mode<select key={target} name="mode" defaultValue="disabled"><option value="disabled">Pause new claims</option><option value="draining">Request drain</option><option value="enabled" disabled={blockers.length > 0}>Enable placement after reconciliation</option></select></label> : action === "host_metadata" ? <div className="metadata-fields" key={`meta:${target}:${data.policy_revision}`}>
         <p className="muted">Use <a href="#broker-policy">server group policy</a> to assign this host. Edit connection and trust through re-enrollment.</p>
         <label>Operator label<input name="meta_label" maxLength={80} defaultValue={selected?.metadata?.label ?? ""} placeholder="Optional human label (no secrets)" /></label>
         <label>Operator notes<input name="meta_notes" maxLength={256} defaultValue={selected?.metadata?.notes ?? ""} placeholder="Optional maintenance or rack notes" /></label>
@@ -222,6 +227,7 @@ export function Management({ data, refresh, hostRequest, readHostLifecycle }) {
       {review.mode ? <p>New mode: {review.mode}{review.mode === "draining" && " (awaiting retirement evidence)"}</p> : review.metadata ? <p>Operator metadata: label={review.metadata.label || "(none)"}, notes={review.metadata.notes || "(none)"}, eligible groups={review.metadata.eligible_groups?.length ? review.metadata.eligible_groups.join(", ") : "(none)"}. Connection, trust, boot, and storage identity remain untouched.</p> : review.budget && <p>New declared budget: {review.budget.cpu_millis} millicores, {review.budget.ram_mib} MiB memory, {review.budget.disk_mib === 0 ? "unconstrained disk" : `${review.budget.disk_mib} MiB disk`}, {review.budget.runners} runners</p>}
       {review.action === "host_decommission" && <p className="drain-warning">Confirm controller decommission for <code>{review.target}</code>: removes the server record from active controller management and atomically revokes its controller enrollment and monitor adoption while preserving audit history. Physical host/storage infrastructure is NOT wiped or destroyed.</p>}
       {review.action === "host_draft_remove" && <p>This permanently removes the unused local enrollment and reserves its alias. Any configured connection stays in the connection catalog.</p>}
+      {review.action==="host_fair_use" && <FairReview before={selected?.fair_use} after={review.fair_use}/>}
       {review.budget && <BudgetWarnings selected={selected} budget={review.budget} host={review.action === "host_budget"} />}
       <p>Audit reason: {review.reason}</p>
       <p>Original policy request <code>{review.request_id}</code></p>

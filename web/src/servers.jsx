@@ -1,3 +1,4 @@
+import {FairStatus} from "./fair-use.jsx";
 import {ReplacementReview} from "./server-rehearsal.jsx";
 import {profileBottleneck} from "./server-rehearsal.js";
 import {discoveryBaseline,discoveryChanges} from "./continuity.js";
@@ -275,6 +276,7 @@ export function ServerCard({ host, readUsage, readFleetHistory, onManage, follow
         )}
       </p>
       {host.detected && <p className="muted">These totals do not verify whole-host capacity or current headroom.</p>}
+      <FairStatus host={host}/>
       {host.cpu_cap_millis ? (
         <p className="muted">CPU fair-use cap: {fmt(host.cpu_cap_millis)} millicores. Display only; admission does not enforce it.</p>
       ) : null}

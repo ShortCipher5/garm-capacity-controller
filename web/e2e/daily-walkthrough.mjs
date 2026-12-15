@@ -2,7 +2,8 @@
 import { chromium } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import assert from "node:assert/strict";
-const key = (await readFile(".admin-test-spki", "utf8")).trim();
+const shared=process.argv.includes("--shared")
+const key = (await readFile(process.env.GARM_E2E_SPKI_FILE||".admin-test-spki", "utf8")).trim();
 const browser = await chromium.launch({
   executablePath: process.env.CHROMIUM_PATH,
   args: ["--ignore-certificate-errors-spki-list=" + key],
@@ -70,7 +71,7 @@ try {
     },
   ];
   const overview = {
-    incidents: JSON.parse(
+    incidents: shared ? undefined : JSON.parse(
       await readFile(process.env.FLEET_TEST_REPORT + "/report.json", "utf8"),
     ),
     fleet_summary: {
@@ -91,7 +92,7 @@ try {
       ],
     },
     mode: "experimental-ledger",
-    management_enabled: false,
+    management_enabled: shared,
     policy_revision: "a".repeat(64),
     experimental_provisioning_enabled: true,
     admission_ready: true,
@@ -108,6 +109,10 @@ try {
     ci_health_available: true,
     repository_catalog_available: true,
   };
+  if(shared){
+    hosts[0].fair_use={windows:[{minutes:180,limit_bp:5000}],warning_bp:8500,reserve_bp:500}
+    hosts[0].fair_status={held:false,warning:true,reason:"Approaching CPU allowance",observed_ms:Date.now(),windows:[{minutes:180,limit_bp:5000,average_bp:4520,remaining_seconds:518.4}]}
+  }
   const summary = {
     hosts,
     broker_policy_revision: 4,
@@ -314,12 +319,39 @@ try {
         ".png",
     });
   }
-  await page.goto("https://127.0.0.1:4173");
+  const url = process.env.GCC_LOCAL_URL||"https://127.0.0.1:4173";
+  assert.match(url,/^https:\/\/127\.0\.0\.1:\d+$/);
+  await page.goto(url);
   await page.getByLabel("Admin read token").fill("a".repeat(64));
   const click = (name) =>
     page.getByRole("button", { name, exact: true }).click();
   await click("Connect read-only");
   await page.locator("#overview").waitFor();
+  if(shared){
+    page.setDefaultTimeout(45000)
+    const output="../docs/strategy-review/"
+    await click("Load timing snapshot")
+    await click("Read server metrics")
+    await click("Load scaling summary")
+    await page.locator("#daily .job-list strong").first().waitFor()
+    await page.getByText(/93.5%/).first().waitFor()
+    await page.locator("#daily").getByText(/Approaching CPU allowance/).first().waitFor({state:"attached"})
+    await page.locator("#daily").evaluate(el=>window.scrollTo(0,el.getBoundingClientRect().top+scrollY-18))
+    await page.waitForTimeout(700)
+    await page.screenshot({path:output+"shared-desktop.png"})
+    await page.setViewportSize({width:900,height:1150})
+    const control=page.locator("#management form select").first()
+    await control.evaluate(el=>{for(let n=el;n;n=n.parentElement)if(n.tagName==="DETAILS")n.open=true})
+    await control.selectOption("host_fair_use")
+    await page.getByLabel("Windows · minutes=percent").fill("15=80, 180=50")
+    await page.locator("#management input[name=reason]").fill("Review sustained capacity")
+    await control.evaluate(el=>el.closest("form").scrollIntoView())
+    await page.screenshot({path:output+"shared-tablet.png"})
+    await control.locator("xpath=ancestor::form").getByText("Review change").click()
+    await page.getByText(/Proposed · .*90 full-host minutes/).waitFor()
+    assert.deepEqual(errors,[])
+    console.log("Shared CPU preview passed")
+  }else{
   await shot("overview");
   await click("Load repository catalog");
   await page.locator("#github-repository-candidate").waitFor();
@@ -423,6 +455,7 @@ try {
   );
   await shot("withdrawal", "withdrawal");
   assert.deepEqual(errors, []);
+  }
 } finally {
   await browser.close();
 }
