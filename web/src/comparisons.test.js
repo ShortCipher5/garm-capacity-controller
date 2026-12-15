@@ -55,3 +55,14 @@ test("server exports allowlist known observation fields",()=>{
   assert.deepEqual(row.os,{cpu_nonidle_bp:0});
   assert.doesNotMatch(JSON.stringify(row),/omit/);
 });
+
+test("only matched original assignments supply provisioning and reserved core time",()=>{
+  const paired = {...assignment, create_to_start_claim:{basis:"observed_endpoints",nanoseconds:"5410000000"}};
+  const [g] = compareJobs([a],[paired],{},true);
+  assert.equal(g.provision.count,1);
+  assert.equal(g.provision.p95,5410000000n);
+  assert.equal(g.coreNs,18014398509481986n);
+  const [conflict] = compareJobs([a],[{...paired,conclusion:"cancelled"}],{},true);
+  assert.equal(conflict.provision.count,0);
+  assert.equal(conflict.coreNs,undefined);
+});

@@ -1,7 +1,7 @@
 import {ciAttemptKey, ciJobKey} from "./ci-health-client.js";
 import {ciWorkflowKey} from "./ci-health-counts.js";
 import {repositoryKey, matchesAttempt, matchesJob} from "./ci-health-filters.js";
-import {assignmentStats} from "./ci-health-assignment-trends.js";
+import {assignmentStats,nanos} from "./ci-health-assignment-trends.js";
 
 // The same job can appear in the current feed, retained detail and assignment
 // history. Never join by runner name, label or proximity in time.
@@ -31,7 +31,7 @@ export function compareJobs(attempts, recorded, filter, byWorkflow) {
     observe(a);
     for (const j of a.jobs) {
       const row = job(a,j.id);
-      if (row.observed_at && Date.parse(a.observed_at) < Date.parse(row.observed_at)) continue;
+      if (row.observed_at && nanos(a.observed_at) < nanos(row.observed_at)) continue;
       Object.assign(row,{observed_at:a.observed_at,status:j.status,conclusion:j.conclusion,
         queue:j.queue,waiting:j.waiting,execution_ns:j.execution?.nanoseconds});
     }
@@ -45,6 +45,7 @@ export function compareJobs(attempts, recorded, filter, byWorkflow) {
       continue;
     }
     row.assignment_observed_at = a.observed_at;
+    row.create_to_start_claim_ns = a.create_to_start_claim?.nanoseconds;
     row.profile = a.profile;
     row.revision = a.revision;
     row.allocated_millicpu = a.allocated_millicpu;
@@ -57,6 +58,8 @@ export function compareJobs(attempts, recorded, filter, byWorkflow) {
     }
   }
   return [...groups.values()].map(({key,runs,attempts,jobs}) => {
+    const provisioning = jobs.filter(j=>j.create_to_start_claim_ns!==undefined).map(j=>BigInt(j.create_to_start_claim_ns));
+    const reserved = jobs.filter(j=>j.execution_ns && j.allocated_millicpu).map(j=>BigInt(j.execution_ns)*BigInt(j.allocated_millicpu));
     const times = jobs.filter(j=>j.execution_ns).map(j=>BigInt(j.execution_ns));
     const queue = jobs.filter(j=>j.queue?.basis==="observed_endpoints").map(j=>BigInt(j.queue.nanoseconds));
     let measured = 0n, allocated = 0n, coverage = 0;
@@ -71,6 +74,8 @@ export function compareJobs(attempts, recorded, filter, byWorkflow) {
     const rate = result => known.length ? (100*known.filter(j=>j.conclusion===result).length/known.length).toFixed(1)+"%" : "—";
     return {key,runs:runs.size,attempts:attempts.size,jobs,known:known.length,
       failure:rate("failure"),cancelled:rate("cancelled"),queue:assignmentStats(queue),
+      provision:assignmentStats(provisioning), reservedCount:reserved.length,
+      coreNs:reserved.length ? reserved.reduce((sum,value)=>sum+value)/1000n : undefined,
       execution:assignmentStats(times),total:times.length ? times.reduce((a,b)=>a+b) : undefined,
       cpu:allocated ? Number(measured*1000n/allocated)/10+"%" : "—",coverage};
   });

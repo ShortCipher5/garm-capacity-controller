@@ -34,6 +34,9 @@ const pressureLoopbackChildDir = "GARM_TEST_PRESSURE_LOOPBACK_DIR"
 
 func TestInheritedPressureOwnerWithdrawsSignedLoopbackObserver(t *testing.T) {
 	if n := len(os.Args); n >= 4 && os.Args[n-3] == "--supervised-loopback" {
+		// The supervisor intentionally clears the environment. Keep all child
+		// fixture files inside the private directory allocated by the parent.
+		t.Setenv("TMPDIR", os.Args[n-1])
 		runInheritedPressureLoopbackFixture(t, os.Args[n-2], os.Args[n-1])
 		return
 	}

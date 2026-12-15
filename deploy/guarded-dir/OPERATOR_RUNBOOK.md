@@ -1,5 +1,7 @@
 # Guarded Incus `dir` Controlled Live Autoscaling — Operator Runbook
 
+Review the [commissioning handoff](../../docs/commissioning-handoff.md) and [console handbook](../../docs/operator-handbook.md) first. The #907 issue closure did not authorize dispatch or satisfy the installed cases below.
+
 This runbook covers host onboarding, commissioning, disposable installed acceptance, rollout controls, and safe pause/rollback for controlled live shared scaling on Debian 13 / Linux 6.12 / stock Incus 7.0.2 / stock GARM v0.2.2.
 
 See [INSTALL_HANDOFF.md](INSTALL_HANDOFF.md) for the complete exact-head trust-input and capsule assembly checklist.

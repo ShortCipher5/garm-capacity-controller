@@ -25,6 +25,9 @@ test("readiness distinguishes saved limits, unmatched pools and a writer's block
       assert.ok(html.includes(status),status);
     }
     assert.doesNotMatch(html,/<button|<form/);
+    const stale = renderToStaticMarkup(React.createElement(Commissioning,{...props,scaling:{...props.scaling,broker_policy_revision:9}}));
+    assert.match(stale,/Writer or policy revision changed/);
+    assert.doesNotMatch(stale,/New grants paused/);
     const preview = renderToStaticMarkup(React.createElement(MixPreview,{
       server:{budget:{cpu_millis:5000,disk_mib:0},allocated:{cpu_millis:2000}},
       entries:[{cpu_millis:1000,ram_mib:2048,disk_mib:8192,count:2},

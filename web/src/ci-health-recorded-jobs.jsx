@@ -62,12 +62,12 @@ export function RecordedJobs({asOf, results, view, filter, durationText, openJob
     .sort((a,b) => Date.parse(b.observed_at) - Date.parse(a.observed_at));
   return <section aria-label="Recorded runner assignments"><h3>Recorded runner assignments</h3>
     <p className="muted">Includes assignments observed by this writer in the past 30 days for workflows confirmed in the current read.
-      The server, runner registration and resource reservation belong to the original job.
+      Provisioning covers writer authorization of creation through authorization of start. Boot, registration and job assignment are excluded. The server, runner registration and resource reservation belong to the original job.
       CPU, memory and disk readings include runner overhead. Disk I/O and occupied volume appear only when bound to the original runner allocation; unsupported or unmeasured disk is never shown as zero.</p>
     {view.selection_limited && <p className="muted">Some assignments were omitted because the display limit was reached or their runner records conflict.</p>}
     {!rows.length ? <p role="status">No recorded assignments match these filters.</p> :
       <div className="table-wrap"><table><thead><tr>{["Workflow and repository", "Run and attempt", "Job", "Last observed (UTC)", "Last recorded status",
-        "Server and runner", "Runner size", "Reserved resources", "Measured resources", "Execution", "GitHub"].map(s => <th key={s} scope="col">{s}</th>)}</tr></thead>
+        "Server and runner", "Runner size", "Reserved resources", "Measured resources", "Provisioning phase", "Execution", "GitHub"].map(s => <th key={s} scope="col">{s}</th>)}</tr></thead>
         <tbody>{rows.map(j => <tr key={ciJobKey(j,j.job_id)}>
           <td>{j.workflow_id} · repository {j.repository_id} · {j.source}</td><td>{j.run_id} · attempt {j.attempt}</td><th scope="row">{j.job_id}</th>
           <td><time dateTime={j.observed_at}>{j.observed_at.replace("T"," ").replace("Z"," UTC")}</time></td>
@@ -79,6 +79,7 @@ export function RecordedJobs({asOf, results, view, filter, durationText, openJob
             <dl><ResourceUsage retained allocation usage={{
             state: "partial", as_of:j.last_sample_at, measured:j.measured_runner_allocation
           }}/></dl><RunnerSizingReview job={j} /></details> : "Unavailable"}</td>
+          <td>{j.create_to_start_claim ? durationText(j.create_to_start_claim.nanoseconds) : "Unavailable"}</td>
           <td>{j.execution ? durationText(j.execution.nanoseconds) : "Unavailable"}</td>
           <td>{j.job_link_handle && openJob ? <button type="button" onClick={() => openJob(j,{id:j.job_id,job_link_handle:j.job_link_handle})}>Open job</button> : "Unavailable"}
           {j.run_link_handle && openRun && <button type="button" onClick={() => openRun(j,true)}>Open attempt</button>}</td>

@@ -74,7 +74,7 @@ function PoolHoldAction({ hold, settingsObserved }) {
   }
 }
 
-export function ScalingLimitsSummary({ read, initialView = null, overview = undefined, follow = false, onObservation }) {
+export function ScalingLimitsSummary({ read, initialView = null, overview = undefined, follow = false, reader, onStatus, onObservation }) {
   const [view, setView] = useState(initialView);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
@@ -89,8 +89,11 @@ export function ScalingLimitsSummary({ read, initialView = null, overview = unde
   }, [overview, follow, view]);
   useEffect(() => () => active.current?.abort(), []);
 
+  React.useImperativeHandle(reader, () => ({load}));
+  useEffect(() => { onStatus?.({busy, message}); }, [busy, message, onStatus]);
+
   async function load() {
-    if (busy || typeof read !== "function") return;
+    if (busy || active.current || typeof read !== "function") return;
     const controller = new AbortController();
     active.current = controller;
     const timeout = setTimeout(() => controller.abort(), 15000);

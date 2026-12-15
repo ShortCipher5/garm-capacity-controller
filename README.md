@@ -1,5 +1,7 @@
 # Garm Capacity Controller
 
+For the installed boundary, see [CJ’s commissioning checklist and lifecycle evidence](docs/commissioning-handoff.md). The #907 closure leaves witnessed acceptance outstanding.
+
 A lightweight Go control plane **above [Garm](https://github.com/cloudbase/garm)** for GitHub Actions runners on multiple [Incus](https://linuxcontainers.org/incus/) hosts, with a React management view and durable SQLite capacity ledger.
 
 > **Experimental, not production-qualified.** The [stock GARM release path](docs/stock-scaling-release-boundary.md) observes demand and capacity across pools and offers an optional read-only scaling preview. GitHub queues jobs; stock GARM creates, assigns and retires runners. The preview neither changes pool settings nor enforces a fleet quota. The separate experimental gateway/provider path is tested against authenticated fixtures and defaults to provisioning off. Neither path is qualified for production activation.

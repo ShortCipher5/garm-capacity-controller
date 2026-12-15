@@ -31,7 +31,7 @@ export function assignmentStats(samples) {
 
 // Input timestamps have passed the UTC wire validator. Preserve sub-millisecond
 // precision even at a window boundary.
-function nanos(iso) {
+export function nanos(iso) {
   const [seconds, fraction = ""] = iso.slice(0, -1).split(".");
   return BigInt(Date.parse(seconds + "Z")) * 1_000_000n + BigInt(fraction.padEnd(9, "0"));
 }

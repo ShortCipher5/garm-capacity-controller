@@ -4,6 +4,8 @@ Use **Commissioning** after connecting to the TLS admin listener. The gateway
 prepares the installation. The active writer controls admission. Never run
 both as owners of the same ledger. A browser draft grants no capacity.
 
+See the [installed sequence and evidence register](commissioning-handoff.md) before issuing a commissioning decision.
+
 ## One installation, several repositories
 
 1. In the owning personal account or organization, create a private GitHub.com
@@ -104,6 +106,20 @@ or exact idle duration. Exact durations need paired per-runner lifecycle
 timestamps absent from this read model. Authenticated JUnit ingestion
 remains separately deferred under [#268](https://github.com/ShortCipher5/garm-capacity-controller/issues/268).
 
+### Checking a capacity proposal
+
+Choose **Check saved capacity** under Commissioning. This uses the same authenticated read as the limits panel. Filter rows by name, ID, type or state. Check the timestamp and compare the writer generation and policy revision. If either changes, reload the overview, saved capacity and commissioned pools. A recorded route status permits review only.
+
+Open **Preview capacity by runner profile** and choose a saved size, server and shared group. The minimum whole-runner count across selected CPU, RAM, runner and bounded disk limits gives the theoretical maximum. Remaining capacity deducts charges first. A four-slot server carrying three equal allocations has at most one such slot left, even with spare fleet CPU. A full shared group reduces that estimate to zero. Verify reserves on the server and use Runner profiles for a mixed workload.
+
+The estimate cannot establish physical availability. Verify the exact commissioned slot, current health, pool and repository caps, workflow eligibility and signed inventory. Check job counts independently. A held, idle or prepared slot can carry a charge without a running job.
+
+### Reading the two additional workload measures
+
+**Provisioning phase P95** measures the interval between the original create and start authorizations recorded on the same writer. A missing, reversed, repeated or future pair contributes no sample. This excludes queue delay, boot and registration. The JSON field `create_to_start_claim_ns` is a decimal string where available.
+
+**Reserved core time** sums execution duration multiplied by assigned millicores divided by 1,000. For example, a two-core assignment lasting 60 seconds adds 120 core-seconds. Measured CPU uses observed intervals separately. Check the contributing job counts and original profile before changing a size.
+
 ## What the source proves
 
 The [stock maximum preview](stock-scaling-release-boundary.md) is advisory.
@@ -170,3 +186,16 @@ servers and three catalog entries. These captures contain no site evidence.
 | Servers | [Mobile](operator-review/before-servers-390.png) | [Mobile](operator-review/after-servers-390.png) |
 | Repository catalog | [Desktop](operator-review/before-github-repository-catalog-1440.png) | [Desktop](operator-review/after-github-repository-catalog-1440.png) |
 | Commissioning and reports | New views | [Commissioning](operator-review/after-commissioning-1440.png) · [Analytics](operator-review/after-analytics-1440.png) |
+
+
+### Integrated console walkthrough
+
+These local GET-only fixtures use three servers, three repositories, twelve jobs and two original assignment intervals. The before images were captured on `312dd60e`. The after images include the later `332b3278` console and the additional capacity and timing checks.
+
+| Screen | Before | After |
+| --- | --- | --- |
+| Fleet | [Overview](operator-evidence/before-overview.png) | [Overview](operator-evidence/after-overview.png) · [Mobile](operator-evidence/after-mobile.png) |
+| Setup | [Catalog](operator-evidence/before-repositories.png) | [Catalog](operator-evidence/after-repositories.png) · [Readiness](operator-evidence/after-readiness.png) · [Preview](operator-evidence/after-preview.png) · [Writer](operator-evidence/after-activation.png) |
+| Jobs | [Timing](operator-evidence/before-jobs.png) | [Timing](operator-evidence/after-jobs.png) · [Comparisons](operator-evidence/after-analytics.png) |
+
+To reproduce, build in `web`, start the disposable `go run ./e2e/server` from that directory and run `node e2e/operator-walkthrough.mjs` with local Chromium. The [walkthrough](../web/e2e/operator-walkthrough.mjs) checks the preview, exported job count, exact provisioning intervals, writer readback and mobile width. Reserve `--before` for the original bundle.

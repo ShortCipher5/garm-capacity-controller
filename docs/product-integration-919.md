@@ -1,5 +1,7 @@
 # Product integration evidence for #53 and #919
 
+**Evidence update after #937 and `332b3278`** • [CJ’s commissioning checklist](commissioning-handoff.md) reconciles issue state with outstanding installed acceptance for #907 and the separate #53 approval gate.
+
 This record covers local source checks on the integration branch. A component
 test identifies the behavior exercised in that fixture. It cannot certify a
 site, authorize rollout or replace checks on the final revision.
