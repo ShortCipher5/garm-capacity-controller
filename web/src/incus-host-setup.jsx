@@ -1331,9 +1331,9 @@ export function IncusHostSetup({onDiscoveryHint}) {
       <><p>No current reviewed Debian candidate for this inspection.</p><BridgeAPTHint hint={review.report.bridge_apt_hint}/></>)}
     {review.report.state==="configured"&&(held||bridgeUnresolved)&&<p>Connector handoff is unavailable while installation is on hold. Placement is not enabled.</p>}
     {review.report.state==="configured"&&!held&&!bridgeUnresolved&&<p>Controller connection: {matchedProfile?"authenticated and matched to this server via "+matchedProfile:["unavailable_or_mismatch","authenticated_same_daemon"].includes(review.connector_route)?"could not verify that the configured profile connects to this server":"no verified connector profile supplied"}. Placement is not enabled. {matchedProfile?<a href="#server-discovery" onClick={e=>{if(!e.altKey&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey)onDiscoveryHint?.(matchedProfile);}}>Continue to server discovery and disabled host enrollment</a>:"Verify the configured connector identity before continuing."}</p>}
-    {matchedProfile&&<ol>
+    {matchedProfile&&!held&&!bridgeUnresolved&&<ol>
       <li>Load the suggested connector in discovery. Check its existing binding and original enrollment receipt before creating a disabled host.</li>
-      <li>Ask the administrator to commission the monitor if needed. Inspect again and verify fresh observations from this machine.</li>
+      <li>Ask the administrator to commission the monitor if needed. Inspect again and <a href="#server-progress">check enrollment and monitor adoption</a> for the exact ledger host. Verify fresh observations from this machine.</li>
       <li>Check the original repository and disabled pool receipts. Review group membership and <a href="#scaling-limits">scaling limits</a> before any separate activation.</li>
     </ol>}
     {!cleanBaseline&&canApplyState(review.report.state)&&validReviewDigest(review.review_digest)&&!setupReviewWindow&&<p>Setup review expired. Inspect again and approve a fresh plan.</p>}

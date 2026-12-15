@@ -1,3 +1,4 @@
+import {ServerProgress} from "./server-progress.jsx";
 import {FairStatus} from "./fair-use.jsx";
 import {ReplacementReview} from "./server-rehearsal.jsx";
 import {profileBottleneck} from "./server-rehearsal.js";
@@ -545,6 +546,8 @@ export function Servers({ data, scaling=undefined, displayHosts = data.hosts, re
   const [busy, setBusy] = useState(false);
   const [enrolling, setEnrolling] = useState("");
   const [unconfirmedEnrollment, setUnconfirmedEnrollment] = useState(null);
+  const [confirmedHost, setConfirmedHost] = useState("");
+  const [progressHost, setProgressHost] = useState("");
   const [policyTarget, setPolicyTarget] = useState(null);
   const mounted = useRef(true), generation = useRef(0), active = useRef(null), token = useRef(null);
   useEffect(() => {
@@ -577,7 +580,7 @@ export function Servers({ data, scaling=undefined, displayHosts = data.hosts, re
     const controller = new AbortController(); active.current = controller;
     const current = ++generation.current;
     const timeout = setTimeout(() => controller.abort(), 15000);
-    setBusy(true); setMessage(""); setEnrolling(""); setTarget(profile);
+    setBusy(true); setMessage(""); setEnrolling(""); setTarget(profile); setConfirmedHost("");
     // A failed repeat inspection must not leave the earlier review actionable.
     if (results[profile]) setBaselines(prev=>({...prev,[profile]:discoveryBaseline(results[profile])}));
     setResults(prev=>({...prev,[profile]:undefined}));
@@ -616,6 +619,8 @@ export function Servers({ data, scaling=undefined, displayHosts = data.hosts, re
       if (mounted.current && current === generation.current) {
         setEnrolling("");
         setUnconfirmedEnrollment(null);
+        setProgressHost(name);
+        setConfirmedHost(name);
         const action = form.get("reenroll") === "yes" ? "re-enrolled" : "enrolled";
         setMessage(`Host ${name} ${action} using the reviewed discovery snapshot. It remains paused. Review placement prerequisites in Ledger policy management.`);
         await refresh();
@@ -642,6 +647,8 @@ export function Servers({ data, scaling=undefined, displayHosts = data.hosts, re
       }
       setMessage(`Verified the original enrollment of ${name} using discovery review ${review.id}. Current server mode is ${status.mode}.`);
       setUnconfirmedEnrollment(null);
+      setProgressHost(name);
+      setConfirmedHost(name);
       setEnrolling("");
       await refresh();
     } catch {
@@ -658,6 +665,7 @@ export function Servers({ data, scaling=undefined, displayHosts = data.hosts, re
         <h2>Servers <small>{data.hosts.length}</small></h2>
         <span className="muted">Backend-reported totals, resource observations and explicit enrollment</span>
       </div>
+      <ServerProgress data={data} hosts={displayHosts} selected={progressHost} onSelect={setProgressHost} read={readHostLifecycle} onManage={setPolicyTarget}/>
       {data.fleet_console ? <CommissioningHandoff fleet={data.fleet_console}/> : <>
       <SSHTargetRegistration onDiscoveryHint={acceptDiscoveryHint} />
       <SSHInventory />
@@ -715,7 +723,7 @@ export function Servers({ data, scaling=undefined, displayHosts = data.hosts, re
                           {baselines[entry.id] && <DiscoveryDrift baseline={baselines[entry.id]} result={results[entry.id]}/>}
                           {results[entry.id].identity.stored_binding_class==="match_observed"&&<p>Existing binding observed. Check the original enrollment and monitoring receipts before reviewing any replacement.</p>}
                           <EnrollmentAction result={results[entry.id]} busy={busy} managementEnabled={data.management_enabled === true} existingHosts={data.hosts}
-                            enrolling={enrolling === entry.id} onOpen={()=>{setEnrolling(entry.id);setMessage("");}} onSubmit={enroll} onCancel={()=>setEnrolling("")} />
+                            enrolling={enrolling === entry.id} onOpen={()=>{setEnrolling(entry.id);setMessage("");setConfirmedHost("");}} onSubmit={enroll} onCancel={()=>setEnrolling("")} />
                         </div>
                       )}
                     </li>
@@ -726,6 +734,7 @@ export function Servers({ data, scaling=undefined, displayHosts = data.hosts, re
           </div>
         )}
         {message && <p role="status">{message}</p>}
+        {confirmedHost && !unconfirmedEnrollment && <a href="#server-progress" onClick={() => setProgressHost(confirmedHost)}>Continue setup for {confirmedHost}</a>}
         {unconfirmedEnrollment && !busy && readHostLifecycle && <div>
           <p>Original discovery review for {unconfirmedEnrollment.name}: <code>{unconfirmedEnrollment.review.id}</code>.</p>
           <button className="quiet" type="button" onClick={checkEnrollment}>Check original enrollment receipt</button>
