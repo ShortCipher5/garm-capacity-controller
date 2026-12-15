@@ -4,6 +4,16 @@
 
 **#948 / #950 / #993 update.** See [post-#982 turnover](turnover-983.md) for the prospective wait, separate authorization, fresh stock and physical inventory and competing demands. The installed checkpoint stays open.
 
+## Shared server implementation · #919 and #983
+
+| Area | Implementation and local evidence | Boundary |
+| --- | --- | --- |
+| #984, #997–1000 | Saved placement strategy in `6e2611f0`, `27effb12`, `ee9b282b` and `40ca85f5`. [Three-size fixture](../internal/brokerinput/placement_linux_test.go) in `0f93e416` checks five repositories across two servers and plan parity. | Optional. Eligible equivalent routes only. No migration or throughput guarantee. |
+| #987, #1005–1008, #1031 | Signed cumulative counters, host-specific [rolling admission](../internal/pressurepolicy/cpu.go), SQLite replay, broker and writer gates, pressure incidents in `76c62f56`. [Browser review](strategy-review/README.md#reviewing-a-shared-server--1031) in `4ac7607e`. | Admission only. Existing capsule partitions use fixed limits. Dynamic aggregate throttling, live inheritance and an independent host-wide heavy-profile count remain open. |
+| #986, #1001–1004 | `a6f804bf` and `3e684bce` connect [comparable archive jobs](../internal/adminview/anomalies.go) to the existing incident journal and local history. | Writer opt-in. No classification when identity or sampling is insufficient. No automatic resizing. |
+| #988, #1013–1016 | `85b63099` adds setup receipt history, expired approval handling and separate connector and enrollment progress. Nine disposable browser cases. | Existing privileged preparation and physical acceptance are separate. |
+| #985, #993–996 | [Existing narrow runtime fixes](pilot-integration-948.md) retained without changing the pilot. | Scenarios are connected within their respective tests. No single 20-step installation, turnover, monitoring and replacement run was completed. #948 stays open. |
+
 ## Follow-up implementation · #983
 
 The [per-module evidence](strategy-review/README.md#evidence-by-issue) supplements this earlier register. #953 and #955 now have comparative physical placement, shared limits, timed reserve and explicit displacement. #956–959 have opt-in leased workflow and verified original capture, measured phase review, cohort exclusions and a paired resizing experiment. #963 compares weekly errors using separate held-out intervals. #967 and #972 now have transfer and recovery reviews. #979 now partitions closed charges across measured execution, explicit residency and other reserved time. Bounds and missing observations remain visible.
