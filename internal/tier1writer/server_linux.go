@@ -467,11 +467,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if act.Spec.IsPoolDetached(k.pool) || suspended[k.pool] {
 					continue
 				}
-				routes[k.pool] = LanePlanningRoute{Host: k.host, Group: t.Route.Allocation.GroupID, Workflows: append([]int64(nil), t.AllowedWorkflowIDs...)}
+				_, pending := act.Spec.PendingBirthScope(k.pool)
+				held := !pending && t.Rollout != nil && t.Rollout.AdmittedHosts[k.host].ProspectiveBirth
+				routes[k.pool] = LanePlanningRoute{SuccessorHeld: held, Host: k.host, Group: t.Route.Allocation.GroupID, Workflows: append([]int64(nil), t.AllowedWorkflowIDs...)}
 			}
 			s.mu.Unlock()
-		} else if act.Spec.ConcurrentDirPools {
+		} else if act.Spec.ConcurrentDirPools || len(act.Spec.BirthScopes) != 0 {
+			// A legacy one-lane birth can also compete with a queued job
+			// that has no attached original. Use the same coherent transfer
+			// view as concurrent pools without enabling concurrent operation.
 			state, charges, readyJobs, err = s.store.ReadConcurrentDirGrantPlan(r.Context(), s.GuardedDirRoutes())
+			if err == nil && !act.Spec.ConcurrentDirPools {
+				for _, birth := range act.Spec.BirthScopes {
+					// An explicit zero excludes this pool until attachment.
+					if _, ready := readyJobs[birth.Scope.PoolID]; !ready {
+						readyJobs[birth.Scope.PoolID] = 0
+					}
+				}
+			}
 		} else {
 			state, charges, err = s.store.ReadBrokerPlanningState(r.Context())
 		}
