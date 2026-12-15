@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { replacementPlan, remaining } from "./server-rehearsal.js";
 import { completeRunnerStates } from "./server-runner-states.jsx";
-import { drainView } from "./lifecycle.js";
+import { drainView, hostPauseReasons } from "./lifecycle.js";
 const units = (x) =>
   x
     ? [x.cpu_millis, x.ram_mib, x.disk_mib, x.runners]
@@ -9,16 +9,28 @@ const units = (x) =>
         .join(" / ")
     : "unknown";
 export function ReplacementReview({ data, scaling }) {
-  const [source, from] = useState(""),
+  const [addition, setAddition] = useState(false),
+    [source, from] = useState(""),
     [target, to] = useState(""),
     [chosen, stage] = useState([]),
     [failed, outage] = useState(false),
     [minutes, duration] = useState("");
-  const model = replacementPlan(data, scaling, source, target, chosen, failed);
+  const model = replacementPlan(
+    data,
+    scaling,
+    source,
+    target,
+    chosen,
+    failed,
+    addition,
+  );
   const original = model?.original;
-  const drain = drainView(original?.drain_assessment);
+  const withdrawal = original ?? model?.target;
+  const drain = drainView(withdrawal?.drain_assessment);
   const observed =
-    original && completeRunnerStates(original) ? original.runner_states : null;
+    withdrawal?.allocated && completeRunnerStates(withdrawal)
+      ? withdrawal.runner_states
+      : null;
   const picks = (label, value, disable, change) => (
     <label>
       {label}
@@ -49,13 +61,40 @@ export function ReplacementReview({ data, scaling }) {
     <details className="card">
       <summary>Rehearse server replacement</summary>
       <p>
-        Compare two enrolled identities, including a paused replacement. No
-        route, workload, site approval or storage qualification transfers.
-        Review DIR and ZFS independently.
+        Compare enrolled servers, including a disabled candidate. This local
+        simulation changes nothing. No route, workload, site approval or storage
+        qualification transfers. Review DIR and ZFS independently.
       </p>
+      <label>
+        <input
+          type="checkbox"
+          checked={addition}
+          onChange={(e) => {
+            setAddition(e.target.checked);
+            from("");
+            to("");
+            stage([]);
+            outage(false);
+            duration("");
+          }}
+        />{" "}
+        Add a server while retaining the existing fleet
+      </label>
+      {addition && (
+        <p>
+          Enroll the candidate disabled after checking its connector and
+          storage. Select it here to compare new pool demand against all
+          existing hosts. Check its current assignments before withdrawing it.
+        </p>
+      )}
       <div className="daily-controls">
-        {picks("Original server", source, target, from)}
-        {picks("Replacement server", target, source, to)}
+        {!addition && picks("Original server", source, target, from)}
+        {picks(
+          addition ? "Additional server" : "Replacement server",
+          target,
+          source,
+          to,
+        )}
       </div>
       {model && (
         <>
@@ -63,21 +102,64 @@ export function ReplacementReview({ data, scaling }) {
             CPU millicores / memory MiB / disk MiB / slots. Unbounded disk
             prevents a bounded fit estimate.
           </p>
-          {[original, model.target].map((h) => (
-            <p key={h.id}>
-              <strong>{h.id}</strong> · {h.mode} · budget {units(h.budget)} ·
-              charged {units(h.allocated)} · remaining {units(remaining(h))}
-            </p>
-          ))}
-          <p>
-            Original obligations · active {observed?.active ?? "unknown"} · idle{" "}
-            {observed?.idle ?? "unknown"} · held {observed?.held ?? "unknown"} ·
-            retiring {observed?.retiring ?? "unknown"} · unobserved reservations{" "}
-            {drain?.unobserved ?? "unknown"}.
-          </p>
-          {drain?.blockers.map((b, i) => (
-            <p key={i}>{b.action}</p>
-          ))}
+          {[original, model.target, ...model.peers].filter(Boolean).map((h) => {
+            const counts =
+              h.allocated && completeRunnerStates(h) ? h.runner_states : null;
+            const gates = hostPauseReasons(h, data);
+            return (
+              <div key={h.id}>
+                <p>
+                  <strong>{h.id}</strong> · {h.mode} · budget {units(h.budget)}{" "}
+                  · charged {units(h.allocated)} · remaining{" "}
+                  {units(remaining(h))}
+                </p>
+                {h !== original && h !== model.target && (
+                  <p>
+                    Remaining in fallback scenario ·{" "}
+                    {units(model.fallback.get(h.id))}
+                  </p>
+                )}
+                {h !== withdrawal && (
+                  <p>
+                    Active {counts?.active ?? "unknown"} · idle{" "}
+                    {counts?.idle ?? "unknown"} · held{" "}
+                    {counts?.held ?? "unknown"} · provisioning{" "}
+                    {counts?.provisioning ?? "unknown"} · reserved{" "}
+                    {counts?.reserved ?? "unknown"} · retiring{" "}
+                    {counts?.retiring ?? "unknown"}
+                  </p>
+                )}
+                {gates.length > 0 && (
+                  <details>
+                    <summary>
+                      Review {h.id} before placement ({gates.length})
+                    </summary>
+                    {gates.map((g) => (
+                      <p key={g}>{g}</p>
+                    ))}
+                  </details>
+                )}
+              </div>
+            );
+          })}
+          {withdrawal && (
+            <>
+              <p>
+                {addition ? "Candidate" : "Original"} obligations · active {observed?.active ?? "unknown"} ·
+                idle {observed?.idle ?? "unknown"} · held{" "}
+                {observed?.held ?? "unknown"} · retiring{" "}
+                {observed?.retiring ?? "unknown"} · unobserved reservations{" "}
+                {drain?.unobserved ?? "unknown"} · unreserved inventory{" "}
+                {drain?.unreserved ?? "unknown"} · provisioning{" "}
+                {observed?.provisioning ?? "unknown"} · reserved{" "}
+                {observed?.reserved ?? "unknown"}.
+                {!drain && " Drain assessment unavailable. Keep retirement blocked."}
+              </p>
+              {drain?.blockers.map((b, i) => (
+                <p key={i}>{b.action}</p>
+              ))}
+            </>
+          )}
           <p>
             Even with new claims paused, a registered idle runner may accept a
             job. Verify every registration, original release and inventory
@@ -89,35 +171,49 @@ export function ReplacementReview({ data, scaling }) {
               checked={failed}
               onChange={(e) => outage(e.target.checked)}
             />{" "}
-            Simulate replacement unavailable
+            {addition
+              ? "Simulate withdrawing the additional server"
+              : "Simulate replacement unavailable"}
           </label>
-          <label>
-            Single-window interruption in minutes
-            <input
-              type="text"
-              inputMode="numeric"
-              value={minutes}
-              onChange={(e) => duration(e.target.value)}
-            />
-          </label>
-          {windowHours != null &&
-            Number.isSafeInteger(original.budget?.runners) && (
-              <p>
-                Single window removes{" "}
-                {(windowHours * original.budget.runners).toFixed(2)} configured
-                slot-hours of supply. Staged replacement keeps the original
-                until a verified cutover. Actual downtime and diverted demand
-                remain unknown.
-              </p>
-            )}
+          {original && (
+            <>
+              <label>
+                Single-window interruption in minutes
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={minutes}
+                  onChange={(e) => duration(e.target.value)}
+                />
+              </label>
+              {windowHours != null &&
+                Number.isSafeInteger(original.budget?.runners) && (
+                  <p>
+                    Single window removes{" "}
+                    {(windowHours * original.budget.runners).toFixed(2)}{" "}
+                    configured slot-hours of supply. Staged replacement keeps
+                    the original until a verified cutover. Actual downtime and
+                    diverted demand remain unknown.
+                  </p>
+                )}
+            </>
+          )}
           <p>
             Model one additional runner per checked pool, in list order. This
             tests the destination budget alone. Group, workflow, host and
             storage checks remain independent.
           </p>
+          <p>
+            The fallback comparison excludes the candidate
+            {original ? " and original" : ""}. It uses the first existing host
+            in display order with matching pool and group bindings and enough
+            remaining budget. Both scenarios ignore pauses, health and shared
+            ceilings. Neither confirms placement. Every existing charge stays on
+            its recorded host.
+          </p>
           {!model.rows.length && (
             <p>
-              No original route in this snapshot. Verify every retained charge
+              No matching route in this snapshot. Verify every retained charge
               independently.
             </p>
           )}
@@ -142,14 +238,23 @@ export function ReplacementReview({ data, scaling }) {
                 Pool-wide charges {r.charge ?? "unknown"} · other configured
                 hosts {r.alternate.join(", ") || "none"} · preparation{" "}
                 {r.preparations?.map((p) => p.state).join(", ") || "unobserved"}{" "}
-                · original jobs{" "}
+                · {addition ? "candidate" : "original"} jobs{" "}
                 {r.lanes
                   ?.map((l) => l.job_id + " (" + l.state + ")")
                   .join(", ") || "unobserved"}
               </p>
               <p>
+                Fallback pool hosts · {r.peers.join(", ") || "none reported"}
+                {r.selected &&
+                  (r.backup
+                    ? " · modeled on " + r.backup
+                    : " · no confirmed budget fit with matching bindings")}
+              </p>
+              <p>
                 {failed
-                  ? "Replacement unavailable. Defer cutover."
+                  ? addition
+                    ? "Candidate withdrawn from simulation. Review fallback and reconcile candidate obligations."
+                    : "Replacement unavailable. Defer cutover."
                   : !r.fit
                     ? "Fit unavailable"
                     : r.reserved

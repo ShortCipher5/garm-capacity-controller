@@ -1238,6 +1238,15 @@ export function IncusHostSetup({onDiscoveryHint}) {
     {target.bootstrap&&<p>Fresh host connector: create restricted project <code>{target.bootstrap.project}</code>; attach the verified minimal root pool and managed bridge to its default profile; trust only the client certificate <code>{target.bootstrap.client_certificate_sha256}</code> in this project; then bind the Incus HTTPS listener to <code>{target.bootstrap.listen}</code>. This client can manage resources in the project, not on the entire host. The private key never goes to the server. Existing setups are not modified.</p>}
     {cleanBaseline&&<p>Prepared clean-image target. This route checks for an existing pristine Incus installation and does not install packages.</p>}
     <p>Last installation: {installationStatus(target)}</p>
+    <details>
+      <summary>Resume interrupted setup</summary>
+      <ol>
+        <li>Reload targets and installation status. Match the original host pin and recipe. If either changed, stop and review the identity with the operator.</li>
+        <li>{target.running?"Wait for the running operation to finish, then reload status.":held?"Keep the installation hold. Verify the original receipt if offered or ask the operator to reconcile the attempt.":"Check the original installation outcome before starting a new review."} For an interrupted bridge package change, read its separate receipt. Never repeat a request because its reply is missing.</li>
+        <li>Inspect again. Compare the daemon, bridge, storage and monitor with the previous evidence. Preserve existing services and pools. A fresh inspection alone cannot resolve a held operation.</li>
+        <li>After resolving outstanding operations, verify the connector and read back any disabled enrollment. Check each repository and pool before requesting a missing link.</li>
+      </ol>
+    </details>
     {held&&<p>{holdMessage} {target.completed_setup_recovery_available===true
       ? "Verify the original completed setup receipt below."
       : "Ask the host operator to reconcile the original setup attempt."}</p>}
