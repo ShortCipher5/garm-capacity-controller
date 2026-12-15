@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { UsageChart } from "./usage-chart.jsx";
-import { metricInteger as value, runnerKeys } from "./fleet-observation-client.js";
+import {downloadHistory} from "./comparisons.js";
+import { serverHistoryExport, sampledSlots, metricInteger as value, runnerKeys } from "./fleet-observation-client.js";
 const osTime = row => new Date(row.os.observed_unix_ms).toISOString();
 const divided = (reading, divisor) => value(reading) ? reading / divisor : undefined;
 const inversePercent = (available, total) => value(available) && value(total) && total > 0 && available <= total ? 100 * (1 - available / total) : undefined;
@@ -79,6 +80,8 @@ export function FleetObservationPanel({ host, readHistory }) {
     return () => controller.abort();
   }, [host, readHistory, open, day, hour, reload]);
   const now = new Date();
+  const slots = sampledSlots(samples || []);
+  const busy = slots.active + slots.idle;
   return <details className="fleet-observation-panel" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>Whole-server and runner history</summary>
     <p className="muted">Whole-server readings use the signed Linux observation. CPU non-idle includes I/O wait and steal. Throughput covers the matched root block device. Linux pressure reports the percentage of time at least one task stalled on the selected resource. Runner states and reserved CPU, RAM and storage come from the same ledger observation.</p>
@@ -97,6 +100,13 @@ export function FleetObservationPanel({ host, readHistory }) {
     {samples?.length > 0 && <>
       {samples.length === 500 && <p className="muted">Showing the latest 500 observations. Choose a UTC hour for a narrower window.</p>}
       <MetricHistory samples={samples} metrics={osMetrics} dimension={osMetric} setDimension={setOSMetric} os historical={Boolean(day)} />
+      {slots.duration ? <p>Estimated slot-minutes over {(slots.duration/60000).toFixed(1)} sampled minutes · {slots.active.toFixed(1)} active · {slots.idle.toFixed(1)} idle · {slots.provisioning.toFixed(1)} provisioning.
+        {busy > 0 && " Active share of active plus idle time "+(100*slots.active/busy).toFixed(1)+"%."}
+        <small> Interpolated between consecutive fresh readings up to three minutes apart. Individual job and runner durations are unknown.</small></p>
+        : <p>Slot time unavailable. Two adjacent fresh runner observations are required.</p>}
+      <button type="button" className="quiet" onClick={()=>downloadHistory("server-history.json",
+        serverHistoryExport(samples))}>
+        Export server window (JSON)</button>
       <MetricHistory samples={samples} metrics={runnerMetrics} dimension={runnerMetric} setDimension={setRunnerMetric} historical={Boolean(day)} />
     </>}
   </details>;

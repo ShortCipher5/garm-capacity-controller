@@ -28,11 +28,14 @@ export function UsageChart({ samples, dimension = "cpu_used_millis", label = "CP
   const start = Date.parse(ordered[0].sampled_at),
     end = Date.parse(ordered[ordered.length - 1].sampled_at);
   const span = Math.max(1, end - start);
-  const max = Math.max(1, ...ordered.map((sample) => sample[dimension]));
+  const values = ordered.map(sample => sample[dimension]);
+  const max = Math.max(1, ...values);
   const x = (sample) => padX + ((Date.parse(sample.sampled_at) - start) / span) * (width - padX - 10);
   const y = (value) => padTop + (1 - value / max) * (height - padTop - padBottom);
   const gridSteps = [0, 0.5, 1];
   return (
+    <figure style={{margin:0}}>
+    <figcaption>Recorded range {fmt(Math.min(...values))} – {fmt(Math.max(...values))} {unit} · {values.length} samples</figcaption>
     <svg viewBox={`0 0 ${width} ${height}`} role="group" aria-label={`${label} history chart`}>
       {gridSteps.map((step) => (
         <g key={step}>
@@ -57,5 +60,6 @@ export function UsageChart({ samples, dimension = "cpu_used_millis", label = "CP
         {new Date(end).toLocaleString()} · {unit}
       </text>
     </svg>
+    </figure>
   );
 }

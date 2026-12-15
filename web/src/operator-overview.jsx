@@ -103,11 +103,13 @@ export function FleetNavigation({ catalog, history, sizing, managesRepos }) {
     return () => window.removeEventListener("hashchange", update);
   }, []);
   const links = [
-    ["overview", "Overview"], ["servers", "Servers"], [managesRepos ? "garm-management" : "pools", "Repositories"],
-    ["broker-policy", "Scaling groups"], ["profiles", "Profiles"],
+    ["overview", "Overview"], ["servers", "Servers"], [managesRepos ? "garm-management" : catalog ? "catalog-start" : "pools", "Repositories"],
+    ["broker-policy", "Scaling groups"], ["profiles", "Runner profiles"],
+    ["jobs", "Jobs"], ["analytics", "Analytics"], ["notification-settings", "Settings"],
+    ["commissioning", "Commissioning"],
     ...(history ? [["ci-health", "CI Health"]] : []), ...(sizing ? [["ci-health-sizing", "Runner sizing"]] : []),
     ...(catalog ? [["github-repository-catalog", "Repository catalog"]] : []),
-    ["hosts", "Hosts"], ["events", "Audit events"], ["notification-settings", "Settings"],
+    ["hosts", "Hosts"], ["events", "Audit events"],
   ];
   return <nav aria-label="Fleet navigation">{links.map(([id, label]) =>
     <a className={hash === id ? "nav active" : "nav"} href={`#${id}`} key={id}

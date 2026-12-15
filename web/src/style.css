@@ -839,3 +839,94 @@ td {
 .overview-monitor p { flex-basis: 100%; margin: 0; }
 .overview-monitor label { display: inline-flex; align-items: center; gap: .5rem; }
 .overview-monitor input { width: auto; }
+
+/* Fleet workspace */
+.sidebar .nav { padding-block: 8px; color: #bcc5d9; }
+.sidebar .nav.active { color: #ffcf87; box-shadow: inset 3px 0 #edbd74; }
+.sidebar a[href="#commissioning"] { margin-top: 1rem; border-top: 1px solid #383d4d; }
+main :is(.fleet-summary,.fleet-attention,.setup-guide,.commissioning,.ci-health,#github-repository-catalog) {
+  padding: clamp(14px,2vw,24px);
+  margin-block: 16px;
+  overflow-wrap: anywhere;
+}
+main :is(.fleet-summary,.commissioning,.ci-health,#github-repository-catalog) a {
+  color: #96d6ed;
+  text-decoration: underline;
+  text-underline-offset: .2em;
+}
+main :is(.commissioning,.fleet-attention,.fleet-summary) p { margin-block: .5rem; }
+main summary { cursor: pointer; }
+main table { font-variant-numeric: tabular-nums; }
+main tr:focus-within, main tbody tr:hover { background-color: #242938; }
+main .table-wrap { overflow-x: auto; max-width: 100%; }
+.commissioning .table-wrap { max-height: 23rem; margin-bottom: 1rem; }
+.commissioning thead th { position: sticky; top: 0; background: #232735; }
+.journey { display: grid; grid-template-columns: repeat(auto-fit,minmax(156px,1fr)); gap: .8rem; padding: 0; list-style: none; counter-reset: step; }
+.journey li { padding: 1em; background: #13161f; border-radius: 8px; }
+.journey li::before { counter-increment: step; content: "0" counter(step); color: #edc27f; display: block; font-weight: 600; margin-bottom: .4em; }
+.journey small { display: block; margin-top: .5em; }
+.catalog-picker { min-width: 0; border: 1px solid #383e50; border-radius: 8px; margin: 1rem 0; padding: 1rem; }
+.catalog-results { display: grid; gap: .5rem; grid-template-columns: repeat(auto-fit,minmax(min(100%,230px),1fr)); max-height: 18rem; overflow: auto; margin: 1rem 0; }
+main .catalog-results label { display: flex; align-items: center; gap: .5em; background: #12161e; padding: .85rem; border-radius: 6px; cursor: pointer; }
+main .catalog-results label:has(:checked) { box-shadow: inset 0 0 0 1px #90d6ec; }
+main .catalog-results input { width: auto; accent-color: #90d6ec; }
+@media (min-width: 761px) {
+  .metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+@media (min-width: 1280px) {
+  .metrics { grid-template-columns: repeat(4,minmax(0,1fr)); }
+  .metrics .metric { padding: 18px; }
+  .metrics .metric h2 { font-size: 25px; }
+}
+@media (max-width: 760px) {
+  .sidebar { position: sticky; top: 0; z-index: 5; padding: 4px 12px; border-bottom: 1px solid #383e50; }
+  .sidebar .brand { display: none; }
+  .sidebar nav, .sidebar a[href="#commissioning"] { margin-top: 0; }
+  .sidebar a[href="#commissioning"] { border-top: none; }
+  main, main [id] { scroll-margin-top: 62px; }
+  main .card { max-width: 100%; overflow-x: auto; }
+  main :is(input,select,button) { max-width: 100%; }
+  .journey { grid-template-columns: 1fr; }
+  .journey li::before { display: inline; margin-right: .6rem; }
+}
+main :is(#github-repository-catalog,.ci-health,.fleet-observation-panel) :is(button,select,input:not([type=checkbox])) {
+  border: 1px solid #475167;
+  background: #121620;
+  color: #e2e8f5;
+  border-radius: 6px;
+  padding: .6rem .8rem;
+  font: inherit;
+  margin-block: .4rem;
+}
+main :is(#github-repository-catalog,.ci-health,.fleet-observation-panel) button:enabled {
+  background: #263344;
+  color: #bce6ff;
+  font-weight: 600;
+}
+main :is(#github-repository-catalog,.ci-health,.fleet-observation-panel) button:enabled:hover { background: #304761; }
+main #github-repository-catalog .catalog-picker button:first-of-type:enabled { background: #f4c780; color: #18191d; }
+main :is(.ci-health,#github-repository-catalog) :is(p,details,h3) { margin-block: .65rem; }
+main :is(.ci-health,.commissioning) .table-wrap table { min-width: 660px; }
+main .ci-health .table-wrap th { white-space: normal; }
+main :is(.card.management,#broker-policy .card,#servers > details,.ci-health-filter) {
+  padding: clamp(14px,2vw,22px);
+  overflow-wrap: anywhere;
+}
+main :is(.management,#broker-policy) :is(p,h3,details,button) { margin-block: .5rem; }
+main :is(.management,#broker-policy,.fleet-attention) :is(input:not([type=checkbox],[type=radio]),select,textarea),
+main :is(.management,#broker-policy) button:not(.primary,.quiet) {
+  color-scheme: dark;
+  font: inherit;
+  color: #d5e7f7;
+  background: #121620;
+  border: 1px solid #475167;
+  padding: .65rem .75rem;
+  border-radius: 6px;
+}
+main :is(.management,#broker-policy) button:not(.primary,.quiet):enabled:hover { background: #304761; }
+main :is(.management,#broker-policy) input:is([type=checkbox],[type=radio]) { width: auto; }
+main #servers > details { margin-block: 10px; padding-block: 12px; }
+main #servers > details > summary { font-weight: 600; }
+main .ci-health-filter { border: 1px solid #3a4051; border-radius: 8px; color-scheme: dark; }
+main :is(.ci-health,.commissioning) tbody th { text-transform: none; font-size: 12px; color: #c4e6fa; }
+main :is(.ci-health,.commissioning) th { letter-spacing: normal; }

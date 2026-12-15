@@ -1,0 +1,172 @@
+# Operator handbook and CJ commissioning handoff
+
+Use **Commissioning** after connecting to the TLS admin listener. The gateway
+prepares the installation. The active writer controls admission. Never run
+both as owners of the same ledger. A browser draft grants no capacity.
+
+## One installation, several repositories
+
+1. In the owning personal account or organization, create a private GitHub.com
+   App with repository **Metadata read** only and webhooks off. Install for
+   **Only select repositories**. Keep Actions observation and stock GARM
+   registration on their own credentials. Follow the [catalog setup](github-repository-catalog.md#configuration-and-custody)
+   to pin the App, installation, owner ID and type, RSA public key and CA
+   bundle in `admin.github_repository_catalog`. Check the private configuration
+   with `capacity-gateway --config "$GATEWAY_CONFIG" --allow-github-repository-catalog --check-config`
+   plus required site flags. Enable the same flag on the commissioning gateway.
+   This check is local. Every authorized gateway admin reader can see the selected metadata.
+2. **Repository catalog → Load repository catalog**. Search and tick multiple
+   rows, then **Check and add selected**. Each choice gets a fresh identity,
+   archive and disabled check. Inspect blocked entries individually. Compare
+   numeric IDs before continuing. The checklist is temporary. Refreshing the
+   catalog clears it. A read failure clears it too.
+3. Check stock GARM for the existing repository first. If absent, have the
+   GARM administrator register it once using the approved native credential.
+   Record the returned UUID. In **Servers → Add an SSH server configuration**
+   load the approved setup target and inspect **Stock GARM repository handoff**.
+   Select the commissioned UUID. Review and confirm the link or use
+   **Check verified repository link**. Check the owner and repository IDs,
+   names and native credential. A name match alone cannot establish identity.
+   Stock v0.2.2 lacks the immutable registration receipt needed for safe automatic creation.
+4. **Servers** also supports inspection of allowlisted connections. For a new
+   target, check its approved SSH identity and setup status before requesting
+   installation. Inspect before applying any reviewed setup. Load discovery
+   profiles, discover the approved connector, verify CPU, RAM and the backing
+   storage, leave host reserves and enroll paused. A project quota, root
+   filesystem reading and available runner storage answer different questions.
+   Resolve missing storage evidence on the host. A zero disk ceiling supplies no protection.
+5. **Runner profiles** offers editable small, medium, heavy and custom sizes.
+   Review the desired mix for each server. The total for each dimension is
+   the sum of count times size. Compare it with the host budget and current
+   reservations. Do not add desired counts to reservations that may already
+   implement them. Saving a mix replaces shared profile definitions. Existing
+   mappings keep their captured revisions. Inspect profile changes separately.
+6. Stage a disabled stock pool for each approved repository, server and slot.
+   Review the original IDs, approved workflow definitions and exact size.
+   On an active writer use **Repositories → Commissioned pools** for approved
+   enrollment bundles and outer groups. Use **Scaling groups** for shared
+   limits and membership. Where the same console holds verified links and
+   saved pools, **Assign selected pools to this draft group** includes only
+   those current pools. Across consoles compare UUIDs and choose the matching
+   pools explicitly. No browser selection or management token crosses consoles.
+7. Set shared CPU, RAM, disk and runner limits, per-size ceilings, repository
+   concurrency and pool maxima. Higher priorities go first, with aging for
+   waiting work and weighted fairness among equals. Start with equal weights.
+   Review changes and save. Load the scaling summary to compare policy,
+   upstream settings and retained charges. Review holds in **Commissioning**.
+   A group change can require fresh inventory and zero affected charges.
+8. Only after authorization, **Load commissioned pools** on the writer.
+   Review the exact route, profile, maximum and audit reason. Use **Review
+   first-generation capacity → Enable first-generation reservation** or
+   **Review pool capacity → Enable pool placements** as offered. Use the
+   separate management credential. Verify the audit receipt and reload scopes.
+   For first birth the GARM administrator then enables the exact native pool
+   with minimum idle zero. The writer checks the enabled pool and approved
+   demand again. A configured maximum never guarantees a placement.
+
+**Resume safely.** Reconnect to the same authority, check the original
+operation receipt before retrying an uncertain write, reload setup status,
+repeat catalog selection and read back existing links, pools, groups and
+writer scopes. Discard stale reviews. Never replace an uncertain original.
+For a new installation use the [no-prestage procedure](../deploy/guarded-dir/OPERATOR_RUNBOOK.md#start-an-unattended-deployment-with-no-staged-allocations).
+An existing active writer uses [fleet expansion](admin-ui.md#expanding-and-contracting-an-active-fleet).
+
+**Membership changes.** Use the account's Installed GitHub Apps → Configure
+to add repositories and refresh the catalog. For removal, pause and drain
+including registered idle runners, retain authoritative readers, reconcile,
+review detachment, check sibling routes and complete native removal before
+withdrawing GitHub access. Re-pin replacement installations and keys.
+Unexpected loss of access leaves uncertain capacity charged.
+
+## Operating the console
+
+| Surface | Decision and recovery |
+| --- | --- |
+| Overview | Compare declared ceilings with reservations. Read observed job counts separately. Check the latest waiting decision, exact job, pool, host and time before acting. A queue alone cannot identify the cause. |
+| Servers | Inspect connection, freshness, reserves and storage. Check OS history separately from charged runner resources. A stale or unhealthy host requires a fresh trusted reading. |
+| Repositories | Inspect verified registration, pool settings and placement receipts. Disabled pools and absent inventory need different corrective actions. |
+| Scaling groups | Check parent and child headroom, host eligibility, profile mapping and shared charges. At a binding cap wait for proven retirement or review a budget change. |
+| Runner profiles | Compare the theoretical mix with current reservations. Only the writer can decide usable capacity against all constraints at admission. |
+| Jobs | Load a timing snapshot. Inspect the exact attempt, steps and assignment. Confirm current GitHub status separately when the snapshot is old. |
+| Analytics | Filter by UTC observation date, repository, workflow, IDs, server and size. Rank by cumulative runner time or P95 execution and queue delay. Export filtered job detail as JSON. Preserve the file privately, since browser expiry cannot revoke a download. |
+| Settings | Tune local warning thresholds. These preferences cannot authorize writes or change placement. |
+
+Workflow comparisons count distinct observed runs, retries and jobs within
+bounded detail. Parallel execution contributes runner time independently.
+Only endpoint measurements enter queue percentiles. Failure and cancellation
+use known job outcomes and exclude unknowns. Compare measured CPU with
+assigned CPU over covered intervals. Inspect RAM, disk and profile revision
+on the original assignment before right-sizing. Missing data stays unknown.
+Whole-server history exports the displayed observation window. Slot-minutes
+interpolate adjacent runner readings at most three minutes apart. They
+estimate fleet use on that server, never individual provisioning latency
+or exact idle duration. Exact durations need paired per-runner lifecycle
+timestamps absent from this read model. Authenticated JUnit ingestion
+remains separately deferred under [#268](https://github.com/ShortCipher5/garm-capacity-controller/issues/268).
+
+## What the source proves
+
+The [stock maximum preview](stock-scaling-release-boundary.md) is advisory.
+The following trace covers the separate, default-off guarded DIR candidate.
+The [integration record](product-integration-919.md) covers #917, #919,
+#926 and #927. [#937](https://github.com/ShortCipher5/garm-capacity-controller/pull/937)
+permits prospective startup, with the actual generation still requiring proof.
+Commit `312dd60e` connects verified selections to draft groups.
+
+| Transition | Implementation |
+| --- | --- |
+| GitHub queues a workflow, GARM exposes demand | [Scoped demand](../internal/garmapi/demand.go#L248), [approved queued work](../internal/laneprovision/demand_garm_linux.go#L67) |
+| Choose fitting work and reserve before effects | [Lane selection](../internal/brokerinput/lane_selection_linux.go#L17), [writer review](../internal/tier1writer/guarded_dir_lane_reserve_linux.go#L270), [SQLite reservation](../internal/admission/guarded_dir_lane_reservation_linux.go#L205) |
+| Provision a generation and attach the proven route | [Durable host sequence](../internal/laneprovision/lane_linux.go#L187), [birth](../internal/nativeapi/guarded_dir_birth_linux.go#L52), [attachment](../internal/tier1writer/guarded_dir_lane_attach_linux.go#L340) |
+| Stock provider creates and starts, runner registers, GitHub assigns and executes | [Grant, profile and bootstrap checks](../internal/tier1writer/guarded_dir_provider_linux.go#L103), [original owner](../internal/tier1writer/guarded_dir_owner_service_linux.go#L32), [registration](../internal/garmapi/running_registration.go#L75), [assignment reader](../internal/tier1writer/site_assignments_linux.go#L41) |
+| Completion, stock delete, retirement and successor | [Provider lifecycle](../internal/tier1writer/guarded_dir_provider_lifecycle_linux.go#L132), [retirement](../internal/tier1writer/guarded_dir_linux.go#L882), [independent evidence and single release](../internal/admission/guarded_dir_release_linux.go#L103), [next demand](../internal/laneprovision/prod_linux.go#L617) |
+
+[Two-repository provider turnover](../internal/tier1writer/guarded_dir_allocator_turnover_linux_test.go#L17)
+and [two-host first birth and turnover](../internal/tier1writer/unattended_turnover_linux_test.go#L170)
+exercise local fixtures. Completion, an absent list row, a timeout or restart
+alone cannot release capacity. The latter test checks a blocked successor,
+repeat release and sealing of the original. Neither test runs real GitHub jobs.
+
+## CJ's remaining installed decisions
+
+The [last #907 checkpoint](https://github.com/ShortCipher5/garm-capacity-controller/issues/907#issuecomment-7692820284)
+postdates closure. It records two disposable hosts with image and role
+artifacts, isolated peer connectivity and test-role TLS. It explicitly records
+no workflow execution. Carry the outstanding acceptance criteria forward.
+Use existing evidence where valid and coordinate with the current site operator.
+
+1. Confirm [#904](https://github.com/ShortCipher5/garm-capacity-controller/issues/904)
+   authority, exact revision, independent identities, pins, image provenance,
+   credential custody, protected readers, original checkpoints and approved
+   evidence destination. Check installation, upgrade, readiness import and
+   rejection of mismatches. Preserve pending work and the existing writer.
+2. Confirm both host boots, inventory, repository registrations and disabled
+   pools. Capture the [baseline and installed cases](../deploy/guarded-dir/OPERATOR_RUNBOOK.md#commission-and-capture-baseline).
+   Check first birth and A1 → B → A2 under one shared slot without staged
+   replacements. Retain exact attempts, registrations, original receipts,
+   physical create/start, completion, retirement and one release per original.
+3. Separately verify concurrent mixed sizes with independent commissioned
+   slots, shared limits, headroom, competing demand and held siblings. Default
+   DIR permits one live allocation per host. Test cold versus eligible
+   unregistered preparation (0 or 1, fully charged). Keep registered idle zero
+   on guarded routes. Test registered idle only on [eligible stock routes](stock-idle-eligibility.md).
+4. Check observed resource attribution, coverage, expiry, revocation and
+   monitor rotation. Verify loss of acknowledgement, restart, withdrawal,
+   drain, detach, stale proof and rollback with unresolved resources charged.
+   Use a consistent SQLite backup and disabled restore rehearsal. Keep ZFS
+   disabled pending its separate [#892](https://github.com/ShortCipher5/garm-capacity-controller/issues/892) decision.
+5. Obtain independent review and the owner's [#53 production decision](https://github.com/ShortCipher5/garm-capacity-controller/issues/53)
+   for the revision, old-writer fencing, staged rollout, monitoring, stop
+   conditions and rollback. Nothing in this handbook authorizes activation.
+
+## Interface review
+
+[Chromium fixture](../web/e2e/operator-review.spec.js) with two synthetic
+servers and three catalog entries. These captures contain no site evidence.
+
+| View | Before | After |
+| --- | --- | --- |
+| Overview | [Desktop](operator-review/before-overview-1440.png) | [Desktop](operator-review/after-overview-1440.png) |
+| Servers | [Mobile](operator-review/before-servers-390.png) | [Mobile](operator-review/after-servers-390.png) |
+| Repository catalog | [Desktop](operator-review/before-github-repository-catalog-1440.png) | [Desktop](operator-review/after-github-repository-catalog-1440.png) |
+| Commissioning and reports | New views | [Commissioning](operator-review/after-commissioning-1440.png) · [Analytics](operator-review/after-analytics-1440.png) |

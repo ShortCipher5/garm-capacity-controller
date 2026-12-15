@@ -50,7 +50,7 @@ and writer approvals retain their separate credentials and permissions.
 
 `--check-config` verifies only local inputs and pins and makes no GitHub calls.
 Startup constructs the bounded reader without using the signer against
-GitHub. An operator clicks **Load repository catalog** or **Review repository**
+GitHub. An operator clicks **Load repository catalog**, **Check and add selected** or **Review repository**
 to make a scoped read; the dedicated issuer verifies the exact installation
 and owner before requesting a Metadata-read-only credential, as described
 in [the catalog issuer](github-app-catalog-issuer.md). Use an approved
@@ -73,8 +73,11 @@ the catalog is unavailable; it is not reported as an empty healthy list.
    console. If the catalog is missing, check the listener, configuration
    and flag on the gateway.
 2. Connect with the gateway admin read credential. Open **Repository catalog**
-   → **Load repository catalog**. Select a row, **Review repository**, verify
-   owner and repository IDs, then **Add to onboarding checklist**. Repeat.
+   → **Load repository catalog**. Search, tick multiple repositories and choose
+   **Check and add selected**. The console checks each identity in turn and
+   excludes changed, archived or disabled repositories. For individual details,
+   select a row, **Review repository**, verify owner and repository IDs, then
+   **Add to onboarding checklist**.
    This list stays in the current view only. A changed identity needs a new
    listing. Resolve archived or disabled status before proceeding.
 3. Verify current access and the exact registration in stock GARM. If new,

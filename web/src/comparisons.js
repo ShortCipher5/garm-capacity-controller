@@ -1,0 +1,85 @@
+import {ciAttemptKey, ciJobKey} from "./ci-health-client.js";
+import {ciWorkflowKey} from "./ci-health-counts.js";
+import {repositoryKey, matchesAttempt, matchesJob} from "./ci-health-filters.js";
+import {assignmentStats} from "./ci-health-assignment-trends.js";
+
+// The same job can appear in the current feed, retained detail and assignment
+// history. Never join by runner name, label or proximity in time.
+export function compareJobs(attempts, recorded, filter, byWorkflow) {
+  const groups = new Map();
+  const jobs = new Map();
+  function observe(a) {
+    const key = byWorkflow ? ciWorkflowKey(a) : repositoryKey(a);
+    if (!groups.has(key)) groups.set(key, {key, runs:new Set(), attempts:new Set(), jobs:[]});
+    const group = groups.get(key);
+    group.runs.add(ciWorkflowKey(a)+":"+a.run_id);
+    group.attempts.add(ciAttemptKey(a));
+    return group;
+  }
+  function job(a,id) {
+    const group = observe(a);
+    const key = ciJobKey(a,id);
+    if (!jobs.has(key)) {
+      const row = {source:a.source,repository_id:a.repository_id,workflow_id:a.workflow_id,
+        run_id:a.run_id,attempt:a.attempt,job_id:id};
+      group.jobs.push(row);
+      jobs.set(key,row);
+    }
+    return jobs.get(key);
+  }
+  for (const a of attempts) {
+    observe(a);
+    for (const j of a.jobs) {
+      const row = job(a,j.id);
+      if (row.observed_at && Date.parse(a.observed_at) < Date.parse(row.observed_at)) continue;
+      Object.assign(row,{observed_at:a.observed_at,status:j.status,conclusion:j.conclusion,
+        queue:j.queue,waiting:j.waiting,execution_ns:j.execution?.nanoseconds});
+    }
+  }
+  for (const a of recorded) {
+    if (!matchesAttempt(a,filter) || !matchesJob(a.job_id,a,filter)) continue;
+    const row = job(a,a.job_id);
+    if (row.execution_ns && a.execution && row.execution_ns !== a.execution.nanoseconds ||
+        row.conclusion && a.conclusion && row.conclusion !== a.conclusion) {
+      row.assignment_conflict = true;
+      continue;
+    }
+    row.assignment_observed_at = a.observed_at;
+    row.profile = a.profile;
+    row.revision = a.revision;
+    row.allocated_millicpu = a.allocated_millicpu;
+    row.measured = a.measured_runner_allocation;
+    if (a.completed_at || !row.status) {
+      row.status = a.completed_at ? "completed" : "running";
+      row.execution_ns = a.execution?.nanoseconds;
+      row.conclusion ??= a.conclusion;
+      delete row.waiting;
+    }
+  }
+  return [...groups.values()].map(({key,runs,attempts,jobs}) => {
+    const times = jobs.filter(j=>j.execution_ns).map(j=>BigInt(j.execution_ns));
+    const queue = jobs.filter(j=>j.queue?.basis==="observed_endpoints").map(j=>BigInt(j.queue.nanoseconds));
+    let measured = 0n, allocated = 0n, coverage = 0;
+    for (const j of jobs) {
+      const cpu = j.measured?.cpu;
+      if (cpu?.average_millicpu === undefined || !BigInt(j.allocated_millicpu)) continue;
+      measured += BigInt(cpu.average_millicpu)*BigInt(cpu.covered_ns);
+      allocated += BigInt(j.allocated_millicpu)*BigInt(cpu.covered_ns);
+      coverage++;
+    }
+    const known = jobs.filter(j=>j.conclusion);
+    const rate = result => known.length ? (100*known.filter(j=>j.conclusion===result).length/known.length).toFixed(1)+"%" : "—";
+    return {key,runs:runs.size,attempts:attempts.size,jobs,known:known.length,
+      failure:rate("failure"),cancelled:rate("cancelled"),queue:assignmentStats(queue),
+      execution:assignmentStats(times),total:times.length ? times.reduce((a,b)=>a+b) : undefined,
+      cpu:allocated ? Number(measured*1000n/allocated)/10+"%" : "—",coverage};
+  });
+}
+
+export function downloadHistory(filename, data) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(data)],{type:"application/json"}));
+  link.download = filename;
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+}

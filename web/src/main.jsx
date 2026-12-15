@@ -14,6 +14,7 @@ import React, { useEffect, useRef, useState, useMemo, useCallback } from "react"
 import { createRoot } from "react-dom/client";
 import { ReadSession, SessionEnded } from "./client.js";
 import "./style.css";
+import {Commissioning} from "./commissioning.jsx";
 import { OnboardingPreflight } from "./onboarding.jsx";
 import { GarmManagement } from "./garm-management.jsx";
 import { ScalingLimitsSummary } from "./scaling-limits.jsx";
@@ -66,6 +67,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
   const entityReaders = useMemo(() => typeof readEntityInventory === "function" ? createEntityInventoryReader(readEntityInventory) : {}, [readEntityInventory]);
   const [settings, setSettings] = useWarningPreferences();
   const [activity, setActivity] = useState(null);
+  const [scopeObservation,setScopeObservation] = useState(null);
   const [groupObservation, setGroupObservation] = useState(null);
   const [hostFilter, setHostFilter] = useState("all");
   const monitor = useOverviewMonitor(data, busy, poll);
@@ -91,7 +93,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
       <main id="overview">
         <div className="topline">
           <span>
-            Control plane <b>/</b> Ledger snapshot
+            Fleet <b>/</b> Capacity and activity
           </span>
           <button className="quiet" onClick={disconnect}>
             Disconnect
@@ -102,8 +104,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
             <div className="eyebrow">CAPACITY MANAGEMENT</div>
             <h1>Allocation overview</h1>
             <p className="subtitle">
-              Durable reservations and inventory across configured hosts and
-              pools.
+              Reservations across servers and pools.
             </p>
           </div>
           <button className="quiet" disabled={busy} onClick={refresh}>
@@ -123,6 +124,9 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
           <Usage allocation={data.global} metric />
         </div>
         <FleetSummary data={data} historyAvailable={showCIHealth} activity={!monitor.interrupted && activity?.read === readCIHealth ? activity : null} />
+        <Commissioning scopes={!monitor.interrupted && scopeObservation?.overview===data ? scopeObservation.view : null}
+          writer={data.fleet_console && typeof readFleetScopes==="function"} data={data} hosts={monitor.hosts} catalog={showRepositoryCatalog} interrupted={monitor.interrupted}
+          canRead={typeof readScalingSummary === "function"} scaling={!monitor.interrupted && groupObservation?.overview === data ? groupObservation.summary : null} />
         <SetupGuide data={data} />
         <FleetAttention hosts={monitor.hosts} groupReaderAvailable={typeof readScalingSummary === "function"} data={data} settings={settings} setSettings={setSettings} scaling={!monitor.interrupted && groupObservation?.overview === data ? groupObservation.summary : null} />
         {data.guarded_inventory_hold && <div className="notice" role="status"><strong>Admission paused for inventory</strong><span>{({
@@ -147,10 +151,13 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
           </span>
         </div>
         {!data.fleet_console && <AllocatorStatus read={readAllocatorStatus} />}
+        <div id="jobs">{!showCIHealth && <section className="card commissioning"><h2 id="analytics">Jobs and analytics</h2>
+          <p>Workflow history unavailable. Ask the administrator to configure an approved timing source. <a href="#servers">Inspect server readings</a> separately.</p></section>}
         {showCIHealth && <CIHealthPanel enabled={ciHealthAvailable} read={readCIHealth} onActivity={setActivity} />}
+        </div>
         {showCISizing && <CISizingPanel enabled={ciHealthSizingAvailable} read={readCISizing} />}
         <Lifecycle data={{...data, hosts:monitor.hosts}} readRetirementStatus={data.fleet_console ? undefined : readRetirementStatus} />
-        {(data.garm_management_available || data.stock_repository_handoff_id || data.stock_repository_handoff_ids?.length || data.fleet_console || data.fleet_policy_generation) && <GarmManagement refresh={refresh} readFleetScopes={readFleetScopes} fleetConsole={data.fleet_console} fleetGeneration={data.fleet_policy_generation} readBrokerPolicy={readBrokerPolicy} readPoolMappings={readPoolMappings} readProfiles={readProfiles} read={readGarm} readRepositoryPreactivation={readRepositoryPreactivation} readDisabledPoolStage={readDisabledPoolStage} readRepositoryLifecycle={readRepositoryLifecycle} stockRepositoryID={data.stock_repository_handoff_id} stockRepositoryIDs={data.stock_repository_handoff_ids} {...entityReaders} />}
+        {(data.garm_management_available || data.stock_repository_handoff_id || data.stock_repository_handoff_ids?.length || data.fleet_console || data.fleet_policy_generation) && <GarmManagement onReadback={view => setScopeObservation({overview:data,view})} refresh={refresh} readFleetScopes={readFleetScopes} fleetConsole={data.fleet_console} fleetGeneration={data.fleet_policy_generation} readBrokerPolicy={readBrokerPolicy} readPoolMappings={readPoolMappings} readProfiles={readProfiles} read={readGarm} readRepositoryPreactivation={readRepositoryPreactivation} readDisabledPoolStage={readDisabledPoolStage} readRepositoryLifecycle={readRepositoryLifecycle} stockRepositoryID={data.stock_repository_handoff_id} stockRepositoryIDs={data.stock_repository_handoff_ids} {...entityReaders} />}
         {typeof readScalingSummary === "function" && <ScalingLimitsSummary overview={data} follow={monitor.enabled && !monitor.interrupted} read={readScalingSummary} onObservation={summary => setGroupObservation({ overview: data, summary })} />}
         {showRepositoryCatalog && <RepositoryCatalog read={readRepositoryCatalog} />}
         {data.onboarding_preflight_available && <OnboardingPreflight read={readOnboarding} />}

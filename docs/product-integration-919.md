@@ -4,6 +4,11 @@ This record covers local source checks on the integration branch. A component
 test identifies the behavior exercised in that fixture. It cannot certify a
 site, authorize rollout or replace checks on the final revision.
 
+The [operator handoff](operator-handbook.md#cjs-remaining-installed-decisions)
+reconciles the later #907 closure with its outstanding installed criteria.
+The final checkpoint reports no workflow execution. The engineering record
+and the issue state cannot substitute for original installed receipts.
+
 ## Portfolio reconciliation
 
 The checkout started behind the December candidates. The integration branch

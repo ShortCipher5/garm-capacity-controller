@@ -770,7 +770,7 @@ function StockRepositoryHandoff({target, blocked}) {
         // Bind only the exact checklist row present when this read began.
         const match = selection.find(row => matchesHandoff(row, view));
         setPlan(rows => rows.map(row => {
-          if (row === match) return {...row, registration:view.repository_id, handoffTarget:target.target_id};
+          if (row === match) return {...row, registration:view.repository_id, registrationObservedAt:view.observed_at, handoffTarget:target.target_id};
           if (row.registration === view.repository_id && !matchesHandoff(row, view)) {
             const {registration, handoffTarget, ...identity} = row;
             return identity;

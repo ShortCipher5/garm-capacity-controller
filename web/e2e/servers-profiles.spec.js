@@ -295,7 +295,7 @@ test("runner-size profile CRUD uses the actual eligible-host estimates", async (
   await connect(page);
   const snapshot = await (await overview).json();
   const enabled = snapshot.hosts.find(host => host.id === "host-a").mode === "enabled";
-  await page.getByRole("link", { name: "Profiles", exact: true }).click();
+  await page.getByRole("link", { name: "Runner profiles", exact: true }).click();
   const profiles = page.locator("#profile-management");
   await profiles.getByRole("button", { name: "New profile", exact: true }).click();
   await profiles.getByLabel("Profile name", { exact: true }).fill("E2E-Bad");
@@ -343,7 +343,7 @@ test('profile controls follow admin capability and discard a draft on downgrade'
   if(route.request().method()!=='GET'){writes++;return route.abort();}
   return route.continue();
  });
- await page.getByRole('link',{name:'Profiles',exact:true}).click();
+ await page.getByRole('link',{name:'Runner profiles',exact:true}).click();
  await page.getByRole('button',{name:'Refresh snapshot',exact:true}).click();
  const panel=page.locator('#profile-management');
  await expect(panel.getByRole('button',{name:'New profile',exact:true})).toHaveCount(0);

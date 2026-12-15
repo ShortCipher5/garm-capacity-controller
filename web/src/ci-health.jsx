@@ -1,3 +1,4 @@
+import {Comparisons} from "./comparisons.jsx";
 import React, {useEffect, useId, useRef, useState} from "react";
 import {ciAttemptKey, ciHealthExpiry, ciHealthLease, ciHealthLeaseRemaining, ciHistoryLease, ciRetainedUsageLease, ciUsageLease, ciUsageExpiry, ciJobKey, ciStepKey, qualifiedCIJobURL, qualifiedCIRunURL, validateCIHealthSnapshot} from "./ci-health-client.js";
 import {ciHealthWorkflowCounts, ciWorkflowKey} from "./ci-health-counts.js";
@@ -276,7 +277,7 @@ function RetainedWorkflowCoverage({groups, history}) {
   </>;
 }
 
-export function CIHealthTiming({snapshot, now = Date.now(), canNavigate, showHistory = false, showUsage = false, showRetainedUsage = false, openJob, openRun}) {
+export function CIHealthTiming({snapshot, now = Date.now(), canNavigate, canExport, showHistory = false, showUsage = false, showRetainedUsage = false, openJob, openRun}) {
   const prefix = useId();
   const root = useRef(null);
   const [filter, setFilter] = useState(emptyWorkflowFilter);
@@ -330,7 +331,10 @@ export function CIHealthTiming({snapshot, now = Date.now(), canNavigate, showHis
           : snapshot.recorded_jobs ? <p className="muted">Recorded runner assignments include CPU, memory and bound disk measurements where the writer measured the original runner during the completed job.</p>
           : retainedUsage ? <p className="muted">Current timing has no resource attachments. Retained job readings appear within each workflow’s history.</p>
           : <p className="muted">Per-job CPU, memory, and disk usage are unavailable: no documented source proves the runner's original provider allocation. Timing alone cannot show resource use.</p>)}
-      {(live.length > 0 || archived.length > 0) && <WorkflowFilters recorded={snapshot.recorded_jobs?.jobs} attempts={[...safeLive, ...archived]} filter={filter} setFilter={setFilter} />}
+      <div id="analytics" />
+      {(live.length > 0 || archived.length > 0 || snapshot.recorded_jobs) && <WorkflowFilters recorded={snapshot.recorded_jobs?.jobs} attempts={[...safeLive, ...archived]} filter={filter} setFilter={setFilter} />}
+      <Comparisons attempts={[...saved,...attempts]} recorded={snapshot.recorded_jobs?.jobs || []} filter={filter}
+        observed={snapshot.observed_at} duration={displayDuration} allowed={canExport} />
       {live.length === 0 && <p>No attempts were included in this snapshot.</p>}
       {live.length > 0 && attempts.length === 0 && <p role="status">No current attempts match these filters.</p>}
       {attempts.length > 0 && <>
@@ -539,8 +543,17 @@ export function CIHealthPanel({enabled, read, onActivity = undefined}) {
   }
 
   if (!available) return null;
+  const historyVisible = snapshot && ciHealthLeaseRemaining(snapshot, historyLease) > 0;
+  const usageVisible = snapshot && ciHealthLeaseRemaining(snapshot, usageLease) > 0;
+  const retainedVisible = snapshot && ciHealthLeaseRemaining(snapshot, retainedUsageLease) > 0;
+  function exportAvailable() {
+    return currentView() && (!historyVisible || ciHealthLeaseRemaining(snapshot, historyLease) > 0) &&
+      (!usageVisible || ciHealthLeaseRemaining(snapshot, usageLease) > 0) &&
+      (!retainedVisible || ciHealthLeaseRemaining(snapshot, retainedUsageLease) > 0);
+  }
   return (
     <section className="card ci-health" id="ci-health" aria-labelledby="ci-health-heading">
+      {!snapshot && <div id="analytics" />}
       <div className="section-heading">
         <h2 id="ci-health-heading">CI Health</h2>
         <button type="button" disabled={state === "loading"} onClick={refresh}>{snapshot ? "Refresh timing snapshot" : "Load timing snapshot"}</button>
@@ -554,8 +567,8 @@ export function CIHealthPanel({enabled, read, onActivity = undefined}) {
       </div>
       {snapshot && ciHealthLeaseRemaining(snapshot, lease) > 0 && jobStatus && <p role="status">{jobStatus}</p>}
       {snapshot && ciHealthLeaseRemaining(snapshot, lease) > 0 && <CIHealthTiming key={current.generation} snapshot={snapshot}
-        showHistory={ciHealthLeaseRemaining(snapshot, historyLease) > 0} showUsage={ciHealthLeaseRemaining(snapshot, usageLease) > 0}
-        showRetainedUsage={ciHealthLeaseRemaining(snapshot, retainedUsageLease) > 0}
+        showHistory={historyVisible} showUsage={usageVisible}
+        showRetainedUsage={retainedVisible} canExport={exportAvailable}
         openJob={openJob} openRun={openRun} canNavigate={currentView} />}
     </section>
   );

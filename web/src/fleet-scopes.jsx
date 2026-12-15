@@ -10,12 +10,17 @@ function NativeStockHandoff({scope}) {
   return <p>After the writer enables first-generation capacity, the GARM administrator enables native pool <code>{scope.pool_id}</code> in repository <code>{scope.repository_id}</code> with minimum idle runners set to 0. The writer verifies the enabled pool and queued job before reserving capacity.</p>;
 }
 
-export function FleetScopes({read, generation, readMappings, readProfiles, readPolicy, onChanged}) {
-  const [view,setView] = useState(null), [review,setReview] = useState(null);
+export function FleetScopes({onReadback, read, generation, readMappings, readProfiles, readPolicy, onChanged}) {
+  const [view,setLocalView] = useState(null), [review,setReview] = useState(null);
   const [limit,setLimit] = useState("1"), [busy,setBusy] = useState(false), [message,setMessage] = useState("");
   const [pending,setPending] = useState(()=>pendingPolicyRequest(receiptScope));
   const token = useRef(null), active = useRef(null);
   useEffect(()=>()=>{active.current?.abort(); active.current=null;},[]);
+
+  function setView(next) {
+    setLocalView(next);
+    onReadback?.(next);
+  }
 
   async function load() {
     if (active.current) return;
@@ -63,7 +68,7 @@ export function FleetScopes({read, generation, readMappings, readProfiles, readP
     }
   }
 
-  return <section aria-label="Commissioned pools">
+  return <section id="commissioned-pools" aria-label="Commissioned pools">
     <h3>Commissioned pools</h3>
     <button className="quiet" type="button" disabled={busy} onClick={load}>Load commissioned pools</button>
     {view && (view.scopes.length ? <div className="table-wrap"><table>

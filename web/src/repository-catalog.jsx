@@ -13,6 +13,10 @@ export function RepositoryCatalog({ read }) {
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   const {plan, setPlan} = useRepositorySelection();
+  const [query, setQuery] = useState("");
+  const [picked, setPicked] = useState([]);
+  const [progress, setProgress] = useState("");
+  const visible = rows?.filter(r => (r.owner+"/"+r.name).toLowerCase().includes(query.trim().toLowerCase()));
   const candidate = rows?.find(row => row.id === selected);
   const changed = review && !matchesListing(candidate, review);
   const running = useRef(null);
@@ -21,19 +25,38 @@ export function RepositoryCatalog({ read }) {
     running.current = null;
   }, []);
 
-  async function request(id) {
+  async function request(id, batch = false) {
     if (running.current) return;
     const controller = new AbortController();
     running.current = controller;
     setBusy(true);
     setFailed(false);
     setReview(null);
-    if (id === undefined) {
+    setProgress("");
+    if (!batch && id === undefined) {
+      setPicked([]);
+      setQuery("");
       setPlan([]);
       setRows(null);
       setSelected("");
     }
     try {
+      if (batch) {
+        const accepted = [];
+        const blocked = [];
+        for (const row of picked) {
+          setProgress("Checking "+(accepted.length+blocked.length+1)+" of "+picked.length+"…");
+          const result = await read({id:row.id, signal:controller.signal});
+          if (running.current !== controller || controller.signal.aborted) return;
+          if (!matchesListing(row, result) || result.disabled || result.archived) blocked.push(row.owner+"/"+row.name);
+          else accepted.push(result.repository);
+        }
+        setPlan(previous => [...previous.filter(p => !picked.some(r => r.id === p.id)), ...accepted]);
+        setPicked([]);
+        setProgress(accepted.length+" added to the checklist."+(blocked.length ?
+          " Blocked after identity or access checks: "+blocked.join(", ")+". Refresh and review individually." : ""));
+        return;
+      }
       const result = await read({id, signal: controller.signal});
       if (running.current !== controller || controller.signal.aborted) return;
       if (id === undefined) setRows(result.repositories);
@@ -45,6 +68,7 @@ export function RepositoryCatalog({ read }) {
       }
     } catch {
       if (running.current === controller && !controller.signal.aborted) {
+        setProgress("");
         setFailed(true);
         setPlan([]);
       }
@@ -57,16 +81,42 @@ export function RepositoryCatalog({ read }) {
   }
 
   return <section id="github-repository-catalog" className="card management" aria-busy={busy}>
-    <h2>GitHub repository catalog</h2>
-    <p className="muted">Read-only view of repositories selected for the configured GitHub App. Registration is unavailable. This view cannot link repositories, change pools or enable scaling.</p>
+    <h2 id="catalog-start">GitHub repository catalog</h2>
+    <p className="muted">Choose repositories from one configured GitHub App installation. Registration is unavailable. Use stock GARM for registration and verify the result in Servers.</p>
     <p>Open <a href="https://github.com/settings/installations" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">personal GitHub App settings</a> or the owning organization’s Installed GitHub Apps and choose Configure. Save the selected repositories and refresh here. Removing access does not drain runners or unlink pools.</p>
     <button type="button" className="secondary" disabled={busy} onClick={() => void request(undefined)}>
       {rows === null ? "Load repository catalog" : "Refresh repository catalog"}
     </button>
+    {busy && <button type="button" className="quiet" onClick={() => {
+      running.current?.abort();
+      running.current = null;
+      setBusy(false);
+      setProgress("Read cancelled. No new selections added.");
+    }}>Cancel read</button>}
     {failed && <p role="alert">GitHub repository information is unavailable. No changes were made. Check the installation, selected access and gateway pins, then reload the catalog.</p>}
     {rows?.length === 0 && <p role="status">No repositories were observed in the configured installation. Check the repository selection in GitHub.</p>}
     {rows?.length > 0 && <>
       <p role="status">{rows.length} repositories observed. Review reads the selected repository again.</p>
+      <fieldset className="catalog-picker" disabled={busy}>
+        <legend>Build an onboarding checklist</legend>
+        <label>Find repositories <input type="search" value={query} onChange={e=>setQuery(e.target.value)} /></label>
+        <div className="catalog-results">
+          {!visible.length && <p>No match. Clear the search or check installation access.</p>}
+          {visible.map(row => {
+            const added = plan.some(p => p.id === row.id);
+            return <label key={row.id}><input type="checkbox" checked={added || picked.includes(row)}
+              disabled={added} onChange={e => {
+                setProgress("");
+                setPicked(e.target.checked ? [...picked,row] : picked.filter(p => p !== row));
+              }}/>{row.owner}/{row.name}{added && " · On checklist"}</label>;
+          })}
+        </div>
+        <button type="button" disabled={!picked.length} onClick={() => void request(undefined,true)}>Check and add selected ({picked.length})</button>
+        {picked.length > 0 && <button type="button" className="quiet" onClick={()=>setPicked([])}>Clear selection</button>}
+        {picked.some(r => !visible.includes(r)) && <p>Also selected outside this search: {picked.filter(r => !visible.includes(r)).map(r => r.owner+"/"+r.name).join(", ")}</p>}
+      </fieldset>
+      <p role="status">{progress}</p>
+      <h3>Inspect one repository</h3>
       <label htmlFor="github-repository-candidate">Repository</label>
       <select id="github-repository-candidate" value={selected} disabled={busy} onChange={(event) => {
         setSelected(event.target.value);
@@ -86,7 +136,7 @@ export function RepositoryCatalog({ read }) {
       {changed ? <p>Identity changed since listing. Refresh the catalog and verify the new details.</p>
         : review.archived || review.disabled ? <p>Onboarding blocked. Resolve the archived or disabled state in GitHub and review again.</p>
         : <button type="button" disabled={busy || plan.some(row => row.id === selected)}
-            onClick={() => setPlan([...plan, review.repository])}>Add to onboarding checklist</button>}
+            onClick={() => { setPicked(picked.filter(p => p.id !== selected)); setPlan([...plan, review.repository]); }}>Add to onboarding checklist</button>}
     </div>}
     {plan.length > 0 && <section aria-label="Repository onboarding checklist">
       <h3>Onboarding checklist ({plan.length})</h3>

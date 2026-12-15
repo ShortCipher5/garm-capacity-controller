@@ -642,7 +642,7 @@ export function Servers({ data, displayHosts = data.hosts, readOnboarding, readU
       {data.management_enabled && <ConnectionManager onChanged={()=>{setResults({});setEnrolling("");setProfiles(null);setLoadedForHint(null)}} />}
       <div className="card management" id="server-discovery">
         <h2>Server discovery</h2>
-        <p>Read-only discovery runs against allowlisted onboarding profiles. It suggests a budget but never applies one: discovery never applies configuration. Explicit enrollment stays disabled or draining.</p>
+        <p>Choose an approved connection to inspect CPU, memory and storage. Read-only discovery never applies configuration. Enroll with a reviewed budget and keep placement disabled or draining.</p>
         <p className="drain-warning">No discovery observation is physical-hardware, whole-project, parent-quota or capacity qualification.</p>
         {discoveryHint && (loadedForHint!==discoveryHint
           ? <p>Load current discovery profiles to check the connector suggested by Add Server. No profile has been selected.</p>

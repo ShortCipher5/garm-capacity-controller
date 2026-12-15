@@ -21,3 +21,39 @@ export function validateFleetHistory(points) {
   }
   return points;
 }
+
+// Trapezoidal estimate across adjacent fresh readings only. Never carry
+// a slot count over an outage or count a repeated observation twice.
+export function sampledSlots(points) {
+  let previous, watermark = -Infinity, duration = 0;
+  const totals = {active:0, idle:0, provisioning:0};
+  for (const point of points) {
+    const at = Date.parse(point.runner_observed_at);
+    if (!point.runner_states || !Number.isFinite(at) || at <= watermark ||
+        Date.parse(point.sampled_at) - at > 60_000) {
+      previous = undefined;
+      continue;
+    }
+    const delta = at - watermark;
+    if (previous && delta <= 180_000) {
+      duration += delta;
+      for (const key of Object.keys(totals)) totals[key] += (previous[key]+point.runner_states[key])*delta/120_000;
+    }
+    watermark = at;
+    previous = point.runner_states;
+  }
+  return {duration,...totals};
+}
+
+// Export known numeric readings only. Validation allows forward-compatible
+// fields, which do not belong in a downloaded operator report.
+export function serverHistoryExport(points) {
+  const fields = (row,keys) => row && Object.fromEntries(keys.filter(k=>metricInteger(row[k])).map(k=>[k,row[k]]));
+  return points.map(point => ({
+    sampled_at:point.sampled_at,
+    os:fields(point.os,["observed_unix_ms", ...osKeys]),
+    runner_observed_at:point.runner_states ? point.runner_observed_at : undefined,
+    runner_states:fields(point.runner_states,runnerKeys),
+    charged:fields(point.charged,["cpu_millis","ram_mib","disk_mib","runners"]),
+  }));
+}

@@ -26,7 +26,7 @@ function PoolDisableChoice({ enabled }) {
     <p>Leave unchecked to keep the pool enabled.</p></>;
 }
 
-export function GarmManagement({ read, readEntities = undefined, readEntityPools = undefined, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle, readBrokerPolicy, readFleetScopes, readPoolMappings, readProfiles, stockRepositoryID, stockRepositoryIDs, fleetGeneration, fleetConsole, refresh }) {
+export function GarmManagement({ onReadback, read, readEntities = undefined, readEntityPools = undefined, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle, readBrokerPolicy, readFleetScopes, readPoolMappings, readProfiles, stockRepositoryID, stockRepositoryIDs, fleetGeneration, fleetConsole, refresh }) {
   const [snapshot,setSnapshot] = useState(null), [message,setMessage] = useState(""), [busy,setBusy] = useState(false), [review,setReview] = useState(null), [kind,setKind] = useState("pool"), [target,setTarget] = useState("");
   const [formEpoch,setFormEpoch] = useState(0), [draftDirty,setDraftDirty] = useState(false);
   const [conflictLatest,setConflictLatest] = useState(null);
@@ -211,7 +211,7 @@ export function GarmManagement({ read, readEntities = undefined, readEntityPools
     <h2>Repositories</h2>
     <p>Manage placements for the repository registrations commissioned on this writer. Native registration and removal use the verified GARM handoff.</p>
     {linkedRepositories}
-    {fleetConsole && readFleetScopes && <FleetScopes read={readFleetScopes} generation={fleetGeneration} readMappings={readPoolMappings} readProfiles={readProfiles} readPolicy={readBrokerPolicy} onChanged={refresh}/>}
+    {fleetConsole && readFleetScopes && <FleetScopes onReadback={onReadback} read={readFleetScopes} generation={fleetGeneration} readMappings={readPoolMappings} readProfiles={readProfiles} readPolicy={readBrokerPolicy} onChanged={refresh}/>}
     <CommissioningHandoff fleet={fleetConsole} repository/>
   </section>;
   return <section className="card management" id="garm-management">

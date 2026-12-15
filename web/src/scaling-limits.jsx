@@ -26,7 +26,7 @@ const upstreamPoolStatus = {
   not_observed: "Pool absent from the authenticated settings snapshot",
 };
 
-function placementHoldLabel(code) {
+export function placementHoldLabel(code) {
   return Object.hasOwn(placementHolds, code) ? placementHolds[code] : "Placement held";
 }
 
