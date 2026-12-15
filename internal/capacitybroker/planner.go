@@ -123,7 +123,7 @@ type Snapshot struct {
 // CandidateReview describes the first queued round before any new placement.
 // Rank is a pool rank. An augmenting path can change the final job correlation.
 type CandidateReview struct {
-	// Hosts explains the first queued winner's destinations when PreserveSoleFits is enabled.
+	// Hosts explains the first queued winner and its equivalent single-host templates when PreserveSoleFits is enabled.
 	Hosts   map[string]HostReview `json:",omitempty"`
 	Rank    int64
 	Reasons []string
@@ -143,7 +143,7 @@ type Review map[string]*CandidateReview
 
 type Options struct {
 	// PreserveSoleFits prefers destinations that strand fewer sole-host
-	// candidates. This advisory experiment affects queued host choice only.
+	// candidates. Applies to queued hosts and equivalent single-host templates.
 	PreserveSoleFits bool    `json:"-"`
 	Review           *Review `json:"-"`
 	Now              time.Time
@@ -512,14 +512,17 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 				constrained = map[string][]string{}
 			}
 			var ranks map[string]placementRank
-			if opt.Review != nil && phase == 0 && len(out.Assignments) == 0 {
-				*opt.Review = Review{}
+			explain := opt.Review != nil && phase == 0 && len(out.Assignments) == 0
+			if explain || (constrained != nil && jobs != nil) {
 				ranks = map[string]placementRank{}
+			}
+			if explain {
+				*opt.Review = Review{}
 			}
 			for _, id := range keys {
 				p := s.Pools[id]
 				r := s.Repositories[p.Repository]
-				if ranks != nil {
+				if explain {
 					review := &CandidateReview{Idle: p.AvailableIdle}
 					(*opt.Review)[id] = review
 					block := func(reason string) { review.Reasons = append(review.Reasons, reason) }
@@ -613,7 +616,15 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 					best = rank
 				}
 			}
-			if ranks != nil {
+			if selected != "" && constrained != nil && jobs != nil && len(s.Pools[selected].Hosts) == 1 {
+				var review Review
+				if explain {
+					review = *opt.Review
+				}
+				selected = preferTemplate(s, jobs, selected, ranks, constrained, hosts, review)
+				host = s.Pools[selected].Hosts[0]
+			}
+			if explain {
 				ordered := make([]string, 0, len(ranks))
 				for _, id := range keys {
 					if _, ok := ranks[id]; ok {
@@ -621,6 +632,11 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 					}
 				}
 				sort.SliceStable(ordered, func(i, j int) bool { return ranks[ordered[i]].precedes(ranks[ordered[j]]) })
+				// An equivalent template may have won the physical tie-break.
+				if i := slices.Index(ordered, selected); i > 0 {
+					copy(ordered[1:i+1], ordered[:i])
+					ordered[0] = selected
+				}
 				for i, id := range ordered {
 					(*opt.Review)[id].Rank = int64(i + 1)
 				}
@@ -671,7 +687,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 			// candidate pools may overlap. Never move or discount existing charges.
 			// This bounded tie-break is not a maximum-packing guarantee.
 			var destinations map[string]HostReview
-			if constrained != nil && ranks != nil {
+			if constrained != nil && explain {
 				destinations = make(map[string]HostReview, len(p.Hosts))
 				(*opt.Review)[selected].Hosts = destinations
 			}
@@ -767,4 +783,69 @@ func hostReasons(target Host, used, size Resources, allowed bool) []string {
 		}
 	}
 	return reasons
+}
+
+// Commissioned lanes use separate single-host templates. Compare only
+// equally ranked, equally sized direct matches for the exact winning job.
+// Paths requiring reassignment retain the ordinary pool choice.
+func preferTemplate(s Snapshot, jobs *jobQueue, selected string, ranks map[string]placementRank, constrained map[string][]string, used map[string]Resources, review Review) string {
+	path := jobs.path(selected)
+	if len(path) != 1 {
+		return selected
+	}
+	row := path[0].row
+	p, best := s.Pools[selected], ranks[selected]
+	candidates := jobs.rows[row].Candidates
+	if len(candidates) < 2 {
+		return selected
+	}
+	bestLoss := math.MaxInt
+	losses := map[string]int{}
+	counted := map[string]bool{}
+	for _, id := range candidates {
+		other := s.Pools[id]
+		rank, ok := ranks[id]
+		if !ok || len(other.Hosts) != 1 || other.Repository != p.Repository || other.Size != p.Size || other.SizeProfile != p.SizeProfile || rank.precedes(best) || best.precedes(rank) {
+			continue
+		}
+		if next := jobs.path(id); len(next) != 1 || next[0].row != row {
+			continue
+		}
+		h := other.Hosts[0]
+		loss, seen := losses[h]
+		if !seen {
+			after, _ := add(used[h], p.Size)
+			for _, pool := range constrained[h] {
+				if fits(after, s.Pools[pool].Size, s.Hosts[h].Budget) {
+					continue
+				}
+				// Alternative templates of this job alone create no independent
+				// demand. Count each pool at most once, even with several jobs.
+				if jobs.path(pool)[0].row != row || jobs.hasOtherDemand(pool, row) {
+					counted[pool] = true
+					loss++
+				}
+			}
+			losses[h] = loss
+		}
+		if counted[id] {
+			loss-- // The chosen pool itself is excluded from HostReview.
+		}
+		if review != nil {
+			review[id].Hosts = map[string]HostReview{h: {LostSoleFits: loss}}
+		}
+		if loss < bestLoss {
+			bestLoss, selected = loss, id
+		}
+	}
+	return selected
+}
+
+func (q *jobQueue) hasOtherDemand(pool string, winner int) bool {
+	for _, row := range q.byPool[pool] {
+		if row != winner && !q.done[q.rows[row].ID] {
+			return true
+		}
+	}
+	return false
 }

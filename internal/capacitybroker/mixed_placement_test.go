@@ -164,3 +164,37 @@ func TestPreserveSoleFitsSharedHostsAfterJobMatch(t *testing.T) {
 		t.Fatalf("independent local demand %+v %+v %v", plan, review["flex"], err)
 	}
 }
+
+func TestPreserveSoleFitsTemplateConstraints(t *testing.T) {
+	s, o, jobs := mixedPlacementFixture()
+	o.PreserveSoleFits = true
+	wide := s.Pools["flex"]
+	wide.Hosts = []string{"wide"}
+	s.Pools["flex"] = wide
+	local := s.Pools["local"]
+	local.Repository = wide.Repository
+	s.Pools["local"] = local
+	jobs[0].Candidates = []string{"local", "flex"}
+	jobs = jobs[:2]
+	check := func(t *testing.T, first string, count int) {
+		t.Helper()
+		plan, err := BuildForJobs(s, o, jobs)
+		if err != nil || len(plan.Assignments) != count || plan.Assignments[0].Pool != first {
+			t.Fatalf("want %s and %d assignments, got %+v %v", first, count, plan, err)
+		}
+	}
+	check(t, "local", 2)
+	wide.StockPriority = 1
+	s.Pools["flex"] = wide
+	check(t, "flex", 1)
+	wide.StockPriority = 0
+	s.Pools["flex"] = wide
+	host := s.Hosts["worker"]
+	host.AcceptNew = false
+	s.Hosts["worker"] = host
+	check(t, "flex", 1)
+	host.AcceptNew = true
+	s.Hosts["worker"] = host
+	jobs[0].Candidates = []string{"flex"}
+	check(t, "flex", 1)
+}

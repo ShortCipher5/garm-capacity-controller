@@ -185,6 +185,9 @@ func stockPlanWithClaims(capacity capacitybroker.Snapshot, policy admission.Brok
 	}
 	hash := sha256.Sum256(raw)
 	capacity.Revision = hex.EncodeToString(hash[:])
+	if policy.Placement != "" {
+		opt.PreserveSoleFits = policy.Placement == admission.PlacementPreserveSoleFits
+	}
 	if chronological {
 		return capacitybroker.BuildForStockScaling(capacity, opt, jobs, idleOnly)
 	}
