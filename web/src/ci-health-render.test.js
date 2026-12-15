@@ -46,6 +46,13 @@ test("native timing shows only verified evidence and explicitly guarded navigati
     const snapshot = {state: "observed", observed_at: observed, timing: {attempts: [first, previous]}};
     const render = (value, at = now) => renderToStaticMarkup(React.createElement(CIHealthTiming, {snapshot: value, now: at, openRun: () => {}}));
     const html = render(snapshot);
+    assert.doesNotMatch(html, /Cold start and standby sensitivity|Job evidence and resource trends/);
+    const recorded = {...common, attempt: "2", job_id: first.jobs[1].id, runner_id: "77",
+      server: "host-a", profile: "small", revision: "1", started_at: observed, completed_at: observed,
+      execution: exact("0"), allocated_millicpu: "1000", allocated_ram_mib: "1024", allocated_disk_mib: "4096"};
+    const assigned = render({...snapshot, coverage: "observed_subset", recorded_jobs: {jobs:[recorded], expires_at:"2026-01-01T00:00:30Z"}});
+    assert.match(assigned, /Job evidence and resource trends/);
+    assert.match(assigned, /Cold start and standby sensitivity/);
     assert.match(html, /Active jobs in this snapshot/);
     assert.match(html, /Queued jobs \(1 observed\)/);
     assert.match(html, /Wait timing available for 1 of 1 observed jobs \(1 lower bound\)/);

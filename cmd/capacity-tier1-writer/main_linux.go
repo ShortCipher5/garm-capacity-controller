@@ -204,7 +204,10 @@ func validateServeConfig(cfg writerServeConfig) error {
 				}
 				wfIDs = dir.Provider.AllowedWorkflowIDs
 			}
-			if cfg.GuardedDirRollout.AuthorizeAdmission(dir.Route.Allocation.Host, repoID, wfIDs) != nil {
+			host := dir.Route.Allocation.Host
+			if cfg.GuardedDirRollout.AuthorizeAdmission(host, repoID, wfIDs) != nil &&
+				(!dir.LaneTemplateOnly || dir.InitialCommissioning == nil ||
+					cfg.GuardedDirRollout.AuthorizeProspectiveBirth(host, repoID, wfIDs) != nil) {
 				return errConfig
 			}
 		}
