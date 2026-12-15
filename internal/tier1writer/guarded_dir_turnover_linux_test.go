@@ -146,9 +146,11 @@ func (o *turnoverDirOwner) VerifyClosed(_ context.Context, target admission.Guar
 	return strings.Repeat("a", 64), nil
 }
 
+const fixtureDeleteID = "12345678-1234-4234-9234-123456789006"
+
 func (o *turnoverDirOwner) Retire(ctx context.Context, generation uint64, i nativeidentity.DirIncarnation) error {
 	const stopID = "12345678-1234-4234-9234-123456789005"
-	const deleteID = "12345678-1234-4234-9234-123456789006"
+	const deleteID = fixtureDeleteID
 	o.retirementMu.Lock()
 	defer o.retirementMu.Unlock()
 	if original := o.original.Load(); original == nil || i != *original {

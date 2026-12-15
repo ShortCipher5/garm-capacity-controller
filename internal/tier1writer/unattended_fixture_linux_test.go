@@ -58,6 +58,9 @@ type UnattendedFixture struct {
 }
 
 type UnattendedHost struct {
+	capsule    *installedPathDirOwner
+	continuity *dirintake.ContinuityClient
+
 	first             *prospectiveHostFixture
 	dispatch          *atomic.Pointer[http.Handler]
 	ownerKey          ed25519.PrivateKey
@@ -135,7 +138,9 @@ func NewBirthUnattendedFixture(t *testing.T, firstKey func(controller, group, ho
 // been recorded and full live eligibility has not been attested.
 func NewBirthOnlyRolloutFixture(t *testing.T, firstKey func(controller, group, host string) string) *UnattendedFixture {
 	t.Helper()
-	x := NewBirthUnattendedFixture(t, firstKey)
+	return prospectiveOnly(NewBirthUnattendedFixture(t, firstKey))
+}
+func prospectiveOnly(x *UnattendedFixture) *UnattendedFixture {
 	x.Server.mu.Lock()
 	defer x.Server.mu.Unlock()
 	for _, template := range x.Server.dirLaneTemplates {
@@ -177,7 +182,11 @@ func newUnattendedFixture(t *testing.T, layout fixtureLayout, size ...admission.
 	if len(size) > 0 {
 		poolBSize = &size[0]
 	}
-	f := setupTier1PoolSizes(t, nativeidentity.DirStorageBackend, "bridge", true, false, poolBSize, layout)
+	bridge := "bridge"
+	if layout.capsule {
+		bridge = nativeidentity.DirCapsuleBridge
+	}
+	f := setupTier1PoolSizes(t, nativeidentity.DirStorageBackend, bridge, true, false, poolBSize, layout)
 	x := &UnattendedFixture{t: t, f: f, Controller: f.controllerID, Group: f.groupID, firstKey: layout.firstKey}
 	rollout := &GuardedDirRolloutPolicy{Mode: GuardedDirModeCommissionedLive, AllowedRepositoryIDs: []int64{30, 31, 32}, AllowedWorkflowIDs: []int64{40, 41, 42}, AdmittedHosts: map[string]GuardedDirHostAdmission{}}
 	if layout.thirdRepoHost != "" {
@@ -300,6 +309,17 @@ func newUnattendedFixture(t *testing.T, layout fixtureLayout, size ...admission.
 				return stockidentity.Observe(ctx, stock)
 			},
 			Provider: &GuardedDirProviderEnrollment{Policy: policy, Metadata: metadata, Stock: stock, Owner: dispatch, RepositoryNumericID: h.Numeric, AllowedWorkflowIDs: []int64{h.Workflow}, RequireBrokerCommission: true, BrokerPublicKey: h.signer.Public().(ed25519.PublicKey), BrokerCommission: h}}
+		if layout.capsule {
+			h.Template.RequireContinuity = true
+			h.Template.ContinuityPin, h.continuity, h.Template.Continuity = fixtureContinuityReaders(t, f, h.signer, new(atomic.Int32), func() dirintake.ContinuityBinding {
+				if h.capsule != nil {
+					if reg := h.capsule.registration.Load(); reg != nil {
+						return dirintake.BindContinuity(h.capsule.pin.Allocation, reg.RunnerID, reg.RunnerName)
+					}
+				}
+				return dirintake.ContinuityBinding{}
+			})
+		}
 		if first := r.first; first != nil {
 			h.Template.ObserveInitialCommission = first.observe
 		}
@@ -500,6 +520,9 @@ func (h *UnattendedHost) Allocate(ctx context.Context, spec dircustody.AllocateS
 		return dircustody.AllocationResult{}, err
 	}
 	a := fixtureDirAllocation(f, obs)
+	if h.continuity != nil {
+		a.StorageLayout = nativeidentity.DirCapsuleLayout
+	}
 	a.Version, a.ID, a.RequestKey = nativeidentity.DirStagedAllocationVersion, spec.AllocationID, spec.AllocationID
 	a.Host, a.RepositoryID, a.GARMPoolID = spec.Host, spec.RepositoryID, spec.GARMPoolID
 	// Independent sibling mounts share only the host backing directory.
@@ -527,10 +550,18 @@ func (h *UnattendedHost) Allocate(ctx context.Context, spec dircustody.AllocateS
 		}
 	}
 	o := &turnoverDirOwner{private: h.ownerKey}
+	if h.continuity != nil {
+		h.capsule = &installedPathDirOwner{registration: new(atomic.Pointer[nativeidentity.DirStockRegistration]), loseCreateACK: true, expectedProxyURL: "http://10.200.9.1:9448"}
+		o = &h.capsule.turnoverDirOwner
+		o.private = h.ownerKey
+	}
 	o.writer.Store(h.ownerClient)
 	h.current.Store(o)
 	leaf := nativeidentity.Fingerprint(cfg.TLS.Certificates[0].Certificate[0])
 	dispatch := GuardedDirOwnerHandler(nil, o, leaf)
+	if h.capsule != nil {
+		dispatch = GuardedDirOwnerHandler(nil, h.capsule, leaf)
+	}
 	h.dispatch.Store(&dispatch)
 	h.startBroker(a)
 	h.active.Store(&a)
@@ -593,11 +624,20 @@ func (h *UnattendedHost) startBroker(a nativeidentity.DirAllocation) {
 		AllowDynamicCommission: true, RunnerRelease: protectedboot.PinnedRunnerRelease, RunnerArch: "x64", RunnerArchiveSHA256: protectedboot.PinnedRunnerArchiveSHA256LinuxX64,
 		ProtocolProfile: protectedboot.PinnedRunnerProtocolProfile, WorkflowLane: protectedboot.WorkflowLaneControlledTest, AllowedWorkflowIDs: []int64{h.Workflow}, RepositoryNumericID: h.Numeric, AllowedRepositoryIDs: []int64{30, 31, 32},
 		AllowedUpstreamHosts: []string{"broker.actions.githubusercontent.com", "pipelines.actions.githubusercontent.com"}, MediationCASHA256: sha, NoDirectPathEgress: &egress, InitialHead: head}
+	if h.capsule != nil {
+		enrollment.RequireContinuity = true
+		h.capsule.expectedCASHA = sha
+	}
 	if _, err := dirintake.ProvisionBroker(t.Context(), stateDir, anchor, binding, enrollment); err != nil {
 		t.Fatal("broker provision", err)
 	}
-	br, err := dirintake.OpenBroker(t.Context(), dirintake.BrokerConfig{Enrollment: enrollment, StateDir: stateDir, AnchorPath: anchor, AnchorBinding: binding,
-		PinnedHead: head, Signer: h.signer, MediationCA: ca, VerifyJob: func(context.Context, admission.GuardedDirDrainTarget) error { return ErrUnavailable }})
+	config := dirintake.BrokerConfig{Enrollment: enrollment, StateDir: stateDir, AnchorPath: anchor, AnchorBinding: binding,
+		PinnedHead: head, Signer: h.signer, MediationCA: ca, VerifyJob: func(context.Context, admission.GuardedDirDrainTarget) error { return ErrUnavailable }}
+	if h.capsule != nil {
+		config.Continuity = h.continuity.Read
+		config.ContinuityPin = h.Template.ContinuityPin
+	}
+	br, err := dirintake.OpenBroker(t.Context(), config)
 	if err != nil {
 		t.Fatal("broker open", err)
 	}
@@ -713,6 +753,11 @@ func (x *UnattendedFixture) StartJob(repo int, jobID int64, name string, runnerI
 	if usesSupplementalStock(repo, name) {
 		f.supplementalStock.publish(stockFixtureRegistration{pool: h.Spec.GARMPoolID, name: name, repoURL: "https://github.example/example/" + x.fixtureGitName(h), agent: runnerID})
 	}
+	if h.capsule != nil {
+		h.capsule.store = x.Server.Store()
+		h.capsule.pin = x.Server.dirEntry(a.RequestKey).Route
+		h.capsule.expectedRegistration = nativeidentity.DirStockRegistration{AllocationSHA256: a.Digest(), RunnerName: name, RunnerID: runnerID}
+	}
 	boot, auth, git := x.originalStockCommand(repo, name)
 	_, createErr := x.Gateway.CreateStockProvider(ctx, admission.Tier1GatewayCreateOperationID(auth, name), 1, boot, auth)
 	if createErr == nil {
@@ -781,4 +826,37 @@ func (x *UnattendedFixture) StartJob(repo int, jobID int64, name string, runnerI
 
 		return response
 	}
+}
+
+func NewCapsuleBirthFixture(t *testing.T, firstKey func(controller, group, host string) string, prospective bool) *UnattendedFixture {
+	x := newUnattendedFixture(t, fixtureLayout{firstKey: firstKey, capsule: true, inventoryAge: 15 * time.Second})
+	if prospective {
+		return prospectiveOnly(x)
+	}
+	return x
+}
+
+// Simulated intake closure must refer to the same registered original and
+// independently signed continuity interval used by the broker and writer.
+func (h *UnattendedHost) VerifyClosedForOpening(ctx context.Context, target admission.GuardedDirDrainTarget, opening dirintake.ContinuityEnvelope) (string, error) {
+	binding := dirintake.BindContinuity(target.Original.PreStart.Allocation, target.RunnerID, target.Original.PreStart.NativeName)
+	if h.continuity == nil || h.Template.Continuity.VerifyStart(ctx, binding, &opening) != nil {
+		return "", dirintake.ErrContinuityBroken
+	}
+	return h.VerifyClosed(ctx, target)
+}
+
+// PendingWithdrawal exposes the disposable host's completed process deletion
+// before the fixture releases the independently withheld storage receipt.
+func (h *UnattendedHost) PendingWithdrawal() (string, string, string, bool) {
+	o := h.current.Load()
+	if o == nil || !o.closed.Load() || h.enableProof.Load() {
+		return "", "", "", false
+	}
+	o.retirementMu.Lock()
+	defer o.retirementMu.Unlock()
+	if o.deleteClaim == "" || o.original.Load() == nil {
+		return "", "", "", false
+	}
+	return o.original.Load().Digest(), o.deleteClaim, fixtureDeleteID, true
 }

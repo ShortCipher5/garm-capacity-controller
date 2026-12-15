@@ -869,6 +869,13 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 		brokerPolicy.Repositories[i].Pools = append(brokerPolicy.Repositories[i].Pools, admission.BrokerPoolPolicy{ID: route.pool, MaxRunners: 2})
 		scopes = append(scopes, admission.Tier1ScopePin{GroupID: f.groupID, RepositoryID: route.repo, PoolID: route.pool, Host: route.host, Authority: route.stock, StorageBackend: backend})
 	}
+	if layout.capsule {
+		// A shared ceiling covers both hosts. B also has a narrower overlapping
+		// budget that must continue to account for its original through restart.
+		brokerPolicy.Groups = append(brokerPolicy.Groups, admission.ServerGroup{
+			ID: "99999999-9999-4999-8999-999999999999", ParentID: f.groupID, Name: "B-builds",
+			Hosts: []string{"host-b"}, Repositories: []string{f.repoB}, Pools: []string{}, Limit: brokerPolicy.Groups[0].Limit})
+	}
 	if err := store.ReplaceBrokerPolicy(ctx, brokerPolicy); err != nil {
 		t.Fatal(err)
 	}

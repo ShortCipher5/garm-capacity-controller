@@ -182,6 +182,9 @@ func joinGuardedDirInventory(tx *sql.Tx, config Config, now time.Time, act Tier1
 		out.Hosts = append(out.Hosts, HostObservation{Host: host.Host, ObservedAt: minInventoryOccurrence(host.ObservedAt, in.StockObservedAt),
 			Healthy: true, GarmComplete: true, IncusComplete: true, OperationsComplete: true, Bounded: true})
 	}
+	if err := verifyAttachedDirInventory(tx, act.Spec.ControllerID, scopes, generated); err != nil {
+		return out, err
+	}
 	if err := verifyObservedGuardedDirCharges(tx, generated); err != nil {
 		return out, err
 	}
@@ -339,12 +342,60 @@ func verifyGuardedDirGeneration(tx *sql.Tx, a nativeidentity.DirAllocation, g Gu
 	if err != nil || !exists || g.State != "allocated" || len(g.Instances) != 0 || referencesGuest {
 		return ErrReconciliation
 	}
-	var found bool
-	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM guarded_dir_lane_reservations
- WHERE request_key=? AND controller=? AND host=? AND pool=? AND group_id=? AND state='reserved')`,
-		a.RequestKey, a.Controller, a.Host, a.GARMPoolID, a.GroupID).Scan(&found)
-	if err != nil || !found {
+	var state string
+	err = tx.QueryRow(`SELECT state FROM guarded_dir_lane_reservations
+ WHERE request_key=? AND controller=? AND host=? AND pool=? AND group_id=?`,
+		a.RequestKey, a.Controller, a.Host, a.GARMPoolID, a.GroupID).Scan(&state)
+	if err != nil {
 		return ErrReconciliation
+	}
+	if state == "reserved" {
+		return nil
+	}
+	// Grant issuance atomically consumes the lane before stock CREATE
+	// establishes a guarded charge. Only the exact unused linked grant can
+	// explain this empty, still allocated capsule. Inventory cannot renew it.
+	if !installed || state != "consumed" {
+		return ErrReconciliation
+	}
+	var linked bool
+	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM guarded_dir_grant_links l
+ JOIN broker_grants g USING(grant_id) WHERE l.request_key=? AND l.allocation_sha=?
+ AND g.state='unused')`, a.RequestKey, a.Digest()).Scan(&linked)
+	if err != nil || !linked {
+		return ErrReconciliation
+	}
+	return nil
+}
+
+// Before grant issuance an attached generation has a lane reservation but
+// no guarded charge yet. A host reporting empty (or another generation under
+// the same request key) must not re-enable that lane. A reservation that has
+// not reached attachment can still precede the first physical observation.
+func verifyAttachedDirInventory(tx *sql.Tx, controller string, scopes map[string]guardedInventoryScope, generated map[string]bool) error {
+	installed, err := dirGenerationSchema(tx, false)
+	if err != nil || !installed {
+		return err
+	}
+	lanes, err := readLanePlanningWork(tx)
+	if err != nil {
+		return err
+	}
+	for _, lane := range lanes {
+		scope, ok := scopes[lane.Pool]
+		if !ok || scope.Host != lane.Host {
+			return ErrReconciliation
+		}
+		route, _, err := latestDirGeneration(tx, nativeidentity.DirAllocation{Controller: controller, RepositoryID: scope.RepositoryID, GroupID: scope.GroupID, GARMPoolID: lane.Pool, Host: lane.Host})
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if route.Allocation.RequestKey == lane.requestKey && !generated[route.Allocation.Digest()] {
+			return ErrReconciliation
+		}
 	}
 	return nil
 }
@@ -355,7 +406,9 @@ func verifyObservedGuardedDirCharges(tx *sql.Tx, generated map[string]bool) erro
 		return err
 	}
 	rows, err := tx.Query(`SELECT c.allocation_sha FROM guarded_dir_charges c
- WHERE NOT EXISTS(SELECT 1 FROM releases l WHERE l.request_key=c.request_key) LIMIT ?`, guardedInventoryLimit+1)
+ WHERE NOT EXISTS(SELECT 1 FROM releases l WHERE l.request_key=c.request_key)
+ UNION ALL SELECT l.allocation_sha FROM guarded_dir_grant_links l
+ JOIN broker_grants g USING(grant_id) WHERE g.state='unused' LIMIT ?`, guardedInventoryLimit+1)
 	if err != nil {
 		return err
 	}
