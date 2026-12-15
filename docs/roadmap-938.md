@@ -82,3 +82,11 @@ Keep the earlier [failed checkpoint](https://github.com/ShortCipher5/garm-capaci
 | Independent recovery reviewer · #53 | Pause and completely drain, detach, verify native cleanup, back up consistently, assess the disabled restore and rehearse rollback. No production activation by implication. |
 
 Follow the [guarded DIR runbook](../deploy/guarded-dir/OPERATOR_RUNBOOK.md). ZFS remains separate under #892. No incident, cost estimate or site record authorizes an installed operation.
+
+## Runtime follow-up · #1031
+
+* The [local governor](../internal/runnercpu/control_linux.go) computes a bounded runner allowance from measured host and subtree counters. The [kernel adapter](../internal/runnercpu/boundary_linux.go) writes only the separately commissioned parent quota. The host inventory helper performs a second read. The [deployment contract](../deploy/runner-cpu/README.md) defines supported ownership, recovery and evidence requirements. No active kernel qualification has been performed.
+* #984 and #997–1000 have [server-wide heavy accounting](../internal/admission/heavy_linux_test.go) across retained originals, grants and overlapping groups. #989 and #1011 support [explicit policy links and overrides](../internal/admission/templates_linux.go). No automatic opt-in or scope expansion.
+* #988 and #1013–1016 link [server preparation and enrollment](../web/src/server-progress.jsx) to policy and maintenance controls. Existing authorization and separately managed dependencies remain required.
+* #986–987 and #1001–1008 correlate the [historical throttle counters](../internal/adminview/anomalies.go) with anomalous runs. These are sampled co-occurrences within a shared boundary.
+* [Three-server exercise](../internal/runnercpu/fleet_linux_test.go) uses synthetic CPU and service inputs. It verifies a three-size workload across two overlapping groups and five repositories with an overflow route. At exhaustion two jobs fit, one fits during dedicated-host drain, and four including two heavy jobs fit after restoration and credit expiry. [Restart and response loss](../internal/runnercpu/control_linux_test.go), browser onboarding, SQLite grants, anomaly history and turnover are separate fixtures. No single installed or end-to-end 22-step run is claimed.

@@ -77,3 +77,9 @@ From the disposable TLS browser fixture run `node e2e/daily-walkthrough.mjs --sh
 1. On [desktop](shared-desktop.png) load job timing, host readings and repository limits. Compare the latest CPU sample with the longer average. Check the delayed job and the separate inode warning.
 2. On [tablet](shared-tablet.png) open the shared server policy. Edit the short and long ceilings. Review the 90-minute allowance before any authorized save. See [policy interpretation](../operator-handbook.md#shared-servers-and-cpu-allowances--1031).
 3. For actual mutation, retention, replay and alternate-host checks see [the SQLite fixture](../../internal/admission/fair_use_linux_test.go). Its counter inputs are simulated. [Signature tests](../../internal/hostinventory/signed_metrics_linux_test.go) independently reject altered ticks.
+
+## Runtime policy walkthrough · #1031
+
+The same disposable `--shared` run now captures [the runner quota on Overview](runtime-desktop.png) and [the enforcement policy review](runtime-tablet.png). These are synthetic browser observations. Compare managed load with other accounted activity, inspect the three-hour budget and set a heavy threshold and ceiling together. Review the full policy before applying. The application cannot enable the separate [host service](../../deploy/runner-cpu/README.md). Its first verified observation and ongoing policy match are separate requirements.
+
+Use **Servers** to check each enrollment and review a policy source. Link servers deliberately to a fleet or class policy. Test maintenance against fresh lifecycle evidence and keep retained responsibilities visible. For a slow run, inspect the incident's overlapping quota and throttle readings. A reduction is a configured restriction. A throttle counter increase records contention somewhere in the approved subtree. Neither establishes that a particular job slowed because of the restriction.
