@@ -1,4 +1,5 @@
-import {savePlan,savedPlan,discardPlan,resumePlan} from "./operator-preferences.js";
+import {downloadHistory} from "./comparisons.js";
+import {validatePlan,savePlan,savedPlan,discardPlan,resumePlan} from "./operator-preferences.js";
 import {useRepositorySelection} from "./repository-selection.jsx";
 import React, { useEffect, useRef, useState } from "react";
 
@@ -28,13 +29,15 @@ export function RepositoryCatalog({ read }) {
     running.current = null;
   }, []);
 
-  async function restore(){
+  async function restore(file=null){
     if(running.current)return;
     const op=new AbortController();
     running.current=op;
     setBusy(true);setPicked([]);setProgress("");setPlan([]);setReview(null);setRows(null);setSelected("");setQuery("");setFailed(false);
     try{
-      const plan=savedPlan();
+      if(file&&file.size>250000)throw Error();
+      const plan=file?validatePlan(JSON.parse(await file.text())):savedPlan();
+      if(op.signal.aborted)return;
       if(!plan)throw Error();
       const listing=await read({signal:op.signal});
       const diff=await resumePlan(listing.repositories,plan);
@@ -45,7 +48,7 @@ export function RepositoryCatalog({ read }) {
         (diff.changed.map(r=>r.owner+"/"+r.name).join(", ")||"none")+". Previously linked: "+diff.previous+
         ". Check and add the selected rows, then verify every native link again in Servers.");
     }catch{
-      if(!op.signal.aborted){setSaved(savedPlan());setFailed(true);}
+      if(!op.signal.aborted){setSaved(savedPlan());setFailed(true);setResume("Check checklist format, seven-day expiry and current catalog access.");}
     }finally{
       if(running.current===op){running.current=null;setBusy(false);}
     }
@@ -120,8 +123,12 @@ export function RepositoryCatalog({ read }) {
         try{await savePlan(plan);setSaved(savedPlan());setResume("Saved this selection. Recheck access when resuming.");}
         catch{setResume("Storage unavailable. Continue in this tab.");}
       }}>Save local checklist</button>
+      <label>Review a private checklist file <input type="file" accept=".json" disabled={busy} onChange={e=>{
+        const file=e.target.files[0];e.target.value="";if(file)void restore(file);
+      }}/></label>
       {saved&&<>
-        <button disabled={busy} onClick={restore}>Resume saved checklist</button>
+        <button disabled={busy} onClick={()=>{try{downloadHistory("selection.json",validatePlan(saved));}catch{setResume("Selection expired. Save the current checklist again.");}}}>Export checklist fingerprints</button>
+        <button disabled={busy} onClick={()=>restore()}>Resume saved checklist</button>
         <button disabled={busy} onClick={()=>{try{discardPlan();setSaved(null);setResume("Saved checklist discarded. Current draft unchanged.");}catch{setResume("Clear site data to remove saved progress.");}}}>Discard saved checklist</button>
       </>}
     </details>

@@ -16,11 +16,12 @@ const (
 )
 
 type ciUsageResponse struct {
-	partial     bool
-	withResults []byte
-	expires     time.Time
-	body        []byte
-	current     func() bool
+	partial      bool
+	withResults  []byte
+	withTimeline []byte
+	expires      time.Time
+	body         []byte
+	current      func() bool
 }
 
 type ciTimingResponse struct {
@@ -249,9 +250,9 @@ func (s *CIHealthSnapshot) fenceLocked() {
 	}
 }
 
-func (s *CIHealthSnapshot) read() []byte { return s.timingResponse(false, false, false, false) }
+func (s *CIHealthSnapshot) read() []byte { return s.timingResponse(false, false, false, false, false) }
 
-func (s *CIHealthSnapshot) timingResponse(leasedUsage, leasedRetainedUsage, recordedResults, partialAssignments bool) []byte {
+func (s *CIHealthSnapshot) timingResponse(leasedUsage, leasedRetainedUsage, recordedResults, partialAssignments, timeline bool) []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now, stable := s.wallLocked()
@@ -269,6 +270,9 @@ func (s *CIHealthSnapshot) timingResponse(leasedUsage, leasedRetainedUsage, reco
 		if len(s.body) > 0 && now.Before(s.recorded.expires) && s.recorded.current() {
 			if s.recorded.partial && !partialAssignments {
 				return s.body
+			}
+			if recordedResults && timeline && s.recorded.withTimeline != nil {
+				return s.recorded.withTimeline
 			}
 			if recordedResults && s.recorded.withResults != nil {
 				return s.recorded.withResults
@@ -342,7 +346,7 @@ func (h *Handler) serveCIHealth(w http.ResponseWriter, r *http.Request, source *
 		versions := r.Header.Values(header)
 		return local && len(versions) == 1 && versions[0] == "leased-v1"
 	}
-	body := source.timingResponse(requested("X-GARM-CI-Usage"), requested("X-GARM-CI-Retained-Usage"), requested("X-GARM-CI-Recorded-Results"), requested("X-GARM-CI-Partial-Assignments"))
+	body := source.timingResponse(requested("X-GARM-CI-Usage"), requested("X-GARM-CI-Retained-Usage"), requested("X-GARM-CI-Recorded-Results"), requested("X-GARM-CI-Partial-Assignments"), requested("X-GARM-CI-Timeline"))
 	if body == nil {
 		_, _ = w.Write([]byte("{\"state\":\"unavailable\",\"timing\":{\"attempts\":[]}}\n"))
 		return

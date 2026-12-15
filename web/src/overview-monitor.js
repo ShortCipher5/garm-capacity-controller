@@ -30,7 +30,7 @@ function pausedReason() {
   return document.visibilityState === "visible" ? "" : "Tab hidden";
 }
 
-export function useOverviewMonitor(data, busy, poll) {
+export function useOverviewMonitor(data, busy, poll, period=minute) {
   const [enabled, setEnabled] = useState(false);
   const [paused, setPaused] = useState(pausedReason);
   const [invalidated, setInvalidated] = useState(null);
@@ -75,9 +75,9 @@ export function useOverviewMonitor(data, busy, poll) {
       active.current = controller;
       try { await poll(controller.signal); }
       finally { if (active.current === controller) active.current = null; }
-    }, interrupted ? 0 : minute);
+    }, interrupted ? 0 : period);
     return () => clearTimeout(timer);
-  }, [enabled, paused, busy, data, interrupted, poll]);
+  }, [enabled, paused, busy, data, interrupted, poll, period]);
   useEffect(() => () => active.current?.abort(), []);
   function toggle(value) {
     if (!value) active.current?.abort();

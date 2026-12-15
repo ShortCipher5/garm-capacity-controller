@@ -1,3 +1,4 @@
+import {ReplayHosts} from "./history-replay.jsx";
 import {Continuity} from "./continuity.jsx";
 import {Daily} from "./daily.jsx";
 import { FleetAttention, FleetNavigation, FleetSummary, SetupGuide, useWarningPreferences } from "./operator-overview.jsx";
@@ -74,7 +75,20 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
   const [summaryStatus, setSummaryStatus] = useState(null);
   const [groupObservation, setGroupObservation] = useState(null);
   const [hostFilter, setHostFilter] = useState("all");
-  const monitor = useOverviewMonitor(data, busy, poll);
+  const [period,setPeriod]=useState(60000);
+  const [include,setInclude]=useState(false);
+  const allPending=useRef(false),previousData=useRef(data);
+  const [cycle,setCycle]=useState(0);
+  const monitor = useOverviewMonitor(data, busy, poll,period);
+  useEffect(()=>{
+    if(previousData.current===data)return;
+    previousData.current=data;
+    if(!monitor.interrupted&&(allPending.current||monitor.enabled&&include)){
+      setCycle(n=>n+1);
+      summaryReader.current?.load();
+    }
+    allPending.current=false;
+  },[data,monitor.enabled,monitor.interrupted,include]);
   const visibleHosts = filterHosts(monitor.hosts, hostFilter);
   // The authenticated overview must explicitly advertise an attached source;
   // do not probe the optional route when the marker is absent.
@@ -119,17 +133,22 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         </header>
         <div className="daily-tools">
           <strong>Experimental · Not production qualified</strong>
+          <button className="quiet" disabled={busy||monitor.interrupted} onClick={()=>{allPending.current=true;refresh();}}>Refresh fleet</button>
           {showCIHealth&&<button className="quiet" onClick={()=>document.getElementById("read-timing")?.click()}>Read jobs</button>}
           {readScalingSummary&&<button className="quiet" onClick={()=>summaryReader.current?.load()}>Read capacity</button>}
           <a href="#commissioning">Commissioning →</a>
         </div>
-        <Daily hosts={monitor.hosts} data={data} activity={currentActivity} history={showCIHealth} settings={settings}
+        <Daily cycle={cycle} hosts={monitor.hosts} data={data} activity={currentActivity} history={showCIHealth} settings={settings}
           read={readFleetHistory} scaling={currentScaling} interrupted={monitor.interrupted}/>
         <div className="overview-monitor">
-          <label><input type="checkbox" checked={monitor.enabled} onChange={e => monitor.toggle(e.target.checked)} /> Refresh overview every minute</label>
+          <label><input type="checkbox" checked={monitor.enabled} onChange={e => monitor.toggle(e.target.checked)} /> {period===60000?"Refresh overview every minute":"Automatic overview refresh"}</label>
+          <label>Refresh interval <select value={period} onChange={e=>setPeriod(Number(e.target.value))}>
+            <option value={60000}>1 minute</option><option value={120000}>2 minutes</option><option value={300000}>5 minutes</option>
+          </select></label>
+          <label><input type="checkbox" checked={include} onChange={e=>setInclude(e.target.checked)}/> Include job, capacity and server reads on automatic refresh</label>
           <span>Snapshot <time dateTime={data.observed_at}>{date(data.observed_at)}</time> · {monitor.age ? monitor.age + " min old" : "less than a minute old"}</span>
-          <p className="muted">While connected with this tab visible, refresh the ledger and any loaded scaling summary.
-            Workflow activity and measured history have separate controls.</p>
+          <p className="muted">Refresh fleet reads the overview, jobs, capacity and server metrics. Automatic updates pause in hidden tabs.
+            Job refresh resets temporary analysis. Save filters before enabling it. Expired readings stay unavailable between updates.</p>
           {monitor.interrupted && <p className="drain-warning" role="status">{monitor.paused || "Monitoring interrupted"}. Showing recorded values only.
             {monitor.enabled ? " A new read is due when online and visible." : " Refresh the snapshot to check current status."}</p>}
         </div>
@@ -168,7 +187,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         {!data.fleet_console && <AllocatorStatus read={readAllocatorStatus} />}
         <div id="jobs">{!showCIHealth && <section className="card commissioning"><h2 id="analytics">Jobs and analytics</h2>
           <p>Workflow history unavailable. Ask the administrator to configure an approved timing source. <a href="#servers">Inspect server readings</a> separately.</p></section>}
-        {showCIHealth && <CIHealthPanel enabled={ciHealthAvailable} read={readCIHealth} onActivity={setActivity} />}
+        {showCIHealth && <ReplayHosts.Provider value={monitor.hosts}><CIHealthPanel cycle={cycle} enabled={ciHealthAvailable} read={readCIHealth} onActivity={setActivity} /></ReplayHosts.Provider>}
         </div>
         {showCISizing && <CISizingPanel enabled={ciHealthSizingAvailable} read={readCISizing} />}
         <Lifecycle data={{...data, hosts:monitor.hosts}} readRetirementStatus={data.fleet_console ? undefined : readRetirementStatus} />

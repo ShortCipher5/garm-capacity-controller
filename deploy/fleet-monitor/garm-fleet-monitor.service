@@ -1,0 +1,33 @@
+[Unit]
+Description=Garm capacity read-only fleet monitor
+After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=garm-monitor
+Group=garm-monitor
+StateDirectory=garm-fleet-monitor
+StateDirectoryMode=0700
+WorkingDirectory=/opt/garm-capacity-controller
+ExecStart=/usr/bin/node scripts/fleet-monitor.mjs watch /etc/garm-fleet-monitor/config.json
+Restart=on-failure
+RestartSec=15s
+TimeoutStopSec=15s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

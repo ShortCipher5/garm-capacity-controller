@@ -1,0 +1,16 @@
+{
+  "origin": "REPLACE_WITH_LOOPBACK_HTTPS_ORIGIN",
+  "readFile": "/etc/garm-fleet-monitor/read",
+  "caFile": "/etc/garm-fleet-monitor/ca.pem",
+  "stateDirectory": "/var/lib/garm-fleet-monitor",
+  "thresholds": {
+    "queueMinutes": 30,
+    "pressure": 90,
+    "staleSeconds": 180,
+    "failedOperations": 2,
+    "failureMinutes": 30,
+    "failedSlots": 2,
+    "heldSlots": 1,
+    "retiringMinutes": 15
+  }
+}

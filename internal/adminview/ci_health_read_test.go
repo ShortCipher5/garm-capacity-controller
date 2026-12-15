@@ -162,3 +162,25 @@ func TestCIHealthWithdrawUnderRollbackFencesHighestObservedTime(t *testing.T) {
 		t.Fatalf("fresh observation after watermark did not publish: %v", err)
 	}
 }
+
+func TestJobTimelineRequiresOptInAndSameLease(t *testing.T) {
+	now := time.Now().UTC()
+	current := true
+	s := &CIHealthSnapshot{clock: func() time.Time { return now }, latest: now, body: []byte("base"),
+		recorded: ciUsageResponse{expires: now.Add(time.Minute), current: func() bool { return current },
+			body: []byte("legacy"), withResults: []byte("outcomes"), withTimeline: []byte("timeline")}}
+	for _, test := range []struct {
+		results, timeline bool
+		want              string
+	}{
+		{false, false, "legacy"}, {false, true, "legacy"}, {true, false, "outcomes"}, {true, true, "timeline"},
+	} {
+		if got := string(s.timingResponse(false, false, test.results, false, test.timeline)); got != test.want {
+			t.Fatal(got)
+		}
+	}
+	current = false
+	if got := string(s.timingResponse(false, false, true, false, true)); got != "base" {
+		t.Fatal(got)
+	}
+}

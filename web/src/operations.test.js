@@ -152,3 +152,12 @@ test("recurring UTC windows isolate missing weeks, flat demand and a held-out bu
   assert.equal(missing.estimate,null);
   assert.equal(missing.history[0].overSeconds,null);
 });
+
+import {validatePlan} from "./operator-preferences.js";
+test("portable checklist discards foreign fields, rejects stale or duplicate identities",()=>{
+  const row={id:"a".repeat(64),name:"b".repeat(64),linked:false};
+  const plan={created:Date.now(),rows:[row]};
+  assert.deepEqual(validatePlan({...plan,rows:[{...row,registration:"unverified"}]}),plan);
+  assert.throws(()=>validatePlan({...plan,rows:[row,row]}));
+  assert.throws(()=>validatePlan({...plan,created:0}));
+});

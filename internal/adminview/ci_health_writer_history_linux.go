@@ -47,6 +47,9 @@ func (s *CISizingSnapshot) PublishDirFleetSizing(source *demandobserver.CIHealth
 }
 
 type ciRecordedJob struct {
+	GroupID  string               `json:"group_id,omitempty"`
+	Timeline map[string]time.Time `json:"timeline,omitempty"`
+
 	CreateToStartClaim *ciSpanView            `json:"create_to_start_claim,omitempty"`
 	Conclusion         cihealth.Conclusion    `json:"conclusion,omitempty"`
 	Source             string                 `json:"source"`
@@ -104,7 +107,14 @@ func (s *CIHealthSnapshot) PublishDirFleetTiming(ctx context.Context, cycle cihe
 	view := ciRecordedHistory{Limited: partial, Expires: at.Add(ciDisplayLifetime)}
 	jobs := map[string]ciJobLinkTarget{}
 	runs := map[string]ciRunLinkTarget{}
-	for _, a := range cycle.Facts() {
+	facts := cycle.Facts()
+	timingByJob := map[cihealth.JobKey]cihealth.JobFacts{}
+	for _, attempt := range facts {
+		for _, job := range attempt.Jobs {
+			timingByJob[job.Key] = job
+		}
+	}
+	for _, a := range facts {
 		scope := cihealth.TrendScope{Source: a.Key.Source, RepositoryID: a.Key.RepositoryID, WorkflowID: a.Key.WorkflowID}
 		if scopes[scope] {
 			continue
@@ -135,9 +145,17 @@ func (s *CIHealthSnapshot) PublishDirFleetTiming(ctx context.Context, cycle cihe
 				break
 			}
 			key := row.Job.Attempt
-			job := ciRecordedJob{Source: key.Source, Repository: ciInt(key.RepositoryID), Workflow: ciInt(key.WorkflowID), Run: ciInt(key.RunID), Attempt: ciInt(key.Attempt),
+			job := ciRecordedJob{Timeline: row.Timeline, GroupID: row.GroupID, Source: key.Source, Repository: ciInt(key.RepositoryID), Workflow: ciInt(key.WorkflowID), Run: ciInt(key.RunID), Attempt: ciInt(key.Attempt),
 				Job: ciInt(row.Job.JobID), ObservedAt: ciObservationTime(row.ObservedAt), StartedAt: ciObservationTime(row.StartedAt), CompletedAt: ciObservationTime(row.CompletedAt),
 				Runner: ciInt(row.RunnerID), Server: row.Host, Profile: row.Profile, CPU: ciInt(row.Resources.CPU), RAM: ciInt(row.Resources.RAM), Disk: ciInt(row.Resources.Disk)}
+			if timing, ok := timingByJob[row.Job]; ok && timing.Clock.StartedAt.Equal(row.StartedAt) {
+				if !timing.QueuedAt.IsZero() && !timing.QueuedAt.After(row.StartedAt) {
+					job.Timeline["queued_at"] = timing.QueuedAt.UTC()
+				}
+				if !timing.FirstQueuedObservedAt.IsZero() && !timing.FirstQueuedObservedAt.After(row.StartedAt) {
+					job.Timeline["first_queued_observed_at"] = timing.FirstQueuedObservedAt.UTC()
+				}
+			}
 			if row.CreateToStartClaim != nil {
 				job.CreateToStartClaim = ciSpan(cihealth.Span{Basis: cihealth.ObservedEndpoints, Duration: *row.CreateToStartClaim})
 			}
@@ -189,6 +207,14 @@ func (s *CIHealthSnapshot) PublishDirFleetTiming(ctx context.Context, cycle cihe
 	}
 	// Older dashboards validate an exact schema. Both representations share
 	// the same permissions, handles and display deadline.
+	withTimeline, err := json.Marshal(view)
+	if err != nil {
+		return err
+	}
+	for i := range view.Jobs {
+		view.Jobs[i].GroupID = ""
+		view.Jobs[i].Timeline = nil
+	}
 	withResults, err := json.Marshal(view)
 	if err != nil {
 		return err
@@ -217,7 +243,7 @@ func (s *CIHealthSnapshot) PublishDirFleetTiming(ctx context.Context, cycle cihe
 		body = append(body, bytes...)
 		return append(body, '}')
 	}
-	s.recorded = ciUsageResponse{partial: partial, body: join(bytes), withResults: join(withResults), expires: view.Expires, current: valid}
+	s.recorded = ciUsageResponse{partial: partial, body: join(bytes), withResults: join(withResults), withTimeline: join(withTimeline), expires: view.Expires, current: valid}
 	for k, v := range jobs {
 		s.jobLinks[k] = v
 	}

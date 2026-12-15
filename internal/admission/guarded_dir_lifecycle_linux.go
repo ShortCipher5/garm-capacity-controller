@@ -414,6 +414,23 @@ func (s *SQLiteStore) ActiveRecordGuardedDirLifecycle(ctx context.Context, env T
 		if err != nil {
 			return nil, ErrGuardedDirLifecycle
 		}
+		// Only the first durable positive observation gets a phase timestamp.
+		// Retries, including originals predating phase-specific audits, must
+		// never acquire an apparent creation or boot time on replay.
+		phase := "pre_start"
+		if in.Delete != nil {
+			phase = "delete"
+		} else if in.Started != nil {
+			phase = "started"
+		}
+		var existing bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM guarded_dir_identity_events WHERE request_key=? AND event=?)", req.Key, phase).Scan(&existing); err != nil {
+			return nil, err
+		}
+		kind := "dir_original_lifecycle_recorded"
+		if !existing {
+			kind = "dir_original_" + phase + "_observed"
+		}
 		if a.Staged() {
 			if err := guardedDirCheckOwner(tx, s.now(), act, pin, ownerEpoch[0], false); err != nil {
 				return nil, err
@@ -434,7 +451,7 @@ func (s *SQLiteStore) ActiveRecordGuardedDirLifecycle(ctx context.Context, env T
 			if err != nil {
 				return nil, err
 			}
-			return []byte("{}"), sqliteAudit(tx, "dir_original_lifecycle_recorded", req.Key, s.now())
+			return []byte("{}"), sqliteAudit(tx, kind, req.Key, s.now())
 		}
 		if _, err := releaseRecord(tx, a.RequestKey); !errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrGuardedDirLifecycle
@@ -442,7 +459,7 @@ func (s *SQLiteStore) ActiveRecordGuardedDirLifecycle(ctx context.Context, env T
 		if err := recordGuardedDirLifecycle(tx, pin, in, s.now()); err != nil {
 			return nil, err
 		}
-		return []byte("{}"), sqliteAudit(tx, "dir_original_lifecycle_recorded", a.RequestKey, s.now())
+		return []byte("{}"), sqliteAudit(tx, kind, a.RequestKey, s.now())
 	})
 	return replay, seq, err
 }

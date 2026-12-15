@@ -1,3 +1,4 @@
+import {IncidentReport} from "./incident-report.jsx";
 import React,{useState} from "react";
 import {checks,changes} from "./continuity.js";
 import {downloadHistory} from "./comparisons.js";
@@ -18,11 +19,17 @@ export function Continuity({data,hosts,summary,scopes}){
   }
   async function load(file,kind){
     setIssue("");
-    if(kind==="monitor")setIncidents(null);else setCopy(null);
+    if(kind==="monitor")setIncidents(null);else if(kind==="copy")setCopy(null);
     try{
       if(!file||file.size>2000000)throw Error();
       const value=JSON.parse(await file.text());
-      if(kind==="monitor"){
+      if(kind==="rollout"){
+        if(!Array.isArray(value)||value.length>200||value.some(r=>!r||Object.keys(r).length!==7||
+          !["Site alias","Release","Topology","Reviewer"].every(k=>typeof r[k]==="string"&&r[k].trim()&&r[k].length<=60)||
+          !["DIR","ZFS"].includes(r.backend)||!["Fixed","On demand","Concurrent"].includes(r.mode)||
+          !/^\d{4}-\d{2}-\d{2}$/.test(r.date)||new Date(r.date).toISOString().slice(0,10)!==r.date))throw Error();
+        setBoard(old=>[...new Map([...old,...value].map(v=>[JSON.stringify(Object.keys(v).sort().map(k=>v[k])),v])).values()]);
+      }else if(kind==="monitor"){
         if(!Number.isSafeInteger(value.generated)||!Array.isArray(value.incidents)||value.incidents.length>5000||
           value.incidents.some(r=>!Number.isSafeInteger(r?.id)||!Number.isSafeInteger(r.opened)||!Number.isSafeInteger(r.seen)||
             !["scope","rule","severity","action"].every(k=>typeof r[k]==="string")))throw Error();
@@ -65,15 +72,14 @@ export function Continuity({data,hosts,summary,scopes}){
         <label>Evidence date <input type="date" required name="date"/></label>
         <button className="quiet">Add historical record</button>
       </form>
-      {board.map((b,i)=><p key={i}>{Object.values(b).join(" · ")} · {board.slice(0,i).some(a=>a.backend===b.backend&&a["Site alias"]===b["Site alias"])?"Historical":"Review required"}</p>)}
+      {board.map((b,i)=><p key={i}>{Object.values(b).join(" · ")} · {board.some(a=>a.backend===b.backend&&a.mode===b.mode&&a["Site alias"]===b["Site alias"]&&a.date>b.date)?"Historical":"Review required"}</p>)}
+      <label>Merge private rollout notes <input type="file" accept=".json" onChange={e=>load(e.target.files[0],"rollout")}/></label>
       <button className="quiet" disabled={!board.length} onClick={()=>downloadHistory("rollout-review.json",board)}>Export rollout notes</button>
     </details>
     <details id="incident-history"><summary>Local incident journal</summary>
       <p>Load the private monitor report for this site. The report is historical. Acknowledgement and temporary mute use the local monitor CLI. No external delivery.</p>
       <label>Monitor report <input type="file" accept=".json" onChange={e=>load(e.target.files[0],"monitor")}/></label>
-      {incidents&&<><p>Exported {new Date(incidents.generated).toLocaleString()} · {incidents.incidents.length} incidents included</p>
-        {incidents.incidents.map(r=><p key={r.id}>#{r.id} {r.scope} · {r.rule} · {r.severity} · {r.closed?"Recovered "+new Date(r.closed).toLocaleString():"Unresolved"} · last evidence {new Date(r.seen).toLocaleString()} · {String(r.ack||"Unacknowledged")}
-          {r.mute?" · mute until "+new Date(Number(r.mute)).toLocaleString():""} · {r.action}</p>)}</>}
+      {incidents&&<IncidentReport key={incidents.generated} report={incidents}/>}
     </details>
     {issue&&<p role="alert">{issue}</p>}
   </section>;

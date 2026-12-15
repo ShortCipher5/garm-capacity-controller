@@ -9,11 +9,18 @@ function Meter({value,percent}){
   if(!Number.isFinite(value))return <>—</>;
   return <div className={value>=percent?"meter pressure":"meter"}><progress max="100" value={value}/>{value.toFixed(1)}%</div>;
 }
-function ServerMetrics({data,hosts,read,percent,interrupted}){
+function ServerMetrics({data,hosts,read,percent,interrupted,cycle}){
   const [view,setView]=useState(null);
   const [busy,setBusy]=useState(false);
   const active=useRef(null);
   useEffect(()=>()=>{active.current?.abort();active.current=null;},[]);
+  const previous=useRef(cycle);
+  useEffect(()=>{
+    if(previous.current===cycle)return;
+    previous.current=cycle;
+    active.current?.abort();
+    if(read&&hosts.length&&!interrupted)void load();
+  },[cycle]);
   async function load(){
     const op=new AbortController();
     active.current=op;
@@ -84,7 +91,7 @@ function Impact({hosts,scaling,options,activity,data}){
   </details>;
 }
 
-export function Daily({data,hosts,activity,scaling,read,settings,interrupted,history}){
+export function Daily({data,hosts,activity,scaling,read,settings,interrupted,history,cycle=0}){
   const [phase,setPhase]=useState("queued");
   const jobs=activity?.rows||[];
   const queued=jobs.filter(j=>j.state==="queued");
@@ -116,21 +123,26 @@ export function Daily({data,hosts,activity,scaling,read,settings,interrupted,his
           const decisions=matchWait(j,waits,jobs);
           return <div key={i}><strong>Job {j.job} · {elapsed(j.span)}</strong><small>{j.source} · repo {j.repo} / workflow {j.workflow} · run {j.run} #{j.attempt}</small>
             {phase==="queued"&&(!decisions.length?<p>Cause unverified. <a href="#scaling-limits">Check workflow authorization, pool availability and priority.</a></p>:
-              decisions.map(w=><p key={w.operation_id}>{w.host} · {clock(w.observed_at)} · {describeWait(w.reason)} <a href="#fleet-inventory">Check recorded decision</a></p>))}</div>;
+              decisions.map(w=><p key={w.operation_id}>{w.host} · {clock(w.observed_at)} · {describeWait(w.reason)} <a href={"#wait-"+w.operation_id} onClick={()=>{const target=document.getElementById("wait-"+w.operation_id);if(target instanceof HTMLDetailsElement)target.open=true;}}>Check recorded decision</a></p>))}</div>;
         })}</div>
         <p>Selected jobs only. ≥ indicates a minimum wait. Writer decisions may predate this snapshot.</p>
       </article>
-      <ServerMetrics data={data} hosts={hosts} read={read} interrupted={interrupted} percent={settings.percent}/>
+      <ServerMetrics cycle={cycle} data={data} hosts={hosts} read={read} interrupted={interrupted} percent={settings.percent}/>
       <article className="daily-card"><div className="daily-title"><h2>Repository capacity</h2><a href="#scaling-limits">{scaling?"Check limits":"Load limits"}</a></div>
         {!scaling&&<p>Load the scaling summary to compare charges and profile limits.</p>}
         {scaling?.repositories?.map(r=><div key={r.repository_id} className="route-row"><strong>{r.owner?r.owner+"/"+r.name:r.repository_id}</strong> · {r.live_allocated_runners} / {r.controller_max_runners} charged
           {!r.pools?.length&&<small>No mapped pools. Verify enrollment.</small>}
           {options.filter(o=>o.repo===r).map((o,i)=><small key={i}>{o.p.size_profile||"Size unknown"} · {o.id||"No server"} · {o.fit===null?o.reasons.join(" · "):"up to "+o.fit+" additional by budget"}</small>)}</div>)}
-        <p>Each route considered alone. Shared headroom overlaps. Actual usable slots require a fresh writer decision.</p>
+        <details><summary>How much can start?</summary><p>Each estimate fits one runner size against the remaining budget for that route. Routes share resources, so adding the estimates overstates capacity. Only a fresh writer decision confirms admission.</p></details>
       </article>
       <article className="daily-card"><h2>Recent changes</h2>
         {[...data.events].sort((a,b)=>b.sequence-a.sequence).slice(0,4).map(e=><p key={e.sequence}>{clock(e.at)} · {e.kind.replaceAll("_"," ")} {e.host}</p>)}
         {!data.events.length&&<p>No changes included.</p>}<a href="#events">Review audit history</a>
+        <details><summary>Configuration activity</summary>
+          <p>Snapshot revision {data.policy_revision.slice(0,12)} · saved policy {scaling?.broker_policy_revision??"unread"}. Recent audit events only. Check original receipts for outcomes.</p>
+          {[...data.events].filter(e=>/policy|config|enroll|host_mode|group|profile|budget/.test(e.kind)).sort((a,b)=>b.sequence-a.sequence)
+            .map(e=><p key={e.sequence}>#{e.sequence} · {new Date(e.at).toLocaleString()} · {e.kind.replaceAll("_"," ")} {e.host}</p>)}
+        </details>
         <h3>Observed completions</h3>
         {activity?.trend?.length?<div className="spark">{activity.trend.map(([day,n])=><div key={day}>{day} UTC <progress value={n} max={Math.max(...activity.trend.map(t=>t[1]))}/> {n}</div>)}</div>:<p>Load timing to inspect completed jobs.</p>}
         <a href="#analytics">Compare workflow history</a>

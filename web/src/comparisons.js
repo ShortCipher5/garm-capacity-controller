@@ -33,7 +33,7 @@ export function compareJobs(attempts, recorded, filter, byWorkflow) {
       const row = job(a,j.id);
       if (row.observed_at && nanos(a.observed_at) < nanos(row.observed_at)) continue;
       Object.assign(row,{observed_at:a.observed_at,status:j.status,conclusion:j.conclusion,
-        queue:j.queue,waiting:j.waiting,execution_ns:j.execution?.nanoseconds});
+        creation_to_start:j.creation_to_start,queue:j.queue,waiting:j.waiting,execution_ns:j.execution?.nanoseconds});
     }
   }
   for (const a of recorded) {
@@ -46,6 +46,11 @@ export function compareJobs(attempts, recorded, filter, byWorkflow) {
     }
     row.assignment_observed_at = a.observed_at;
     row.create_to_start_claim_ns = a.create_to_start_claim?.nanoseconds;
+    row.group_id=a.group_id;
+    row.timeline=a.timeline;
+    row.runner_id=a.runner_id;
+    row.first_sample_at=a.first_sample_at;
+    row.last_sample_at=a.last_sample_at;
     row.server=a.server;
     row.started_at=a.started_at;
     row.completed_at=a.completed_at;

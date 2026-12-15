@@ -1,7 +1,8 @@
 // Opt-in, read-only operator monitor. The SQLite file is private to this
 // process and CLI. It never opens the admission database or sends messages.
 import {DatabaseSync} from "node:sqlite";
-import {readFileSync,statSync} from "node:fs";
+import {readFileSync,statSync,writeFileSync,renameSync} from "node:fs";
+import {join} from "node:path";
 import {get} from "node:https";
 import {createHash} from "node:crypto";
 import {pathToFileURL} from "node:url";
@@ -12,7 +13,7 @@ import {validateFleetHistory} from "../web/src/fleet-observation-client.js";
 import {ciHealthFresh,validateCIHealthSnapshot} from "../web/src/ci-health-client.js";
 import {readings} from "../web/src/operations.js";
 
-export const defaults={pressure:90,queueMinutes:30,staleSeconds:180,heldSlots:1,failedSlots:2,retiringMinutes:15};
+export const defaults={pressure:90,queueMinutes:30,staleSeconds:180,heldSlots:1,failedSlots:2,failureMinutes:30,failedOperations:2,retiringMinutes:15};
 export function rules(input={}){
   const r={...defaults,...input};
   for(const [key,n] of Object.entries(r))if(!Object.hasOwn(defaults,key)||!Number.isSafeInteger(n)||n<1||n>(key==="pressure"?100:86400))throw Error("Invalid threshold");
@@ -69,6 +70,11 @@ export function journal(file){
     CREATE TABLE IF NOT EXISTS incident(id INTEGER PRIMARY KEY,scope TEXT,rule TEXT,severity TEXT,action TEXT,version TEXT,opened INTEGER,seen INTEGER,closed INTEGER,prior INTEGER,ack TEXT,mute INTEGER);
     CREATE UNIQUE INDEX IF NOT EXISTS active_rule ON incident(scope,rule) WHERE closed IS NULL;
     CREATE TABLE IF NOT EXISTS transition(id INTEGER,at INTEGER,kind TEXT,version TEXT,notify INTEGER);
+    CREATE TABLE IF NOT EXISTS journal_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),site TEXT NOT NULL);
+    INSERT OR IGNORE INTO journal_identity VALUES(1,lower(hex(randomblob(8))));
+    CREATE TABLE IF NOT EXISTS health(singleton INTEGER PRIMARY KEY CHECK(singleton=1), evaluated INTEGER, success INTEGER, last_sequence INTEGER, gap INTEGER);
+    INSERT OR IGNORE INTO health VALUES(1,NULL,NULL,NULL,NULL);
+    CREATE TABLE IF NOT EXISTS outcome(sequence INTEGER PRIMARY KEY,at INTEGER NOT NULL,identity TEXT UNIQUE NOT NULL,result TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS sample(scope TEXT,rule TEXT,since INTEGER,seen INTEGER,version TEXT,PRIMARY KEY(scope,rule));`);
   function transaction(fn){
     db.exec("BEGIN IMMEDIATE");
@@ -78,14 +84,42 @@ export function journal(file){
     db.prepare("INSERT INTO transition VALUES(?,?,?,?,?)").run(id,at,kind,version,+notify);
   }
   return {
+    site:db.prepare("SELECT site FROM journal_identity").get().site,
     close:()=>db.close(),
-    record(facts,config,now){
+    record(facts,config,now,overview=null){
       const version=createHash("sha256").update("rules-1"+JSON.stringify(config)).digest("hex").slice(0,16);
       transaction(()=>{
+        const status=db.prepare("SELECT * FROM health").get();
+        if(status.evaluated!==null&&now<=status.evaluated)return;
+        const success=overview&&facts.some(f=>f.scope==="fleet"&&f.rule==="monitor"&&f.value===false);
+        const extra=[];
+        let sequence=status.last_sequence,gap=status.gap;
+        if(success){
+          const events=[...overview.events].sort((a,b)=>a.sequence-b.sequence);
+          let incomplete=!events.length||events.at(-1).sequence<sequence;
+          for(const e of events){
+            if(!Number.isSafeInteger(e.sequence)||e.sequence<1||!(Date.parse(e.at)<=now)){incomplete=true;continue;}
+            if(e.sequence<=sequence)continue;
+            if(sequence!==null&&e.sequence!==sequence+1)incomplete=true;
+            sequence=e.sequence;
+            if(e.kind!=="native_operation_recorded")continue;
+            const match=/^([a-f0-9]{64}):(failed|succeeded)$/.exec(e.request_key);
+            if(!match)continue;
+            const hash=createHash("sha256").update(match[1]).digest("hex");
+            db.prepare("INSERT OR IGNORE INTO outcome VALUES(?,?,?,?)").run(sequence,Date.parse(e.at),hash,match[2]);
+          }
+          if(incomplete)gap=now;
+          const since=now-config.failureMinutes*60000;
+          const failed=db.prepare("SELECT count(*) n FROM outcome WHERE at>? AND result='failed'").get(since).n;
+          extra.push({scope:"fleet",rule:"audit coverage",value:incomplete,severity:"warning",action:"Inspect audit continuity and the last complete collection"});
+          extra.push({scope:"fleet",rule:"repeated provisioning failures",value:failed>=config.failedOperations?true:
+            incomplete||gap!==null&&gap>since?null:false,severity:"critical",action:"Inspect distinct native create and start receipts in the rolling window"});
+        }
+        db.prepare("UPDATE health SET evaluated=?,success=?,last_sequence=?,gap=?").run(now,success?Date.parse(overview.observed_at):status.success,sequence,gap);
         const previous=db.prepare("SELECT seen FROM sample WHERE scope='fleet' AND rule='collection gap'").get();
-        const gap={scope:"fleet",rule:"collection gap",value:!!previous&&now-previous.seen>180000,
+        const interruption={scope:"fleet",rule:"collection gap",value:!!previous&&now-previous.seen>180000,
           severity:"warning",action:"Check monitor uptime and missing observations before relying on trends"};
-        for(const {scope,rule,value,severity,action} of [...facts,gap]){
+        for(const {scope,rule,value,severity,action} of [...facts,...extra,interruption]){
           if(typeof value!=="boolean")continue;
           const prior=db.prepare("SELECT * FROM incident WHERE scope=? AND rule=? ORDER BY id DESC LIMIT 1").get(scope,rule);
           const sample=db.prepare("SELECT * FROM sample WHERE scope=? AND rule=?").get(scope,rule);
@@ -104,16 +138,17 @@ export function journal(file){
         }
       });
     },
-    respond(id,operator,minutes,now){
-      if(!/^[a-zA-Z0-9_-]{1,40}$/.test(operator)||!Number.isSafeInteger(minutes)||minutes<0||minutes>1440)throw Error("Check operator alias and mute duration");
+    respond(id,operator,minutes,now,expected=null){
+      if(typeof operator!=="string"||!/^[a-zA-Z0-9_-]{1,40}$/.test(operator)||!Number.isSafeInteger(minutes)||minutes<0||minutes>1440)throw Error("Check operator alias and mute duration");
       transaction(()=>{
         const row=db.prepare("SELECT * FROM incident WHERE id=? AND closed IS NULL").get(id);
-        if(!row)throw Error("No open incident");
+        if(!row||expected&&(expected.opened!==row.opened||expected.version!==row.version||expected.scope!==row.scope||expected.rule!==row.rule||expected.ack!==row.ack||expected.mute!==row.mute))throw Error("Check the original incident");
         db.prepare("UPDATE incident SET ack=?,mute=? WHERE id=?").run(operator,minutes?now+60000*minutes:null,id);
         event(id,now,minutes?"muted":"acknowledged",row.version,false);
       });
     },
-    report:()=>({generated:Date.now(),incidents:db.prepare("SELECT * FROM incident WHERE closed IS NULL OR id IN (SELECT id FROM incident ORDER BY id DESC LIMIT 100) ORDER BY scope,opened DESC").all(),
+    report:()=>({generated:Date.now(),health:db.prepare("SELECT evaluated,success,gap FROM health").get(),
+      operations:db.prepare("SELECT sequence,at,result FROM outcome ORDER BY sequence DESC LIMIT 100").all(),incidents:db.prepare("SELECT * FROM incident WHERE closed IS NULL OR id IN (SELECT id FROM incident ORDER BY id DESC LIMIT 100) ORDER BY scope,opened DESC").all(),
       transitions:db.prepare("SELECT * FROM transition ORDER BY rowid DESC LIMIT 200").all()})
   };
 }
@@ -156,14 +191,38 @@ async function collect(config){
   }));
   return {data,timing:ciHealthFresh(timing,Date.now())?timing:null,metrics};
 }
+function publish(path,value){
+  const tmp=path+"."+process.pid+".tmp";
+  writeFileSync(tmp,JSON.stringify(value),{flag:"wx",mode:0o600});
+  renameSync(tmp,path);
+}
 async function main([mode,file,id,operator,minutes="0"]){
   process.umask(0o077);
   const config=JSON.parse(privateFile(file));
   const thresholds=rules(config.thresholds);
-  if(!["watch","once","preview","report","ack"].includes(mode))throw Error("Choose watch, once, preview, report or ack");
-  const db=mode==="preview"?null:journal(file+"."+createHash("sha256").update(config.origin).digest("hex").slice(0,16)+".incidents.sqlite");
+  if(!["watch","once","preview","report","ack","respond","rehearse","health"].includes(mode))throw Error("Unknown command");
+  const site=createHash("sha256").update(config.origin).digest("hex").slice(0,16);
+  const base=config.stateDirectory?join(config.stateDirectory,"fleet"):file;
+  const db=mode==="preview"?null:journal(base+"."+site+".incidents.sqlite");
+  const report=()=>({...db.report(),site:db.site,thresholds});
   try{
-    if(mode==="report")return console.log(JSON.stringify(db.report()));
+    if(mode==="report")return console.log(JSON.stringify(report()));
+    if(mode==="health"){
+      const {health}=report(),now=Date.now();
+      console.log(JSON.stringify(health));
+      if(![health.success,health.evaluated].every(t=>t>0&&now>=t&&now-t<=thresholds.staleSeconds*1000))process.exitCode=2;
+      return;
+    }
+    if(mode==="rehearse"){
+      const view=report();
+      return console.log(JSON.stringify(view.transitions.filter(t=>t.notify).map(t=>({localOnly:true,id:t.id,at:t.at,kind:t.kind}))));
+    }
+    if(mode==="respond"){
+      const request=JSON.parse(privateFile(id));
+      if(request.site!==db.site||!Number.isSafeInteger(request.generated)||request.generated>Date.now()||Date.now()-request.generated>900000)throw Error();
+      db.respond(request.id,operator,request.minutes,Date.now(),request);
+      return;
+    }
     if(mode==="ack")return db.respond(Number(id),operator,Number(minutes),Date.now());
     do{
       let sample;
@@ -171,7 +230,8 @@ async function main([mode,file,id,operator,minutes="0"]){
       const now=Date.now();
       const facts=evaluate(sample.data,sample.timing,sample.metrics,thresholds,now);
       if(!db)return console.log(JSON.stringify(facts));
-      db.record(facts,thresholds,now);
+      db.record(facts,thresholds,now,sample.data);
+      if(config.stateDirectory)publish(join(config.stateDirectory,"report.json"),report());
       if(mode==="watch")await delay(60000);
     }while(mode==="watch");
   }finally{db?.close();}

@@ -3,6 +3,7 @@ import {expect} from "@playwright/test";
 
 test("daily operations across four fictional repository routes",async({page})=>{
   test.setTimeout(90000);
+  page.setDefaultTimeout(10000);
   const prefix=process.env.DAILY_CAPTURE;
   const errors=[];
   page.on("pageerror",e=>errors.push(e.message));
@@ -56,6 +57,10 @@ test("daily operations across four fictional repository routes",async({page})=>{
       const i=index+6,ago=i*12500,seconds=210+i*7,covered_ns=String((seconds-10)*1e9);
       return {source:a.source,repository_id:a.repository_id,workflow_id:a.workflow_id,run_id:a.run_id,
         attempt:a.attempt,job_id:a.jobs[0].id,runner_id:String(500+i),server:names[i%3],profile:["heavy","medium","small"][i%3],revision:"1",
+        group_id:"33333333-3333-4333-8333-333333333333",
+        timeline:{placement:date(ago+seconds+40),create_authorized:date(ago+seconds+35),created_observed:date(ago+seconds+22),
+          start_authorized:date(ago+seconds+20),started_observed:date(ago+seconds+16),registration_observed:date(ago+seconds+42),
+          assignment_observed:date(ago+seconds),process_retired:date(ago-7),released:date(ago-10)},
         observed_at:a.observed_at,completed_at:date(ago+1),started_at:date(ago+1+seconds),execution:span(seconds),conclusion:a.jobs[0].conclusion,
         allocated_millicpu:String([4000,2000,1000][i%3]),allocated_ram_mib:"4096",allocated_disk_mib:"20480",
         first_sample_at:date(ago+seconds),last_sample_at:date(ago+10),
@@ -83,7 +88,7 @@ test("daily operations across four fictional repository routes",async({page})=>{
     await expect(page.locator("#daily")).toContainText("93.5%");
     await expect(page.locator("#daily")).toContainText("35m 10s");
   }
-  for(const width of [1440,390]){
+  for(const width of [1440,820,390]){
     await page.setViewportSize({width,height:width===390?844:980});
     for(const id of before?["overview","commissioning"]:["overview","daily-servers","commissioning","analytics"]){
       await page.locator("#"+id).evaluate(el=>el.scrollIntoView());
@@ -92,6 +97,27 @@ test("daily operations across four fictional repository routes",async({page})=>{
     }
   }
   if(!before){
+    await page.getByText("Check recorded decision",{exact:true}).click();
+    await expect(page.locator("#wait-demo")).toHaveAttribute("open","");
+    await page.getByLabel("Refresh interval").selectOption("120000");
+    await click("Refresh fleet");
+    await expect(page.locator("#daily")).toContainText("93.5%");
+    await page.getByText("Job evidence and resource trends").click();
+    await page.getByLabel("Compare observations by").selectOption("group_id");
+    await expect(page.locator(".job-history")).toContainText("33333333-3333-4333-8333-333333333333");
+    await expect(page.locator(".job-history .history-bars button")).toHaveCount(18);
+    await page.locator(".job-history .history-bars button").first().click();
+    await expect(page.getByText("Capacity released",{exact:true})).toBeVisible();
+    await page.getByText("Replay mixed workloads").click();
+    await page.getByRole("combobox",{name:"Original server"}).selectOption("atlas");
+    await expect(page.getByText(/6 completed · 0 unserved/).first()).toBeVisible();
+    await page.getByText("Local incident journal",{exact:true}).click();
+    const now=Date.now();
+    await page.getByLabel("Monitor report").setInputFiles({name:"report.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify({
+      generated:now,site:"1".repeat(16),health:{evaluated:now,success:now},incidents:[{id:1,scope:"fleet",rule:"test",opened:now,seen:now,severity:"warning",action:"review",ack:null,mute:null}]}))});
+    await expect(page.getByText(/1 unresolved · 0 recovered/)).toBeVisible();
+    await page.getByText(/#1 fleet · test/).click();
+    await expect(page.getByText("Export acknowledgement request")).toBeEnabled();
     await page.getByText("Estimate monthly host cost",{exact:true}).click();
     await page.getByLabel("Cost host").selectOption("atlas");
     await page.getByLabel("Monthly amount").fill("150");

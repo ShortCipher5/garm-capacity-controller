@@ -348,6 +348,13 @@ func (h *turnoverHistorySource) observe(t *testing.T, store *admission.SQLiteSto
 		if err != nil || i < 0 || rows[i].Job.Attempt.Attempt != p.Attempt || rows[i].Host != pin.Allocation.Host || rows[i].RunnerID != p.RunnerID || rows[i].CompletedAt.IsZero() {
 			t.Fatalf("retired original job attribution lost: %+v, %v", rows, err)
 		}
+		if len(sampler) == 0 {
+			for _, stage := range []string{"placement", "created_observed", "started_observed", "registration_observed", "assignment_observed", "process_retired", "released"} {
+				if rows[i].Timeline[stage].IsZero() {
+					t.Fatalf("missing %s in original history: %+v", stage, rows[i].Timeline)
+				}
+			}
+		}
 		if len(sampler) == 1 {
 			m := rows[i].Usage
 			if m == nil || m.Job != rows[i].Job || m.Semantics != cihealth.DedicatedAllocationMetric || m.Samples != 2 ||

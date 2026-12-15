@@ -25,7 +25,10 @@ See the [installed sequence and evidence register](commissioning-handoff.md) bef
    numeric IDs before continuing. Refreshing the catalog or losing access
    clears the working checklist. On a private device, **Save or resume
    onboarding** keeps a seven-day selection reference. Resume, check the
-   matches and verify registrations again. Review renamed entries manually.
+   matches and verify registrations again. Review renamed entries manually. **Export checklist fingerprints** saves a
+   private recovery file for the same seven-day period. Import it under
+   **Review a private checklist file**. An import reads the authorized catalog
+   again and cannot restore native links or management approval.
 3. Check stock GARM for the existing repository first. If absent, have the
    GARM administrator register it once using the approved native credential.
    Record the returned UUID. In **Servers → Add an SSH server configuration**

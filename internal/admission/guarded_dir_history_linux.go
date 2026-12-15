@@ -17,6 +17,8 @@ import (
 // DirJobHistoryRow is an original job sighting. A still-unfinished entry
 // describes its last recorded assignment, never current runner occupancy.
 type DirJobHistoryRow struct {
+	GroupID                            string
+	Timeline                           map[string]time.Time
 	Job                                cihealth.JobKey
 	CreateToStartClaim                 *time.Duration
 	ObservedAt, StartedAt, CompletedAt time.Time
@@ -102,7 +104,11 @@ func (s *SQLiteStore) GuardedDirJobHistory(ctx context.Context, scope cihealth.T
 			return err
 		}
 		limited = incomplete
-		timings, err := dirProvisioningIntervals(ctx, tx, keys, through)
+		timings, audits, err := dirProvisioningIntervals(ctx, tx, keys, through)
+		if err != nil {
+			return err
+		}
+		lanes, err := dirLaneTableExists(tx)
 		if err != nil {
 			return err
 		}
@@ -119,6 +125,7 @@ func (s *SQLiteStore) GuardedDirJobHistory(ctx context.Context, scope cihealth.T
 			if err != nil || !ok {
 				return ErrGuardedDirLifecycle
 			}
+			assignedAt := fact.ObservedAt
 			if ok, err = readDirJob(tx, key, "completed", &completed); err != nil {
 				return err
 			} else if ok {
@@ -149,6 +156,24 @@ func (s *SQLiteStore) GuardedDirJobHistory(ctx context.Context, scope cihealth.T
 				return ErrGuardedDirLifecycle
 			}
 			row := DirJobHistoryRow{CreateToStartClaim: timings[key], Job: fact.Job, ObservedAt: fact.ObservedAt, StartedAt: fact.StartedAt, CompletedAt: fact.CompletedAt, RunnerID: fact.RunnerID, Host: a.Host, Conclusion: fact.Conclusion, Resources: plan.Request.Resources}
+			row.GroupID = a.GroupID
+			row.Timeline = dirJobTimeline(tx, plan.Request, original, through, assignedAt, stock.Runner.ObservedAt, audits[key])
+			// GitHub can choose another job for a registered runner. Only
+			// show the originating admission when the exact demand matches.
+			if lanes {
+				var raw string
+				err := tx.QueryRowContext(ctx, `SELECT min(a.recorded_at) FROM guarded_dir_lane_reservations r JOIN audit a
+ ON a.sequence=r.recorded_seq AND a.kind='guarded_dir_lane_reserved' AND a.request_key=r.lane_id
+ WHERE r.request_key=? AND r.group_id=? AND r.pool=? AND r.host=? AND r.controller=?
+ AND r.repository_numeric_id=? AND r.workflow_definition_id=? AND r.workflow_job_id=?
+ AND r.state IN ('consumed','released') HAVING count(*)=1`, a.RequestKey, a.GroupID, a.GARMPoolID, a.Host, a.Controller, id.RepositoryID, id.WorkflowID, fact.Job.JobID).Scan(&raw)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+				if at, e := time.Parse(time.RFC3339Nano, raw); e == nil && !at.IsZero() && !at.After(through) {
+					row.Timeline["lane_reserved"] = at.UTC()
+				}
+			}
 			// A profile may since have been edited or retired. Select the immutable
 			// revision in force when this exact consumed grant was issued.
 			var raw, hash string
@@ -232,30 +257,57 @@ ORDER BY a.assigned_order DESC LIMIT ?`, scope.Source, scope.RepositoryID, scope
 
 // dirProvisioningIntervals measures a single writer clock between two unique,
 // durable decisions. It never infers registration or boot from job timestamps.
-func dirProvisioningIntervals(ctx context.Context, tx *sql.Tx, keys []string, through time.Time) (map[string]*time.Duration, error) {
+func dirProvisioningIntervals(ctx context.Context, tx *sql.Tx, keys []string, through time.Time) (map[string]*time.Duration, map[string]map[string]time.Time, error) {
+	stages := map[string]string{
+		"dir_allocation_bound_at_placement": "placement",
+		dirCreateClaimAudit:                 "create_authorized",
+		"dir_original_pre_start_observed":   "created_observed",
+		dirStartClaimAudit:                  "start_authorized",
+		"dir_original_started_observed":     "started_observed",
+		"dir_original_delete_claim_issued":  "delete_authorized",
+		"dir_original_delete_observed":      "delete_observed",
+		dirReleaseAudit:                     "released",
+	}
+	observations := map[string]map[string]time.Time{}
 	result := map[string]*time.Duration{}
 	if len(keys) == 0 {
-		return result, nil
+		return result, observations, nil
 	}
-	args := []any{dirCreateClaimAudit, dirStartClaimAudit}
+	args := []any{}
 	for _, key := range keys {
 		args = append(args, key)
+		observations[key] = map[string]time.Time{}
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT request_key, kind, recorded_at FROM audit
- WHERE kind IN (?,?) AND request_key IN (`+strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",")+`) ORDER BY sequence`, args...)
+ WHERE request_key IN (`+strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",")+`) ORDER BY sequence`, args...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	first := map[string]time.Time{}
 	count := map[string]int{}
+	seen := map[[2]string]bool{}
 	for rows.Next() {
 		var key, kind, raw string
 		if err = rows.Scan(&key, &kind, &raw); err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+		stage := stages[kind]
+		if stage == "" {
+			continue
+		}
+		at, e := time.Parse(time.RFC3339Nano, raw)
+		k := [2]string{key, kind}
+		if seen[k] {
+			delete(observations[key], stage)
+		} else if e == nil && !at.IsZero() && !at.After(through) {
+			observations[key][stage] = at.UTC()
+		}
+		seen[k] = true
+		if kind != dirCreateClaimAudit && kind != dirStartClaimAudit {
+			continue
 		}
 		count[key]++
-		at, e := time.Parse(time.RFC3339Nano, raw)
 		if count[key] > 2 {
 			delete(result, key)
 			continue
@@ -273,5 +325,38 @@ func dirProvisioningIntervals(ctx context.Context, tx *sql.Tx, keys []string, th
 			}
 		}
 	}
-	return result, rows.Err()
+	return result, observations, rows.Err()
+}
+
+// Receipt and audit times use distinct names. In particular an issued
+// claim does not witness creation, running processes, or slot release.
+func dirJobTimeline(tx *sql.Tx, req Request, original nativeidentity.DirIncarnation, through, assigned, registered time.Time, out map[string]time.Time) map[string]time.Time {
+	add := func(stage string, t time.Time) {
+		if !t.IsZero() && !t.After(through) {
+			out[stage] = t.UTC()
+		}
+	}
+	add("registration_observed", registered)
+	add("assignment_observed", assigned)
+	var deleted DirDeleteRecord
+	var proof nativeidentity.DirRetainedProcessEnvelope
+	// The signed process statement was verified before immutable insertion.
+	// Match its commitment and the exact incarnation again at display time.
+	if readDirEvent(tx, req.Key, "delete", &deleted) == nil && json.Unmarshal(deleted.RetainedProcess, &proof) == nil &&
+		proof.Statement.OriginalSHA256 == original.Digest() && proof.Statement.DeleteClaim == deleted.Claim &&
+		proof.Statement.DeleteID == deleted.Operation && proof.Statement.TerminalRecord() == deleted.ProcessRecord {
+		add("process_retired", proof.Statement.CompletedAt)
+	}
+	if at, ok := out["released"]; ok {
+		delete(out, "released")
+		var record dirReleaseRecord
+		release, err := releaseRecord(tx, req.Key)
+		if err == nil && release.Request == req && release.ReleasedAt.Equal(at) &&
+			readDirEvent(tx, req.Key, "release", &record) == nil && record.Original == original && record.Request == req {
+			if raw, err := json.Marshal(record); err == nil && release.AbsenceDigest == evidenceDigest(raw) {
+				add("released", at)
+			}
+		}
+	}
+	return out
 }

@@ -9,6 +9,7 @@ export function Rebase({base,draft,current,apply}){
   const rows=differences(base,draft,current.policy);
   return <section><h3>Review concurrent edits · revision {current.policy.revision}</h3>
     <p>Choose local edits to copy into the newly read revision. New or removed resources require separate review. This replaces the local draft only.</p>
+    {rows.some(r=>!r.canApply)&&<p>Read-only rows include membership, parent changes, removed resources and edits from another operator. Rebuild structural changes after reviewing the current policy.</p>}
     {rows.map((r,i)=><label key={i}><input type="checkbox" disabled={!r.canApply} checked={selected.includes(i)}
       onChange={e=>setSelected(e.target.checked?[...selected,i]:selected.filter(n=>n!==i))}/>
       {r.path.join(" / ")} · {r.field} · original {JSON.stringify(r.before)??"absent"} · current {JSON.stringify(r.current)??"absent"} · draft {JSON.stringify(r.after)??"absent"}</label>)}

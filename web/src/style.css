@@ -1012,3 +1012,11 @@ main#overview h1 { font-size: 26px; margin: 0; }
   #daily-servers td[data-field]::before { display:block; content:attr(data-field); color:#adb7ce; font-size:11px; margin-bottom:5px; }
   #daily #daily-servers progress { max-width:90%; }
 }
+.job-history select { max-width:100%; }
+.history-bars { display:grid; max-height:18rem; overflow:auto; gap:.25rem; }
+.history-bars button { display:grid; grid-template-columns:minmax(0,2fr) 1fr 5rem; align-items:center; text-align:left; white-space:normal; gap:8px; }
+.history-bars progress { width:100%; accent-color:#83dcca; }
+.history-bars [aria-pressed=true] { border-color:#83dcca; }
+.job-history dl { display:grid; grid-template-columns:1fr 1.6fr; gap:6px; overflow-wrap:anywhere; }
+.job-history dd { margin:0; }
+@media(max-width:640px){.history-bars button {grid-template-columns:1fr 5rem}.history-bars span{grid-column:1/-1}}

@@ -54,3 +54,61 @@ test("missed monitor cycles are visible on restart",()=>{
     assert.equal(db.report().incidents[0].closed,250000);
   }finally{db.close();}
 });
+
+test("distinct failed native operations survive restarts, overlapping reads and an audit gap",()=>{
+  const dir=mkdtempSync(join(tmpdir(),"failure-")),path=join(dir,"events.db");
+  let db=journal(path);
+  const at=Date.now(),config=rules({failureMinutes:1});
+  const pass=(offset,...ids)=>{
+    const now=at+offset;
+    const data={observed_at:new Date(now).toISOString(),events:ids.map(sequence=>({
+      kind:"native_operation_recorded",request_key:String(sequence).repeat(64)+":"+(sequence<=2?"failed":"succeeded"),
+      sequence,at:new Date(at+sequence).toISOString()}))};
+    db.record([{scope:"fleet",rule:"monitor",value:false}],config,now,data);
+  };
+  try{
+    pass(10,1);db.close();db=journal(path);pass(20,1);pass(30,2,1);
+    const first=db.report();
+    assert.equal(first.operations.length,2);
+    const incident=first.incidents.find(i=>i.rule==="repeated provisioning failures");
+    assert.ok(incident);
+    assert.throws(()=>db.respond(incident.id,"review",0,at+40,{...incident,opened:0}));
+    db.respond(incident.id,"review",0,at+40,incident);
+    assert.throws(()=>db.respond(incident.id,"review",0,at+41,incident));
+    pass(61000,4);
+    assert.equal(db.report().incidents.find(i=>i.id===incident.id).closed,null);
+    pass(122000,5,4);
+    assert.ok(db.report().incidents.find(i=>i.id===incident.id).closed);
+    db.record([{scope:"fleet",rule:"monitor",value:true,severity:"critical",action:"check"}],config,at+123000);
+    assert.equal(db.report().health.success,at+122000);
+    assert.equal(db.report().health.evaluated,at+123000);
+  }finally{db.close();rmSync(dir,{recursive:true});}
+});
+
+test("private reports and acknowledgements bind the journal without making an HTTP request",async()=>{
+  const {writeFileSync}=await import("node:fs");
+  const {spawnSync}=await import("node:child_process");
+  const {fileURLToPath}=await import("node:url");
+  const {createHash}=await import("node:crypto");
+  const dir=mkdtempSync(join(tmpdir(),"local-report-"));
+  try{
+    const origin="fixture-only";
+    const file=join(dir,"config.json"),request=join(dir,"request.json");
+    writeFileSync(file,JSON.stringify({origin,stateDirectory:dir}),{mode:0o600});
+    const key=createHash("sha256").update(origin).digest("hex").slice(0,16);
+    const db=journal(join(dir,"fleet."+key+".incidents.sqlite"));
+    const now=Date.now();
+    db.record([{scope:"fleet",rule:"monitor",value:true,severity:"critical",action:"inspect"}],defaults,now);
+    db.close();
+    const run=(mode,...args)=>spawnSync(process.execPath,[fileURLToPath(new URL("./fleet-monitor.mjs",import.meta.url)),mode,file,...args],{encoding:"utf8"});
+    const report=JSON.parse(run("report").stdout);
+    assert.equal(run("health").status,2);
+    assert.equal(JSON.parse(run("rehearse").stdout)[0].localOnly,true);
+    const body={...report.incidents[0],generated:report.generated,site:report.site,minutes:0};
+    writeFileSync(request,JSON.stringify({...body,site:"wrong"}),{mode:0o600});
+    assert.equal(run("respond",request,"operator").status,1);
+    writeFileSync(request,JSON.stringify(body));
+    assert.equal(run("respond",request,"operator").status,0);
+    assert.equal(JSON.parse(run("report").stdout).incidents[0].ack,"operator");
+  }finally{rmSync(dir,{recursive:true});}
+});

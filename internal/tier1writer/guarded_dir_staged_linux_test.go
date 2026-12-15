@@ -431,6 +431,9 @@ func recordStagedFixtureAssignment(t *testing.T, store *admission.SQLiteStore, p
 		rows[0].RunnerID != target.RunnerID || rows[0].CompletedAt.Sub(rows[0].StartedAt) != time.Nanosecond || rows[0].Resources.CPU == 0 {
 		t.Fatalf("exact writer job and allocation missing: %+v %v", rows, err)
 	}
+	if rows[0].GroupID != pin.Allocation.GroupID || rows[0].Timeline["assignment_observed"].IsZero() || rows[0].Timeline["placement"].IsZero() || !rows[0].Timeline["released"].IsZero() {
+		t.Fatalf("unexpected original timeline: %+v", rows[0].Timeline)
+	}
 	scope.WorkflowID++
 	if other, _, err := store.GuardedDirJobHistory(ctx, scope, source.Repositories()[0], time.Now()); err != nil || len(other) != 0 {
 		t.Fatalf("cross-workflow writer evidence: %v", err)

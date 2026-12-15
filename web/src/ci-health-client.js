@@ -200,7 +200,7 @@ function validRecordedJobs(view, observed, scopes, handles) {
   for (const j of view.jobs) {
     const ids = ["repository_id", "workflow_id", "run_id", "attempt", "job_id", "runner_id"];
     if (!exactKeys(j, ["source", ...ids, "observed_at", "started_at", "server", "allocated_millicpu", "allocated_ram_mib", "allocated_disk_mib"],
-        ["create_to_start_claim", "completed_at", "conclusion", "execution", "profile", "revision", "run_link_handle", "job_link_handle", "measured_runner_allocation", "first_sample_at", "last_sample_at"]) ||
+        ["timeline","group_id","create_to_start_claim", "completed_at", "conclusion", "execution", "profile", "revision", "run_link_handle", "job_link_handle", "measured_runner_allocation", "first_sample_at", "last_sample_at"]) ||
         !ids.every(k => decimal(j[k])) || !scopes.has([j.source, j.repository_id, j.workflow_id].join(":")) ||
         typeof j.server !== "string" || !j.server.length || j.server.length > 256 || /[\u0000-\u001f\u007f]/.test(j.server) ||
         !["allocated_millicpu", "allocated_ram_mib", "allocated_disk_mib"].every(k => decimal(j[k], true)) ||
@@ -210,6 +210,12 @@ function validRecordedJobs(view, observed, scopes, handles) {
     if (!at || !start || start.exact > at.exact || at.exact > observed.exact ||
         ns(observed) - ns(at) > 30n * 86400n * 1_000_000_000n) return false;
     if (Object.hasOwn(j, "conclusion") && (!j.completed_at || !terminalConclusions.includes(j.conclusion))) return false;
+    if(Object.hasOwn(j,"group_id") && (typeof j.group_id!=="string"||!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(j.group_id)))return false;
+    if(Object.hasOwn(j,"timeline")){
+      const stages=["lane_reserved","queued_at","first_queued_observed_at","placement","create_authorized","created_observed","start_authorized","started_observed","registration_observed","assignment_observed","delete_authorized","process_retired","delete_observed","released"];
+      if(!exactKeys(j.timeline,[],stages)||Object.values(j.timeline).some(t=>!timestamp(t)||timestamp(t).exact>observed.exact))return false;
+      for(const k of ["queued_at","first_queued_observed_at"])if(j.timeline[k]&&timestamp(j.timeline[k]).exact>start.exact)return false;
+    }
     if (!validSpan(j,"create_to_start_claim",true)) return false;
     if (Object.hasOwn(j, "completed_at") !== Object.hasOwn(j, "execution")) return false;
     if (Object.hasOwn(j, "completed_at")) {

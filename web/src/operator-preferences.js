@@ -7,14 +7,19 @@ export async function digest(fields){
   const hash=new Uint8Array(await crypto.subtle.digest("SHA-256",bytes));
   return Array.from(hash,b=>b.toString(16).padStart(2,"0")).join("");
 }
+export function validatePlan(value){
+  if(!Number.isSafeInteger(value?.created)||value.created>Date.now()||Date.now()-value.created>=lifetime||
+    !Array.isArray(value.rows)||!value.rows.length||value.rows.length>1000||
+    new Set(value.rows.map(r=>r?.id)).size!==value.rows.length)throw Error("Invalid plan");
+  const rows=value.rows.map(r=>{
+    if(![r?.id,r?.name].every(v=>typeof v==="string"&&/^[a-f0-9]{64}$/.test(v))||typeof r.linked!=="boolean")throw Error("Invalid row");
+    return {id:r.id,name:r.name,linked:r.linked};
+  });
+  return {created:value.created,rows};
+}
 export function savedPlan(){
-  try{
-    const value=JSON.parse(localStorage.getItem(key));
-    if(value&&Number.isSafeInteger(value.created)&&value.created<=Date.now()&&Date.now()-value.created<lifetime&&
-      Array.isArray(value.rows)&&value.rows.length<=1000&&value.rows.every(r=>/^[a-f0-9]{64}$/.test(r?.id)&&/^[a-f0-9]{64}$/.test(r?.name)))return value;
-    localStorage.removeItem(key);
-  }catch{}
-  return null;
+  try{return validatePlan(JSON.parse(localStorage.getItem(key)));}
+  catch{try{discardPlan();}catch{}return null;}
 }
 export function discardPlan(){localStorage.removeItem(key);}
 async function references(row){

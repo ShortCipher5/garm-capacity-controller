@@ -6,14 +6,14 @@ export function differences(base,draft,current){
   const changes=[];
   function compare(path,b,d,c,fields){
     for(const field of fields)if(!equal(b?.[field],d?.[field])||!equal(b?.[field],c?.[field])){
-      changes.push({path,field,before:b?.[field],after:d?.[field],current:c?.[field],canApply:!!(b&&c&&d)&&!["hosts","pools","repositories","profile_limits"].includes(field)&&!equal(b[field],d[field])});
+      changes.push({path,field,before:b?.[field],after:d?.[field],current:c?.[field],canApply:!!(b&&c&&d)&&!["hosts","pools","repositories","profile_limits","parent_id"].includes(field)&&!equal(b[field],d[field])});
     }
   }
   for(const type of ["groups","repositories"]){
     for(const id of new Set([base,draft,current].flatMap(x=>x[type]?.map(r=>r.id)||[]))){
       const [b,d,c]=[base,draft,current].map(p=>byId(p[type],id));
       if(type==="groups"){
-        compare([type,id],b,d,c,["name","priority","weight","profile_limits","hosts","pools","repositories"]);
+        compare([type,id],b,d,c,["name","parent_id","priority","weight","profile_limits","hosts","pools","repositories"]);
         compare([type,id,"limit"],b?.limit,d?.limit,c?.limit,dimensions);
       }else{
         compare([type,id],b,d,c,["priority","weight","max_runners"]);

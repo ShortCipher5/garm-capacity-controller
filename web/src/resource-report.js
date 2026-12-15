@@ -30,7 +30,12 @@ export function costReport(jobs,host,amount,supply,basis,asOf){
   if(elapsed>capacity)return {exceeded:true};
   const rows=Array.from(totals,([key,n])=>({key,cents:n*cents/capacity}));
   const residual=cents-rows.reduce((n,row)=>n+row.cents,0n);
-  return {rows,residual,unknown,successful,cents};
+  const repositories=new Map();
+  for(const item of rows){
+    const name=item.key.split(" / ",2).join(" / ");
+    repositories.set(name,(repositories.get(name)||0n)+item.cents);
+  }
+  return {rows,repositories:[...repositories],residual,unknown,successful,cents};
 }
 
 export function timeBuckets(jobs){

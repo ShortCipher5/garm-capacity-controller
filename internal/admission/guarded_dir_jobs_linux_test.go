@@ -122,7 +122,15 @@ func TestProvisioningIntervalsRequireOneOrderedOriginalPair(t *testing.T) {
 			}
 		}
 	}
-	got, err := dirProvisioningIntervals(t.Context(), tx, keys, now.Add(time.Minute))
+	for _, kind := range []string{"dir_original_lifecycle_recorded", "dir_original_started_observed", "dir_allocation_bound_at_placement"} {
+		if err = sqliteAudit(tx, kind, "ok", now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, events, err := dirProvisioningIntervals(t.Context(), tx, keys, now.Add(time.Minute))
+	if !events["ok"]["started_observed"].Equal(now) || !events["ok"]["placement"].Equal(now) || !events["ok"]["created_observed"].IsZero() || !events["duplicate"]["start_authorized"].IsZero() || !events["future"]["start_authorized"].IsZero() {
+		t.Fatal(events)
+	}
 	if err != nil || len(got) != 1 || got["ok"] == nil || *got["ok"] != time.Second {
 		t.Fatalf("%v %v", got, err)
 	}

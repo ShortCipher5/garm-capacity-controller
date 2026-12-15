@@ -1,3 +1,5 @@
+import {Replay} from "./history-replay.jsx";
+import {JobHistory} from "./job-history.jsx";
 import {downloadHistory} from "./comparisons.js";
 import React,{useState} from "react";
 import {recurring,arrivalTrace,simulate,cpuTime,diskPeak,costReport,timeBuckets} from "./resource-report.js";
@@ -16,8 +18,9 @@ export function ResourceReport({jobs,observed,duration,allowed}){
   const cost=servers.includes(server)?costReport(jobs,server,amount,Number(capacity),basis,Date.parse(observed)):null;
   const time=n=>n===undefined?"—":duration(n);
   return <>
+    <JobHistory jobs={jobs} duration={duration}/>
     <details><summary>Attempt timeline and measured resources</summary>
-      <p>Individual job observations. Queue and execution can overlap other jobs. Provisioning here ends at start authorization. Registration, cleanup and end-to-end times require paired timestamps. Matrix leg, workflow revision and historical group membership are unavailable in this feed. Use verified sizing cohorts for recommendations.</p>
+      <p>Individual job observations. Queue and execution can overlap other jobs. Provisioning here ends at start authorization. Registration observations do not measure runner readiness. Workflow revision and matrix leg require separate evidence. Use verified sizing cohorts for recommendations.</p>
       <div className="table-wrap"><table><thead><tr>{["Source / repo / workflow / run / attempt / job","Host and profile revision","Wait","Create to start authorization","Execution","CPU time / assigned vCPU time","RAM mean / peak / assigned MiB","Disk peak / assigned MiB","Outcome"].map(t=><th key={t}>{t}</th>)}</tr></thead>
         <tbody>{jobs.map((j,i)=><tr key={i}><td>{[j.source,j.repository_id,j.workflow_id,j.run_id,j.attempt,j.job_id].join(" / ")}</td>
           <td>{j.server||"—"} · {j.profile||"—"} {j.revision}</td><td>{j.queue?.basis==="observed_endpoints"?time(j.queue.nanoseconds):"—"}</td>
@@ -37,6 +40,7 @@ export function ResourceReport({jobs,observed,duration,allowed}){
             <td>{[...row.profiles].join(", ")}</td><td>{stats.count} / {row.jobs}</td><td>{time(stats.p50)} / {time(stats.p95)}</td></tr>;
         })}</tbody></table></div>
     </details>
+    <Replay jobs={jobs}/>
     <WindowReview jobs={jobs} observed={observed} allowed={allowed}/>
     <Standby jobs={jobs}/>
     <details><summary>Estimate monthly host cost</summary>
@@ -50,7 +54,9 @@ export function ResourceReport({jobs,observed,duration,allowed}){
       {!servers.length?<p>No verified assignment hosts in this selection.</p>:!cost||currency.length!==3?<p>Choose a host and enter a monthly cost, currency and whole supply.</p>:
         cost.exceeded?<p>Observed usage exceeds entered supply. Review capacity and intervals.</p>:<>
           {basis==="slots"&&<Investment key={server} jobs={jobs} server={server} capacity={capacity} amount={amount} currency={currency}/>}
-          {cost.rows.map(row=><p key={row.key}>{row.key} · {currency} {money(row.cents)}</p>)}
+          <h4>Attributed by repository</h4>
+          {cost.repositories.map(([repo,value])=><p key={repo}>{repo} · {currency} {money(value)}</p>)}
+          <details><summary>Workflow and outcome breakdown</summary>{cost.rows.map(row=><p key={row.key}>{row.key} · {currency} {money(row.cents)}</p>)}</details>
           <p>Unallocated or unobserved {currency} {money(cost.residual)} of {money(cost.cents)}. {cost.unknown} excluded assignments. Full host spend per observed successful job {cost.successful?currency+" "+money(cost.cents/BigInt(cost.successful)):"unavailable"}.</p>
         </>}
       <p>Idle, prepared, held, unattributed and filtered time cannot be separated from this remainder. Change the basis to compare assumptions. No billing or purchase action.</p>

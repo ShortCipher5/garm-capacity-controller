@@ -292,6 +292,8 @@ test("writer assignment history requires scoped exact identity, valid endpoints 
   const row = {source:a.source,repository_id:a.repository_id,workflow_id:a.workflow_id,run_id:"10",attempt:"2",job_id:"9007199254740998",runner_id:"9007199254740994",
     server:"test-a",profile:"heavy",revision:"4",started_at:"2026-01-20T00:00:00.000000001Z",completed_at:"2026-01-20T00:00:01.000000003Z",observed_at:"2026-01-20T00:01:00Z",
     execution:{basis:"observed_endpoints",nanoseconds:"1000000002"},allocated_millicpu:"2000",allocated_ram_mib:"1024",allocated_disk_mib:"10240"};
+  row.group_id="11111111-1111-4111-8111-111111111111";
+  row.timeline={placement:"2026-01-19T23:59:00Z",released:"2026-01-20T00:02:00Z"};
   s.recorded_jobs = {jobs:[row],expires_at:"2026-01-21T00:00:20Z"};
   assert.equal(validateCIHealthSnapshot(s),s);
   assert.equal(ciHealthLease(s,Date.parse(at),50).wallDeadline,Date.parse(s.recorded_jobs.expires_at));
@@ -328,7 +330,7 @@ test("writer assignment history requires scoped exact identity, valid endpoints 
   ]) {
     const bad=structuredClone(s);bend(bad.recorded_jobs.jobs[0].measured_runner_allocation.disk);assert.throws(()=>validateCIHealthSnapshot(bad));
   }
-  for(const mutate of [r=>r.conclusion="unexpected", r=>r.first_sample_at=r.last_sample_at, r=>r.measured_runner_allocation.window_ns="1", r=>r.measured_runner_allocation.samples=242, r=>r.workflow_id="54",r=>r.completed_at=r.started_at,r=>delete r.revision,r=>r.execution.nanoseconds="0",r=>r.runner_id=22]) {
+  for(const mutate of [r=>r.timeline.released="2027-01-01T00:00:00Z",r=>r.timeline.queued_at=r.completed_at,r=>r.timeline.invented=r.started_at,r=>r.group_id="untrusted",r=>r.conclusion="unexpected", r=>r.first_sample_at=r.last_sample_at, r=>r.measured_runner_allocation.window_ns="1", r=>r.measured_runner_allocation.samples=242, r=>r.workflow_id="54",r=>r.completed_at=r.started_at,r=>delete r.revision,r=>r.execution.nanoseconds="0",r=>r.runner_id=22]) {
     const bad=structuredClone(s);mutate(bad.recorded_jobs.jobs[0]);assert.throws(()=>validateCIHealthSnapshot(bad));
   }
 });

@@ -1,0 +1,39 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {historyTrace,model,screen} from "./history-replay.js";
+
+const jobs=["a","a","b"].map((id,i)=>({
+  source:"demo",server:"one",repository_id:id,profile:i===2?"heavy":"small",revision:"2",
+  started_at:"2026-10-01T10:00:01Z",completed_at:"2026-10-01T10:00:11Z",execution_ns:"10000000000",
+  queue:{basis:"observed_endpoints",nanoseconds:"1000000000"},allocated_millicpu:i===2?"4000":"1000",
+  allocated_ram_mib:"1000",allocated_disk_mib:"1000",conclusion:"success",
+}));
+const trace=historyTrace(jobs,"one"),budget=[4000,6000,6000,2],base={cap:2,groupCap:2};
+test("fixed durations and mixed sizes bind CPU, cloned capacity needs a raised ceiling",()=>{
+  const reference=model(trace,budget,base);
+  assert.equal(reference.completed,3);
+  assert.equal(reference.byRepo[1].worst,10);
+  assert.ok(reference.blocks.includes("Shared ceiling"));
+  assert.ok(model(trace,budget,{...base,groupCap:3}).blocks.includes("CPU"));
+  assert.equal(model(trace,budget,{...base,priority:"demo/b"}).byRepo[1].worst,0);
+  assert.equal(model(trace,budget,{...base,priority:"demo/b",cap:0}).unserved,1);
+  assert.equal(model(trace,budget,{...base,clone:true}).byRepo[1].worst,10);
+  assert.equal(model(trace,budget,{...base,clone:true,groupCap:4}).byRepo[1].worst,0);
+  assert.equal(model(trace,[4000,6000,999,2],base).unserved,3);
+  assert.equal(model(trace,budget,{...base,resize:{profile:trace[0].profile,size:[5000,1000,1000,1]}}).unserved,2);
+});
+test("standby blocks an incompatible sibling, supports one exact route and never exceeds the budget",()=>{
+  const result=model(trace,budget,{...base,cold:10,ready:1,standby:{repo:"demo/a",profile:trace[0].profile}});
+  assert.equal(result.warm,1);
+  assert.equal(result.unserved,1);
+  assert.ok(result.utilization<=1);
+  assert.equal(model(trace,budget,{...base,standby:{repo:"demo/b",profile:trace[0].profile}}),null);
+});
+test("uncertain assignments, queue bounds and sizing holdout stay separate",()=>{
+  const bounds={...jobs[0],queue:{...jobs[0].queue,basis:"observed_lower_bound"}};
+  assert.equal(historyTrace([...jobs,bounds,{...jobs[0],assignment_conflict:true}],"one").length,3);
+  assert.equal(historyTrace([bounds],"one",true)[0].exact,false);
+  const sample=historyTrace([jobs[0],{...jobs[1],conclusion:"failure"}],"one");
+  const review=screen(sample,trace[0].profile,[2000,1000,1000,1],()=>undefined);
+  assert.deepEqual(review,[{total:1,risk:0,unknown:1},{total:1,risk:1,unknown:0}]);
+});

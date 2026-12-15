@@ -29,9 +29,12 @@ Enter the admin service's 64-character lowercase hexadecimal read token. It gran
 Requests are same-origin, omit credentials, disallow redirects, and disable caching. Only one current request can update the screen. Cancellation, disconnect and reconnection fence late responses so an interrupted request cannot reopen an old session. The read token stays in memory. Manual refresh is the default.
 
 **Refresh overview every minute** opts the connected session into polling
-while the tab is visible and online. The scaling summary follows only after
-you load it successfully. Automatic reads skip measured host histories.
-Refresh manually to reload them. A hidden tab or lost connection invalidates
+while the tab is visible and online. Select one, two or five minutes. By default
+only an already loaded scaling summary follows the overview. Explicitly
+include job, capacity and server reads to refresh those panels as well.
+**Refresh fleet** refreshes these sources once. **Refresh snapshot** keeps
+the narrower overview action. Each feed has its own freshness deadline.
+Job refresh can discard temporary analysis, so save filters first. A hidden tab or lost connection invalidates
 the displayed health until a fresh read. The controller's
 `observation_valid_until` bounds freshness even between reads.
 Warning preferences are local to this browser. Disk warnings apply to

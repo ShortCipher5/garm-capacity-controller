@@ -1,6 +1,6 @@
 # Commissioning handoff for CJ
 
-**Decision • Hold dispatch and production activation.** The reviewed baseline is `332b3278`, including #930–937 and the `312dd60e` selected-repository integration. Use the [operator handbook](operator-handbook.md) for console steps. The [installation runbook](../deploy/guarded-dir/OPERATOR_RUNBOOK.md) controls host work. Keep the two disposable trials and the production release decision separate.
+**Decision • Hold dispatch and production activation.** Use [#948](https://github.com/ShortCipher5/garm-capacity-controller/issues/948) for installed DIR evidence. The [current operations register](fleet-operations-938.md#cj-handoff) supersedes the console baseline from `332b3278`. The optional monitor adds no pilot prerequisite. Preserve existing work. Older generic audit rows may lack phase times. Do not repeat a physical run solely to populate the new dashboard. Use the [operator handbook](operator-handbook.md) for console steps. The [installation runbook](../deploy/guarded-dir/OPERATOR_RUNBOOK.md) controls host work. Keep the two disposable trials and the production release decision separate.
 
 ## Evidence to carry forward
 
