@@ -1,5 +1,8 @@
 /** @type {Array<[string,string,number]>} */
 export const controls = [
+  ["heavy_cpu_millis", "Heavy at or above · millicores", 4096000],
+  ["heavy_max", "Heavy runner ceiling · all routes", 1000000],
+  ["recovery_bp", "Recover below % of allowance", 99.99],
   ["quota_millis", "Effective quota · millicores", 4096000],
   ["instant_bp", "Instant ceiling %", 100],
   ["preferred_bp", "Preferred CPU %", 100],
@@ -35,6 +38,10 @@ export function readFairUse(form) {
     seen.add(minutes);
   }
   const value = { windows };
+  const mode = form.get("cpuMode"),
+    accounting = form.get("cpuAccounting");
+  if (mode) value.mode = mode;
+  if (accounting) value.accounting = accounting;
   for (const [key, label, max] of controls) {
     const n = Number(form.get(key) ?? 0),
       bp = key.endsWith("_bp");
@@ -54,6 +61,16 @@ export function readFairUse(form) {
   )
     throw Error(
       "A burst needs a preferred CPU target at or below the instant ceiling.",
+    );
+  if (Boolean(value.heavy_max) !== Boolean(value.heavy_cpu_millis))
+    throw Error("Enter both the heavy threshold and the server-wide maximum.");
+  if (
+    value.recovery_bp &&
+    (!value.stabilize_seconds ||
+      value.recovery_bp >= 10000 - (value.reserve_bp || 0))
+  )
+    throw Error(
+      "Recovery requires a stabilization period and a threshold below the admission point.",
     );
   return value;
 }

@@ -7,6 +7,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/observations"
 )
 
@@ -31,7 +32,18 @@ func (h *Handler) workloadSignals(ctx context.Context, now time.Time, out map[si
 		events = append(events, p.Events...)
 		if p.NextBefore == 0 {
 			out[gap] = false
-			h.incidents.config.scoreWorkloads(now, events, out, input)
+			remaining := 16
+			h.incidents.config.scoreWorkloads(now, events, out, input, func(j workloadRun) string {
+				if remaining == 0 || ctx.Err() != nil || h.store == nil {
+					return " · CPU restriction coverage unavailable"
+				}
+				remaining--
+				rows, err := h.store.FleetHistory(ctx, j.key.server, j.start, j.end, 500)
+				if err != nil {
+					return " · CPU restriction coverage unavailable"
+				}
+				return restrictionOverlap(j, rows)
+			})
 			return
 		}
 		f.Before = p.NextBefore
@@ -155,7 +167,7 @@ func workloadMedian(values []float64) float64 {
 	return (values[(n-1)/2] + values[n/2]) / 2
 }
 
-func (c IncidentConfig) scoreWorkloads(now time.Time, events []observations.Event, out map[signal]bool, input evaluation) {
+func (c IncidentConfig) scoreWorkloads(now time.Time, events []observations.Event, out map[signal]bool, input evaluation, overlap ...func(workloadRun) string) {
 	jobs := map[[2]string][]observations.Event{}
 	for _, e := range events {
 		if e.Synthetic || e.Confidence == "inferred" || e.Repository == "" || e.JobID == "" || e.OccurredAt.After(now) || now.Sub(e.OccurredAt) > 30*24*time.Hour {
@@ -240,6 +252,9 @@ func (c IncidentConfig) scoreWorkloads(now time.Time, events []observations.Even
 			}
 			input.measured[key] = j.end
 			input.evidence[key] = fmt.Sprintf("Job %q · %s · %s %.2f · median %.2f · P95 %.2f · deviation %+.2f · limit ±%.2f · n=%d · %s confidence", j.id, j.end.UTC().Format(time.RFC3339), direction, value, median, p95, delta, threshold, len(history), confidence) + placement
+			if out[key] && name == "Execution s" && len(overlap) > 0 {
+				input.evidence[key] += overlap[0](j)
+			}
 		}
 		if len(list) >= 30 {
 			for _, name := range []string{"Failure %", "Retry %"} {
@@ -293,4 +308,33 @@ func (c IncidentConfig) scoreWorkloads(now time.Time, events []observations.Even
 			emit(name, value, floor, history, placement)
 		}
 	}
+}
+
+// Match only verified reporting intervals fully within the execution.
+// Slice throttling can affect a sibling service instead of this workflow.
+func restrictionOverlap(j workloadRun, rows []admission.FleetObservation) string {
+	var intervals, limited, throttled int
+	var end int64
+	for _, row := range rows {
+		if row.OS == nil || row.OS.Counters == nil {
+			continue
+		}
+		c := row.OS.Counters
+		r := c.Runtime
+		if r == nil || r.Boot != c.Boot || r.Since < j.start.UnixMilli() || r.At > j.end.UnixMilli() || r.Since >= r.At || r.Since < end || r.Applied <= 0 || r.Applied > r.Ceiling {
+			continue
+		}
+		intervals++
+		end = r.At
+		if r.Applied < r.Ceiling {
+			limited++
+		}
+		if r.Throttled != nil && *r.Throttled > 0 {
+			throttled++
+		}
+	}
+	if intervals == 0 {
+		return " · CPU restriction coverage unavailable"
+	}
+	return fmt.Sprintf(" · %d sampled runner intervals, %d reduced quota readings, %d with aggregate throttling. Coincidence alone cannot establish a cause.", intervals, limited, throttled)
 }

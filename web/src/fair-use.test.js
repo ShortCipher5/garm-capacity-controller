@@ -47,3 +47,20 @@ test("missing or duplicate windows cannot silently clear an admission hold", () 
   );
   assert.equal(readFairUse(new Map([["disableFair", "on"]])), null);
 });
+
+test("enforcement policy records CPU definition, physical heavy limit and recovery units", () => {
+  const draft = new Map(Object.entries({
+    windowRules: "180=50", cpuMode: "enforce", cpuAccounting: "executing",
+    heavy_cpu_millis: "3000", heavy_max: "2", reserve_bp: "5",
+    recovery_bp: "85", stabilize_seconds: "120",
+  }));
+  assert.deepEqual(readFairUse(draft), {
+    windows: [{ minutes: 180, limit_bp: 5000 }], mode: "enforce", accounting: "executing",
+    heavy_cpu_millis: 3000, heavy_max: 2, reserve_bp: 500, recovery_bp: 8500, stabilize_seconds: 120,
+  });
+  draft.set("recovery_bp", "96");
+  assert.throws(() => readFairUse(draft));
+  draft.set("recovery_bp", "85");
+  draft.delete("heavy_max");
+  assert.throws(() => readFairUse(draft));
+});

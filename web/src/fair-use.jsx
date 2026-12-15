@@ -1,17 +1,30 @@
 import { useState } from "react";
 import { controls } from "./fair-use.js";
+const modes = {
+  "": "Admission with saved placement",
+  observe: "Observe only",
+  warn: "Warn only",
+  restrict: "Restrict new admissions",
+  redirect: "Redirect compatible work",
+  enforce: "Enforce runner quota",
+};
 const pct = (n) => Number((n / 100).toFixed(2)) + "%";
 export function FairStatus({ host }) {
   if (!host?.fair_use) return null;
-  const r = host.fair_status;
+  const p = host.fair_use,
+    r = host.fair_status,
+    v = r?.runtime;
+  const observe = ["warn", "observe"].includes(p.mode);
   return (
     <section aria-label={"Shared CPU on " + host.id}>
       <strong>
-        {!r || r.held
-          ? "Admission held"
-          : r.warning
-            ? "Near CPU limit"
-            : "CPU budget available"}
+        {observe
+          ? modes[p.mode]
+          : !r || r.held
+            ? "Admission held"
+            : r.warning
+              ? "Near CPU limit"
+              : "CPU budget available"}
       </strong>{" "}
       · {r?.reason || "Refresh signed observations"}
       {r?.windows?.map((w) => (
@@ -35,9 +48,44 @@ export function FairStatus({ host }) {
               " min"}
         </div>
       ))}
+      {r?.binding_minutes>0&&<p>Binding CPU window · {r.binding_minutes} minutes</p>}
+      {p.heavy_max > 0 && (
+        <p>
+          All routes · up to {p.heavy_max} runners requesting at least{" "}
+          {p.heavy_cpu_millis} mCPU each.
+        </p>
+      )}
+      {r?.breakdown && (
+        <p>
+          Executing {pct(r.breakdown.executing_bp)} (system{" "}
+          {pct(r.breakdown.system_bp)}) · I/O wait {pct(r.breakdown.iowait_bp)}{" "}
+          · steal {pct(r.breakdown.steal_bp)}
+        </p>
+      )}
+      {v ? (
+        <div>
+          <strong>
+            Runner quota readback · {v.applied_millis} / {v.ceiling_millis} mCPU
+          </strong>
+          <p>
+            Managed {v.managed_millis ?? "—"} · other accounted load{" "}
+            {v.other_millis ?? "—"} mCPU · aggregate throttle counter change{" "}
+            {v.throttled_us == null
+              ? "—"
+              : (v.throttled_us / 1e6).toFixed(2) + " s"}
+          </p>
+          <small>
+            {v.reason} · {new Date(v.at_ms).toLocaleString()}
+          </small>
+        </div>
+      ) : (
+        <p>Runtime control unverified. No current runner boundary readback.</p>
+      )}
       <small>
-        Admission only. Running jobs and other processes are not throttled.
-        Estimates assume unchanged load.
+        {p.mode === "enforce"
+          ? "Dedicated runner boundary required. Whole-host compliance is not guaranteed."
+          : "This setting does not change live CPU quotas."}
+        {" "}Estimates assume unchanged load.
         {r?.observed_ms
           ? " Sampled " + new Date(r.observed_ms).toLocaleString()
           : ""}
@@ -51,21 +99,24 @@ export function FairUseFields({ selected, hosts }) {
   const rule = hosts.find((h) => h.id === source)?.fair_use;
   return (
     <>
-      <FairStatus host={selected} />
+      {!selected?.template && <FairStatus host={selected} />}
       <p>
-        Changes affect new claims only. Missing signed history holds this server
-        until every window is covered. Leave optional fields blank to disable
-        them.
+        Signed history is required for admission protection. Monitoring modes
+        leave CPU admission unchanged. Heavy limits apply independently. Live
+        control requires a matching, separately approved host service.
       </p>
       {selected?.fair_use && (
-        <label style={{display:"flex", alignItems:"center", gap:"0.5rem"}}>
-          <input style={{width:"auto"}}
+        <label style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+          <input
+            style={{ width: "auto" }}
             type="checkbox"
             name="disableFair"
             checked={off}
             onChange={(e) => setOff(e.target.checked)}
           />
-          Remove admission policy
+          {selected?.template
+            ? "Delete unused template"
+            : "Remove admission policy"}
         </label>
       )}
       {!off && (
@@ -81,6 +132,27 @@ export function FairUseFields({ selected, hosts }) {
             </select>
           </label>
           <div className="budget-fields" key={source}>
+            <label>
+              CPU policy mode
+              <select name="cpuMode" defaultValue={rule?.mode || ""}>
+                {Object.entries(modes).map(([k, v]) => (
+                  <option key={k} value={k}>
+                    {v}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Count CPU as
+              <select
+                name="cpuAccounting"
+                defaultValue={rule?.accounting || ""}
+              >
+                <option value="">Non-idle including wait and steal</option>
+                <option value="non_idle">Explicit non-idle</option>
+                <option value="executing">Executing only</option>
+              </select>
+            </label>
             <label>
               Windows · minutes=percent
               <input
@@ -135,6 +207,21 @@ export function FairReview({ before, after }) {
     <>
       <p>Current · {summary(before)}</p>
       <p>Proposed · {summary(after)}</p>
+      <p>
+        {before ? modes[before.mode || ""] : "Disabled"} →{" "}
+        {after ? modes[after.mode || ""] : "Disabled"} ·{" "}
+        {before?.accounting || "non_idle"} → {after?.accounting || "non_idle"}
+      </p>
+      {after?.mode === "enforce" && (
+        <details>
+          <summary>Reviewed host service policy</summary>
+          <p>
+            Coordinate this policy with the host owner. A missing or mismatched
+            readback holds admissions.
+          </p>
+          <pre>{JSON.stringify(after, null, 2)}</pre>
+        </details>
+      )}
       {controls
         .filter(([k]) => before?.[k] !== after?.[k])
         .map(([k, l]) => (
@@ -145,7 +232,7 @@ export function FairReview({ before, after }) {
         ))}
       <p>
         {after
-          ? "New claims require continuous signed history. Existing jobs keep their current CPU limits."
+          ? "This review does not authorize changing the host service. Existing charges remain."
           : "This removes the rolling admission check. Other capacity requirements remain."}
       </p>
     </>

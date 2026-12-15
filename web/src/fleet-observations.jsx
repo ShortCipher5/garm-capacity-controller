@@ -7,6 +7,12 @@ const divided = (reading, divisor) => value(reading) ? reading / divisor : undef
 const inversePercent = (available, total) => value(available) && value(total) && total > 0 && available <= total ? 100 * (1 - available / total) : undefined;
 
 const osMetrics = [
+  ["preferred","Preferred CPU target","%",m=>divided(m.cpu_counters?.runtime?.preferred_bp,100)],
+  ["rolling","Most consumed window · average","%",m=>divided(m.cpu_counters?.runtime?.average_bp,100)],
+  ["rollingLimit","Most consumed window · limit","%",m=>divided(m.cpu_counters?.runtime?.limit_bp,100)],
+  ["window","Most consumed window · duration","minutes",m=>divided(m.cpu_counters?.runtime?.window_minutes,1)],
+  ["executing","CPU executing","%",m=>divided(m.cpu_counters?.executing_bp,100)],
+  ...[["managed_millis","Managed CPU"],["other_millis","Other accounted CPU"],["applied_millis","Runner quota readback"],["ceiling_millis","Runner CPU ceiling"],["throttled_us","Aggregate throttle delta"]].map(([key,label])=>[key,label,key==="throttled_us"?"seconds":"millicores",m=>divided(m.cpu_counters?.runtime?.[key],key==="throttled_us"?1e6:1)]),
   ["cpu", "CPU non-idle", "%", m => divided(m.cpu_nonidle_bp, 100)],
   ["load1", "Load average (1 minute)", "tasks", m => divided(m.load_1_milli, 1000)],
   ["load5", "Load average (5 minutes)", "tasks", m => divided(m.load_5_milli, 1000)],

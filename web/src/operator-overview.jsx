@@ -130,6 +130,7 @@ export function SetupGuide({ data }) {
 
 const waitReason = {
   lane_occupied: "This allocation lane is occupied. Check its current job and retirement status.",
+  host_heavy_limit: "The server has reached its heavy runner limit across all groups. Check retained runners and other approved servers before changing the ceiling.",
   host_resource_policy: "New work is paused by the server resource policy. Inspect signed CPU history, remaining allowance and free space, or review another approved route.",
   profile_disk_below_backing: "The runner profile reserves less disk than the storage requires. Review the profile disk size.",
   host_eligibility: "The selected server is ineligible for this pool. Review its enrollment and runner profile mapping.",
