@@ -46,6 +46,8 @@ type Allocation struct {
 	Allocated admission.Resources `json:"allocated"`
 }
 type Host struct {
+	FairUse                   *admission.FairUse    `json:"fair_use,omitempty"`
+	FairStatus                *admission.FairStatus `json:"fair_status,omitempty"`
 	WriterRollout             string                `json:"writer_rollout,omitempty"`
 	BackendBindingStatus      string                `json:"backend_binding_status"`
 	MonitoringBindingSequence int64                 `json:"monitoring_binding_sequence,omitempty"`
@@ -602,7 +604,15 @@ func overview(state admission.SQLiteSnapshot, provision bool, now time.Time) (Ov
 		if counts, ok := state.HostRunnerStates[id]; ok {
 			runnerStates = &counts
 		}
-		result.Hosts = append(result.Hosts, Host{BackendBindingStatus: bindingStatus, MonitoringBindingSequence: monitorSequence, Drain: drain, ID: id, Mode: host.Mode, Healthy: host.Healthy, Fresh: fresh, ObservationValidUntil: validUntil, ObservedAt: host.ObservedAt, AdmissionPaused: bindingStatus != "bound_observation" || !provision || !state.Ready || host.Mode != "enabled" || !host.Healthy || !fresh, CPUCapMillis: host.CPUCapMillis, Detected: host.Detected, Metadata: host.Metadata, RunnerStates: runnerStates, Allocation: Allocation{host.Budget, state.Allocated.Hosts[id]}})
+		var fair *admission.FairStatus
+		if host.FairUse != nil {
+			status, ok := state.FairUse[id]
+			if !ok {
+				status = admission.FairStatus{Held: true, Reason: "Resource policy evidence unavailable"}
+			}
+			fair = &status
+		}
+		result.Hosts = append(result.Hosts, Host{FairUse: host.FairUse, FairStatus: fair, BackendBindingStatus: bindingStatus, MonitoringBindingSequence: monitorSequence, Drain: drain, ID: id, Mode: host.Mode, Healthy: host.Healthy, Fresh: fresh, ObservationValidUntil: validUntil, ObservedAt: host.ObservedAt, AdmissionPaused: fair != nil && fair.Held || bindingStatus != "bound_observation" || !provision || !state.Ready || host.Mode != "enabled" || !host.Healthy || !fresh, CPUCapMillis: host.CPUCapMillis, Detected: host.Detected, Metadata: host.Metadata, RunnerStates: runnerStates, Allocation: Allocation{host.Budget, state.Allocated.Hosts[id]}})
 	}
 	sort.Slice(result.Hosts, func(i, j int) bool { return result.Hosts[i].ID < result.Hosts[j].ID })
 	for id, pool := range state.Config.Pools {

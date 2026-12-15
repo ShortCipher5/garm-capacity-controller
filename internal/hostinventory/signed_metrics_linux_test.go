@@ -75,3 +75,31 @@ func TestRootDiskThroughputUsesOneExactDeviceAndKernelSectors(t *testing.T) {
 		t.Fatal("wrong load-average units")
 	}
 }
+
+func TestSignedOSMetricsCounterIdentity(t *testing.T) {
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	n := strings.Repeat("c", 64)
+	z := uint64(0)
+	c := &CPUCounters{Boot: strings.Repeat("d", 64), Online: 4, At: now.UnixMilli(), Ticks: [8]uint64{321, 4, 5, 200}, Inodes: &z}
+	m := OSMetrics{Counters: c, ObservedUnixMillis: now.UnixMilli(), CPUNonIdleBP: &z, CPUWindowMillis: 1000}
+	raw, err := EncodeSignedMetrics(n, m, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sample, err := VerifySignedMetrics(raw, n, pub, now.Add(-time.Second), now)
+	if err != nil || sample.Counters == nil || sample.Counters.Ticks != c.Ticks || sample.Counters.Inodes == nil {
+		t.Fatal(err)
+	}
+	changed := bytes.Replace(raw, []byte("[321,"), []byte("[320,"), 1)
+	if _, err := VerifySignedMetrics(changed, n, pub, now.Add(-time.Second), now); err == nil {
+		t.Fatal("altered counter accepted")
+	}
+	c.At -= 6000
+	if m.Valid() {
+		t.Fatal("unrelated counter reading accepted")
+	}
+}

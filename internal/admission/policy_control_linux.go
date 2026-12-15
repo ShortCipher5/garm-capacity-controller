@@ -23,6 +23,7 @@ var ErrHostDecommissionBlocked = errors.New("server decommission blocked by acti
 // controller decommission/draft removal. It never contacts Garm or destroys
 // host infrastructure.
 type PolicyChange struct {
+	FairUse      *FairUse      `json:"fair_use,omitempty"`
 	RequestID    string        `json:"request_id,omitempty"`
 	Revision     string        `json:"revision"`
 	Action       string        `json:"action"`
@@ -41,6 +42,7 @@ type PolicyChange struct {
 // transaction, not in the HTTP handler.
 func PolicyRevision(config Config) string {
 	type hostPolicy struct {
+		FairUse      *FairUse      `json:"fair_use,omitempty"`
 		Budget       Resources     `json:"budget"`
 		Mode         string        `json:"mode"`
 		CPUCapMillis int64         `json:"cpu_cap_millis,omitempty"`
@@ -54,7 +56,7 @@ func PolicyRevision(config Config) string {
 	}
 	value := policy{config.Global, map[string]hostPolicy{}, config.Pools, int64(config.MaxObservationAge)}
 	for id, host := range config.Hosts {
-		value.Hosts[id] = hostPolicy{host.Budget, host.Mode, host.CPUCapMillis, host.Metadata}
+		value.Hosts[id] = hostPolicy{host.FairUse, host.Budget, host.Mode, host.CPUCapMillis, host.Metadata}
 	}
 	data, _ := json.Marshal(value)
 	sum := sha256.Sum256(data)
@@ -113,8 +115,19 @@ func (s *SQLiteStore) applyPolicyChangeTx(ctx context.Context, tx *sql.Tx, chang
 	if change.Revision != before {
 		return ErrPolicyConflict
 	}
+	if change.FairUse != nil && change.Action != "host_fair_use" {
+		return ErrDenied
+	}
 	var old any
 	switch change.Action {
+	case "host_fair_use":
+		host, ok := config.Hosts[change.Target]
+		if !ok || !managed || change.Budget != nil || change.CPUCapMillis != nil || change.Metadata != nil || change.Mode != "" || change.FairUse != nil && !change.FairUse.Valid() {
+			return ErrDenied
+		}
+		old = host.FairUse
+		host.FairUse = change.FairUse
+		config.Hosts[change.Target] = host
 	case "global_budget":
 		if change.Target != "" || change.Budget == nil || change.Mode != "" || change.CPUCapMillis != nil || change.Metadata != nil {
 			return ErrDenied

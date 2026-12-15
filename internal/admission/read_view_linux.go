@@ -99,6 +99,7 @@ func (s *SQLiteStore) readSnapshot(ctx context.Context, fleetEpochs bool) (SQLit
 		if err != nil {
 			return err
 		}
+		result.FairUse = fairStatuses(tx, result.Config, s.now())
 		result.Reservations, err = sqliteReservations(tx)
 		if err != nil {
 			return err

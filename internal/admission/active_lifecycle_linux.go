@@ -49,7 +49,7 @@ func (s *SQLiteStore) MutateActiveHost(ctx context.Context, env Tier1WriterEnvel
 	if env.Role != Tier1RoleOperator {
 		return 0, false, ErrTier1WriterAuthority
 	}
-	if c.RequestID != "" || (c.Action != "host_mode" && c.Action != "host_metadata" && c.Action != "host_budget") {
+	if c.RequestID != "" || (c.Action != "host_mode" && c.Action != "host_metadata" && c.Action != "host_budget" && c.Action != "host_fair_use") {
 		return 0, false, ErrDenied
 	}
 	raw, err := json.Marshal(c)

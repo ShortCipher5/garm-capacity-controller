@@ -266,5 +266,22 @@ func ledgerSnapshot(state admission.BrokerGrantState, charges []admission.Broker
 	if _, err := capacitybroker.Build(s, opt); err != nil {
 		return fail()
 	}
+	// A pressure hold affects only the next award. Existing grants above
+	// stay in the snapshot and continue to consume physical capacity.
+	for id, h := range state.Config.Hosts {
+		if h.FairUse != nil {
+			status, ok := state.FairUse[id]
+			if !ok || status.Held {
+				host := s.Hosts[id]
+				host.AcceptNew = false
+				s.Hosts[id] = host
+			} else if status.Warning {
+				if s.Restricted == nil {
+					s.Restricted = map[string]bool{}
+				}
+				s.Restricted[id] = true
+			}
+		}
+	}
 	return s, nil
 }

@@ -39,6 +39,7 @@ type HostMetadata struct {
 }
 
 type Host struct {
+	FairUse    *FairUse  `json:"fair_use,omitempty"`
 	Budget     Resources `json:"budget"`
 	Mode       string    `json:"mode"`
 	Healthy    bool      `json:"healthy"`
@@ -251,7 +252,8 @@ func (s *Store) Admit(req Request) (Decision, error) {
 		}
 		now := s.now()
 		age := now.Sub(host.ObservedAt)
-		if host.Mode != "enabled" || !host.Healthy || age < 0 || age > l.Config.MaxObservationAge {
+		// Only SQLite has binding-specific signed history.
+		if host.FairUse != nil || host.Mode != "enabled" || !host.Healthy || age < 0 || age > l.Config.MaxObservationAge {
 			return fmt.Errorf("%w: host disabled, draining, unhealthy or stale", ErrDenied)
 		}
 		var global, hostUsed, poolUsed Resources
@@ -331,7 +333,7 @@ func validateConfig(c Config) error {
 		return errors.New("invalid policy")
 	}
 	for name, h := range c.Hosts {
-		if name == "" || !nonnegative(h.Budget) || h.CPUCapMillis < 0 || (h.Mode != "enabled" && h.Mode != "draining" && h.Mode != "disabled") || h.ObservedAt.IsZero() || (h.Detected != nil && !nonnegative(*h.Detected)) {
+		if name == "" || !nonnegative(h.Budget) || h.FairUse != nil && !h.FairUse.Valid() || h.CPUCapMillis < 0 || (h.Mode != "enabled" && h.Mode != "draining" && h.Mode != "disabled") || h.ObservedAt.IsZero() || (h.Detected != nil && !nonnegative(*h.Detected)) {
 			return errors.New("invalid host policy")
 		}
 	}

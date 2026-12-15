@@ -10,6 +10,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/observations"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/pressurepolicy"
 )
 
 // Maintenance suppresses local reminders only. Evidence continues to be recorded.
@@ -52,6 +53,8 @@ func saturated(a, b admission.Resources) bool {
 
 func incidentAdvice(rule string) (string, string) {
 	switch {
+	case rule == "Shared server resource policy":
+		return "warning", "Check signed history, quota and host-wide load. Offer future jobs another approved route. Running work keeps its original limits."
 	case strings.HasPrefix(rule, "Workload anomaly"):
 		return "warning", "Compare successful runs, skipped steps, cache behavior, host contention and profile changes. The deviation alone cannot establish a cause."
 	case rule == "Evaluation failed" || rule == "Collection gap" || strings.Contains(rule, "coverage"):
@@ -192,6 +195,15 @@ func (h *Handler) monitorSignals(ctx context.Context, now time.Time, view Overvi
 		}
 	}
 	for _, host := range view.Hosts {
+		if r := host.FairStatus; r != nil {
+			k := signal{host.ID, "Shared server resource policy"}
+			if r.Held || r.Warning {
+				out[k] = true
+				evidence[k] = r.Reason
+			} else if host.Fresh && len(r.Windows) > 0 && r.At > 0 && r.At <= now.UnixMilli() && now.UnixMilli()-r.At <= pressurepolicy.MaxCounterGap.Milliseconds() {
+				out[k] = false
+			}
+		}
 		if !host.Fresh || host.MonitoringBindingSequence <= 0 {
 			continue
 		}

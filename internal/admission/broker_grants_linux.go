@@ -75,6 +75,7 @@ func (v BrokerGrantState) PoolBinding(pool, host string) (HostBinding, bool) {
 }
 
 type BrokerGrantState struct {
+	FairUse map[string]FairStatus `json:"fair_use,omitempty"`
 	// ReadyDirCharges are frozen reservations discounted only in the
 	// concurrent grant plan so each lane can redeem its existing slot.
 	ReadyDirCharges    []BrokerPlanningCharge         `json:"ready_dir_charges,omitempty"`
@@ -355,6 +356,7 @@ func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Prof
 		if e != nil {
 			return e
 		}
+		v.FairUse = fairStatuses(tx, v.Config, s.now())
 		v.Ready = v.Ready && sqliteObservationsFresh(v.Config, s.now())
 		if v.HostBindings, e = sqliteHostBindings(tx, v.Config); e != nil {
 			return e
@@ -731,10 +733,15 @@ func (s *SQLiteStore) issueBrokerGrantsObservedTx(tx *sql.Tx, b BrokerGrantBatch
 	}
 	perPoolBindings := map[string]map[string]HostBinding{}
 	expires := b.Grants[0].ExpiresAt
+	checkedCPU := map[string]bool{}
 	for _, g := range b.Grants {
 		if g.ExpiresAt.Before(expires) {
 			expires = g.ExpiresAt
 		}
+		if !checkedCPU[g.Host] && fairStatus(tx, config, g.Host, now).Held {
+			return nil, ErrBrokerGrant
+		}
+		checkedCPU[g.Host] = true
 		id := g.Authority.PoolID
 		scoped, loaded := perPoolBindings[id]
 		if !loaded {

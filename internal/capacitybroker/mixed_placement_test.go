@@ -198,3 +198,18 @@ func TestPreserveSoleFitsTemplateConstraints(t *testing.T) {
 	jobs[0].Candidates = []string{"flex"}
 	check(t, "flex", 1)
 }
+
+func TestPreserveSoleFitsRedirectsCPUWarning(t *testing.T) {
+	s, o, j := mixedPlacementFixture()
+	s.Restricted = map[string]bool{"wide": true}
+	for _, v := range []struct {
+		opt      bool
+		expected string
+	}{{false, "wide"}, {true, "worker"}} {
+		o.PreserveSoleFits = v.opt
+		plan, err := BuildForJobs(s, o, j[:1])
+		if err != nil || len(plan.Assignments) != 1 || plan.Assignments[0].Host != v.expected {
+			t.Fatalf("%+v %v", plan, err)
+		}
+	}
+}

@@ -107,7 +107,10 @@ func (g *GroupHeadroom) AllowsPool(pool, host string) bool {
 }
 
 type Snapshot struct {
-	Groups *GroupHeadroom `json:",omitempty"`
+	// Restricted is a soft tie-break for already eligible routes. Only
+	// opt-in queued placement considers it, after preserving sole fits.
+	Restricted map[string]bool `json:",omitempty"`
+	Groups     *GroupHeadroom  `json:",omitempty"`
 
 	Revision     string
 	ObservedAt   time.Time
@@ -727,6 +730,9 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 				}
 				lessDemand := soleHostDemand[candidate] < soleHostDemand[host] ||
 					(soleHostDemand[candidate] == soleHostDemand[host] && candidate < host)
+				if constrained != nil && s.Restricted[candidate] != s.Restricted[host] {
+					lessDemand = !s.Restricted[candidate]
+				}
 				if loss < bestLoss || (loss == bestLoss && lessDemand) {
 					host, bestLoss = candidate, loss
 				}
@@ -834,7 +840,7 @@ func preferTemplate(s Snapshot, jobs *jobQueue, selected string, ranks map[strin
 		if review != nil {
 			review[id].Hosts = map[string]HostReview{h: {LostSoleFits: loss}}
 		}
-		if loss < bestLoss {
+		if loss < bestLoss || loss == bestLoss && !s.Restricted[h] && s.Restricted[s.Pools[selected].Hosts[0]] {
 			bestLoss, selected = loss, id
 		}
 	}

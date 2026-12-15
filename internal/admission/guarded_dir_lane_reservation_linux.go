@@ -401,6 +401,9 @@ func (s *SQLiteStore) checkDirLaneCapacity(tx *sql.Tx, act Tier1ActivationRecord
 	if (!pending && scope.Host == "") || err != nil || !ready || !sqliteObservationsFresh(config, now) {
 		return ErrGuardedDirLifecycle
 	}
+	if fairStatus(tx, config, r.Host, now).Held {
+		return laneWaitReason("host_resource_policy")
+	}
 	reserved, err := sqliteReservations(tx)
 	if err != nil {
 		return err
