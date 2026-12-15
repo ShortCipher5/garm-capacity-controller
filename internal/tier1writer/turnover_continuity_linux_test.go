@@ -21,6 +21,7 @@ func TestTurnoverWithoutChangingAdmission(t *testing.T) {
 func TestTurnoverAfterSeparateApproval(t *testing.T) { runContinuity(t, "approved") }
 
 func runContinuity(t *testing.T, mode string) {
+	t.Helper()
 	x := tier1writer.NewBirthUnattendedFixture(t, func(controller, group, host string) string {
 		return (laneprovision.LaneKey{Controller: controller, GroupID: group, Host: host, Epoch: 1}).AllocationID()
 	})
@@ -36,7 +37,6 @@ func runContinuity(t *testing.T, mode string) {
 		x.Restart()
 	}
 	originals := 3
-	t.Helper()
 	ctx := t.Context()
 	roots := []string{t.TempDir(), t.TempDir()}
 	var daemons [2]unattendedDaemon
@@ -69,6 +69,16 @@ func runContinuity(t *testing.T, mode string) {
 		}
 		job := int64(91 + i)
 		h := x.Hosts[idx]
+		wantStage := "full_policy"
+		if mode != "full" {
+			wantStage = "initial_only"
+			if i == 2 {
+				wantStage = "successor_approval"
+			}
+		}
+		if got := x.Server.DirRolloutStages(ctx)[h.Spec.Host]; got != wantStage {
+			t.Fatalf("job %d rollout %q, expected %q", job, got, wantStage)
+		}
 		if i == 1 && mode == "approved" {
 			// A2 is older than B1 but lacks full authority. It must neither
 			// monopolize the only slot nor disappear from the wait report.
@@ -108,6 +118,10 @@ func runContinuity(t *testing.T, mode string) {
 			open()
 			if err := expansionReconciler(t, x).Refresh(ctx); err != nil {
 				t.Fatal(err)
+			}
+			stages := x.Server.DirRolloutStages(ctx)
+			if stages[h.Spec.Host] != "full_policy" || stages[x.Hosts[1].Spec.Host] != "successor_approval" {
+				t.Fatal("approval leaked to other host", stages)
 			}
 			r = daemons[idx].drive(t)
 		}

@@ -171,6 +171,12 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		if err := handler.SetFleetConsole(cfg.FleetDashboard.CommissioningConsoleOrigin); err != nil {
 			return nil, err
 		}
+		handler.SetWriterRollout(func(ctx context.Context) map[string]string {
+			if !current(ctx) {
+				return nil
+			}
+			return srv.DirRolloutStages(ctx)
+		})
 		if sizing != nil {
 			if err := handler.SetCISizingSnapshot(sizing); err != nil {
 				return nil, err

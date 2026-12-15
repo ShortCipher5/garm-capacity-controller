@@ -15,9 +15,21 @@ function Meter({value,percent}){
   if(!Number.isFinite(value))return <>—</>;
   return <div className={value>=percent?"meter pressure":"meter"}><progress max="100" value={value}/>{value.toFixed(1)}%</div>;
 }
+function rolloutLabel(stage){
+  switch(stage){
+    case "initial_only":return "First launch only";
+    case "successor_approval":return "Successor approval required";
+    case "full_policy":return "Full host policy configured";
+    case "mixed":return "Review each pool’s approval";
+    case "held":return "Host policy held";
+    default:return null;
+  }
+}
 function HostEvidence({host,data,percent,children}){
   const rows=host.diskRows||[];
   const checks=hostPauseReasons(host,data);
+  if(host.writer_rollout==="successor_approval")checks.unshift("First launch approval ends with the original runner. Verify full host onboarding and obtain separate writer approval. Keep the existing journal.");
+  if(host.writer_rollout==="initial_only")checks.unshift("Only the signed first original can be considered. Verify commissioning, custody and fencing.");
   if(data.guarded_inventory_hold)checks.push("Inventory paused. Review the writer hold.");
   if(!rows.length||rows.some(d=>d.state!=="current"))checks.push("Runner storage unknown. Check the filesystem monitor.");
   for(const d of rows.filter(d=>d.state==="current")){
@@ -75,6 +87,7 @@ function ServerMetrics({data,hosts,read,percent,interrupted,cycle}){
       return <tr key={h.id}><td><a href={"#server-"+encodeURIComponent(h.id)}>{h.id}</a>
         <small>{!h.observation_fresh||h.backend_binding_status!=="bound_observation"?"Health unknown":!h.last_observed_healthy?"Unhealthy":"Healthy"}
         {h.new_claims_paused&&" · Claims paused"}</small>
+        {rolloutLabel(h.writer_rollout)&&<small>{rolloutLabel(h.writer_rollout)}</small>}
         {samples&&<small>{usage.some(Number.isFinite)?(usage.some(n=>n>=percent)?"Pressure":"Metrics")+" · "+clock(os.observed_unix_ms):"No fresh metrics"}</small>}</td>
         {[0,1,2].map(i=><td key={i} data-field={["CPU","RAM","Root disk"][i]}><Meter percent={percent} value={usage[i]}/></td>)}
         <td data-field="Charged">{h.allocated.runners} / {h.budget.runners}</td></tr>;

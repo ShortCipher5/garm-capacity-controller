@@ -19,6 +19,8 @@ test("daily operations across four fictional repository routes",async({page})=>{
     runner_disk_health:[{storage_pool:"builds",state:"current",observed_at:at(5),expires_at:at(-180),
       total_bytes:"900000000000",available_bytes:"450000000000",total_inodes:"1000000",available_inodes:i===1?"20000":"570000"}]}));
   // Current OS telemetry must never promote an unverified backend observation.
+  hosts[0].writer_rollout="full_policy";
+  hosts[1].writer_rollout="successor_approval";
   hosts[2].observation_fresh=false;
   hosts[2].new_claims_paused=true;
   delete hosts[2].runner_disk_health;
@@ -106,6 +108,8 @@ test("daily operations across four fictional repository routes",async({page})=>{
     await page.keyboard.press("Enter");
     await expect(birch).toContainText("20000 of 1000000 inodes free");
     await expect(birch).toContainText("1 held");
+    await expect(birch).toContainText("obtain separate writer approval");
+    await expect(servers.getByRole("row").filter({hasText:"birch"})).toContainText("Successor approval required");
     await expect(birch.getByRole("link",{name:"Check claims and retirement"})).toHaveAttribute("href","#lifecycle");
   }
   for(const width of [1440,1280,820,390]){
@@ -154,7 +158,7 @@ test("daily operations across four fictional repository routes",async({page})=>{
     const now=Date.now();
     await page.getByLabel("Monitor report").setInputFiles({name:"report.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify({
       generated:now,site:"1".repeat(16),health:{evaluated:now,success:now},incidents:[{id:1,scope:"fleet",rule:"test",opened:now,seen:now,severity:"warning",action:"review",ack:null,mute:null}]}))});
-    await expect(page.getByText(/1 unresolved · 0 recovered/)).toBeVisible();
+    await expect(page.getByRole("heading",{name:"1 unresolved · 0 recovered in report"})).toBeVisible({timeout:20000});
     await page.getByText(/#1 fleet · test/).click();
     await expect(page.getByText("Export acknowledgement request")).toBeEnabled();
     await page.getByText("Estimate monthly host cost",{exact:true}).click();
