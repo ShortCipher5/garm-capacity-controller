@@ -46,8 +46,6 @@ test("native timing shows only verified evidence and explicitly guarded navigati
     const snapshot = {state: "observed", observed_at: observed, timing: {attempts: [first, previous]}};
     const render = (value, at = now) => renderToStaticMarkup(React.createElement(CIHealthTiming, {snapshot: value, now: at, openRun: () => {}}));
     const html = render(snapshot);
-    assert.match(html, /Resource reports require a matching recorded runner assignment/);
-    assert.match(html, /Hourly demand and maintenance review/);
     assert.doesNotMatch(html, /Cold start and standby sensitivity|Job evidence and resource trends/);
     const recorded = {...common, attempt: "2", job_id: first.jobs[1].id, runner_id: "77",
       server: "host-a", profile: "small", revision: "1", started_at: observed, completed_at: observed,

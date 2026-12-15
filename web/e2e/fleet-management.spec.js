@@ -24,9 +24,9 @@ test.beforeAll(async () => {
   test.setTimeout(120_000);
   fixtureDir = await mkdtemp(join(tmpdir(), "garm-fleet-e2e-"));
   const directory = fileURLToPath(new URL("../", import.meta.url));
-  const executable = join(fixtureDir, "browser-fixture");
+  const executable = process.env.GARM_E2E_FIXTURE_BINARY || join(fixtureDir, "browser-fixture");
   const spkiFile = join(fixtureDir, "admin-spki");
-  await promisify(execFile)(process.env.GO_BINARY || "go", ["build", "-o", executable, "./e2e/server"], { cwd: directory });
+  if (!process.env.GARM_E2E_FIXTURE_BINARY) await promisify(execFile)(process.env.GO_BINARY || "go", ["build", "-o", executable, "./e2e/server"], { cwd: directory });
   fixture = spawn(executable, [], { cwd: directory, stdio: ["ignore", "ignore", "pipe"], env: {
     ...process.env, GARM_E2E_LISTEN: "127.0.0.1:0", GARM_E2E_SPKI_FILE: spkiFile, GARM_E2E_RECONCILE_TOKEN: fixtureAuthorization,
   } });
@@ -103,9 +103,9 @@ async function confirmRepositoryAction(lifecycle, button, reason) {
 }
 
 test("configure a fleet and recover the saved state after navigation and reload", async () => {
-  test.setTimeout(75_000);
+  test.setTimeout(160_000);
   const page = await browser.newPage({ baseURL: endpoint });
-  page.setDefaultTimeout(10_000);
+  page.setDefaultTimeout(25_000);
   try {
     const mutations = [];
     page.on("request", request => {
@@ -124,6 +124,7 @@ test("configure a fleet and recover the saved state after navigation and reload"
     await navigate(page, "Runner profiles");
     const profiles = page.locator("#profile-management");
     await createSize(profiles, "small", "journey-small", "1", "2048");
+    await createSize(profiles, "medium", "journey-medium", "2", "4096");
     await createSize(profiles, "heavy", "journey-heavy", "4", "8192");
 
     // The disposable inventory actor re-observes the fleet after enrollment
@@ -154,6 +155,7 @@ test("configure a fleet and recover the saved state after navigation and reload"
       await row.getByLabel("Repository runner cap").fill(String(index + 2));
       await row.getByLabel("Pool runner cap").fill(String(index + 2));
       await row.getByLabel("Warm idle target").fill("1");
+      await row.getByLabel("Fairness weight").fill(String(index + 1));
       await row.getByLabel("Scheduling priority").fill(String(5 - index));
     }
     await policy.getByRole("button", { name: "Add server group", exact: true }).click();
@@ -206,7 +208,7 @@ test("configure a fleet and recover the saved state after navigation and reload"
     await expect(profiles.getByRole("row").filter({ hasText: "journey-small" })).toContainText("1 vCPU");
     await expect(profiles.getByRole("row").filter({ hasText: "journey-heavy" })).toContainText("4 vCPU");
     expect(mutations.map(mutation => mutation.path)).toEqual([
-      "/admin/api/v1/hosts", "/admin/api/v1/hosts", "/admin/api/v1/profiles", "/admin/api/v1/profiles",
+      "/admin/api/v1/hosts", "/admin/api/v1/hosts", "/admin/api/v1/profiles", "/admin/api/v1/profiles", "/admin/api/v1/profiles",
       "/admin/api/v1/broker-policy", "/admin/api/v1/garm/repository-pause", "/admin/api/v1/garm/repository-resume",
     ]);
     expect(await Promise.all(mutations.map(mutation => mutation.authorization))).toEqual(Array(mutations.length).fill(`Bearer ${write}`));

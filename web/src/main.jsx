@@ -1,3 +1,4 @@
+import {ObservationReview} from "./observation-review.jsx";
 import {ReplayHosts} from "./history-replay.jsx";
 import {Continuity} from "./continuity.jsx";
 import {Daily} from "./daily.jsx";
@@ -69,6 +70,7 @@ function Notice() {
 export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, readFleetScopes, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle, readScalingSummary, readRepositoryCatalog, readOnboarding, readHostLifecycle, readEntityInventory, readProfiles, readMix, readUsage, readFleetHistory, readBrokerPolicy, readCapacityStates, readPoolMappings, readAllocatorStatus, readDemandObserverStatus, readAllocatorPlan, readOverheadRefresh, readNativeEnrollment, readRetirementStatus, ciHealthAvailable, readCIHealth, ciHealthSizingAvailable, readCISizing }) {
   const entityReaders = useMemo(() => typeof readEntityInventory === "function" ? createEntityInventoryReader(readEntityInventory) : {}, [readEntityInventory]);
   const [settings, setSettings] = useWarningPreferences();
+  const [handoff, setHandoff]=useState(null);
   const [activity, setActivity] = useState(null);
   const [scopeObservation,setScopeObservation] = useState(null);
   const summaryReader = useRef(null);
@@ -102,7 +104,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
       <RepositorySelection enabled={showRepositoryCatalog}>
       <aside className="sidebar">
         <Brand />
-        <FleetNavigation catalog={showRepositoryCatalog} history={showCIHealth} sizing={showCISizing} managesRepos={data.garm_management_available || data.stock_repository_handoff_id || data.stock_repository_handoff_ids?.length || data.fleet_console || data.fleet_policy_generation} />
+        <FleetNavigation observations={Boolean(data.observations_available)} incidents={Boolean(data.incidents)} catalog={showRepositoryCatalog} history={showCIHealth} sizing={showCISizing} managesRepos={data.garm_management_available || data.stock_repository_handoff_id || data.stock_repository_handoff_ids?.length || data.fleet_console || data.fleet_policy_generation} />
         <div className="sidebar-bottom">
           <span className="pill amber">Experimental ledger</span>
           <p>
@@ -138,7 +140,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
           {readScalingSummary&&<button className="quiet" onClick={()=>summaryReader.current?.load()}>Read capacity</button>}
           <a href="#commissioning">Commissioning →</a>
         </div>
-        <Daily cycle={cycle} hosts={monitor.hosts} data={data} activity={currentActivity} history={showCIHealth} settings={settings}
+        <Daily onHandoff={setHandoff} readRepositoryLifecycle={readRepositoryLifecycle} readHostLifecycle={readHostLifecycle} refresh={refresh} cycle={cycle} hosts={monitor.hosts} data={data} activity={currentActivity} history={showCIHealth} settings={settings}
           read={readFleetHistory} scaling={currentScaling} interrupted={monitor.interrupted}/>
         <div className="overview-monitor">
           <label><input type="checkbox" checked={monitor.enabled} onChange={e => monitor.toggle(e.target.checked)} /> {period===60000?"Refresh overview every minute":"Automatic overview refresh"}</label>
@@ -160,7 +162,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         <Commissioning status={summaryStatus} requestSummary={() => summaryReader.current?.load()} scopes={!monitor.interrupted && scopeObservation?.overview===data ? scopeObservation.view : null}
           writer={data.fleet_console && typeof readFleetScopes==="function"} data={data} hosts={monitor.hosts} catalog={showRepositoryCatalog} interrupted={monitor.interrupted}
           canRead={typeof readScalingSummary === "function"} scaling={!monitor.interrupted && groupObservation?.overview === data ? groupObservation.summary : null} />
-        <Continuity data={data} hosts={monitor.hosts} summary={currentScaling} scopes={!monitor.interrupted && scopeObservation?.overview===data ? scopeObservation.view : null}/>
+        <Continuity handoff={handoff} readSummary={readScalingSummary} data={data} hosts={monitor.hosts} summary={currentScaling} scopes={!monitor.interrupted && scopeObservation?.overview===data ? scopeObservation.view : null}/>
         <SetupGuide data={data} />
         <FleetAttention hosts={monitor.hosts} groupReaderAvailable={typeof readScalingSummary === "function"} data={data} settings={settings} setSettings={setSettings} scaling={!monitor.interrupted && groupObservation?.overview === data ? groupObservation.summary : null} />
         {data.guarded_inventory_hold && <div className="notice" role="status"><strong>Admission paused for inventory</strong><span>{({
@@ -185,6 +187,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
           </span>
         </div>
         {!data.fleet_console && <AllocatorStatus read={readAllocatorStatus} />}
+        {data.observations_available && <ObservationReview read={readFleetHistory}/>}
         <div id="jobs">{!showCIHealth && <section className="card commissioning"><h2 id="analytics">Jobs and analytics</h2>
           <p>Workflow history unavailable. Ask the administrator to configure an approved timing source. <a href="#servers">Inspect server readings</a> separately.</p></section>}
         {showCIHealth && <ReplayHosts.Provider value={monitor.hosts}><CIHealthPanel cycle={cycle} enabled={ciHealthAvailable} read={readCIHealth} onActivity={setActivity} /></ReplayHosts.Provider>}
@@ -371,7 +374,10 @@ export function App() {
     catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
   }, [disconnect, historyRevision]);
   const readFleetHistory = useCallback(async (host, options) => {
-    try { return await session.current.fleetHistory(host, options); }
+    try {
+      if (options?.archive) return await session.current.observations(options.archive,options);
+      return await session.current.fleetHistory(host, options);
+    }
     catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
   }, [disconnect, historyRevision]);
   useEffect(() => {

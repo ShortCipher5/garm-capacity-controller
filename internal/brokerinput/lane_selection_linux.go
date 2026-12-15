@@ -15,11 +15,19 @@ import (
 // same revision, charge, and commissioned route. Only real queued work may
 // request guarded storage; an idle-target proposal has no workflow identity.
 func SelectStockLane(view tier1writer.PlanningStateResponse, obs garmapi.DemandObservation, definitions map[string]int64, now time.Time) (capacitybroker.JobPlan, time.Time, error) {
+	return SelectReviewedLane(view, obs, definitions, now, nil)
+}
+
+func SelectReviewedLane(view tier1writer.PlanningStateResponse, obs garmapi.DemandObservation, definitions map[string]int64, now time.Time, review *LaneReview) (capacitybroker.JobPlan, time.Time, error) {
 	state := view.State
 	opt := capacitybroker.Options{Now: now, MaxAge: min(time.Minute, state.Config.MaxObservationAge), MaxAssignments: max(1, len(view.LaneRoutes))}
 	snap, _, err := enrolledPlanningSnapshot(state, view.Charges, obs, obs.SourceIdentity(), opt)
 	if err != nil {
 		return capacitybroker.JobPlan{}, time.Time{}, err
+	}
+	if review != nil {
+		*review = LaneReview{Snapshot: snap}
+		opt.Review = &review.Pools
 	}
 	occupiedHosts := map[string]bool{}
 	occupiedPools := map[string]bool{}
@@ -97,6 +105,9 @@ func SelectStockLane(view tier1writer.PlanningStateResponse, obs garmapi.DemandO
 	plan, err := stockPlanWithClaims(snap, policy, obs, opt, false, false, occupiedPools)
 	if err != nil {
 		return capacitybroker.JobPlan{}, time.Time{}, err
+	}
+	if review != nil {
+		review.Transfers = transfers
 	}
 	plan.Assignments = append(transfers, plan.Assignments...)
 	expires := plan.ObservedAt.Add(opt.MaxAge)

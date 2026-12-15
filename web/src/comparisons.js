@@ -51,6 +51,7 @@ export function compareJobs(attempts, recorded, filter, byWorkflow) {
     row.runner_id=a.runner_id;
     row.first_sample_at=a.first_sample_at;
     row.last_sample_at=a.last_sample_at;
+    for(const key of ["placement_to_create","bootstrap_claim_to_receipt","start_to_assignment_record","completion_record_to_release","stop_to_release","placement_to_release"])if(a[key])row[key+"_ns"]=a[key].nanoseconds;
     row.server=a.server;
     row.started_at=a.started_at;
     row.completed_at=a.completed_at;

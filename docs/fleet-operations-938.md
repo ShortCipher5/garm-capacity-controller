@@ -1,5 +1,9 @@
 # Everyday fleet operations
 
+The [integrated review](daily-review/README.md#integrated-review) adds planner candidates, retained lifecycle events, measurement coverage and closed residency costs. Follow the [current operator workflow](operator-handbook.md#investigate-a-waiting-or-expensive-job) and [upgrade notes](fleet-observations.md).
+
+Follow-up review of the writer journal, queue matching, history intervals and resumable plans is in [the issue ledger](roadmap-938.md). The operator handbook covers the opt-in writer configuration. The standalone monitor remains available.
+
 Use a private browser. The gateway manages setup. The active writer owns placements. Confirm the console role and revision before acting. See the [operator handbook](operator-handbook.md) for GitHub App setup, Incus enrollment, limits and activation.
 
 ## Start a shift

@@ -1,0 +1,462 @@
+// This archive is scoped to one site. Only an exact provider job identity
+// may bridge sources. Keep inference and conflicting attempts out of metrics.
+export const time = (e) => Date.parse(e.occurred_at);
+const sum = (a) => a.reduce((x, y) => x + y, 0);
+export function percentile(a, p = 0.95) {
+  const known = a.filter(Number.isFinite).sort((a, b) => a - b);
+  return known[Math.ceil(known.length * p) - 1];
+}
+export function grouped(rows, key) {
+  const m = new Map();
+  for (const row of rows) {
+    const k = key(row);
+    if (!m.has(k)) m.set(k, []);
+    m.get(k).push(row);
+  }
+  return [...m];
+}
+const dimensions = [
+  "workflow",
+  "revision",
+  "logical_job",
+  "matrix",
+  "run_id",
+  "attempt",
+  "profile",
+  "profile_revision",
+  "server",
+  "group",
+  "request_id",
+];
+export function jobEvidence(events) {
+  return grouped(
+    events.filter((e) => e.repository && e.job_id),
+    (e) => JSON.stringify([e.synthetic, e.repository, e.job_id]),
+  )
+    .map(([key, rows]) => {
+      rows.sort((a, b) => time(a) - time(b) || a.sequence - b.sequence);
+      const facts = rows.filter((e) => e.confidence !== "inferred");
+      const identity = {
+          workflow: undefined,
+          revision: undefined,
+          logical_job: undefined,
+          matrix: undefined,
+          run_id: undefined,
+          attempt: undefined,
+          profile: undefined,
+          profile_revision: undefined,
+          server: undefined,
+          group: undefined,
+          request_id: undefined,
+        },
+        conflicts = [];
+      for (const d of dimensions) {
+        const values = new Set(
+          facts
+            .filter((e) => e.kind !== "decision" || d === "workflow")
+            .map((e) => e[d])
+            .filter(Boolean),
+        );
+        if (values.size > 1) conflicts.push(d);
+        else identity[d] = [...values][0];
+      }
+      const one = (kind) => {
+        const matches = facts.filter((e) => e.kind === kind);
+        return matches.length === 1 && !conflicts.length
+          ? matches[0]
+          : undefined;
+      };
+      const span = (a, b) => {
+        const start = one(a),
+          end = one(b);
+        if (start && end && time(end) >= time(start))
+          return (time(end) - time(start)) / 1000;
+      };
+      const start = one("execution_started"),
+        end = one("completed");
+      const samples = facts.filter(
+        (e) =>
+          e.sample &&
+          start &&
+          end &&
+          time(e) >= time(start) &&
+          time(e) <= time(end),
+      );
+      const stats = {};
+      for (const field of [
+        "cpu_millis",
+        "memory_bytes",
+        "disk_bytes",
+        "temp_bytes",
+        "inodes",
+        "rx_bytes",
+        "tx_bytes",
+        "cpu_seconds",
+      ]) {
+        const values = samples
+          .map((e) => e.sample[field])
+          .filter(Number.isFinite);
+        if (!values.length) continue;
+        const counter = ["cpu_seconds", "rx_bytes", "tx_bytes"].includes(field);
+        if (counter) {
+          const observations = samples.filter((e) =>
+            Number.isFinite(e.sample[field]),
+          );
+          const ordered = observations.every(
+            (e, i) =>
+              !i ||
+              (time(e) > time(observations[i - 1]) &&
+                values[i] >= values[i - 1]),
+          );
+          stats[field] = {
+            n: values.length,
+            delta:
+              ordered && values.length >= 2
+                ? values.at(-1) - values[0]
+                : undefined,
+          };
+        } else
+          stats[field] = {
+            peak: Math.max(...values),
+            mean: sum(values) / values.length,
+            p95: percentile(values),
+            n: values.length,
+          };
+      }
+      const covered = samples
+        .filter((e) =>
+          ["cpu_millis", "memory_bytes", "disk_bytes"].every((k) =>
+            Number.isFinite(e.sample[k]),
+          ),
+        )
+        .map(time);
+      const duration = span("execution_started", "completed");
+      const points = duration ? [time(start), ...covered, time(end)] : [];
+      const adequate =
+        new Set(covered).size >= 10 &&
+        points.slice(1).every((n, i) => n - points[i] <= duration * 100);
+      const hit = one("prepared_hit"),
+        miss = one("prepared_miss");
+      const strategy =
+        hit && !miss
+          ? "Prepared hit"
+          : miss && !hit
+            ? "Prepared miss"
+            : one("create_requested") && !hit && !miss && !one("preparing")
+              ? "Creation observed"
+              : "Unknown";
+      return {
+        key,
+        ...identity,
+        repository: rows[0].repository,
+        job: rows[0].job_id,
+        rows,
+        conflicts,
+        stats,
+        adequate,
+        strategy,
+        at: time(start || rows[0]),
+        result: end?.result,
+        resources: one("reserved")?.resources,
+        wait: span("queued", "execution_started"),
+        duration,
+        prepare: span("preparing", "prepared"),
+        startup: span("create_requested", "available"),
+        cleanup: span("cleanup", "terminated"),
+        charged: span("reserved", "released"),
+        total: span("queued", "completed"),
+      };
+    })
+    .sort((a, b) => b.at - a.at);
+}
+
+// Avoid pooling unlike revisions, retries, incomplete jobs or drifting usage.
+// Unknown matrix is different from an explicit producer-supplied "none".
+export function fitReview(jobs, limits) {
+  const fields = ["cpu_millis", "memory_bytes", "disk_bytes"];
+  const ready = jobs.every(
+    (j) =>
+      [
+        "workflow",
+        "revision",
+        "logical_job",
+        "matrix",
+        "profile",
+        "profile_revision",
+        "run_id",
+      ].every((k) => j[k]) &&
+      j.attempt === 1 &&
+      j.adequate &&
+      j.result === "success" &&
+      fields.every((k) => j.resources?.[k] > 0),
+  );
+  const cohorts = new Set(
+    jobs.map((j) =>
+      JSON.stringify([
+        j.repository,
+        j.workflow,
+        j.revision,
+        j.logical_job,
+        j.matrix,
+        j.profile,
+        j.profile_revision,
+        j.resources,
+      ]),
+    ),
+  );
+  if (
+    !ready ||
+    cohorts.size !== 1 ||
+    jobs.length < 6 ||
+    new Set(jobs.map((j) => j.run_id)).size !== jobs.length
+  )
+    return "Need six complete, independent first runs of one revision, leg and allocation";
+  if (!limits.every((n) => Number.isSafeInteger(n) && n > 0))
+    return "Enter three positive resource limits";
+  const ordered = jobs.slice().sort((a, b) => a.at - b.at);
+  const hold = ordered.pop();
+  if (ordered.some((j) => j.at + j.duration * 1000 >= hold.at))
+    return "Need an independent later holdout";
+  const peak = (j, k) => j.stats[k].peak;
+  for (const [i, k] of fields.entries()) {
+    const median = percentile(
+      ordered.map((j) => peak(j, k)),
+      0.5,
+    );
+    if (peak(hold, k) > 1.5 * median)
+      return "Workload changed · review later peak";
+    if (ordered.some((j) => 1.2 * peak(j, k) > limits[i]))
+      return "Training peak exceeds proposed headroom";
+    if (1.2 * peak(hold, k) > limits[i])
+      return "Held-out peak exceeds proposed headroom";
+  }
+  return "Held-out peaks fit · review manually";
+}
+
+// Charge only explicitly closed residency intervals or an exact execution.
+// Reject overlap per original and concurrent usage above operator supply.
+export function residency(events, host, days, slots, amount, asOf) {
+  if (
+    !host ||
+    !Number.isInteger(days) ||
+    days < 1 ||
+    days > 365 ||
+    !Number.isSafeInteger(slots) ||
+    slots < 1 ||
+    slots > 100000 ||
+    !/^\d{1,8}(\.\d{1,2})?$/.test(amount)
+  )
+    return null;
+  const start = asOf - days * 86400000,
+    price = Math.round(Number(amount) * 100),
+    capacity = slots * (asOf - start);
+  const intervals = [];
+  for (const e of events)
+    if (
+      e.server === host &&
+      e.request_id &&
+      e.until &&
+      e.confidence !== "inferred" &&
+      ["held", "idle", "unavailable", "prepared", "cleanup"].includes(e.kind)
+    ) {
+      intervals.push({
+        id: e.request_id,
+        kind: e.kind,
+        repo: e.repository,
+        workflow: e.workflow,
+        a: time(e),
+        b: Date.parse(e.until),
+        n: e.resources?.runners ?? 1,
+      });
+    }
+  for (const job of jobEvidence(events))
+    if (job.server === host && job.request_id && job.duration) {
+      intervals.push({
+        id: job.request_id,
+        kind: job.result || "Unknown outcome",
+        repo: job.repository,
+        workflow: job.workflow,
+        a: job.at,
+        b: job.at + job.duration * 1000,
+        n: job.resources?.runners ?? 1,
+      });
+    }
+  const stops = new Map(),
+    deltas = [],
+    rows = new Map();
+  for (const x of intervals.sort((a, b) => a.a - b.a)) {
+    const a = Math.max(start, x.a),
+      b = Math.min(asOf, x.b);
+    if (b <= a) continue;
+    if (!x.n || stops.get(x.id) > a) return { conflict: true };
+    stops.set(x.id, b);
+    deltas.push([a, x.n], [b, -x.n]);
+    const key = [x.repo || "Unattributed", x.workflow || "—", x.kind].join(
+      " / ",
+    );
+    rows.set(key, (rows.get(key) || 0) + (b - a) * x.n);
+  }
+  let occupied = 0;
+  for (const [, n] of deltas.sort(([a, x], [b, y]) => a - b || x - y))
+    if ((occupied += n) > slots) return { conflict: true };
+  const ledger = [...rows].map(([key, ms]) => ({
+    key,
+    hours: ms / 36e5,
+    cents: Number((BigInt(ms) * BigInt(price)) / BigInt(capacity)),
+  }));
+  const useful = sum(
+    ledger.filter((x) => x.key.endsWith(" / success")).map((x) => x.hours),
+  );
+  return {
+    ledger,
+    price,
+    useful,
+    residual: price - sum(ledger.map((x) => x.cents)),
+    hours: capacity / 36e5,
+  };
+}
+
+// The trace uses complete job durations and contemporaneous candidate
+// evidence only. No current host, group, labels or policy are joined here.
+export function archiveTrace(jobs, group, revision) {
+  const hosts = new Map(),
+    trace = [];
+  for (const job of jobs) {
+    if (
+      !job.duration ||
+      job.wait == null ||
+      job.group !== group ||
+      !job.profile ||
+      !job.resources
+    )
+      continue;
+    const matches = job.rows.filter(
+      (e) =>
+        e.decision &&
+        (!e.group || e.group === group) &&
+        e.confidence !== "inferred" &&
+        e.decision.policy_revision === revision &&
+        time(e) <= job.at &&
+        time(e) >= job.at - job.wait * 1000,
+    );
+    if (!matches.length) continue;
+    const { decision: d } = matches.at(-1);
+    const vector = (r) => [
+      r?.cpu_millis,
+      r?.memory_bytes,
+      r?.disk_bytes,
+      r?.runners,
+    ];
+    const valid = (a) => a.every((v) => Number.isSafeInteger(v) && v > 0);
+    const size = vector(job.resources),
+      routes = [];
+    if (!valid(size)) continue;
+    for (const c of d.candidates) {
+      if (
+        !c.eligible ||
+        c.profile !== job.profile ||
+        !valid(vector(c.capacity))
+      )
+        continue;
+      const budget = vector(c.capacity);
+      if (hosts.has(c.server) && String(hosts.get(c.server)) !== String(budget))
+        return null;
+      hosts.set(c.server, budget);
+      routes.push(c.server);
+    }
+    if (!routes.length) continue;
+    trace.push({
+      at: job.at - job.wait * 1000,
+      runtime: job.duration * 1000,
+      repo: job.repository,
+      profile: job.profile,
+      size,
+      routes,
+      weight: d.weight,
+      priority: d.priority,
+      cap: d.maximum_runners,
+      ceiling: d.group_limit,
+    });
+  }
+  if (new Set(trace.map((j) => j.ceiling)).size > 1) return null;
+  const names = [...hosts.keys()];
+  for (const j of trace) j.routes = j.routes.map((id) => names.indexOf(id));
+  return {
+    trace: trace.sort((a, b) => a.at - b.at),
+    names,
+    machines: [...hosts.values()],
+  };
+}
+
+// Historical occupancy needs both endpoints and the same original. Never
+// extrapolate an open hold to now or silently fill in an absent resource.
+export function occupancyHours(events) {
+  const closed = events.filter(
+    (e) =>
+      e.until &&
+      e.request_id &&
+      e.server &&
+      e.confidence !== "inferred" &&
+      ["prepared", "idle", "held", "cleanup", "unavailable"].includes(e.kind),
+  );
+  const rows = [];
+  for (const [, list] of grouped(closed, (e) =>
+    JSON.stringify([e.synthetic, e.server, e.request_id]),
+  )) {
+    list.sort((a, b) => time(a) - time(b));
+    const overlap = list.some(
+      (e, i) => i > 0 && time(e) < Date.parse(list[i - 1].until),
+    );
+    for (const e of list) {
+      const receipts = events.filter(
+        (x) =>
+          x.synthetic === e.synthetic &&
+          x.kind === "reserved" &&
+          x.confidence !== "inferred" &&
+          x.request_id === e.request_id &&
+          x.server === e.server &&
+          x.repository === e.repository &&
+          time(x) <= time(e),
+      );
+      const size =
+        e.resources ?? (receipts.length === 1 ? receipts[0].resources : null);
+      const hours = (Date.parse(e.until) - time(e)) / 36e5;
+      rows.push({
+        kind: e.kind,
+        server: e.server,
+        repo: e.repository,
+        request: e.request_id,
+        overlap,
+        hours: overlap ? undefined : hours,
+        usage: ["cpu_millis", "memory_bytes", "disk_bytes"].map((k, i) =>
+          !overlap && size?.[k] != null
+            ? (hours * size[k]) / (i ? 2 ** 30 : 1000)
+            : undefined,
+        ),
+      });
+    }
+  }
+  return rows;
+}
+
+export function cleanupEvidence(events) {
+  const same = (a, b) =>
+    ["repository", "server", "pool", "request_id"].every(
+      (k) => a[k] && a[k] === b[k],
+    ) && a.synthetic === b.synthetic;
+  return events
+    .filter((e) => e.kind === "withdrawn" && e.confidence !== "inferred")
+    .map((e) => {
+      const matches = events.filter(
+        (x) =>
+          x.kind === "cleanup_verified" &&
+          x.confidence === "provider" &&
+          same(e, x) &&
+          time(x) >= time(e),
+      );
+      return {
+        event: e,
+        verified: matches.length === 1 ? matches[0] : undefined,
+      };
+    });
+}

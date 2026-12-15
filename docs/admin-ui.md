@@ -1,5 +1,7 @@
 # Ledger management UI
 
+**Job archive** uses the optional [fleet observation API](fleet-observations.md) with full fleet read access. Deploy matching UI and writer assets. The leased timeline uses `X-GARM-CI-Timeline: leased-v1`. Older clients retain their existing interval shape. Use [one evaluator per scope](../deploy/fleet-monitor/README.md).
+
 The optional recorded job field `create_to_start_claim` uses the existing observed-endpoints span format. Its nanoseconds cover one pair of writer authorizations on the original charged request. Missing, repeated or out-of-order decisions provide no duration. Deploy matching admin assets with the writer because old clients strictly validate recorded job fields.
 
 The React client in `web/` is an experimental **real ledger view**, not a simulator and not a production qualification. It has no synthetic fallback. It reads the same-origin `GET /admin/api/v1/overview` API on the separate TLS admin listener. An explicitly enabled separate management role can edit bounded ledger policy. It cannot access the provider RPC surface or perform Incus mutations. Separately configured experimental Garm settings controls can write bounded existing pool/repository settings under their own explicit opt-in; they do not register resources, change native placement or retire runners. See [existing Garm settings](#existing-garm-pool-and-repository-settings) below.

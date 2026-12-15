@@ -81,6 +81,9 @@ func (f fleetDemand) current() (laneprovision.GarmDemandSource, error) {
 		}
 		return f.Definitions(ctx, repo, job)
 	}
+	if c.History != nil {
+		c.History.attach(&source)
+	}
 	return source, nil
 }
 

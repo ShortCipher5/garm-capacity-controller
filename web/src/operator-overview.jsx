@@ -94,7 +94,7 @@ export function useWarningPreferences() {
   return [settings, save];
 }
 
-export function FleetNavigation({ catalog, history, sizing, managesRepos }) {
+export function FleetNavigation({ observations=false, incidents, catalog, history, sizing, managesRepos }) {
   const [hash, setHash] = useState("overview");
   useEffect(() => {
     const update = () => setHash(window.location.hash.slice(1) || "overview");
@@ -105,7 +105,8 @@ export function FleetNavigation({ catalog, history, sizing, managesRepos }) {
   const links = [
     ["overview", "Overview"], ["servers", "Servers"], [managesRepos ? "garm-management" : catalog ? "catalog-start" : "pools", "Repositories"],
     ["broker-policy", "Scaling groups"], ["profiles", "Runner profiles"],
-    ["jobs", "Jobs"], ["analytics", "Analytics"], ["notification-settings", "Settings"],
+    ["jobs", "Jobs"], ["daily-jobs","Queue"], ["lifecycle","Runner lifecycle"], ["analytics", "Analytics"], ...(observations?[["observation-review","Job archive"]]:[]),
+    ["withdrawal","Maintenance"], [incidents?"incidents":"incident-history", "Incidents"], ["notification-settings", "Settings"],
     ["commissioning", "Commissioning"], ["continuity","Continuity"],
     ...(history ? [["ci-health", "CI Health"]] : []), ...(sizing ? [["ci-health-sizing", "Runner sizing"]] : []),
     ...(catalog ? [["github-repository-catalog", "Repository catalog"]] : []),
@@ -114,7 +115,7 @@ export function FleetNavigation({ catalog, history, sizing, managesRepos }) {
   return <nav aria-label="Fleet navigation">{links.map(([id, label]) =>
     <a className={hash === id ? "nav active" : "nav"} href={`#${id}`} key={id}
       aria-current={hash === id ? "location" : undefined}
-      onClick={id === "notification-settings" ? () => { const el = document.getElementById(id); if (el instanceof HTMLDetailsElement) el.open = true; } : undefined}>{label}</a>
+      onClick={() => { const el = document.getElementById(id); if (el instanceof HTMLDetailsElement) el.open = true; }}>{label}</a>
   )}</nav>;
 }
 
