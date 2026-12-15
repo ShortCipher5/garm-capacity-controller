@@ -1,5 +1,7 @@
 # Commissioning handoff for CJ
 
+Record installed evidence under [#948](https://github.com/ShortCipher5/garm-capacity-controller/issues/948). The [seven outstanding checks](roadmap-938.md#seven-installed-checks-from-907) preserve the previous checkpoint. Keep the approved installed candidate pinned independently of #980 and subsequent management changes.
+
 **Decision • Hold dispatch and production activation.** The reviewed baseline is `332b3278`, including #930–937 and the `312dd60e` selected-repository integration. Use the [operator handbook](operator-handbook.md) for console steps. The [installation runbook](../deploy/guarded-dir/OPERATOR_RUNBOOK.md) controls host work. Keep the two disposable trials and the production release decision separate.
 
 ## Evidence to carry forward
