@@ -83,3 +83,17 @@ From the disposable TLS browser fixture run `node e2e/daily-walkthrough.mjs --sh
 The same disposable `--shared` run now captures [the runner quota on Overview](runtime-desktop.png) and [the enforcement policy review](runtime-tablet.png). These are synthetic browser observations. Compare managed load with other accounted activity, inspect the three-hour budget and set a heavy threshold and ceiling together. Review the full policy before applying. The application cannot enable the separate [host service](../../deploy/runner-cpu/README.md). Its first verified observation and ongoing policy match are separate requirements.
 
 Use **Servers** to check each enrollment and review a policy source. Link servers deliberately to a fleet or class policy. Test maintenance against fresh lifecycle evidence and keep retained responsibilities visible. For a slow run, inspect the incident's overlapping quota and throttle readings. A reduction is a configured restriction. A throttle counter increase records contention somewhere in the approved subtree. Neither establishes that a particular job slowed because of the restriction.
+
+### Commissioning and resource walkthrough
+
+With the existing disposable TLS browser harness, run the SSH inventory, Incus setup and server profile specs. Use the synthetic observation setting below for the archive exercise. Use an absolute temporary capture prefix for screenshots.
+
+```sh
+cd web
+GARM_E2E_OBSERVATIONS=synthetic DAILY_CAPTURE="$PWD/test-results/connected" \
+  node_modules/.bin/playwright test e2e/observation-review.spec.js
+```
+
+The [accounting view](connected-accounting-1440.png) and [tablet view](connected-accounting-820.png) use a reopened SQLite archive with synthetic observations and production broker rankings across three hosts, six repositories and two overlapping groups. Ten of thirteen job identities have usable CPU deltas. [Job 107](connected-slow-job-1440.png) took 300 seconds against a 120 second median over six earlier executions. Inspect the measured profile review, compare routes with a host excluded, group usage by historical membership and reconnect.
+
+The separate [CPU review](sustained-tablet.png) uses the shared walkthrough. With 12,000 mCPU, a 50% three-hour allowance, a 5% margin and 1,000 mCPU background use, 4,699 additional whole mCPU stay below the threshold. The [overview](runtime-desktop.png) and [quota readback](runtime-tablet.png) use disposable responses. No physical measurements or installation are implied.
