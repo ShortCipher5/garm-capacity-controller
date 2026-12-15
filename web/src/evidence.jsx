@@ -67,7 +67,7 @@ export function Evidence({ rows, duration }) {
             CPU compares only measured intervals with the same share of reserved
             time. Coverage uses known execution time. Memory and disk show the
             largest individual peak relative to that job’s reservation, with
-            sample counts. Historical group unknown.
+            sample counts. Original group is available only on verified historical assignments.
           </p>
           <Grid
             labels={[

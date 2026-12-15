@@ -29,32 +29,44 @@ export function model(trace,budget,options){
   const active=[],finished=[],unserved=[],blocks=new Set();
   const reserved=standby&&pending.find(j=>j.profile===standby.profile&&j.repo===standby.repo);
   if(standby&&(!reserved||reserved.size.some((n,i)=>n>budget[i])||!groupCap||standby.repo===priority&&!cap))return null;
-  const supply=clone?2:1;
+  const machines=options.machines??[budget];
+  const supply=machines.length+Number(clone);
+  if(!machines.length||!machines.every(m=>m.length===4&&m.every(valid)))return null;
+  const totalSlots=machines.reduce((n,b,i)=>n+(options.withdrawn?.includes(i)?0:b[3]),0)+(clone?budget[3]:0);
+  if(reserved&&(options.withdrawn?.includes(0)||reserved.routes&&!reserved.routes.includes(0)))return null;
+  const share=j=>active.filter(a=>a.repo===j.repo).length/(j.weight||1);
   let now=pending[0].at,busy=0;
   while(pending.length){
     for(let i=active.length-1;i>=0;i--)if(active[i].end<=now)active.splice(i,1);
     const candidates=pending.filter(j=>j.at<=now);
     // Stable arrival order for fitting aged requests.
-    const rank=j=>now-j.at>=1800000?2:j.repo===priority?1:0;
-    candidates.sort((a,b)=>rank(b)-rank(a));
+    const aged=j=>now-j.at>=1800000;
+    const rank=j=>j.repo===priority?Number.MAX_SAFE_INTEGER:j.priority||0;
+    candidates.sort((a,b)=>Number(aged(b))-Number(aged(a))||(aged(a)?a.at-b.at:
+      rank(b)-rank(a)||(options.weighted?share(a)-share(b):0)||a.at-b.at));
     let started=false;
     for(const j of candidates){
-      const spare=reserved&&j.profile===reserved.profile&&j.repo===reserved.repo;
+      // A spare stays charged when a similar job can only run on another host.
+      const spare=reserved&&j.profile===reserved.profile&&j.repo===reserved.repo&&
+        j.size.every((n,i)=>n===reserved.size[i])&&(!j.routes||j.routes.includes(0));
       const availableSpare=!!reserved&&!active.some(a=>a.warm);
       const inUse=active.filter(a=>a.repo===j.repo).length;
-      if(j.repo===priority&&inUse+Number(availableSpare&&j.repo===reserved.repo&&!spare)>=cap){blocks.add("Repository");continue;}
+      if(inUse+Number(availableSpare&&j.repo===reserved.repo&&!spare)>=(j.repo===priority?cap:j.cap??Infinity)){blocks.add("Repository");continue;}
       if(active.length+Number(availableSpare&&!spare)>=groupCap){blocks.add("Shared ceiling");continue;}
       for(let host=0;host<supply;host++){
+        const original=host<machines.length?host:0;
+        if((options.withdrawn?.includes(host))||(j.routes&&!j.routes.includes(original))){blocks.add("Route or maintenance");continue;}
         const local=active.filter(a=>a.host===host);
         const useSpare=host===0&&spare&&!local.some(a=>a.warm);
         const hold=host===0&&reserved&&!local.some(a=>a.warm)&&!useSpare;
-        const binding=j.size.findIndex((n,i)=>n+local.reduce((v,a)=>v+a.size[i],0)+(hold?reserved.size[i]:0)>budget[i]);
+        const binding=j.size.findIndex((n,i)=>n+local.reduce((v,a)=>v+a.size[i],0)+(hold?reserved.size[i]:0)>machines[original][i]);
         if(binding>=0){blocks.add(labels[binding]);continue;}
         const end=now+j.runtime+1000*(useSpare?ready:cold);
         const row={...j,host,end,warm:!!useSpare,wait:(end-j.runtime-j.at)/1000};
         active.push(row);finished.push(row);pending.splice(pending.indexOf(j),1);
         busy+=j.runtime;started=true;break;
       }
+      if(started&&options.weighted)break;
     }
     if(started)continue;
     const next=Math.min(...active.map(a=>a.end),...pending.filter(j=>j.at>now).map(j=>j.at));
@@ -68,7 +80,7 @@ export function model(trace,budget,options){
       worst:waits.at(-1),unserved:unserved.filter(j=>j.repo===repo).length};
   });
   return {byRepo,blocks:[...blocks],completed:finished.length,unserved:unserved.length,warm:finished.filter(j=>j.warm).length,
-    utilization:span>0&&budget[3]?busy/(span*supply*budget[3]):null};
+    utilization:span>0&&totalSlots?busy/(span*totalSlots):null};
 }
 
 // Screen the later period separately. A fitting sample never proves a

@@ -1,3 +1,4 @@
+import {discoveryBaseline,discoveryChanges} from "./continuity.js";
 import {PrivatePlan} from "./private-plan.jsx";
 import {CommissioningHandoff} from "./commissioning-handoff.jsx";
 import { usageScope } from "./usage-client.js";
@@ -490,6 +491,12 @@ function EnrollForm({ result, connected, busy, allowPlan, existingHosts, onSubmi
     </form>
   );
 }
+function DiscoveryDrift({baseline,result}) {
+  const changes=discoveryChanges(baseline,result);
+  return <p role="status">{!changes?"Previous target differs. Start a fresh inspection.":changes.length?
+    "Changes since inspection · "+changes.join(" · ")+". Recheck the target and reserve calculation.":
+    "No change in comparable reported fields. Verify identity and any unknown resources separately."}</p>;
+}
 function EnrollmentAction({result,busy,managementEnabled,enrolling,existingHosts,onOpen,onSubmit,onCancel}) {
   const [, refreshClock]=useState(0);
   const connected=connectedEnrollmentStatus(result);
@@ -518,6 +525,7 @@ export function Servers({ data, displayHosts = data.hosts, readOnboarding, readU
     if (followingHost && !data.hosts.some(host => host.id === followingHost)) setFollowingHost("");
   }, [data.hosts, followingHost]);
   const [profiles, setProfiles] = useState(null);
+  const [baselines,setBaselines]=useState({});
   const [journey,setJourney]=useState("Inspect only"),[target,setTarget]=useState("")
   const [discoveryHint, setDiscoveryHint] = useState(null);
   const [loadedForHint, setLoadedForHint] = useState(null);
@@ -558,7 +566,10 @@ export function Servers({ data, displayHosts = data.hosts, readOnboarding, readU
     const controller = new AbortController(); active.current = controller;
     const current = ++generation.current;
     const timeout = setTimeout(() => controller.abort(), 15000);
-    setBusy(true); setMessage(""); setEnrolling("");
+    setBusy(true); setMessage(""); setEnrolling(""); setTarget(profile);
+    // A failed repeat inspection must not leave the earlier review actionable.
+    if (results[profile]) setBaselines(prev=>({...prev,[profile]:discoveryBaseline(results[profile])}));
+    setResults(prev=>({...prev,[profile]:undefined}));
     try {
       const result = await fetchProfileDiscovery(credential, profile, { signal: controller.signal });
       if (mounted.current && current === generation.current) setResults((previous) => ({ ...previous, [profile]: result }));
@@ -646,7 +657,7 @@ export function Servers({ data, displayHosts = data.hosts, readOnboarding, readU
         <h2>Server discovery</h2>
         <div className="daily-controls"><label>Setup path <select value={journey} onChange={e=>setJourney(e.target.value)}>{["Inspect only","Fresh install","Existing host"].map(x=><option key={x}>{x}</option>)}</select></label>
         <label>Planned connection <select value={target} onChange={e=>setTarget(e.target.value)}><option value="">Load and select a profile</option>{profiles?.profiles.map(p=><option key={p.id}>{p.id}</option>)}</select></label></div>
-        <PrivatePlan kind="server" disabled={busy} selection={target?[{target,journey,step:results[target]?"inspected":"pending"}]:[]} onResume={async ([plan])=>{
+        <PrivatePlan kind="server" disabled={busy} selection={target?[{target,journey,baseline:discoveryBaseline(results[target])||baselines[target]||null,step:results[target]?"inspected":"pending"}]:[]} onResume={async ([plan])=>{
            if(active.current||busy||unconfirmedEnrollment)return "Resolve the current operation before resuming."
            const current=++generation.current
            setBusy(true)
@@ -656,7 +667,7 @@ export function Servers({ data, displayHosts = data.hosts, readOnboarding, readU
            setLoadedForHint(null)
            setProfiles(live);setResults({});setTarget("");setEnrolling("")
            if(!live.profiles.some(p=>p.id===plan.target))return "Target absent or access changed. Review connections."
-           setTarget(plan.target);setJourney(plan.journey)
+           setBaselines(plan.baseline?{[plan.target]:plan.baseline}:{});setTarget(plan.target);setJourney(plan.journey)
            return "Prior step "+plan.step+". Verify the current target and inventory again. Review existing enrollment before applying changes."
            }finally{if(mounted.current&&current===generation.current)setBusy(false)}
         }}/>
@@ -690,6 +701,8 @@ export function Servers({ data, displayHosts = data.hosts, readOnboarding, readU
                       {results[entry.id] && (
                         <div className="profile-result">
                           <DiscoveryResultView result={results[entry.id]} />
+                          {baselines[entry.id] && <DiscoveryDrift baseline={baselines[entry.id]} result={results[entry.id]}/>}
+                          {results[entry.id].identity.stored_binding_class==="match_observed"&&<p>Existing binding observed. Check the original enrollment and monitoring receipts before reviewing any replacement.</p>}
                           <EnrollmentAction result={results[entry.id]} busy={busy} managementEnabled={data.management_enabled === true} existingHosts={data.hosts}
                             enrolling={enrolling === entry.id} onOpen={()=>{setEnrolling(entry.id);setMessage("");}} onSubmit={enroll} onCancel={()=>setEnrolling("")} />
                         </div>

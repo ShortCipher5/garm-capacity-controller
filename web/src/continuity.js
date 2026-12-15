@@ -39,3 +39,47 @@ export function changes(previous,current){
     r.state==="observed"?"observed after "+baseline.get(r.key).state:"was "+baseline.get(r.key).state})),
     ...previous.filter(p=>!current.some(c=>p.key===c.key)).map(p=>({...p,state:"unconfirmed",change:"Absent from latest read. Verify separately."}))];
 }
+
+// Only non-authorizing measurements and version information are kept in an
+// encrypted plan. Reinspection must obtain a new enrollment review.
+export function discoveryBaseline(result) {
+  if (!result) return null;
+  const cap = result.connected_enrollment_capability;
+  return {
+    target: result.profile_id,
+    connection: result.connection_revision ?? null,
+    version: result.identity?.server_version ?? null,
+    binding: result.identity?.stored_binding_class ?? null,
+    backend: cap?.storage_driver ?? null,
+    pool: cap?.storage_pool ?? result.totals?.storage_pool ?? null,
+    cpu: cap?.cpu_millis_total ?? result.totals?.cpu_millis ?? null,
+    memory: cap?.ram_mib_total ?? result.totals?.ram_mib ?? null,
+    storage: cap?.pool_mib_total ?? result.totals?.storage_pool_disk_mib ?? null,
+  };
+}
+export function discoveryChanges(before, result) {
+  const now = discoveryBaseline(result);
+  if (!before || !now || before.target !== now.target) return null;
+  return Object.keys(now).filter(k => now[k] !== before[k]).map(k =>
+    k+" · "+(before[k] ?? "unknown")+" → "+(now[k] ?? "unknown"));
+}
+
+export function compareInventory(copy, current) {
+  if (!copy || !current) return null;
+  const old = new Set(copy);
+  const latest = new Set(current);
+  return {
+    onlyCurrent: current.filter(key => !old.has(key)),
+    onlyCopy: copy.filter(key => !latest.has(key)),
+  };
+}
+
+export function rolloutStatus(board, row) {
+  const scope = board.filter(o => o["Site alias"] === row["Site alias"] && o.backend === row.backend && o.mode === row.mode);
+  if (scope.some(o => o.date > row.date)) return "Historical";
+  if (scope.some(o => o.date === row.date && (o.Release !== row.Release || o.Topology !== row.Topology)))
+    return "Conflicting candidates on this date. Review release and topology.";
+  if (scope.some(o => o.date < row.date && (o.Release !== row.Release || o.Topology !== row.Topology)))
+    return "Changed release or topology. Recheck compatibility.";
+  return "Review required";
+}

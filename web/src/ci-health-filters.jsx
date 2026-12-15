@@ -3,12 +3,13 @@ import {emptyWorkflowFilter, repositoryKey} from "./ci-health-filters.js";
 import {ciWorkflowKey} from "./ci-health-counts.js";
 
 export function WorkflowFilters({attempts, recorded = [], filter, setFilter}) {
-  const options = {repo: new Map(), workflow: new Map(), profile: new Map(), server: new Map()};
+  const options = {group: new Map(),repo: new Map(), workflow: new Map(), profile: new Map(), server: new Map()};
   for (const a of [...attempts, ...recorded]) {
     options.repo.set(repositoryKey(a), a.repository_id + " · " + a.source);
     if (filter.repo && filter.repo !== repositoryKey(a)) continue;
     options.workflow.set(ciWorkflowKey(a), a.workflow_id + " · repository " + a.repository_id + " · " + a.source);
     if (filter.workflow && filter.workflow !== ciWorkflowKey(a)) continue;
+    if (a.group_id) options.group.set(a.group_id,a.group_id);
     if (a.server) options.server.set(a.server, a.server);
     if (a.profile) options.profile.set(a.profile, a.profile);
     for (const j of a.jobs ?? []) {
@@ -20,11 +21,11 @@ export function WorkflowFilters({attempts, recorded = [], filter, setFilter}) {
   }
   function change(key, value) {
     setFilter(current => ({...current,
-      ...(key === "repo" ? {workflow: "", server: "", profile: ""} : key === "workflow" ? {server: "", profile: ""} : {}),
+      ...(key === "repo" ? {workflow: "", group: "", server: "", profile: ""} : key === "workflow" ? {group: "", server: "", profile: ""} : {}),
       [key]: value}));
   }
   return <fieldset className="ci-health-filter"><legend>Filter workflow history</legend>
-    {[["repo", "Repository"], ["workflow", "Workflow"], ["server", "Execution server"], ["profile", "Runner size"]].map(([key, label]) =>
+    {[["repo", "Repository"], ["workflow", "Workflow"], ["server", "Execution server"], ["profile", "Runner size"], ["group","Original scaling group"]].map(([key, label]) =>
       <label key={key}>{label} <select value={filter[key]} onChange={e => change(key, e.target.value)}>
         <option value="">All</option>
         {Array.from(options[key]).sort((a, b) => a[1].localeCompare(b[1])).map(([id, name]) =>

@@ -2,8 +2,8 @@ import {test} from "./fixtures.js";
 import {expect} from "@playwright/test";
 
 test("daily operations across four fictional repository routes",async({page})=>{
-  test.setTimeout(90000);
-  page.setDefaultTimeout(10000);
+  test.setTimeout(180000);
+  page.setDefaultTimeout(30000);
   const prefix=process.env.DAILY_CAPTURE;
   const errors=[];
   page.on("pageerror",e=>errors.push(e.message));

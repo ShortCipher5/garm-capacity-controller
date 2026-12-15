@@ -1,44 +1,53 @@
 import React, { useState } from "react";
-import { digest } from "./operator-preferences.js";
+import { mappingOptions, matchReference, sameMapping } from "./handoff.js";
 // No URL parameters. Deliberate paste into a separately authenticated console.
-export function PoolHandoff({ data, summary, scopes }) {
+export function PoolHandoff({ handoff, readSummary, data, summary, scopes }) {
   const [pool, choose] = useState(""),
     [reference, paste] = useState(""),
     [result, show] = useState(null);
   const [site, setSite] = useState("");
   const verified = summary && data.policy_revision === summary.policy_revision;
-  const options = verified
-    ? (summary.repositories || []).flatMap((r) =>
-        (r.pools || []).map((p) => ({
-          repository: r.repository_id,
-          pool: p.pool_id,
-          profile: p.size_profile,
-          revision: p.size_profile_sequence,
-        })),
-      )
-    : [];
+  const options = verified ? mappingOptions(summary) : [];
+  const panel = React.useRef(null), active = React.useRef(null);
+  const [busy, setBusy] = useState(false);
+  React.useEffect(() => {
+    if (!handoff) return;
+    choose(handoff.pool);
+    show(null);
+    panel.current.open = true;
+    panel.current.querySelector("input")?.focus();
+    panel.current.scrollIntoView({block:"center"});
+  }, [handoff]);
+  React.useEffect(() => {
+    setBusy(false);
+    return () => { active.current?.abort(); active.current = null; };
+  }, [data, summary, scopes, handoff]);
+  const original = handoff && options.some(o=>sameMapping(o,handoff));
+  function returnToRoutes() {
+    const target = original && handoff.element?.isConnected ? handoff.element : document.getElementById("daily-routes");
+    target?.focus();
+    target?.scrollIntoView({block:"center"});
+  }
   async function check(create) {
+    const op = new AbortController();
+    active.current = op;
+    const timer = setTimeout(()=>op.abort(),15000);
+    setBusy(true);
+    show(null);
     try {
-      const candidates = await Promise.all(
-        options.map(async (o) => ({
-          ...o,
-          key: await digest([
-            "fleet-ref-v1",
-            site.trim(),
-            o.repository,
-            o.pool,
-            o.profile,
-            o.revision,
-          ]),
-        })),
-      );
-      const found = candidates.filter((o) =>
-        create ? o.pool === pool : o.key === reference.trim(),
-      );
-      const row = found.length === 1 ? found[0] : null;
-      show({ data, summary, row, create, scopes });
+      // A pasted reference is a lookup hint. Re-read the destination using
+      // its own authenticated reader and invalidate any stale projection.
+      const current = create ? summary : await readSummary({signal:op.signal});
+      const age = Date.now() - Date.parse(current.observed_at);
+      if (!(age >= 0 && age < 180000) || current.policy_revision !== data.policy_revision ||
+          current.broker_policy_revision !== summary.broker_policy_revision) throw Error();
+      const row = await matchReference(current,site,create ? pool : "",reference.trim());
+      if (active.current === op) show({data,summary,scopes,row: !op.signal.aborted && options.some(o=>sameMapping(o,row)) ? row : null,create});
     } catch {
-      show(null);
+      if (active.current === op) show({data,summary,scopes,row:null});
+    } finally {
+      clearTimeout(timer);
+      if (active.current === op) { active.current = null; setBusy(false); }
     }
   }
   const row =
@@ -59,7 +68,7 @@ export function PoolHandoff({ data, summary, scopes }) {
         )
       : [];
   return (
-    <details>
+    <details ref={panel} id="pool-handoff">
       <summary>Check a pool across consoles</summary>
       <p>
         Confirm both origins independently. Use the same private site alias on
@@ -67,10 +76,12 @@ export function PoolHandoff({ data, summary, scopes }) {
         approval travel with it. The alias is operator supplied and cannot
         attest the site.
       </p>
+      {handoff&&<p>{original ? "Selected from your current route list." : "Prior route changed or unavailable. Refresh capacity and reselect the intended pool."}{" "}
+        <button className="quiet" type="button" onClick={returnToRoutes}>Return to filtered routes</button></p>}
       <label>
         Site reference
         <input
-          value={site}
+          disabled={busy} value={site}
           maxLength={60}
           onChange={(e) => {
             setSite(e.target.value);
@@ -85,7 +96,7 @@ export function PoolHandoff({ data, summary, scopes }) {
           <label>
             Source pool
             <select
-              value={pool}
+              disabled={busy} value={pool}
               onChange={(e) => {
                 choose(e.target.value);
                 show(null);
@@ -99,13 +110,13 @@ export function PoolHandoff({ data, summary, scopes }) {
               ))}
             </select>
           </label>
-          <button disabled={!pool || !site.trim()} onClick={() => check(true)}>
+          <button disabled={busy || !pool || !site.trim() || (pool===handoff?.pool && !original)} onClick={() => check(true)}>
             Prepare reference
           </button>
           <label>
             Reference to verify
             <input
-              value={reference}
+              disabled={busy} value={reference}
               maxLength={64}
               onChange={(e) => {
                 paste(e.target.value);
@@ -114,11 +125,12 @@ export function PoolHandoff({ data, summary, scopes }) {
             />
           </label>
           <button
-            disabled={!site.trim() || !reference}
+            disabled={busy || !readSummary || !site.trim() || !reference}
             onClick={() => check(false)}
           >
             Check this console
           </button>
+          {busy && <p role="status">Checking the local pool mapping…</p>}
           {result &&
             (row ? (
               <>

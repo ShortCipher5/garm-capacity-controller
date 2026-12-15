@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { incidentGroups, rateTrend } from "./daily.js";
 
-const at = (x) => (Date.parse(x) ? new Date(x).toLocaleString() : "Unknown");
+const at = (x) => (Date.parse(x) > 0 ? new Date(x).toLocaleString() : "Unknown");
 function Response({ row, report, generation, refresh }) {
   const [message, set] = useState("");
   async function submit(e) {
@@ -67,11 +67,13 @@ function Response({ row, report, generation, refresh }) {
 }
 export function Incidents({ data, refresh }) {
   const report = data.incidents;
-  if (!report) return null;
+  if (!report) return <p className="muted">Writer monitoring unavailable. Check the site journal configuration or open a standalone report in Continuity.</p>;
   const stale =
-    report.unavailable || Date.now() - Date.parse(report.checked) > 120000;
+    report.unavailable || !(Date.parse(report.checked) <= Date.now()) ||
+    Date.now() - Date.parse(report.checked) > 2000 * (report.interval_seconds || 60);
   const open = report.rows.filter((r) => !r.recovered);
-  const remind = open.filter((r) => !(Date.parse(r.muted) > Date.now()));
+  const remind = open.filter((r) => !(Date.parse(r.muted) > Date.now()) && !(Date.parse(r.maintenance_until) > Date.now()));
+  const preview = new Set(report.local_preview || []);
   return (
     <details id="incidents" className="daily-card">
       <summary>
@@ -92,6 +94,18 @@ export function Incidents({ data, refresh }) {
           : "Opening and recovery records"}{" "}
         · external delivery off
       </p>
+      <p>
+        Last successful snapshot {at(report.last_success)} · every {report.interval_seconds || 60}s
+        {report.last_gap && " · last gap " + at(report.last_gap)}
+        {report.last_failure && " · last failure " + at(report.last_failure)}
+        {report.audit_gap && " · audit gap " + at(report.audit_gap)}
+      </p>
+      <details>
+        <summary>Local notification rehearsal · {stale ? "unavailable" : preview.size + " due"}</summary>
+        {!stale && open.filter((r) => preview.has(r.id)).map((r) =>
+          <p key={r.id}>#{r.id} {r.scope} · {r.rule} · {r.action}</p>)}
+        <p>No messages are sent. Maintenance and temporary mutes suppress reminders. Missing evidence cannot verify recovery.</p>
+      </details>
       {incidentGroups(report.rows).map(([key, rows]) => (
         <article key={key}>
           <strong>{key}</strong>
@@ -101,7 +115,7 @@ export function Incidents({ data, refresh }) {
             .map((r) => (
               <div key={r.id} className="event-line">
                 <b>
-                  #{r.id} {r.rule}
+                  #{r.id} {r.severity && r.severity + " · "}{r.rule}
                 </b>{" "}
                 ·{" "}
                 {r.recovered
@@ -112,6 +126,9 @@ export function Incidents({ data, refresh }) {
                       ? "Acknowledged"
                       : "Open"}
                 <small>
+                  {r.evidence && <span>{r.evidence} · </span>}
+                  {!r.recovered && r.action && <span>{r.action} </span>}
+                  {Date.parse(r.maintenance_until) > Date.now() && !r.recovered && <span>Maintenance through {at(r.maintenance_until)} · </span>}
                   Opened {at(r.opened)} · last evidence {at(r.last)} ·{" "}
                   {r.version}
                   {r.prior ? " · recurrence of #" + r.prior : ""} {r.operator}{" "}

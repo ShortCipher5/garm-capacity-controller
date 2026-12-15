@@ -1020,3 +1020,11 @@ main#overview h1 { font-size: 26px; margin: 0; }
 .job-history dl { display:grid; grid-template-columns:1fr 1.6fr; gap:6px; overflow-wrap:anywhere; }
 .job-history dd { margin:0; }
 @media(max-width:640px){.history-bars button {grid-template-columns:1fr 5rem}.history-bars span{grid-column:1/-1}}
+
+/* Keep the route list and the handoff return target keyboard accessible. */
+#daily .route-link { padding: 2px 4px; border: none; background: none; color: #9edbf9; font: inherit; text-decoration: underline; }
+#daily .withdrawal-read { margin-top: .75rem; padding-block: .5rem; border-top: 1px solid #394459; }
+#daily .withdrawal-read button { margin: 4px 0; }
+#daily :is(input,select,button), #continuity :is(input,select,button) { max-width: 100%; }
+#daily-routes:focus, #daily .route-link:focus-visible { outline: 2px solid #9edbf9; outline-offset: 2px; }
+#continuity, #pool-handoff, #daily .withdrawal-read { overflow-wrap: anywhere; }
