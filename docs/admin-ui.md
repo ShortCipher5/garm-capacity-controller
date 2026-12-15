@@ -1,5 +1,7 @@
 # Ledger management UI
 
+The [strategy walkthrough](strategy-review/README.md) covers delayed-job review, historical comparisons, incident digests and private shift reports. The [management guide](management-983.md) specifies seven-day encrypted draft scope, recovery and uncertain-write behavior. Enable [historical capture](producers-983.md) only for the reviewed full-fleet audience.
+
 **Job archive** uses the optional [fleet observation API](fleet-observations.md) with full fleet read access. Deploy matching UI and writer assets. The leased timeline uses `X-GARM-CI-Timeline: leased-v1`. Older clients retain their existing interval shape. Use [one evaluator per scope](../deploy/fleet-monitor/README.md).
 
 The optional recorded job field `create_to_start_claim` uses the existing observed-endpoints span format. Its nanoseconds cover one pair of writer authorizations on the original charged request. Missing, repeated or out-of-order decisions provide no duration. Deploy matching admin assets with the writer because old clients strictly validate recorded job fields.

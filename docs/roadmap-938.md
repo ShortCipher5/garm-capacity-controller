@@ -1,5 +1,11 @@
 # Fleet operations review
 
+## Follow-up implementation · #983
+
+The [per-module evidence](strategy-review/README.md#evidence-by-issue) supplements this earlier register. #953 and #955 now have comparative physical placement, shared limits, timed reserve and explicit displacement. #956–959 have opt-in leased workflow and verified original capture, measured phase review, cohort exclusions and a paired resizing experiment. #963 compares weekly errors using separate held-out intervals. #967 and #972 now have transfer and recovery reviews. #979 now partitions closed charges across measured execution, explicit residency and other reserved time. Bounds and missing observations remain visible.
+
+For #948, read the [successor result](turnover-983.md) before drawing conclusions from first birth. No new physical run is required to populate these views. #904, #892 and #53 keep their separate authority.
+
 The installed baseline belongs to CJ. No management change or local check requires a new pilot revision. Keep [#948](https://github.com/ShortCipher5/garm-capacity-controller/issues/948) for installed evidence and [#939](https://github.com/ShortCipher5/garm-capacity-controller/issues/939) for decisions. See the [operator handbook](operator-handbook.md), [earlier console review](fleet-operations-938.md) and [commissioning handoff](commissioning-handoff.md).
 
 Integration commit `c810b8ec` joins main `9183b86a` and the four unique commits through #981 `f318e87b`. It retains the original-request intervals and verified release evidence, queue replay, writer journal and private setup plans. The writer advertises its evaluator so the standalone collector can decline duplicate work. See [archive operation](fleet-observations.md), [monitor deployment](../deploy/fleet-monitor/README.md) and [integrated browser evidence](daily-review/README.md#integrated-review). “Local” means an engineering path exists for the stated case. It does not assert installed acceptance. “Partial” identifies a narrower implementation or missing evidence producer. “Site” requires independent installed work. Existing repository tests cited here are evidence locations, not a claim that every suite was rerun.

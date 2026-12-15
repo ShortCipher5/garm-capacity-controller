@@ -1,5 +1,17 @@
 # Operator handbook and CJ commissioning handoff
 
+## Daily investigation and safe continuation
+
+Start with **Read jobs** and **Read capacity** on Overview. **Investigate oldest** retains the exact workflow and attempt while checking the writer refusal and current host constraints. Follow the indicated role to the relevant review. Use **Return to workflow review** to return without committing a policy. A job outside the refreshed window needs another read.
+
+**Job archive** separates observed demand, performance trends and proposals. Select **Observed demand and coverage** to review exclusions. Under **Explain a change in runner hours** compare two equal periods. The failed portion overlaps runner time. Under **Matched profile experiment** inspect a later attempt on the same server and review the runtime threshold and any failure before considering a rollback. No size is applied here.
+
+**Replay recorded routes** compares physical budgets and compatible routes. Exclude the affected site’s hosts together and compare stranded work before assuming additional hardware. **Include observed queue lower bounds** uses first sightings only when exact arrivals are absent. Time spent waiting before observation is unknown. The proposed machine has no current eligibility. Estimated savings, recurring costs and assumed delays belong to the operator.
+
+**Continuity → Shift handoff and recovery changes** exports hashed private references and fixed checklist items. Use the same non-sensitive reference at the second console. Check site binding independently, reload the relevant feeds and compare. Missing and contradictory originals require reconciliation. **Upgrade impact** identifies observations affected by each changed component. The earlier report cannot grant authority or restore a database.
+
+See the [illustrated walkthrough](strategy-review/README.md), [draft recovery and transfer steps](management-983.md) and [optional monitoring inputs](producers-983.md).
+
 ## Investigate a waiting or expensive job
 
 1. In **Overview** check the age of the last successful evaluation. Open **Queue** and select the exact repository and job. Compare proposed competitors, the first ranking, held resources and limits with the decision time. Recheck the active writer before intervening.

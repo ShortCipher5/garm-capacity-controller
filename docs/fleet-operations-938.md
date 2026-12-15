@@ -1,5 +1,7 @@
 # Everyday fleet operations
 
+Follow the [#983 operator walkthrough](strategy-review/README.md) for the successor regression, first-sighting bounds, sizing review, incident digest, site scenario and second-operator comparison. [Automatic archive capture](producers-983.md) remains opt-in.
+
 The [integrated review](daily-review/README.md#integrated-review) adds planner candidates, retained lifecycle events, measurement coverage and closed residency costs. Follow the [current operator workflow](operator-handbook.md#investigate-a-waiting-or-expensive-job) and [upgrade notes](fleet-observations.md).
 
 Follow-up review of the writer journal, queue matching, history intervals and resumable plans is in [the issue ledger](roadmap-938.md). The operator handbook covers the opt-in writer configuration. The standalone monitor remains available.
