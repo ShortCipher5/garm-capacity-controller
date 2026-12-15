@@ -2,7 +2,7 @@
 
 ## Local successor finding · #993
 
-In the isolated #982 comparison the two prospective first epochs reached retirement. A2 on the first host stopped before epoch-two reservation. Repeated polling exhausted the fixture's eight-attempt limit. Verify the scope intended for successors before interpreting a first-launch result as replenishment. A generic refusal cannot authorize replay, journal deletion or charge release. Preserve the original operation and consult the writer and host custody records. Fully admitted fixtures passed A1/B/A2 with a fresh observation after each seal. See [transition evidence](turnover-983.md). This adds no pilot revision requirement.
+Read the [technical note and one-time approval procedure](successor-handoff.md). #982 authorizes the exact promoted first original. Standing eligibility remains separate. This candidate protects new approval waits from retry exhaustion and aligns competing grant demand with attached work. Preserve ambiguous journals. See [local evidence](turnover-983.md).
 
 The integrated history, incident and planning changes add no first-runner prerequisite. CJ owns the verified empty-host reservation, staging and authorization with actual custody and fencing. Keep that implementation and the installed revision separate. Carry accepted evidence forward under #948 and address only outstanding rows. Do not issue a dispatch to exercise reporting.
 

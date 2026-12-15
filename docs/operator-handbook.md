@@ -1,5 +1,7 @@
 # Operator handbook and CJ commissioning handoff
 
+**First runner versus continued operation.** A green host check cannot establish successor authority. If the original retires and a second job waits, inspect the provisioner reason, then follow [host completion and writer review](successor-handoff.md). Do not reset the original journal.
+
 ## Daily investigation and safe continuation
 
 Start with **Read jobs** and **Read capacity** on Overview. **Investigate oldest** retains the exact workflow and attempt while checking the writer refusal and current host constraints. Follow the indicated role to the relevant review. Use **Return to workflow review** to return without committing a policy. A job outside the refreshed window needs another read.

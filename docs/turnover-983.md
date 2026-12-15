@@ -4,16 +4,26 @@
 
 ## First runner and successor · #993
 
-The [continuity regression](../internal/tier1writer/turnover_continuity_linux_test.go) starts with two commissioned scopes, zero allocations, two repositories, two host journals and a shared cap of one. Rollout policy stays fixed throughout each case. No marker or eligibility change separates the jobs.
+The [continuity regression](../internal/tier1writer/turnover_continuity_linux_test.go) starts with two signed birth scopes, zero allocations, two repositories, two journals and a shared ceiling of one. Main `5fa50997` integrates #982 and #1029. The local comparison below supersedes the earlier test on `400a1a4d`.
 
-| Local code and initial scope | Last verified transition | First missing transition |
+| Scope | Last verified transition | First missing transition |
 | --- | --- | --- |
-| Main `6b55b452`, prospective-only input | Queue and workflow observed. This version has no prospective admission contract. | A1 reservation refused. No allocation. |
-| Main plus the changes in #982 `400a1a4`, prospective-only | A1 and B each released and sealed on their first host epoch. | A2 reservation refused on epoch two. No third allocation. |
-| Main and the same isolated #982 combination, full admission from startup | A1, B, A2 each reached original release and journal seal. One slot maximum and zero remaining charge. | No missing transition in this local path. |
-| Installed candidate | Controlled by CJ under #948. This exercise read no installed evidence. | Verify against the existing site record. |
+| Pre-#982 main `6b55b452`, prospective only | Workflow and queue observed | A1 refused before reservation |
+| #982 with prospective only | A1 and B1 released and sealed. After writer restart the candidate still holds A2 without burning attempts. | A2 needs independent standing admission before reservation. |
+| Full admission from startup | A1, B1 and A2 each released and sealed. Peak one, final charge zero. | No missing fixture step. |
+| Separate approval after the A2 hold | Ten additional polls cannot authorize A2. With a separately supplied full fixture configuration for A only, restart and fresh observation, A2 on epoch two seals on the existing journal. | Installed scope, evidence and approvals remain under #948. |
 
-After the comparison, #982 advanced to `5dd1ba91` with dashboard fix #1029 `3c7d522e`. Every changed Go file in that head matched the isolated #982 copy byte for byte. The source comparison establishes compatibility for this exercise. It does not establish packaging or installed status.
+### What changes at promotion
+
+[Birth scope](../internal/admission/dir_birth_scope_linux.go) pins one original. [Rollout](../internal/tier1writer/guarded_dir_rollout_linux.go) makes prospective and full flags mutually exclusive. For initial reservation the authenticated peer, request key, allowlists, pool, controller, group, repository, signed commission, fresh ownership, demand and plan must agree. Promotion adds actual owner and scope to the activation. Pending birth ends. The signed original remains available for exact recovery. [Route authorization](../internal/tier1writer/guarded_dir_linux.go) verifies that promoted original against its onboarding hash, policy pins, custody and fence. Release never changes the rollout file. A successor has a new epoch, operation, job and request key. It cannot be an identical committed replay.
+
+The [host completion and writer review procedure](successor-handoff.md) separates obtaining the three live checks, completing setup and authorizing the reviewed rollout. The original host commissioning check accepts the matching completed setup on the same boot. A changed host boot calls for renewed evidence. Neither a daemon restart nor loading a restored database creates authority.
+
+### Production reconciliation
+
+[Writer startup](../cmd/capacity-tier1-writer/guarded_dir_inventory_linux.go) starts the [inventory loop](../internal/tier1writer/guarded_dir_inventory_linux.go). It closes previous readiness first, collects managed stock and every configured physical reader after a durable barrier, then commits the bounded inventory against that fence. After each collection finishes it waits half the smaller of the observation age and one minute. A release does not synchronously cause a refresh. Failed observations hold admission until another complete pass. The [planner](../internal/brokerinput/lane_selection_linux.go) independently limits age to one minute. A conflicting plan must reselect fresh work. No timeout releases a charge.
+
+The continuity case calls this production refresh with a local stock TLS endpoint and simulated physical readers at each decision boundary. It replaces the earlier handcrafted empty inventory. It exercises actual barriers and commit checks without waiting on a wall clock. The fixture starts with commissioning credentials, synthetic evidence and a known authorized scope. It does not run the systemd services or reproduce a real host boot.
 
 The [stock demand reader](../internal/laneprovision/demand_garm_linux.go) follows the source job and its approved workflow definition. The active plan selects an eligible route. The [writer reservation](../internal/tier1writer/guarded_dir_lane_reserve_linux.go) binds repository, workflow, job, host, pool, request and epoch before allocation. The [provisioner](../internal/laneprovision/lane_linux.go) persists each attempt, resumes the same original and verifies release before seal. The writer and both local journals reopen after A1 staging and promotion, before grant issuance. A loaded race build initially reached A2 with a stale planning snapshot. The fixture now begins a fresh reconciliation barrier after each verified seal and collects a new bounded host inventory before the next demand. The one-minute planner limit remains unchanged. The installed observer must continue supplying fresh snapshots.
 
@@ -23,9 +33,9 @@ The [disposable host adapter](../internal/tier1writer/unattended_fixture_linux_t
 
 The prospective mode in #982 authorizes only the first epoch and its verified promotion. Continuing with that scope alone cannot authorize epoch two. The writer operator and host custodian must independently verify the full host admission requirements before relying on replenishment. Approval and installed evidence remain separate.
 
-Repeated generic refusals reach the provisioner's configured attempt bound. With an eight-attempt fixture the new diagnostic retained `phase=reserving`, `attempts=8` and `last_failure=lane_reserve_refused` through restart. The lane digest distinguishes pools on the same host. Older journals and interrupted RPCs can have an unavailable cause. An exhausted journal stays held even if the underlying policy later changes.
+Earlier binaries exhausted the eight-attempt fixture after generic refusals. The candidate returns `successor_admission_required` only for a pinned prospective peer after promotion, a new operation and an absent matching reservation. The provisioner refunds only the refused call. Earlier uncertain work remains pinned and charged. An old exhausted journal still requires independent reconciliation. Never clear the journal or substitute another runner.
 
-Compare the original lane ID, epoch, writer operation and any allocation, custody and fence records. Preserve the journal and all unresolved charges. A generic refusal does not establish whether an earlier request committed. Do not clear the journal, substitute a runner or bypass the retry bound. A future distinct, authenticated pre-mutation response could identify an ineligible successor without spending ambiguous-operation retries. That contract must account for earlier committed requests.
+The allocator must also match the reservation during grant planning. In the competing regression an older A2 and B1 are visible together. Excluding the ineligible A2 only during lane selection let B1 attach, but the legacy grant cycle ranked A2 again and the writer refused it. The [grant cycle](../internal/brokerinput/active_writer_cycle_linux.go) now consumes the [writer's attached-job projection](../internal/tier1writer/server_linux.go) for birth pools, including a zero for an unattached pool. This preserves ordinary stock routes and leaves concurrent operation disabled on a single-lane installation.
 
 ## Cancellation and interruption · #994–995
 
@@ -63,8 +73,8 @@ The writer fixture uses retry attempt two. The endurance model exercises repeate
 Use Linux, the pinned Go toolchain, CGO and a private temporary directory. In a disposable checkout of the candidate run the following.
 
 ```sh
-go test ./internal/tier1writer -run '^TestTurnover(WithoutChangingAdmission|InterruptedDemand|MixedHostLoss|HundredArrivals)$' -v
+go test ./internal/tier1writer -run '^TestTurnover(AfterSeparateApproval|WithoutChangingAdmission|InterruptedDemand|MixedHostLoss|HundredArrivals)$' -v
 go test ./internal/laneprovision -run '^Test(RetryDiagnosticSurvivesRestartWithoutReset|LaneRetryBudgetExhaustsAndSurfaces)$'
 ```
 
-For the comparison, apply only the diff from #982's merge base to its verified head in another disposable copy lacking that fix. Run the continuity test there. Preserve the independent baseline and skip already integrated changes. No installed service, deployment, credentials or dispatch is required.
+The candidate already includes both CJ changes through published main. Do not reapply them.

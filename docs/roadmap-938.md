@@ -1,5 +1,7 @@
 # Fleet operations review
 
+**#948 / #950 / #993 update.** See [post-#982 turnover](turnover-983.md) for the prospective wait, separate authorization, fresh stock and physical inventory and competing demands. The installed checkpoint stays open.
+
 ## Follow-up implementation · #983
 
 The [per-module evidence](strategy-review/README.md#evidence-by-issue) supplements this earlier register. #953 and #955 now have comparative physical placement, shared limits, timed reserve and explicit displacement. #956–959 have opt-in leased workflow and verified original capture, measured phase review, cohort exclusions and a paired resizing experiment. #963 compares weekly errors using separate held-out intervals. #967 and #972 now have transfer and recovery reviews. #979 now partitions closed charges across measured execution, explicit residency and other reserved time. Bounds and missing observations remain visible.

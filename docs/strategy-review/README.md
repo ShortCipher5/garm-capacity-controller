@@ -1,5 +1,7 @@
 # Fleet strategy exercise · #983
 
+**Host readiness walkthrough.** Compare the [desktop](continuity/readiness-daily-servers-1440.png), [laptop](continuity/readiness-daily-servers-1280.png) and [tablet](continuity/readiness-daily-servers-820.png) views. Review the observed server condition, pause, storage check and retained runners separately. Use [the successor procedure](../successor-handoff.md) for full rollout approval.
+
 All examples here are isolated. They grant no permission, spend, placement or release. [Tier 1 observations](../turnover-983.md) distinguish the SQLite writer exercise, the longer planner and journal simulation, and the installed trial. [Observation producers](../producers-983.md) and [management workflow](../management-983.md) cover the two optional integrations.
 
 ## Operator walkthrough
@@ -41,3 +43,21 @@ GARM_E2E_OBSERVATIONS=synthetic DAILY_CAPTURE="$(mktemp -d)/strategy" npx playwr
 | #992 · #1025–1028 | [Investment comparison](../../web/src/recorded-replay.jsx), distinct demand categories, [closed occupancy](../../web/src/observation-review.js), failed attempts and unassigned residual. | Unknown demand has no invented duration or price. Costs use one local currency and supplied period. Missing sources preclude a reliable purchase recommendation. |
 
 The all-jobs denominator covers distinct observed repository and job IDs. Filters can remove evidence. Unknown attempts, missing arrival, dropped samples, ambiguous routes, changed limits, missing terminal observations and clipped pages all reduce confidence. A model starts with empty budgets and never proves current headroom. Compare estimates with original charges before proposing changes.
+
+## Successor integration on main 5fa50997
+
+* **#985, #993–996.** The [connected writer trace](../turnover-983.md) now uses the writer's stock and host reconciliation path. The test exercises the same journal before and after an independently supplied host decision. The earlier 100-arrival test models allocation and host effects. It never established 100 writer-backed executions.
+* **#984, #997–1000.** The [broker experiment](../../internal/capacitybroker/mixed_placement_test.go) calls the Go allocator directly. With 8 and 12 CPU hosts, the default rule placed two of three jobs. Opting into `Options.PreserveSoleFits` placed all three by preserving the only heavy destination. Another check uses 4 CPU / 8 GiB and 12 CPU / 24 GiB and excludes the smaller host during maintenance. The opt-in counts constrained pools, which can overlap across jobs. It is a library option, with no change to live configuration. A guarded pool with a single commissioned route cannot invent a second route to improve fit.
+* **#986–987, #1001–1008.** [Bounded signed history replay](../producers-983.md) isolates rejected sources and recovers delayed reports within the configured window. An unobserved guest boot, unreported matrix metadata or unmeasured storage category remains unavailable.
+* **#988, #1013–1016.** [Completing setup](../successor-handoff.md) checks the original boot, setup digest, preserved mounts and all host preflights. An unresolved preflight retains the existing record. The [third-host exercise](../../internal/tier1writer/active_scope_expansion_linux_test.go) stages an additional authorized scope, observes the expanded inventory, checks the new and existing routes, and retains history after drain. This is a local host adapter.
+* **#990–991, #1017–1024.** The server rows display the current writer's scoped policy when available. Mixed pools require separate inspection. Keep the disabled snapshot and retained originals separate from the current writer. The WAL and unknown-charge restore tests exercise the backup boundary. No container image or site deployment is certified.
+
+The active writer, lane provisioner, gateway and onboarding tool can be built together in a disposable Linux checkout with the pinned Go compiler and CGO. The following commands do not invoke a service.
+
+```sh
+out=$(mktemp -d)
+go build -o "$out/" ./cmd/capacity-tier1-writer ./cmd/capacity-dir-lane-provisioner ./cmd/capacity-gateway ./cmd/capacity-dir-onboard
+(cd "$out" && sha256sum capacity-* > SHA256SUMS && sha256sum -c SHA256SUMS)
+go test ./internal/tier1writer -run '^TestTurnover(AfterSeparateApproval|WithoutChangingAdmission)$' -v
+go test ./internal/dircustody ./cmd/capacity-tier1-writer -run '^Test(CompleteBirthSetupRequiresIndependentLiveChecks|ReviewSuccessorOffline)$'
+```
