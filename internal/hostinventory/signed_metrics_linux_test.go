@@ -110,6 +110,23 @@ func TestSignedOSMetricsCounterIdentity(t *testing.T) {
 	if err != nil || !sample.Counters.Runtime.CoversDIR(id, "garmdira.slice") {
 		t.Fatal("signed DIR evidence lost", err)
 	}
+	c.Runtime.DIR[0].Weight = 3
+	c.Runtime.Floor = 50
+	c.Runtime.Shares = []int64{1000}
+	c.Runtime.Prior = []int64{900}
+	c.Runtime.Usage = []int64{800}
+	raw, err = EncodeSignedMetrics(n, m, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = VerifySignedMetrics(raw, n, pub, now.Add(-time.Second), now); err != nil {
+		t.Fatal(err)
+	}
+	c.Runtime.Shares[0]++
+	if m.Valid() {
+		t.Fatal("unbalanced distribution")
+	}
+	c.Runtime.Shares[0]--
 	c.Runtime.DIR[0].Inode++
 	if m.Valid() {
 		t.Fatal("unbound quota readback")

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { controls } from "./fair-use.js";
+import { controls, distribution } from "./fair-use.js";
 const modes = {
   "": "Admission with saved placement",
   observe: "Observe only",
@@ -73,11 +73,17 @@ export function FairStatus({ host }) {
                 {v.dir_slices.length} commissioned DIR slices · includes capsule overhead
               </summary>
               <p>Verified aggregate ceiling at sample time. Check the original runner for guest limits and execution.</p>
-              {v.dir_slices.map((slice, i) => (
-                <p key={slice.name}>
-                  {slice.name} · {Math.floor((v.applied_millis + v.dir_slices.length - i - 1) / v.dir_slices.length)} mCPU · {slice.pools?.join(", ") || "Unknown pools"}
-                </p>
+              {!distribution(v).length && <p>Distribution unverified. Check the signed host report.</p>}
+              {distribution(v).map(({pin,amount,change,used,unused}) => (
+                <div key={pin.name}>
+                  <strong>{pin.name} · {amount} mCPU</strong>
+                  {pin.weight > 0 && <> · weight {pin.weight} · {change === 0 ? "at weighted share" :
+                    Math.abs(change) + (change > 0 ? " mCPU borrowed" : " mCPU lent")}</>}
+                  <p>Previous interval · {used == null ? "Usage unavailable" : used+" mCPU used · "+unused+" mCPU unused"}</p>
+                  <small>Eligible pools · {pin.pools?.join(", ") || "Unknown"}</small>
+                </div>
               ))}
+              <small>Shares apply to the whole capsule. Pool eligibility alone cannot identify the consuming repository.</small>
             </details>
           ) : (
             <p>Service boundary only. No verified DIR guest coverage.</p>

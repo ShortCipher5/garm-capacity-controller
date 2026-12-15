@@ -29,6 +29,8 @@ type boundary interface {
 	write(from, to int64) error
 }
 type journal struct {
+	Shares, Intent   []int64
+	Measurements     []Reading
 	Layout           string
 	Boot             string
 	Boundary         uint64
@@ -48,7 +50,19 @@ func (a Approval) cycle(now time.Time, c pressurepolicy.Counter, b boundary, j *
 	if !a.valid() || c.Boot != a.Boot || c.Online < 1 || c.Online > 4096 || c.At > now.UnixMilli() || now.UnixMilli()-c.At > 5000 {
 		return empty, ErrBoundary
 	}
-	before, err := b.read()
+	var before Reading
+	var err error
+	var rows []Reading
+	l, hasLanes := b.(lanes)
+	if len(a.DIR) > 0 {
+		if !hasLanes || len(l) != len(a.DIR) || j.Pending != 0 {
+			return empty, ErrBoundary
+		}
+		rows = make([]Reading, len(l))
+		before, err = l.inspect(rows)
+	} else {
+		before, err = b.read()
+	}
 	if err != nil || before.Usage < 0 || before.Throttled < 0 || before.Limit < a.Floor || before.Limit > a.Ceiling {
 		return empty, ErrBoundary
 	}
@@ -69,6 +83,9 @@ func (a Approval) cycle(now time.Time, c pressurepolicy.Counter, b boundary, j *
 	if j.Layout != a.layout() || j.Boot != a.Boot || j.Boundary != a.Boundary || before.Limit != j.Applied && before.Limit != j.Pending {
 		return empty, ErrBoundary
 	}
+	if len(rows) > 0 && !a.matches(rows, j.Shares, before.Limit) {
+		return empty, ErrBoundary
+	}
 	r := pressurepolicy.RuntimeReport{DIR: a.DIR, Boot: c.Boot, At: c.At, Policy: a.Policy.Digest(), Boundary: a.Boundary, Ceiling: a.Ceiling}
 	capacity := c.Online * 1000
 	if a.Policy.Capacity > 0 {
@@ -81,7 +98,7 @@ func (a Approval) cycle(now time.Time, c pressurepolicy.Counter, b boundary, j *
 		if delta <= 0 {
 			return empty, ErrBoundary
 		}
-		if prev.Boot == a.Boot && delta <= pressurepolicy.MaxCounterGap.Milliseconds() && c.Online == prev.Online && before.Usage >= j.Last.Usage && before.Throttled >= j.Last.Throttled {
+		if continuous(rows, j.Measurements) && prev.Boot == a.Boot && delta <= pressurepolicy.MaxCounterGap.Milliseconds() && c.Online == prev.Online && before.Usage >= j.Last.Usage && before.Throttled >= j.Last.Throttled {
 			managed := (before.Usage - j.Last.Usage) / delta
 			throttle := before.Throttled - j.Last.Throttled
 			if managed <= c.Online*1000+100 {
@@ -140,6 +157,10 @@ func (a Approval) cycle(now time.Time, c pressurepolicy.Counter, b boundary, j *
 			}
 		}
 	}
+	if len(rows) > 0 && (a.DIR[0].Weight > 0 || len(j.Shares) > 0) {
+		return a.redistribute(l, j, save, rows, before, r, next, delta)
+	}
+	j.Measurements = rows
 	j.Last = before
 	j.Applied = before.Limit
 	j.Pending = next

@@ -10,6 +10,10 @@ import (
 // RuntimeReport covers only the dedicated runner subtree. It is carried by
 // the existing signed metrics channel, never accepted as mutation authority.
 type RuntimeReport struct {
+	Prior     []int64    `json:"prior_millis,omitempty"`
+	Floor     int64      `json:"floor_millis,omitempty"`
+	Shares    []int64    `json:"shares_millis,omitempty"`
+	Usage     []int64    `json:"usage_millis,omitempty"`
 	DIR       []DIRSlice `json:"dir_slices,omitempty"`
 	Preferred int64      `json:"preferred_bp,omitempty"`
 	Window    int64      `json:"window_minutes,omitempty"`
@@ -66,7 +70,7 @@ func (p FairUse) Evaluate(now time.Time, points []Counter) FairStatus {
 	r := p.EvaluateLimits(now, points)
 	if len(points) > 0 {
 		last := points[len(points)-1]
-		if v := last.Runtime; v != nil && v.Boot == last.Boot && v.At > 0 && v.At <= now.UnixMilli() && now.UnixMilli()-v.At <= 90000 && v.Boundary != 0 && v.Applied >= 10 && v.Applied <= v.Ceiling && v.Ceiling <= 4096000 {
+		if v := last.Runtime; v != nil && (len(v.DIR) == 0 && len(v.Shares) == 0 && len(v.Usage) == 0 && len(v.Prior) == 0 && v.Floor == 0 || v.ValidShares()) && v.Boot == last.Boot && v.At > 0 && v.At <= now.UnixMilli() && now.UnixMilli()-v.At <= 90000 && v.Boundary != 0 && v.Applied >= 10 && v.Applied <= v.Ceiling && v.Ceiling <= 4096000 {
 			r.Runtime = v
 		}
 	}

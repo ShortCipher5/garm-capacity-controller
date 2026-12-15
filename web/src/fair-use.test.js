@@ -71,3 +71,12 @@ test("dedicated-first preference requires an explicit selection", () => {
   form.set("preferDedicated", "on");
   assert.equal(readFairUse(form).prefer_dedicated, true);
 });
+
+test("weighted quotas distinguish prior usage from new borrowed bandwidth",async()=>{
+  const {distribution}=await import("./fair-use.js");
+  const report={dir_slices:[{weight:3},{weight:1}],applied_millis:11000,floor_millis:100,
+    shares_millis:[9000,2000],usage_millis:[5000,250],prior_millis:[5500,5500]};
+  assert.deepEqual(distribution(report).map(r=>[r.change,r.unused]),[[775,500],[-775,5250]]);
+  assert.equal(distribution({...report,usage_millis:null})[0].used,null);
+  assert.deepEqual(distribution({...report,shares_millis:[9000,2001]}),[]);
+});

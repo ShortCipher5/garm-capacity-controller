@@ -13,17 +13,27 @@ import (
 // The boundary is disposable. The quota controller, policy evaluation and
 // physical scheduler are production code. No host or runner is created.
 func TestRunnerFleetRecovery(t *testing.T) {
-	a := dirApproval()
+	a := weighted()
 	a.Policy.HeavyCPU = 3000
 	a.Policy.HeavyMax = 2
 	var j journal
 	f := lanes{&testBoundary{Reading: Reading{Limit: a.Ceiling / 2}}, &testBoundary{Reading: Reading{Limit: a.Ceiling / 2}}}
 	now := time.Unix(2100000000, 0)
 	var rows []pressurepolicy.Counter
+	var active uint64
 	tick := func(i int) pressurepolicy.FairStatus {
 		n := uint64(i)
 		zero := uint64(0)
-		c := pressurepolicy.Counter{Boot: a.Boot, Online: 12, At: now.UnixMilli(), Instant: &zero, Ticks: [8]uint64{min(n, 90) * 72000, 0, 0, (n - min(n, 90)) * 72000}}
+		if i > 181 {
+			lane := f[0].(*testBoundary)
+			if i > 186 {
+				lane = f[1].(*testBoundary)
+			}
+			use := min(lane.Limit, int64(3000))
+			lane.Usage += use * 60000
+			active += uint64(use+1000) * 6 // plus one unrelated core
+		}
+		c := pressurepolicy.Counter{Boot: a.Boot, Online: 12, At: now.UnixMilli(), Instant: &zero, Ticks: [8]uint64{min(n, 90)*72000 + active, 0, 0, (n-min(n, 90))*72000 - active}}
 		r, err := a.cycle(now, c, f, &j, func(journal) error { return nil })
 		if err != nil {
 			t.Fatal(err)
@@ -93,5 +103,22 @@ func TestRunnerFleetRecovery(t *testing.T) {
 	status = tick(181)
 	if n, h := plan(status, false); n != 4 || h != 2 {
 		t.Fatal(n, h, status)
+	}
+
+	for i := 182; i <= 192; i++ {
+		status = tick(i)
+		r := status.Runtime
+		if r == nil || !r.ValidShares() || r.Other == nil || *r.Other < 1000 || status.Held {
+			t.Fatal(i, status)
+		}
+		if i == 186 && r.Shares[0] <= r.Shares[1] || i == 192 && r.Shares[1] <= r.Shares[0] {
+			t.Fatal("idle share not reclaimed", i, r.Shares)
+		}
+		if i == 186 || i == 192 {
+			t.Logf("minute %d · observed %v · shares %v · background %d", i, r.Usage, r.Shares, *r.Other)
+		}
+		if n, h := plan(status, false); n != 4 || h != 2 {
+			t.Fatal(n, h)
+		}
 	}
 }

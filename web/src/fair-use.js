@@ -75,3 +75,30 @@ export function readFairUse(form) {
     );
   return value;
 }
+
+// Usage describes the preceding interval. Never subtract it from the new
+// allocation or attribute a multi-pool slice to any one repository.
+export function distribution(report) {
+  const pins = report?.dir_slices;
+  if (!Array.isArray(pins) || !pins.length || !Number.isSafeInteger(report.applied_millis)) return [];
+  const total = report.applied_millis;
+  const weighted = pins.some(p => p?.weight > 0);
+  const shares = report.shares_millis;
+  if (weighted && (!Array.isArray(shares) || shares.length !== pins.length ||
+      !shares.every(q => Number.isSafeInteger(q) && q >= 10) ||
+      shares.reduce((a,b) => a+b,0) !== total ||
+      !pins.every(p => Number.isSafeInteger(p?.weight) && p.weight > 0) ||
+      !Number.isSafeInteger(report.floor_millis) || report.floor_millis < pins.length*10 || report.floor_millis > total)) return [];
+  let weight = weighted ? pins.reduce((sum,p) => sum+p.weight,0) : 0;
+  let rest = total - report.floor_millis;
+  const split = (value,i) => Math.floor((value+pins.length-i-1)/pins.length);
+  return pins.map((pin,i) => {
+    const amount = weighted ? shares[i] : split(total,i);
+    const extra = weighted ? Math.floor(rest*pin.weight/weight) : 0;
+    const baseline = weighted ? split(report.floor_millis,i)+extra : amount;
+    if (weighted) { rest-=extra; weight-=pin.weight; }
+    const used = report.usage_millis?.[i], previous = report.prior_millis?.[i];
+    const known = Number.isSafeInteger(used) && used>=0 && Number.isSafeInteger(previous) && previous>=10;
+    return {pin,amount,change:amount-baseline,used:known?used:null,unused:known?Math.max(0,previous-used):null};
+  });
+}

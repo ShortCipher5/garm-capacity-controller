@@ -27,7 +27,11 @@ func (a Approval) layout() string {
 	if len(a.DIR) == 0 {
 		return ""
 	}
-	raw, _ := json.Marshal(a.DIR)
+	pins := append([]pressurepolicy.DIRSlice(nil), a.DIR...)
+	for i := range pins {
+		pins[i].Weight = 0
+	}
+	raw, _ := json.Marshal(pins)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }
@@ -43,25 +47,36 @@ func share(total int64, n, i int) int64 {
 func (a Approval) lanes() lanes {
 	out := make(lanes, len(a.DIR))
 	for i, p := range a.DIR {
-		out[i] = kernel{Approval: Approval{Boundary: p.Inode, Floor: share(a.Floor, len(out), i), Ceiling: share(a.Ceiling, len(out), i)}, slice: p.Name}
+		out[i] = kernel{Approval: Approval{Boundary: p.Inode, Floor: share(a.Floor, len(out), i), Ceiling: a.Ceiling}, slice: p.Name}
 	}
 	return out
 }
 
-func (l lanes) read() (Reading, error) {
+func (l lanes) inspect(rows []Reading) (Reading, error) {
 	var total Reading
-	limits := make([]int64, len(l))
+	if len(rows) != len(l) {
+		return Reading{}, ErrBoundary
+	}
 	for i, b := range l {
 		r, err := b.read()
 		if err != nil || r.Limit < 10 || r.Limit > 4096000 || r.Usage < 0 || r.Throttled < 0 || math.MaxInt64-total.Usage < r.Usage || math.MaxInt64-total.Throttled < r.Throttled {
 			return Reading{}, ErrBoundary
 		}
-		limits[i] = r.Limit
+		rows[i] = r
 		total.Limit += r.Limit
 		total.Usage += r.Usage
 		total.Throttled += r.Throttled
 	}
-	for i, v := range limits {
+	return total, nil
+}
+func (l lanes) read() (Reading, error) {
+	rows := make([]Reading, len(l))
+	total, err := l.inspect(rows)
+	if err != nil {
+		return Reading{}, err
+	}
+	for i, r := range rows {
+		v := r.Limit
 		if v != share(total.Limit, len(l), i) {
 			return Reading{}, ErrBoundary
 		}
@@ -88,6 +103,9 @@ func (a Approval) reconcile(l lanes, j *journal, save func(journal) error) error
 	}
 	if j.Boot != a.Boot || j.Boundary != a.Boundary || j.Layout != a.layout() || len(a.DIR) != len(l) || min(j.Applied, j.Pending) < a.Floor || max(j.Applied, j.Pending) > a.Ceiling {
 		return ErrBoundary
+	}
+	if len(j.Intent) > 0 || len(j.Shares) > 0 {
+		return a.recoverShares(l, j, save)
 	}
 	prior := make([]int64, len(l))
 	target := min(j.Pending, j.Applied)

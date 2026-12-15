@@ -214,7 +214,7 @@ func ReadReport(boot string) *pressurepolicy.RuntimeReport {
 		return nil
 	}
 	if len(r.DIR) > 0 {
-		if !pressurepolicy.ValidDIR(r.DIR, r.Boundary) || r.Applied < 10*int64(len(r.DIR)) || r.Applied > r.Ceiling || r.Ceiling > 4096000 {
+		if !r.ValidShares() {
 			return nil
 		}
 		for i, p := range r.DIR {
@@ -225,7 +225,11 @@ func ReadReport(boot string) *pressurepolicy.RuntimeReport {
 			}
 			q, err := quota(int(f.Fd()))
 			f.Close()
-			if err != nil || q != share(r.Applied, len(r.DIR), i) {
+			want := share(r.Applied, len(r.DIR), i)
+			if len(r.Shares) > 0 {
+				want = r.Shares[i]
+			}
+			if err != nil || q != want {
 				return nil
 			}
 		}
