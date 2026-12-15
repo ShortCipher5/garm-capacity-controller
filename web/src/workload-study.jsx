@@ -6,6 +6,7 @@ import {
   outcome,
   periods,
   storage,
+  pressureRanking,
   phaseReview,
 } from "./workload-study.js";
 export function WorkloadStudy({
@@ -21,6 +22,8 @@ export function WorkloadStudy({
   const [days, set] = useState("30"),
     [candidate, choose] = useState(""),
     [threshold, change] = useState("10");
+  const [by, groupBy] = useState("repository"),
+    [metric, sortBy] = useState("hours");
   const compare = periods(jobs, asOf, +days);
   const coverage = grouped(jobs, (j) => coverageReason(j, asOf));
   const id = (j) => JSON.stringify([j.profile, j.profile_revision]);
@@ -55,6 +58,56 @@ export function WorkloadStudy({
   const pressure = storage(events, asOf);
   return (
     <>
+      <details>
+        <summary>Where time and memory go</summary>
+        <label>
+          Compare{" "}
+          <select value={by} onChange={(e) => groupBy(e.target.value)}>
+            <option value="repository">Repositories</option>
+            <option value="workflow">Workflow revisions and jobs</option>
+            <option value="server">Servers</option>
+            <option value="group">Scaling groups</option>
+          </select>
+        </label>
+        <label>
+          Rank by{" "}
+          <select value={metric} onChange={(e) => sortBy(e.target.value)}>
+            <option value="hours">Execution hours</option>
+            <option value="wait">P95 queue delay</option>
+            <option value="peak">Peak sampled memory</option>
+          </select>
+        </label>
+        <p>
+          Top 20 in the filtered archive. Counts show coverage for each
+          measurement. Conflicting jobs stay in the total only. Inspect the
+          longest execution, P95 queue observation or largest memory sample for
+          the selected ranking. {partial && "Partial history."}
+        </p>
+        <Grid
+          head={[
+            "Recorded identity",
+            "Jobs",
+            "Hours",
+            "P95 wait (s)",
+            "Peak MiB",
+            "Inspect",
+          ]}
+          rows={pressureRanking(jobs, by, metric)
+            .slice(0, 20)
+            .map((r) => [
+              r.name,
+              r.count,
+              ...[
+                r.hours,
+                r.wait,
+                r.peak == null ? null : r.peak / 1048576,
+              ].map((v, i) =>
+                v == null ? "—" : number(v) + " (" + r.counts[i] + ")",
+              ),
+              r.original ? inspect(r.original) : "—",
+            ])}
+        />
+      </details>
       <details>
         <summary>Observed demand and coverage</summary>
         <p>

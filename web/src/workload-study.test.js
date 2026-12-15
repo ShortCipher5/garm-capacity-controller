@@ -5,6 +5,7 @@ import {
   experiment,
   periods,
   phaseReview,
+  pressureRanking,
   storage,
   outcome,
 } from "./workload-study.js";
@@ -219,5 +220,25 @@ test("weekly holdout never trains on the later release, missing observation or d
   assert.equal(
     backtest(readings, key, [{ occurred_at: readings[6].occurred_at }]),
     null,
+  );
+});
+test("rankings preserve zero, conflicting and absent observations with distinct coverage", () => {
+  const jobs = [
+    job(1, { wait: 0, duration: null }),
+    job(2, { wait: 30, stats: { memory_bytes: { peak: 512 } } }),
+    job(3, { wait: 1000, conflicts: ["attempt"] }),
+    job(4, { repository: "b", duration: 3600 }),
+  ];
+  const [first, last] = pressureRanking(jobs, "repository", "wait");
+  assert.equal(first.wait, 30);
+  assert.equal(first.original.job, "2");
+  assert.equal(first.count, 3);
+  assert.deepEqual(first.counts, [1, 2, 1]);
+  assert.equal(last.wait, undefined);
+  assert.equal(pressureRanking(jobs, "server", "peak")[0].peak, 512);
+  assert.equal(pressureRanking(jobs, "repository", "hours")[0].name, "b");
+  assert.equal(
+    pressureRanking(jobs.slice(0, 1), "workflow", "wait")[0].wait,
+    0,
   );
 });

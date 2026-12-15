@@ -378,3 +378,45 @@ export function backtest(samples, field, outages = []) {
     high: Math.max(...prior),
   };
 }
+
+// Each column has its own denominator. Missing samples cannot contribute zero.
+export function pressureRanking(jobs, by, metric) {
+  const keys =
+    by === "workflow"
+      ? ["repository", "workflow", "revision", "logical_job", "matrix"]
+      : [by];
+  return grouped(jobs, (j) => JSON.stringify(keys.map((k) => j[k] || null)))
+    .map(([key, all]) => {
+      const valid = all.filter((j) => !j.conflicts.length);
+      const timed = valid.filter((j) => Number.isFinite(j.duration));
+      const waits = valid
+        .filter((j) => Number.isFinite(j.wait))
+        .sort((a, b) => a.wait - b.wait);
+      const memory = valid
+        .filter((j) => Number.isFinite(j.stats.memory_bytes?.peak))
+        .sort((a, b) => b.stats.memory_bytes.peak - a.stats.memory_bytes.peak);
+      const long = timed.sort((a, b) => b.duration - a.duration)[0];
+      return {
+        name: JSON.parse(key)
+          .map((v) => v ?? "Unknown")
+          .join(" · "),
+        count: all.length,
+        hours: timed.length
+          ? timed.reduce((s, j) => s + j.duration, 0) / 3600
+          : null,
+        wait: percentile(waits.map((j) => j.wait)),
+        peak: memory[0]?.stats.memory_bytes.peak,
+        counts: [timed.length, waits.length, memory.length],
+        original:
+          metric === "hours"
+            ? long
+            : metric === "wait"
+              ? waits[Math.ceil(waits.length * 0.95) - 1]
+              : memory[0],
+      };
+    })
+    .sort(
+      (a, b) =>
+        (b[metric] ?? -1) - (a[metric] ?? -1) || a.name.localeCompare(b.name),
+    );
+}
