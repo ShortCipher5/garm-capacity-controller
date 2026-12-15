@@ -164,7 +164,7 @@ func planDirPreparation(ctx context.Context, w preparationPlanner, v tier1writer
 				p.Hosts = nil
 			} else {
 				candidates[id] = target.MaxRunners > 0 && enabled[id] && slices.ContainsFunc(p.Hosts, func(host string) bool { return snap.Hosts[host].AcceptNew })
-				if wanted[id] {
+				if wanted[id] && !snap.Restricted[host] {
 					target.WarmIdle = 1
 					p.Hosts = []string{host}
 				}

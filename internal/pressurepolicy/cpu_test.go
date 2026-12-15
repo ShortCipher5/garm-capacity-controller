@@ -82,3 +82,35 @@ func TestFairUseSustainedBurst(t *testing.T) {
 		t.Fatal("instant reading missing")
 	}
 }
+
+func TestAccountingDefinitionsAndModes(t *testing.T) {
+	now := time.Unix(2100000000, 0)
+	var rows []Counter
+	for i := int64(0); i <= 1440; i++ {
+		n := uint64(i)
+		rows = append(rows, Counter{Boot: "one", At: now.Add(time.Duration(i-1440) * time.Minute).UnixMilli(), Online: 1, Uptime: (i + 1) * 60000, Ticks: [8]uint64{20 * n, 0, 10 * n, 40 * n, 20 * n, 0, 0, 10 * n}})
+	}
+	p := FairUse{}
+	for _, n := range []int64{5, 15, 60, 180, 360, 1440, 7} {
+		p.Windows = append(p.Windows, CPUWindow{n, 5000})
+	}
+	r := p.Evaluate(now, rows)
+	if !r.Held || r.Current != 6000 || r.Breakdown.Executing != 3000 || r.Breakdown.Wait != 2000 || r.Breakdown.Steal != 1000 || r.Breakdown.System != 1000 {
+		t.Fatal(r)
+	}
+	p.Accounting = "executing"
+	r = p.Evaluate(now, rows)
+	if r.Held || r.Current != 3000 || len(r.Windows) != 7 {
+		t.Fatal(r)
+	}
+	rows[42].Uptime += 10000
+	if !p.Evaluate(now, rows).Held {
+		t.Fatal("clock discontinuity")
+	}
+	for _, mode := range []string{"warn", "observe"} {
+		p.Mode = mode
+		if v := p.Evaluate(now, rows); v.Held || v.Warning != (mode == "warn") {
+			t.Fatal(v)
+		}
+	}
+}

@@ -12,6 +12,12 @@ type CPUWindow struct {
 	Limit   int64 `json:"limit_bp"`
 }
 type FairUse struct {
+	Mode       string `json:"mode,omitempty"`
+	Accounting string `json:"accounting,omitempty"`
+	HeavyCPU   int64  `json:"heavy_cpu_millis,omitempty"`
+	HeavyMax   int64  `json:"heavy_max,omitempty"`
+	Recovery   int64  `json:"recovery_bp,omitempty"`
+
 	Windows   []CPUWindow `json:"windows"`
 	Capacity  int64       `json:"quota_millis,omitempty"`
 	Instant   int64       `json:"instant_bp,omitempty"`
@@ -26,6 +32,14 @@ type FairUse struct {
 }
 
 func (p FairUse) Valid() bool {
+	switch p.Mode {
+	case "", "observe", "warn", "restrict", "redirect", "enforce":
+	default:
+		return false
+	}
+	if p.Accounting != "" && p.Accounting != "executing" && p.Accounting != "non_idle" || p.HeavyCPU < 0 || p.HeavyCPU > 4096000 || p.HeavyMax < 0 || p.HeavyMax > 1000000 || (p.HeavyCPU == 0) != (p.HeavyMax == 0) || p.Recovery < 0 || p.Recovery >= 10000-p.Reserve || p.Recovery > 0 && p.Stabilize == 0 {
+		return false
+	}
 	if len(p.Windows) < 1 || len(p.Windows) > 8 || p.Capacity < 0 || p.Capacity > 4096000 || p.Instant < 0 || p.Instant > 10000 || p.Preferred < 0 || p.Preferred > 10000 || p.Instant > 0 && p.Preferred > p.Instant || p.Burst < 0 || p.Burst > 3600 || p.Preferred == 0 && p.Burst != 0 || p.Reserve < 0 || p.Reserve >= 10000 || p.Warning < 0 || p.Warning >= 10000 || p.Stabilize < 0 || p.Stabilize > 3600 || p.Memory < 0 || p.Memory > 1<<40 || p.Storage < 0 || p.Storage > 1<<40 || p.Inodes < 0 || p.Inodes > 1<<52 {
 		return false
 	}
@@ -40,6 +54,9 @@ func (p FairUse) Valid() bool {
 }
 
 type Counter struct {
+	Uptime                           int64
+	Execution                        *uint64
+	Runtime                          *RuntimeReport
 	At                               int64
 	Boot                             string
 	Online                           int64
@@ -54,6 +71,10 @@ type WindowUse struct {
 	Recovery   *float64 `json:"recovery_seconds,omitempty"`
 }
 type FairStatus struct {
+	Runtime   *RuntimeReport `json:"runtime,omitempty"`
+	Breakdown *Breakdown     `json:"breakdown,omitempty"`
+	Binding   int64          `json:"binding_minutes,omitempty"`
+
 	Held    bool        `json:"held"`
 	Warning bool        `json:"warning"`
 	Reason  string      `json:"reason"`
@@ -66,9 +87,14 @@ const MaxCounterGap = 150 * time.Second
 
 type interval struct{ from, to, bp int64 }
 
-func counterInterval(a, b Counter, quota int64) (interval, bool) {
+func counterInterval(a, b Counter, quota int64, executing bool) (interval, bool) {
 	if a.At <= 0 || b.At <= a.At || b.At-a.At > MaxCounterGap.Milliseconds() || a.Boot == "" || a.Boot != b.Boot || a.Online != b.Online || b.Online < 1 || b.Online > 4096 {
 		return interval{}, false
+	}
+	if a.Uptime > 0 || b.Uptime > 0 {
+		if a.Uptime <= 0 || b.Uptime <= a.Uptime || math.Abs(float64((b.At-a.At)-(b.Uptime-a.Uptime))) > 2000 {
+			return interval{}, false
+		}
 	}
 	var total int64
 	for i, v := range b.Ticks {
@@ -81,6 +107,9 @@ func counterInterval(a, b Counter, quota int64) (interval, bool) {
 		return interval{}, false
 	}
 	idle := int64(b.Ticks[3] - a.Ticks[3])
+	if executing {
+		idle += int64(b.Ticks[4]-a.Ticks[4]) + int64(b.Ticks[7]-a.Ticks[7])
+	}
 	effective := b.Online * 1000
 	if quota > 0 {
 		effective = min(effective, quota)
@@ -123,7 +152,7 @@ func usage(xs []interval, end int64, w CPUWindow) WindowUse {
 	}
 	return out
 }
-func (p FairUse) Evaluate(now time.Time, points []Counter) FairStatus {
+func (p FairUse) EvaluateLimits(now time.Time, points []Counter) FairStatus {
 	result := FairStatus{}
 	hold := func(reason string) FairStatus { result.Held = true; result.Reason = reason; return result }
 	if !p.Valid() || len(points) < 2 {
@@ -140,7 +169,7 @@ func (p FairUse) Evaluate(now time.Time, points []Counter) FairStatus {
 		if b.At <= a.At {
 			return hold("CPU timestamps are not strictly increasing")
 		}
-		x, ok := counterInterval(a, b, p.Capacity)
+		x, ok := counterInterval(a, b, p.Capacity, p.Accounting == "executing")
 		if !ok {
 			xs = nil
 			continue
@@ -151,6 +180,7 @@ func (p FairUse) Evaluate(now time.Time, points []Counter) FairStatus {
 		return hold("CPU counter gap or host restart")
 	}
 	result.Current = xs[len(xs)-1].bp
+	result.Breakdown = split(points[len(points)-2], last)
 	var duration int64
 	for _, w := range p.Windows {
 		duration = max(duration, w.Minutes*60000)
@@ -168,22 +198,30 @@ func (p FairUse) Evaluate(now time.Time, points []Counter) FairStatus {
 	}
 	for _, w := range result.Windows {
 		if w.Remaining <= 0 {
+			result.Binding = w.Minutes
 			return hold("Rolling CPU allowance exhausted")
 		}
 		if w.Average >= float64(w.Limit*(10000-p.Reserve))/10000 {
+			result.Binding = w.Minutes
 			return hold("Rolling CPU safety margin reached")
 		}
 	}
 	// Require a complete stabilization period below limits. A sliding sum
 	// is piecewise linear with breakpoints at either edge of each interval.
 	if stable > 0 {
+		threshold := 10000 - p.Reserve
+		if p.Recovery > 0 {
+			threshold = p.Recovery
+		}
 		for _, w := range p.Windows {
-			if usageAt(xs, last.At-stable, w) >= w.Limit*w.Minutes*6*(10000-p.Reserve) {
+			if max(usageAt(xs, last.At, w), usageAt(xs, last.At-stable, w)) >= w.Limit*w.Minutes*6*threshold {
+				result.Binding = w.Minutes
 				return hold("Waiting for CPU utilization to stabilize")
 			}
 			for _, x := range xs {
 				for _, at := range []int64{x.from, x.from + w.Minutes*60000} {
-					if at >= last.At-stable && at < last.At && usageAt(xs, at, w) >= w.Limit*w.Minutes*6*(10000-p.Reserve) {
+					if at >= last.At-stable && at < last.At && usageAt(xs, at, w) >= w.Limit*w.Minutes*6*threshold {
+						result.Binding = w.Minutes
 						return hold("Waiting for CPU utilization to stabilize")
 					}
 				}
@@ -191,6 +229,9 @@ func (p FairUse) Evaluate(now time.Time, points []Counter) FairStatus {
 		}
 	}
 	if p.Instant > 0 {
+		if p.Accounting == "executing" {
+			last.Instant = last.Execution
+		}
 		if last.Instant == nil {
 			return hold("Current CPU measurement unavailable")
 		}

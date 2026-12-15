@@ -117,7 +117,7 @@ func (r LaneReview) Events(view tier1writer.PlanningStateResponse, obs garmapi.D
 				c.Eligible = &eligible
 			}
 			if cr := r.Pools[pool]; cr != nil && eligible {
-				if r.Snapshot.Restricted[route.Host] && view.State.Policy.Placement == admission.PlacementPreserveSoleFits {
+				if r.Snapshot.Restricted[route.Host] {
 					c.Reasons = append(c.Reasons, "Near CPU allowance or above preferred load. Prefer an equivalent server when scarce capacity is preserved.")
 				}
 				if destination, ok := cr.Hosts[route.Host]; ok {

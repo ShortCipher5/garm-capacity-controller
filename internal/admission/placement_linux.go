@@ -306,6 +306,7 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 		return ExecutionPlan{}, nil, err
 	}
 	selected := ""
+	selectedRestricted := false
 	for i, id := range ids {
 		if i > 0 && ids[i-1] == id {
 			return deny("placement_denied_duplicate_host", ErrExecutionPlan)
@@ -314,14 +315,17 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 		if !exists {
 			return deny("placement_denied_unknown_host", ErrExecutionPlan)
 		}
-		if fairStatus(tx, config, id, now).Held || !contains(pool.Hosts, id) || host.Mode != "enabled" || !host.Healthy || !allocated.fitsHeavy(id, host, request.Resources) || !fits(allocated.Hosts[id], request.Resources, host.Budget) {
+		status := fairStatus(tx, config, id, now)
+		restricted := host.FairUse != nil && (host.FairUse.Mode == "redirect" || host.FairUse.Mode == "enforce") && status.Warning
+		if status.Held || !contains(pool.Hosts, id) || host.Mode != "enabled" || !host.Healthy || !allocated.fitsHeavy(id, host, request.Resources) || !fits(allocated.Hosts[id], request.Resources, host.Budget) {
 			continue
 		}
 		if binding, ok := bindings[id]; !ok || binding.Sequence <= 0 || !shared.permitsGroup(request.Pool, id, allocated, request.Resources) || !shared.permitsHost(request.Pool, id, binding.Sequence, config) {
 			continue
 		}
-		if selected == "" || (request.Strategy == "least_runners" && allocated.Hosts[id].Runners < allocated.Hosts[selected].Runners) {
+		if selected == "" || selectedRestricted && !restricted || (restricted == selectedRestricted && request.Strategy == "least_runners" && allocated.Hosts[id].Runners < allocated.Hosts[selected].Runners) {
 			selected = id
+			selectedRestricted = restricted
 		}
 	}
 	if selected == "" {

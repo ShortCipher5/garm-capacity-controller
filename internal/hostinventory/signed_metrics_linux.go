@@ -16,6 +16,8 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/ed25519key"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hosthealth"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/pressurepolicy"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/runnercpu"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"golang.org/x/sys/unix"
 )
@@ -27,11 +29,14 @@ const DefaultMetricsSeedFile = "/etc/garm-capacity/host-metrics.seed"
 var ErrSignedMetrics = errors.New("signed host metrics unavailable")
 
 type CPUCounters struct {
-	At     int64     `json:"at_ms"`
-	Boot   string    `json:"boot_sha256"`
-	Online int64     `json:"online"`
-	Ticks  [8]uint64 `json:"ticks"`
-	Inodes *uint64   `json:"root_free_inodes,omitempty"`
+	Uptime    int64                         `json:"uptime_ms,omitempty"`
+	Execution *uint64                       `json:"executing_bp,omitempty"`
+	Runtime   *pressurepolicy.RuntimeReport `json:"runtime,omitempty"`
+	At        int64                         `json:"at_ms"`
+	Boot      string                        `json:"boot_sha256"`
+	Online    int64                         `json:"online"`
+	Ticks     [8]uint64                     `json:"ticks"`
+	Inodes    *uint64                       `json:"root_free_inodes,omitempty"`
 }
 
 // OSMetrics describes authenticated host readings. Counters are optional for legacy signers.
@@ -56,7 +61,7 @@ type OSMetrics struct {
 
 func (m OSMetrics) Valid() bool {
 	if c := m.Counters; c != nil {
-		if c.At <= 0 || c.At > m.ObservedUnixMillis || m.ObservedUnixMillis-c.At > 5000 || c.Online < 1 || c.Online > 4096 || !validMetricsChallenge(c.Boot) || c.Boot == strings.Repeat("0", 64) || m.CPUNonIdleBP == nil {
+		if c.Execution != nil && *c.Execution > 10000 || c.At <= 0 || c.At > m.ObservedUnixMillis || m.ObservedUnixMillis-c.At > 5000 || c.Online < 1 || c.Online > 4096 || !validMetricsChallenge(c.Boot) || c.Boot == strings.Repeat("0", 64) || m.CPUNonIdleBP == nil {
 			return false
 		}
 	}
@@ -202,6 +207,23 @@ func collectOSMetrics() OSMetrics {
 				if boot, err := readBounded("/proc/sys/kernel/random/boot_id"); err == nil && len(bytes.TrimSpace(boot)) == 36 {
 					digest := sha256.Sum256(bytes.TrimSpace(boot))
 					out.Counters = &CPUCounters{At: counterAt, Boot: hex.EncodeToString(digest[:]), Online: int64(*CPUs(string(after))), Ticks: last}
+					var ts unix.Timespec
+					if unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts) == nil {
+						out.Counters.Uptime = ts.Nano() / 1e6
+					}
+					var executing, total uint64
+					for i, v := range last {
+						delta := v - first[i]
+						total += delta
+						if i != 3 && i != 4 && i != 7 {
+							executing += delta
+						}
+					}
+					if total > 0 && total <= 100000000 {
+						bp := (executing*10000 + total - 1) / total
+						out.Counters.Execution = &bp
+					}
+					out.Counters.Runtime = runnercpu.ReadReport(out.Counters.Boot)
 					var fs unix.Statfs_t
 					if unix.Statfs("/", &fs) == nil && fs.Files > 0 && fs.Ffree <= fs.Files {
 						out.Counters.Inodes = &fs.Ffree
@@ -307,4 +329,15 @@ func diskThroughput(before, after rootDiskCounters) (*uint64, *uint64, int64) {
 		return nil, nil, 0
 	}
 	return &read, &write, ms
+}
+
+// ReadCPUSample reuses the authenticated inventory producer's local Linux
+// measurements. The host service never retrieves a signing seed.
+func ReadCPUSample() (pressurepolicy.Counter, error) {
+	m := collectOSMetrics()
+	if m.Counters == nil || !m.Valid() {
+		return pressurepolicy.Counter{}, ErrSignedMetrics
+	}
+	c := m.Counters
+	return pressurepolicy.Counter{Uptime: c.Uptime, At: c.At, Boot: c.Boot, Online: c.Online, Ticks: c.Ticks, Instant: m.CPUNonIdleBP, Execution: c.Execution, Memory: m.AvailableRAMKiB, Storage: m.AvailableRootKiB, Inodes: c.Inodes}, nil
 }

@@ -71,7 +71,11 @@ func ledgerSnapshot(state admission.BrokerGrantState, charges []admission.Broker
 		if s.ObservedAt.IsZero() || h.ObservedAt.Before(s.ObservedAt) {
 			s.ObservedAt = h.ObservedAt
 		}
-		s.Hosts[id] = capacitybroker.Host{Budget: hostBudgets[id], AcceptNew: h.Mode == "enabled" && h.Healthy}
+		target := capacitybroker.Host{Budget: hostBudgets[id], AcceptNew: h.Mode == "enabled" && h.Healthy}
+		if p := h.FairUse; p != nil {
+			target.HeavyCPU, target.HeavyMax = p.HeavyCPU, p.HeavyMax
+		}
+		s.Hosts[id] = target
 	}
 	for id, p := range state.Config.Pools {
 		profile, ok := profiles[id]
@@ -232,7 +236,7 @@ func ledgerSnapshot(state admission.BrokerGrantState, charges []admission.Broker
 					continue
 				}
 			}
-			if !withinBudget(state.Allocated.Global, state.Config.Global) ||
+			if host.HeavyMax > 0 && g.Spec.Resources.CPU >= host.HeavyCPU && state.Allocated.Heavy[g.Spec.Host] > host.HeavyMax || !withinBudget(state.Allocated.Global, state.Config.Global) ||
 				!withinBudget(state.Allocated.Hosts[g.Spec.Host], state.Config.Hosts[g.Spec.Host].Budget) ||
 				!withinBudget(state.Allocated.Pools[g.Spec.Authority.PoolID], state.Config.Pools[g.Spec.Authority.PoolID].Budget) ||
 				!exists || !bound || binding.Sequence != g.Spec.HostBindingSequence || !hostKnown || !host.AcceptNew || !eligible || g.Spec.Resources != profile.Size ||
@@ -271,11 +275,11 @@ func ledgerSnapshot(state admission.BrokerGrantState, charges []admission.Broker
 	for id, h := range state.Config.Hosts {
 		if h.FairUse != nil {
 			status, ok := state.FairUse[id]
-			if !ok || status.Held {
+			if (!ok && h.FairUse.Mode != "observe" && h.FairUse.Mode != "warn") || status.Held {
 				host := s.Hosts[id]
 				host.AcceptNew = false
 				s.Hosts[id] = host
-			} else if status.Warning {
+			} else if status.Warning && (h.FairUse.Mode == "redirect" || h.FairUse.Mode == "enforce" || h.FairUse.Mode == "" && state.Policy.Placement == admission.PlacementPreserveSoleFits) {
 				if s.Restricted == nil {
 					s.Restricted = map[string]bool{}
 				}

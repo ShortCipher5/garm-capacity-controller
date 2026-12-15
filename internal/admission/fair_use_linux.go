@@ -19,7 +19,7 @@ func fairStatus(tx *sql.Tx, c Config, id string, now time.Time) FairStatus {
 	if p == nil {
 		return FairStatus{}
 	}
-	missing := FairStatus{Held: true, Reason: "Signed host history unavailable for this binding"}
+	missing := p.ApplyMode(FairStatus{Held: true, Reason: "Signed host history unavailable for this binding"})
 	bindings, err := sqliteHostBindings(tx, c)
 	if err != nil || bindings[id].Sequence <= 0 {
 		return missing
@@ -49,7 +49,7 @@ func fairStatus(tx *sql.Tx, c Config, id string, now time.Time) FairStatus {
 			continue
 		}
 		sample := m.Counters
-		points = append(points, pressurepolicy.Counter{At: sample.At, Boot: sample.Boot, Online: sample.Online, Ticks: sample.Ticks, Instant: m.CPUNonIdleBP, Memory: m.AvailableRAMKiB, Storage: m.AvailableRootKiB, Inodes: sample.Inodes})
+		points = append(points, pressurepolicy.Counter{Uptime: sample.Uptime, At: sample.At, Boot: sample.Boot, Online: sample.Online, Ticks: sample.Ticks, Instant: m.CPUNonIdleBP, Execution: sample.Execution, Runtime: sample.Runtime, Memory: m.AvailableRAMKiB, Storage: m.AvailableRootKiB, Inodes: sample.Inodes})
 	}
 	if rows.Err() != nil {
 		return missing

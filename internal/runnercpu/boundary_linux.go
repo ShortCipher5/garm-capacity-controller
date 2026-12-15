@@ -1,0 +1,219 @@
+package runnercpu
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/pressurepolicy"
+	"golang.org/x/sys/unix"
+)
+
+const root = "/sys/fs/cgroup/garmrunners.slice"
+const state = "/var/lib/garm-runner-cpu"
+const report = state + "/readback.json"
+const approval = "/etc/garm-capacity/runner-cpu.json"
+
+var service = regexp.MustCompile(`^garm-runner-[a-z0-9][a-z0-9-]{0,80}\.service$`)
+
+type kernel struct{ Approval }
+
+func (k kernel) open() (*os.File, error) {
+	fd, e := unix.Open(root, unix.O_DIRECTORY|unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if e != nil {
+		return nil, e
+	}
+	f := os.NewFile(uintptr(fd), root)
+	var fs unix.Statfs_t
+	var st unix.Stat_t
+	fail := func() (*os.File, error) { f.Close(); return nil, ErrBoundary }
+	if unix.Fstatfs(fd, &fs) != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC || unix.Fstat(fd, &st) != nil || st.Uid != 0 || st.Mode&0022 != 0 || st.Ino != k.Boundary {
+		return fail()
+	}
+	procs, e := fileAt(fd, "cgroup.procs")
+	if e != nil || procs != "" {
+		return fail()
+	}
+	names, e := f.Readdirnames(1024)
+	if e != nil || len(names) >= 1024 {
+		return fail()
+	}
+	found := 0
+	for _, name := range names {
+		if unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW) != nil {
+			return fail()
+		}
+		if st.Mode&unix.S_IFMT == unix.S_IFDIR {
+			if !service.MatchString(name) || st.Uid != 0 || st.Mode&0022 != 0 || st.Ino != k.Services[name] {
+				return fail()
+			}
+			found++
+		}
+	}
+	if found == 0 || found != len(k.Services) {
+		return fail()
+	}
+	return f, nil
+}
+func fileAt(fd int, name string) (string, error) {
+	n, e := unix.Openat(fd, name, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if e != nil {
+		return "", e
+	}
+	f := os.NewFile(uintptr(n), name)
+	defer f.Close()
+	var st unix.Stat_t
+	if unix.Fstat(n, &st) != nil || st.Uid != 0 || st.Mode&0022 != 0 {
+		return "", ErrBoundary
+	}
+	raw, e := io.ReadAll(io.LimitReader(f, 4097))
+	if e != nil || len(raw) > 4096 {
+		return "", ErrBoundary
+	}
+	return strings.TrimSpace(string(raw)), nil
+}
+func quota(fd int) (int64, error) {
+	value, e := fileAt(fd, "cpu.max")
+	fields := strings.Fields(value)
+	if e != nil || len(fields) != 2 || fields[1] != "100000" {
+		return 0, ErrBoundary
+	}
+	q, e := strconv.ParseInt(fields[0], 10, 64)
+	if e != nil || q < 1000 || q%100 != 0 || q > 409600000 {
+		return 0, ErrBoundary
+	}
+	burst, e := fileAt(fd, "cpu.max.burst")
+	if e != nil || burst != "0" {
+		return 0, ErrBoundary
+	}
+	return q / 100, nil
+}
+func (k kernel) read() (Reading, error) {
+	var r Reading
+	f, e := k.open()
+	if e != nil {
+		return r, e
+	}
+	defer f.Close()
+	fd := int(f.Fd())
+	if r.Limit, e = quota(fd); e != nil {
+		return r, e
+	}
+	data, e := fileAt(fd, "cpu.stat")
+	if e != nil {
+		return r, e
+	}
+	r.Usage, r.Throttled = -1, -1
+	for _, line := range strings.Split(data, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+		v, e := strconv.ParseInt(fields[1], 10, 64)
+		if e != nil || v < 0 {
+			return r, ErrBoundary
+		}
+		switch fields[0] {
+		case "usage_usec":
+			r.Usage = v
+		case "throttled_usec":
+			r.Throttled = v
+		}
+	}
+	if r.Usage < 0 || r.Throttled < 0 {
+		return r, ErrBoundary
+	}
+	return r, nil
+}
+func (k kernel) write(from, to int64) error {
+	if to < k.Floor || to > k.Ceiling {
+		return ErrBoundary
+	}
+	f, e := k.open()
+	if e != nil {
+		return e
+	}
+	defer f.Close()
+	fd := int(f.Fd())
+	current, e := quota(fd)
+	if e != nil || current != from {
+		return ErrBoundary
+	}
+	n, e := unix.Openat(fd, "cpu.max", unix.O_WRONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if e != nil {
+		return e
+	}
+	defer unix.Close(n)
+	v := []byte(fmt.Sprintf("%d 100000", to*100))
+	count, e := unix.Write(n, v)
+	if e != nil || count != len(v) {
+		return ErrBoundary
+	}
+	return nil
+}
+func load(path string, dst any) error {
+	fd, e := unix.Open(path, unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_RDONLY|unix.O_NONBLOCK, 0)
+	if e != nil {
+		return e
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || st.Uid != 0 || st.Mode&0022 != 0 || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size > 4<<20 {
+		return ErrBoundary
+	}
+	d := json.NewDecoder(f)
+	d.DisallowUnknownFields()
+	if d.Decode(dst) != nil || d.Decode(new(any)) != io.EOF {
+		return ErrBoundary
+	}
+	return nil
+}
+func persist(path string, v any, mode os.FileMode) error {
+	f, e := os.CreateTemp(state, ".pending-")
+	if e != nil {
+		return e
+	}
+	defer os.Remove(f.Name())
+	if json.NewEncoder(f).Encode(v) != nil || f.Chmod(mode) != nil || f.Sync() != nil {
+		f.Close()
+		return ErrBoundary
+	}
+	if f.Close() != nil || os.Rename(f.Name(), path) != nil {
+		return ErrBoundary
+	}
+	dir, e := os.Open(state)
+	if e != nil {
+		return e
+	}
+	defer dir.Close()
+	return dir.Sync()
+}
+
+// ReadReport independently verifies the effective kernel limit from the
+// inventory account. It cannot write cpu.max or authorize a new policy.
+func ReadReport(boot string) *pressurepolicy.RuntimeReport {
+	var r pressurepolicy.RuntimeReport
+	if load(report, &r) != nil || r.Boot != boot || r.At > time.Now().UnixMilli() || time.Now().UnixMilli()-r.At > 90000 {
+		return nil
+	}
+	var st unix.Stat_t
+	var fs unix.Statfs_t
+	fd, e := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if e != nil {
+		return nil
+	}
+	defer unix.Close(fd)
+	if unix.Fstat(fd, &st) != nil || st.Ino != r.Boundary || unix.Fstatfs(fd, &fs) != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC {
+		return nil
+	}
+	if q, e := quota(fd); e != nil || q != r.Applied {
+		return nil
+	}
+	return &r
+}
