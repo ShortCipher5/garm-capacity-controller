@@ -20,6 +20,7 @@ import (
 )
 
 type fixtureLayout struct {
+	capsule        bool
 	preparationKey string
 	concurrent     bool
 	inventoryAge   time.Duration

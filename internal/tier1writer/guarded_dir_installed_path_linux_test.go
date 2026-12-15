@@ -75,18 +75,19 @@ type installedPathFixtureEnv struct {
 
 type installedPathDirOwner struct {
 	turnoverDirOwner
-	store             *admission.SQLiteStore
-	pin               admission.GuardedDirRoute
-	expectedCASHA     string
-	expectedProxyURL  string
-	mu                sync.Mutex
-	capturedPayload   protectedboot.Payload
-	commissionRaw     json.RawMessage
-	loseCreateACK     bool
-	holdPrepare       atomic.Bool
-	failNextPrepare   atomic.Bool
-	registrationCalls atomic.Int32
-	registration      *atomic.Pointer[nativeidentity.DirStockRegistration]
+	store                *admission.SQLiteStore
+	pin                  admission.GuardedDirRoute
+	expectedCASHA        string
+	expectedRegistration nativeidentity.DirStockRegistration
+	expectedProxyURL     string
+	mu                   sync.Mutex
+	capturedPayload      protectedboot.Payload
+	commissionRaw        json.RawMessage
+	loseCreateACK        bool
+	holdPrepare          atomic.Bool
+	failNextPrepare      atomic.Bool
+	registrationCalls    atomic.Int32
+	registration         *atomic.Pointer[nativeidentity.DirStockRegistration]
 }
 
 func (o *installedPathDirOwner) Prepare(ctx context.Context, a nativeidentity.DirAllocation) (dircustody.LeaseRequest, error) {
@@ -98,7 +99,11 @@ func (o *installedPathDirOwner) Prepare(ctx context.Context, a nativeidentity.Di
 
 func (o *installedPathDirOwner) RegisterStock(_ context.Context, in nativeidentity.DirStockRegistration) error {
 	o.registrationCalls.Add(1)
-	if in != (nativeidentity.DirStockRegistration{AllocationSHA256: o.pin.Allocation.Digest(), RunnerName: "runner-original", RunnerID: 123}) {
+	want := o.expectedRegistration
+	if want.RunnerID == 0 {
+		want = nativeidentity.DirStockRegistration{AllocationSHA256: o.pin.Allocation.Digest(), RunnerName: "runner-original", RunnerID: 123}
+	}
+	if in != want || !in.Valid() {
 		return ErrConflict
 	}
 	if !o.registration.CompareAndSwap(nil, &in) && *o.registration.Load() != in {
@@ -315,76 +320,12 @@ func setupInstalledPathEnvWithGrantTTL(t *testing.T, customComm func(dirintake.B
 	var continuityMode atomic.Int32
 	var registration atomic.Pointer[nativeidentity.DirStockRegistration]
 	brokerSigner := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{61}, ed25519.SeedSize))
-	contSigner := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{77}, ed25519.SeedSize))
-	contPub := contSigner.Public().(ed25519.PublicKey)
-	pin := dirintake.ContinuityPin{PublicKeyHex: hex.EncodeToString(contPub), LeaseID: strings.Repeat("e", 64), EnforcementSHA256: strings.Repeat("f", 64)}
-	contStart := time.Now().UTC().Add(-time.Minute)
-	contServerTLS, _ := f.pki.mintTLS(t, "egress-authority", false)
-	contBrokerTLS, _ := f.pki.mintTLS(t, "egress-broker-reader", true)
-	contWriterTLS, _ := f.pki.mintTLS(t, "egress-writer-reader", true)
-	contBrokerTLS.RootCAs, contWriterTLS.RootCAs = f.pki.roots, f.pki.roots
-	brokerReaderPin, writerReaderPin := spkiOf(t, contBrokerTLS), spkiOf(t, contWriterTLS)
-	// Only this fixture endpoint possesses the continuity private key.
-	// The broker and writer each have a different read-only TLS role.
-	authority := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		peer := writeranchor.CheckpointKey(r.TLS.PeerCertificates[0])
-		var query dirintake.ContinuityRequest
-		if registration.Load() == nil || r.Method != http.MethodPost || r.URL.Path != dirintake.RouteReadContinuity ||
-			(peer != brokerReaderPin && peer != writerReaderPin) ||
-			json.NewDecoder(r.Body).Decode(&query) != nil || query.LeaseID != pin.LeaseID ||
-			query.EnforcementSHA256 != pin.EnforcementSHA256 || query.Binding != dirintake.BindContinuity(a, 123, "runner-original") {
-			w.WriteHeader(http.StatusForbidden)
-			return
+	pin, brokerContinuity, writerContinuity := fixtureContinuityReaders(t, f, brokerSigner, &continuityMode, func() dirintake.ContinuityBinding {
+		if registration.Load() == nil {
+			return dirintake.ContinuityBinding{}
 		}
-		now := time.Now().UTC()
-		stmt := dirintake.ContinuityStatement{
-			Version: dirintake.ContinuityProofVersion, Mechanism: dirintake.ContinuityMechanism,
-			Request: query, StartedAt: contStart, ContinuousThrough: now, ObservedAt: now, ExpiresAt: now.Add(5 * time.Second),
-		}
-		switch continuityMode.Load() {
-		case testContinuityIncomplete:
-			stmt.ContinuousThrough = query.MustCoverThrough.Add(-time.Nanosecond)
-		case testContinuityUnavailable:
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		case testContinuityWrongOwner:
-			stmt.Request.Binding.OwnerIncarnation = strings.Repeat("8", 64)
-		case testContinuityRestarted:
-			stmt.StartedAt = now
-		case testContinuityWriterUnavailable:
-			if peer == writerReaderPin {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
-			}
-		}
-		signer := contSigner
-		if continuityMode.Load() == testContinuityBrokerSigner {
-			signer = brokerSigner
-		}
-		body, _ := json.Marshal(stmt)
-		sig := ed25519.Sign(signer, append([]byte("garm-dir-egress-continuity-sign/v2\x00"), body...))
-		w.Header().Set("Content-Type", "application/json")
-		raw, _ := json.Marshal(dirintake.ContinuityEnvelope{Statement: stmt, SignatureHex: hex.EncodeToString(sig)})
-		_, _ = w.Write(raw)
-	}))
-	contServerTLS.ClientAuth = tls.RequireAndVerifyClientCert
-	contServerTLS.ClientCAs = f.pki.roots
-	contServerTLS.MinVersion = tls.VersionTLS13
-	authority.TLS = contServerTLS
-	authority.StartTLS()
-	t.Cleanup(authority.Close)
-	contServerPin := spkiOf(t, contServerTLS)
-	brokerContinuity, err := dirintake.NewContinuityClient(authority.URL, contServerPin, contBrokerTLS, pin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(brokerContinuity.Close)
-	writerContinuity, err := dirintake.NewContinuityClient(authority.URL, contServerPin, contWriterTLS, pin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(writerContinuity.Close)
-
+		return dirintake.BindContinuity(a, 123, "runner-original")
+	})
 	// Start proxy listener first so BrokerEnrollment.ProxyURL binds the exact loopback proxy address.
 	var brokerPtr atomic.Pointer[dirintake.Broker]
 	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1094,4 +1035,78 @@ func TestGuardedDirInstalledStartHeldOnIndependentAuthorityLoss(t *testing.T) {
 			}
 		})
 	}
+}
+
+func fixtureContinuityReaders(t *testing.T, f *activeWriterFixture, brokerSigner ed25519.PrivateKey, continuityMode *atomic.Int32, expected func() dirintake.ContinuityBinding) (dirintake.ContinuityPin, *dirintake.ContinuityClient, *dirintake.ContinuityClient) {
+	contSigner := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{77}, ed25519.SeedSize))
+	contPub := contSigner.Public().(ed25519.PublicKey)
+	pin := dirintake.ContinuityPin{PublicKeyHex: hex.EncodeToString(contPub), LeaseID: strings.Repeat("e", 64), EnforcementSHA256: strings.Repeat("f", 64)}
+	contStart := time.Now().UTC().Add(-time.Minute)
+	contServerTLS, _ := f.pki.mintTLS(t, "egress-authority", false)
+	contBrokerTLS, _ := f.pki.mintTLS(t, "egress-broker-reader", true)
+	contWriterTLS, _ := f.pki.mintTLS(t, "egress-writer-reader", true)
+	contBrokerTLS.RootCAs, contWriterTLS.RootCAs = f.pki.roots, f.pki.roots
+	brokerReaderPin, writerReaderPin := spkiOf(t, contBrokerTLS), spkiOf(t, contWriterTLS)
+	// Only this fixture endpoint possesses the continuity private key.
+	// The broker and writer each have a different read-only TLS role.
+	authority := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peer := writeranchor.CheckpointKey(r.TLS.PeerCertificates[0])
+		var query dirintake.ContinuityRequest
+		if expected() == (dirintake.ContinuityBinding{}) || r.Method != http.MethodPost || r.URL.Path != dirintake.RouteReadContinuity ||
+			(peer != brokerReaderPin && peer != writerReaderPin) ||
+			json.NewDecoder(r.Body).Decode(&query) != nil || query.LeaseID != pin.LeaseID ||
+			query.EnforcementSHA256 != pin.EnforcementSHA256 || query.Binding != expected() {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		now := time.Now().UTC()
+		stmt := dirintake.ContinuityStatement{
+			Version: dirintake.ContinuityProofVersion, Mechanism: dirintake.ContinuityMechanism,
+			Request: query, StartedAt: contStart, ContinuousThrough: now, ObservedAt: now, ExpiresAt: now.Add(5 * time.Second),
+		}
+		switch continuityMode.Load() {
+		case testContinuityIncomplete:
+			stmt.ContinuousThrough = query.MustCoverThrough.Add(-time.Nanosecond)
+		case testContinuityUnavailable:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		case testContinuityWrongOwner:
+			stmt.Request.Binding.OwnerIncarnation = strings.Repeat("8", 64)
+		case testContinuityRestarted:
+			stmt.StartedAt = now
+		case testContinuityWriterUnavailable:
+			if peer == writerReaderPin {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		signer := contSigner
+		if continuityMode.Load() == testContinuityBrokerSigner {
+			signer = brokerSigner
+		}
+		body, _ := json.Marshal(stmt)
+		sig := ed25519.Sign(signer, append([]byte("garm-dir-egress-continuity-sign/v2\x00"), body...))
+		w.Header().Set("Content-Type", "application/json")
+		raw, _ := json.Marshal(dirintake.ContinuityEnvelope{Statement: stmt, SignatureHex: hex.EncodeToString(sig)})
+		_, _ = w.Write(raw)
+	}))
+	contServerTLS.ClientAuth = tls.RequireAndVerifyClientCert
+	contServerTLS.ClientCAs = f.pki.roots
+	contServerTLS.MinVersion = tls.VersionTLS13
+	authority.TLS = contServerTLS
+	authority.StartTLS()
+	t.Cleanup(authority.Close)
+	contServerPin := spkiOf(t, contServerTLS)
+	brokerContinuity, err := dirintake.NewContinuityClient(authority.URL, contServerPin, contBrokerTLS, pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(brokerContinuity.Close)
+	writerContinuity, err := dirintake.NewContinuityClient(authority.URL, contServerPin, contWriterTLS, pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(writerContinuity.Close)
+
+	return pin, brokerContinuity, writerContinuity
 }
