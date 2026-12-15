@@ -656,6 +656,15 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 				break
 			}
 			p := s.Pools[selected]
+			// Match the winner before assessing losses. Its other candidate
+			// pools may no longer have any unmet demand. Paths computed here
+			// share the next round's cache and the same operation bound.
+			jobID := ""
+			if phase == 0 && jobs != nil {
+				jobID = jobs.consume(selected, queued, s.Pools)
+			} else {
+				demand[selected]--
+			}
 			// Pool/repository selection above is unchanged. Among fitting hosts
 			// for that selected pool, avoid hosts that are the sole current fit
 			// for demand-bearing pool candidates. These are not distinct job counts;
@@ -682,7 +691,17 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 				if len(constrained[candidate]) > 0 {
 					after, _ := add(used, p.Size) // already verified to fit
 					for _, other := range constrained[candidate] {
-						if other != selected && !fits(after, s.Pools[other].Size, target.Budget) {
+						if other == selected {
+							continue
+						}
+						if jobs != nil && len(jobs.path(other)) == 0 {
+							if jobs.exhausted {
+								return Plan{}, ErrSnapshot
+							}
+							soleHostDemand[candidate]--
+							continue
+						}
+						if !fits(after, s.Pools[other].Size, target.Budget) {
 							loss++
 						}
 					}
@@ -722,12 +741,6 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 			repos[p.Repository], _ = add(repos[p.Repository], p.Size)
 			pools[selected]++
 			poolResources[selected], _ = add(poolResources[selected], p.Size)
-			jobID := ""
-			if phase == 0 && jobs != nil {
-				jobID = jobs.consume(selected, queued, s.Pools)
-			} else {
-				demand[selected]--
-			}
 			out.Assignments = append(out.Assignments, Assignment{Pool: selected, Host: host, JobID: jobID, Warm: phase == 1, Resources: p.Size})
 		}
 	}

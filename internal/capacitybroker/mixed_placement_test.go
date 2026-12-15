@@ -132,3 +132,35 @@ func TestSoleHeavyRouteFourAndTwelveCPU(t *testing.T) {
 		t.Fatal(plan, err)
 	}
 }
+
+func TestPreserveSoleFitsSharedHostsAfterJobMatch(t *testing.T) {
+	s, o, jobs := mixedPlacementFixture()
+	s.Hosts["worker"] = Host{Budget: s.Pools["flex"].Size, AcceptNew: true}
+	s.Global = Resources{16000, 32768, 16384, 2}
+	s.Groups = &GroupHeadroom{
+		ByPool:      map[string]string{"flex": "small", "local": "small", "heavy": "large"},
+		SharedHosts: map[string][]string{"worker": {"small", "large"}, "wide": {"small", "large"}},
+		Remaining:   map[string]Resources{"small": s.Global, "large": s.Global},
+	}
+	local := s.Pools["local"]
+	local.Repository = "a"
+	s.Pools["local"] = local
+	jobs[0].Candidates = []string{"local", "flex"}
+	var review Review
+	o.Review = &review
+	base, err := BuildForJobs(s, o, jobs[:2])
+	if err != nil || len(base.Assignments) != 1 || base.Assignments[0].Host != "wide" || review["flex"].Hosts != nil {
+		t.Fatalf("default placement %+v %v", base, err)
+	}
+	o.PreserveSoleFits = true
+	plan, err := BuildForJobs(s, o, jobs[:2])
+	want := map[string]HostReview{"wide": {LostSoleFits: 1}, "worker": {Selected: true}}
+	if err != nil || len(plan.Assignments) != 2 || plan.Assignments[0].Host != "worker" || plan.Assignments[1].Host != "wide" || !reflect.DeepEqual(review["flex"].Hosts, want) {
+		t.Fatalf("alternative for matched job %+v %+v %v", plan, review["flex"], err)
+	}
+	// An independent queued job still needs the local pool.
+	plan, err = BuildForJobs(s, o, jobs)
+	if err != nil || len(plan.Assignments) != 2 || review["flex"].Hosts["worker"].LostSoleFits != 1 {
+		t.Fatalf("independent local demand %+v %+v %v", plan, review["flex"], err)
+	}
+}
