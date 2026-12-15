@@ -121,7 +121,7 @@ test("configure a fleet and recover the saved state after navigation and reload"
     await enroll(page, "journey-east");
     await enroll(page, "journey-west");
 
-    await navigate(page, "Profiles");
+    await navigate(page, "Runner profiles");
     const profiles = page.locator("#profile-management");
     await createSize(profiles, "small", "journey-small", "1", "2048");
     await createSize(profiles, "heavy", "journey-heavy", "4", "8192");
@@ -193,7 +193,7 @@ test("configure a fleet and recover the saved state after navigation and reload"
       .getByText("Held", { exact: true }).locator("xpath=..").locator("dd")).toHaveText("1");
 
     await navigate(page, "Scaling groups");
-    await navigate(page, "Profiles");
+    await navigate(page, "Runner profiles");
     await page.goBack();
     await expect(page).toHaveURL(/#broker-policy$/);
     await page.reload();
