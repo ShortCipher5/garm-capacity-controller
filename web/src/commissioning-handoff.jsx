@@ -15,6 +15,7 @@ export function CommissioningHandoff({ fleet, repository = false }) {
   }
   return <details className="card" aria-label={title}>
     <summary>{title}</summary>
+    {repository && <p>In the commissioning console, use Repository catalog to review selected GitHub App repositories. If absent, ask the gateway administrator to configure admin.github_repository_catalog and --allow-github-repository-catalog for authorized readers.</p>}
     <p>{repository
       ? "Register the disposable or approved repository in stock GARM and retain its registration ID. In the commissioning console, open Servers, inspect the configured setup target and select Stock GARM repository handoff. Verify the GitHub identity, registration and disabled pool."
       : "In the commissioning console, open Servers, inspect the configured setup target and verify its connector. Continue to server discovery and disabled host enrollment. After an interruption, verify the original setup receipt before continuing."}</p>

@@ -28,6 +28,8 @@ const overview = {
 
 test("mounted repository catalog is authorized, exact, read-only, and reset-safe", async ({ page, baseURL }) => {
   const fixtureOrigin = new URL(baseURL).origin;
+  let eligible = false;
+  let archived = false;
   const detailPath = catalogPath + "/" + selected.id;
   const unexpected = [];
   const reads = [];
@@ -85,6 +87,11 @@ test("mounted repository catalog is authorized, exact, read-only, and reset-safe
     reads.push(url.pathname);
     if (url.pathname === catalogPath) {
       return route.fulfill({ status: 200, json: { registration_available: false, repositories: [first, selected] } });
+    }
+    if (eligible) {
+      const repository = url.pathname === detailPath ? selected : first;
+      expect(url.pathname).toBe(catalogPath + "/" + repository.id);
+      return route.fulfill({ json: { registration_available: false, repository, archived, disabled: false } });
     }
     expect(url.pathname).toBe(detailPath);
     if (holdDetail) {
@@ -145,6 +152,8 @@ test("mounted repository catalog is authorized, exact, read-only, and reset-safe
     await expect(panel).toContainText("Repository ID: " + selected.id);
     await expect(panel).toContainText("Archived: No. Disabled: Yes.");
     await expect(panel.getByRole("button", { name: /register|link|activate|enable|save|apply/i })).toHaveCount(0);
+    const add = panel.getByRole("button", { name: "Add to onboarding checklist" });
+    await expect(add).toHaveCount(0);
     expect(reads).toEqual([catalogPath, detailPath]);
 
     holdDetail = true;
@@ -176,6 +185,30 @@ test("mounted repository catalog is authorized, exact, read-only, and reset-safe
     await expect(panel).toContainText("Repository ID: " + selected.id);
     await expect(panel).not.toContainText("late-fixture-result");
 
+    await expect(panel).toContainText("Identity changed");
+    await expect(add).toHaveCount(0);
+    eligible = true;
+    for (const row of [selected, first]) {
+      await picker.selectOption(row.id);
+      await reviewButton.click();
+      await add.click();
+      await expect(add).toBeDisabled();
+    }
+    const checklist = panel.getByRole("region", { name: "Repository onboarding checklist" });
+    await expect(checklist).toContainText(selected.id);
+    await expect(checklist).toContainText(first.id);
+    await checklist.getByRole("button", { name: "Remove " + first.name + " from checklist" }).click();
+    await expect(checklist).not.toContainText(first.id);
+    await add.click();
+    archived = true;
+    await reviewButton.click();
+    await expect(panel).toContainText("Onboarding blocked");
+    await expect(add).toHaveCount(0);
+    await expect(checklist).not.toContainText(first.id);
+    await expect(checklist).toContainText(selected.id);
+    await panel.getByRole("button", { name: "Refresh repository catalog" }).click();
+    await expect(checklist).toHaveCount(0);
+    await expect(picker).toHaveValue("");
     await page.getByRole("button", { name: "Disconnect", exact: true }).click();
     await expect(login).toHaveValue("");
     await expect(panel).toHaveCount(0);
@@ -185,7 +218,8 @@ test("mounted repository catalog is authorized, exact, read-only, and reset-safe
     await expect(page.getByRole("heading", { name: "Allocation overview" })).toBeVisible();
     await expect(nav).toHaveCount(0);
     await expect(panel).toHaveCount(0);
-    expect(reads).toEqual([catalogPath, detailPath, detailPath, detailPath]);
+    const firstPath = catalogPath + "/" + first.id;
+    expect(reads).toEqual([catalogPath, detailPath, detailPath, detailPath, detailPath, firstPath, firstPath, catalogPath]);
     expect(unexpected).toEqual([]);
     expect(browserErrors).toEqual([]);
   } finally {

@@ -1,3 +1,4 @@
+import {SelectedPools} from "./repository-selection.jsx";
 import React from 'react';
 
 // Configured membership is distinct from any observed host location and from
@@ -45,6 +46,7 @@ export function ServerGroups({view,savedPolicy,stale,change,commissioned=false})
         }}/></label>)}
       </fieldset>}
       <p>Eligible servers</p>{(g.parent_id ? groups.find(row=>row.id===g.parent_id).hosts : view.eligible_hosts).map(h=>pick(i,g,'hosts',h,'Server '+h))}
+      {(!commissioned || g.parent_id) && <SelectedPools group={g} groups={groups} repositories={repos} saved={savedPolicy} change={pools=>set(i,{pools})}/>}
       <p>Member repositories or pools</p>{eligibleRows(g).filter(r=>r.id).map(r=><div key={r.id}>{pick(i,g,'repositories',r.id,'All pools of '+r.id,r.pools.length!==repos.find(row=>row.id===r.id).pools.length)}{r.pools.filter(p=>p.id).map(p=>pick(i,g,'pools',p.id,'Pool '+p.id))}</div>)}
       <button type="button" disabled={(commissioned && !g.parent_id && (g.repositories.length>0 || g.pools.length>0)) || groups.some(row=>row.parent_id===g.id)} onClick={()=>change(groups.filter(x=>x.id!==g.id))}>Remove group from draft</button>
       {commissioned && !g.parent_id && <button type="button" onClick={()=>addGroup(g)}>Add scaling group</button>}

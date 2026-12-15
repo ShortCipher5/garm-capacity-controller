@@ -1131,3 +1131,62 @@ test("selecting a commissioned repository binds the handoff receipt to that regi
   await check();await expect(handoff.getByText("team/beta")).toBeVisible();
   expect(seen).toEqual([ids[0],ids[1],ids[1]]);
 });
+
+test("selected GitHub repositories reach a group draft only through matching native receipts", async ({page})=>{
+  const ids = ["11111111-1111-4111-8111-111111111111","22222222-2222-4222-8222-222222222222"];
+  const pools = ["33333333-3333-4333-8333-333333333333","44444444-4444-4444-8444-444444444444"];
+  const rows = ["alpha","beta"].map((name,i)=>({owner:"team",name,id:String(111+i),owner_id:"2"}));
+  const resources={cpu_millis:0, ram_mib:0, runners:0};
+  await page.route("**/admin/api/v1/overview",route=>route.fulfill({json:{
+    mode:"experimental-ledger",management_enabled:false,policy_revision:"f".repeat(64),
+    experimental_provisioning_enabled:false,admission_ready:false,epoch:0,
+    immutable_execution_plans:0,legacy_unplanned_reservations:0,legacy_source_preparations:0,
+    observed_at:new Date().toISOString(),global:{budget:resources,allocated:resources},
+    hosts:[],pools:[],states:{},events:[],repository_catalog_available:true
+  }}));
+  await page.route("**/admin/api/v1/github-repository-catalog**",route=>{
+    const repo = rows.find(row=>route.request().url().endsWith("/"+row.id));
+    return route.fulfill({json:{registration_available:false,...(repo ?
+      {repository:repo,archived:false,disabled:false} : {repositories:rows})}});
+  });
+  await page.route("**/admin/api/v1/incus-setup",route=>route.fulfill({json:{targets:[{
+    ...target,repository_handoff_target:target.target_id,repository_handoff_ids:ids
+  }]}}));
+  let wrongOwner = true;
+  await page.route("**/admin/api/v1/incus-setup/repository-handoff/status",route=>{
+    const id = route.request().postDataJSON().repository_id, row = rows[ids.indexOf(id)];
+    return route.fulfill({json:{target:target.target_id,repository_id:id,owner:row.owner,name:row.name,
+      link_id:"55555555-5555-4555-8555-555555555555",github_id:row.id,github_owner_id:wrongOwner?"3":row.owner_id,
+      credential_name:"native-app",credential_id:27,credential_updated_at:"2026-01-01T00:00:00Z",
+      observed_at:new Date().toISOString(),forge_endpoint:"github",status:"linked_verified_native_registration"}});
+  });
+  await page.route("**/admin/api/v1/broker-policy",route=>{
+    expect(route.request().method()).toBe("GET");
+    return route.fulfill({json:{policy:{revision:1,repositories:ids.map((id,i)=>({
+      id,weight:1,max_runners:1,pools:[{id:pools[i],max_runners:1,warm_idle:0}]
+    }))},advisory_only:true,writes_enabled:true,eligible_hosts:["host-a"],group_charges:{}}});
+  });
+  const panel=await open(page), catalog=page.locator("#github-repository-catalog"), policy=page.locator("#broker-policy");
+  await catalog.getByText("Load repository catalog").click();
+  for (const row of rows) {
+    await catalog.getByLabel("Repository",{exact:true}).selectOption(row.id);
+    await catalog.getByText("Review repository",{exact:true}).click();
+    await catalog.getByText("Add to onboarding checklist").click();
+  }
+  await policy.getByText("Add server group").click();
+  const assign = policy.getByText("Assign selected pools to this draft group");
+  for (const id of [ids[0],...ids]) {
+    await expect(assign).toHaveCount(0);
+    await panel.getByLabel("Commissioned native repository").selectOption(id);
+    await panel.getByLabel("Repository handoff management token").fill("c".repeat(64));
+    await panel.getByText("Check verified repository link").click();
+    if (wrongOwner) {
+      await expect(panel.getByText(/No current checklist match/)).toBeVisible();
+      await expect(catalog).not.toContainText(id);
+      wrongOwner=false;
+    } else await expect(catalog).toContainText(id);
+  }
+  await assign.click();
+  for (const pool of pools) await expect(policy.getByLabel("Pool "+pool,{exact:true})).toBeChecked();
+  await expect(policy.getByText("All selected pools are in this draft group.")).toBeVisible();
+});

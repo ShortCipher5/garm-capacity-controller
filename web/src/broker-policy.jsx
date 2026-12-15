@@ -4,9 +4,11 @@ import {AllocatorPlan} from "./allocator-plan.jsx";
 import {warmIdleDraftTotal} from './broker-policy-review.js';
 import {BrokerPolicyReview} from './broker-policy-review.jsx';
 import {BrokerStatus} from "./broker-status.jsx";
+import {useRepositorySelection} from "./repository-selection.jsx";
 import React, { useEffect, useRef, useState } from 'react';
 import { saveBrokerPolicy, validateBrokerSaveInput } from './broker-policy-client.js';
 export function BrokerPolicy({ fleetGeneration, fleetConsole, verifiedNativeLinks, readPolicy, readPlan, readGarm }) {
+  const {plan} = useRepositorySelection();
   const commissioned = Boolean(fleetConsole || fleetGeneration);
   const fixedAssignments=commissioned || verifiedNativeLinks;
   const [comparisonStale,setComparisonStale]=useState(false), [savedPolicy,setSavedPolicy]=useState(null);
@@ -50,6 +52,7 @@ export function BrokerPolicy({ fleetGeneration, fleetConsole, verifiedNativeLink
         : verifiedNativeLinks ? <p>Review the native registration in Add Server, then open <a href="#garm-management">Repository lifecycle</a> to link its verified pool.</p> : <RegisteredPools read={readGarm} policy={view.policy} disabled={busy||blocked} onAdd={repositories=>edit(()=>repositories)}/>}
       {view.policy.repositories.map((r,i)=>{const idleTotal=warmIdleDraftTotal(r.pools);const persisted=savedPolicy?.repositories.some(repo=>repo.id===r.id) && view.policy.repositories.findIndex(repo=>repo.id===r.id)===i;return <div className="card" key={i}>
         <h3>Repository row {i + 1}</h3>
+        {plan.filter(row=>row.registration===r.id).map(row=><strong key={row.id}>{row.owner}/{row.name} · selected for onboarding</strong>)}
         <label>GARM repository UUID<input required readOnly={fixedAssignments || persisted} value={r.id} onChange={e=>repo(i,'id',e.target.value)}/></label>
         <label>Scheduling priority<input type="number" min="0" max="1000000" required value={r.priority ?? 0} onChange={e=>repo(i,'priority',e.target.value===''?'':Number(e.target.value))}/></label>
         <label>Fairness weight<input type="number" min="1" max="4294967295" required value={r.weight} onChange={e=>repo(i,'weight',e.target.value===''?'':Number(e.target.value))}/></label>

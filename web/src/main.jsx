@@ -17,6 +17,7 @@ import "./style.css";
 import { OnboardingPreflight } from "./onboarding.jsx";
 import { GarmManagement } from "./garm-management.jsx";
 import { ScalingLimitsSummary } from "./scaling-limits.jsx";
+import { RepositorySelection } from "./repository-selection.jsx";
 import { RepositoryCatalog } from "./repository-catalog.jsx";
 import { repositoryCatalogNavigationAvailable } from "./repository-catalog-client.js";
 import { filterHosts } from "./host-filter.js";
@@ -76,6 +77,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
   const showRepositoryCatalog = repositoryCatalogNavigationAvailable(data.repository_catalog_available, readRepositoryCatalog);
   return (
     <MixPrefillProvider>
+      <RepositorySelection enabled={showRepositoryCatalog}>
       <aside className="sidebar">
         <Brand />
         <FleetNavigation catalog={showRepositoryCatalog} history={showCIHealth} sizing={showCISizing} managesRepos={data.garm_management_available || data.stock_repository_handoff_id || data.stock_repository_handoff_ids?.length || data.fleet_console || data.fleet_policy_generation} />
@@ -278,6 +280,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
           Inspect the original receipt in lifecycle and audit history when a change has an uncertain outcome.
         </footer>
       </main>
+      </RepositorySelection>
     </MixPrefillProvider>
   );
 }

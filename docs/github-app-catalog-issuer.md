@@ -1,12 +1,11 @@
 # Dedicated GitHub App catalog credential issuer
 
-This package is source-only and has no gateway startup, switch, job-observer
-credential, browser route, or mutation caller. It includes a scoped catalog
-API for a future reviewed caller, not an activated production catalog. The only
-upstream POST exchanges a short-lived App JWT for an installation credential.
+The [opt-in commissioning gateway catalog](github-repository-catalog.md)
+uses this issuer for admin reads. It has no job-observer or GARM authority.
+The only upstream POST exchanges a short-lived App JWT for an installation credential.
 No code registers repositories, edits pools, or changes scheduling.
 
-## Activation prerequisites (not implemented)
+## Configuration and qualification prerequisites
 
 - A separate GitHub.com App configured for repository **Metadata: read** only.
   Install it on one reviewed organization or user with **Only select

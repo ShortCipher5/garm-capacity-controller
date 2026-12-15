@@ -1,3 +1,4 @@
+import {matchesHandoff, useRepositorySelection} from "./repository-selection.jsx";
 import React, {useEffect, useMemo, useRef, useState} from "react";
 
 const states = {
@@ -722,6 +723,7 @@ function readStockHandoff(value, target, status) {
 }
 
 function StockRepositoryHandoff({target, blocked}) {
+  const {plan, setPlan} = useRepositorySelection();
   const token=useRef(null), active=useRef(null), epoch=useRef(0);
   const [review,setReview]=useState(null), [linked,setLinked]=useState(null), [approved,setApproved]=useState(false);
   const [busy,setBusy]=useState(false), [message,setMessage]=useState("");
@@ -739,6 +741,13 @@ function StockRepositoryHandoff({target, blocked}) {
     if(action==="review"&&!startedAt){setMessage("The review clock is unavailable.");return;}
     const controller=new AbortController(); active.current=controller;
     const timer=setTimeout(()=>controller.abort(),12000);
+    // Drop the prior association before a new handoff, even if it fails.
+    const selection = plan.map(row => {
+      const same = target.commissionedRepository ? row.registration === target.commissionedRepository :
+        row.handoffTarget === target.target_id;
+      return same ? {...row, registration:undefined, handoffTarget:undefined} : row;
+    });
+    setPlan(selection);
     setBusy(true);setReview(null);setLinked(null);setApproved(false);setMessage("");
     try {
       const body=stockRequestTarget(target);
@@ -758,6 +767,16 @@ function StockRepositoryHandoff({target, blocked}) {
       }else{
         if(action==="confirm" && ["link_id","repository_id","github_id","github_owner_id","owner","name","credential_id","credential_name","credential_updated_at","forge_endpoint"]
           .some(key=>view[key]!==valid.data[key]))throw Error();
+        // Bind only the exact checklist row present when this read began.
+        const match = selection.find(row => matchesHandoff(row, view));
+        setPlan(rows => rows.map(row => {
+          if (row === match) return {...row, registration:view.repository_id, handoffTarget:target.target_id};
+          if (row.registration === view.repository_id && !matchesHandoff(row, view)) {
+            const {registration, handoffTarget, ...identity} = row;
+            return identity;
+          }
+          return row;
+        }));
         setLinked(view);
       }
     }catch{
@@ -783,6 +802,8 @@ function StockRepositoryHandoff({target, blocked}) {
       <label><input type="checkbox" checked={approved} disabled={busy} onChange={e=>setApproved(e.target.checked)}/> I confirm this exact registration and GitHub identity.</label>
       <button type="button" disabled={busy||!approved} onClick={()=>send("confirm")}>Link or refresh verified repository</button>
     </>}
+    {linked && plan.length > 0 && <p>{plan.some(row => matchesHandoff(row, linked) && row.registration === linked.repository_id)
+      ? "Matched the selected GitHub identity." : "No current checklist match. Review the selected identity and check the link again."} <a href="#github-repository-catalog">Return to onboarding checklist</a></p>}
     {linked&&<p role="status">The controller link is recorded and the native registration was verified. Continue with disabled pool staging.</p>}
     {message&&<p role="status">{message}</p>}
   </section>;
