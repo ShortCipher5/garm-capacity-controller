@@ -8,6 +8,10 @@ import (
 )
 
 type Filter struct {
+	// IncidentWindow is an internal read projection. High-frequency allocation
+	// counters and unrelated planning events must not exhaust the monitor's
+	// bounded lifecycle page budget. Never set from an HTTP query parameter.
+	IncidentWindow                                                       bool
 	Coverage                                                             bool
 	Before                                                               int64
 	Limit                                                                int
@@ -78,6 +82,16 @@ func (a *Archive) Query(ctx context.Context, f Filter) (Page, error) {
 		args = append(args, filter.value)
 	}
 
+	if f.IncidentWindow {
+		if f.Until.IsZero() {
+			return Page{}, ErrInvalid
+		}
+		query += ` AND (kind IN ('preparing','prepared','preparation_failed','started','registered','terminated','cleanup','cleanup_failed','cleanup_verified','released')
+ OR (kind='sample' AND occurred>=? AND
+ ((job_id='' AND json_extract(CAST(payload AS TEXT),'$.pool') IS NOT NULL)
+ OR json_extract(CAST(payload AS TEXT),'$.sample.temp_bytes') IS NOT NULL)))`
+		args = append(args, f.Until.Add(-15*time.Minute).UnixNano())
+	}
 	if f.Coverage {
 		coverage, err := tx.QueryContext(ctx, `SELECT synthetic,count(*),sum(sampled),sum(completed) FROM (
  SELECT synthetic,repository,job_id,max(kind='sample') sampled,max(kind='completed') completed`+query+`

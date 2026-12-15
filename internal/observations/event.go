@@ -32,6 +32,7 @@ type Event struct {
 	RunID           string     `json:"run_id,omitempty"`
 	Attempt         int64      `json:"attempt,omitempty"`
 	JobID           string     `json:"job_id,omitempty"`
+	RunnerID        string     `json:"runner_id,omitempty"`
 	LogicalJob      string     `json:"logical_job,omitempty"`
 	Matrix          string     `json:"matrix,omitempty"`
 	Labels          []string   `json:"labels,omitempty"`
@@ -56,6 +57,15 @@ type Resources struct {
 }
 
 type Sample struct {
+	StorageScope         string `json:"storage_scope,omitempty"`
+	CPUBusyBP            *int64 `json:"cpu_busy_bp,omitempty"`
+	MemoryAvailableBytes *int64 `json:"memory_available_bytes,omitempty"`
+	MemoryTotalBytes     *int64 `json:"memory_total_bytes,omitempty"`
+	MemoryStallBP        *int64 `json:"memory_stall_bp,omitempty"`
+	IOStallBP            *int64 `json:"io_stall_bp,omitempty"`
+	OOMKills             *int64 `json:"oom_kills,omitempty"`
+	ThrottledNanos       *int64 `json:"throttled_nanos,omitempty"`
+
 	StorageTotalBytes      *int64   `json:"storage_total_bytes,omitempty"`
 	StorageAvailableBytes  *int64   `json:"storage_available_bytes,omitempty"`
 	StorageTotalInodes     *int64   `json:"storage_total_inodes,omitempty"`
@@ -154,7 +164,7 @@ func (d *Decision) valid() bool {
 	return true
 }
 
-var kinds = strings.Fields("queued decision reserved preparing prepared preparation_failed prepared_hit prepared_miss create_requested created started guest_ready registered available assigned execution_started completed cleanup cleanup_failed terminated released preparation_returned sample idle held unavailable withdrawn outage cleanup_verified")
+var kinds = strings.Fields("queued queue_observed superseded cancelled unserved registration_observed assignment_observed created_observed started_observed delete_observed process_retired placement create_authorized start_authorized delete_authorized decision reserved preparing prepared preparation_failed prepared_hit prepared_miss create_requested created started guest_ready registered available assigned execution_started completed cleanup cleanup_failed terminated released preparation_returned sample idle held unavailable withdrawn outage cleanup_verified")
 
 func (e Event) validate(now time.Time) error {
 	if e.Sequence != 0 || e.EventID == "" || e.Source == "" || !slices.Contains(kinds, e.Kind) || !slices.Contains([]string{"provider", "controller", "inferred"}, e.Confidence) {
@@ -169,13 +179,13 @@ func (e Event) validate(now time.Time) error {
 	if (e.JobID != "" && e.Repository == "") || (e.JobID == "" && e.RequestID == "" && e.Server == "" && e.Repository == "") || (e.Attempt > 0 && e.RunID == "") {
 		return ErrInvalid
 	}
-	if (e.Kind == "decision" || e.Kind == "queued" || e.Kind == "completed" || e.Kind == "execution_started") && e.JobID == "" {
+	if e.JobID == "" && slices.Contains([]string{"decision", "queued", "queue_observed", "cancelled", "superseded", "unserved", "completed", "execution_started"}, e.Kind) {
 		return ErrInvalid
 	}
 	if e.Kind == "cleanup_verified" && (e.RequestID == "" || e.Repository == "" || e.Server == "" || e.Pool == "" || e.Confidence != "provider") {
 		return ErrInvalid
 	}
-	for _, s := range []string{e.EventID, e.Source, e.Repository, e.Workflow, e.Revision, e.RunID, e.JobID, e.LogicalJob, e.Matrix, e.Profile, e.ProfileRevision, e.Group, e.Server, e.Pool, e.RequestID, e.Result} {
+	for _, s := range []string{e.EventID, e.Source, e.Repository, e.Workflow, e.Revision, e.RunID, e.JobID, e.LogicalJob, e.Matrix, e.RunnerID, e.Profile, e.ProfileRevision, e.Group, e.Server, e.Pool, e.RequestID, e.Result} {
 		if !validText(s) {
 			return ErrInvalid
 		}
@@ -187,6 +197,28 @@ func (e Event) validate(now time.Time) error {
 		return ErrInvalid
 	}
 	if s := e.Sample; s != nil {
+		if !validCounts(s.CPUBusyBP, s.MemoryTotalBytes, s.MemoryAvailableBytes, s.MemoryStallBP, s.IOStallBP, s.OOMKills, s.ThrottledNanos) {
+			return ErrInvalid
+		}
+		for _, bp := range []*int64{s.CPUBusyBP, s.MemoryStallBP, s.IOStallBP} {
+			if bp != nil && *bp > 10000 {
+				return ErrInvalid
+			}
+		}
+		if s.MemoryTotalBytes != nil && *s.MemoryTotalBytes == 0 || s.MemoryAvailableBytes != nil && (s.MemoryTotalBytes == nil || *s.MemoryAvailableBytes > *s.MemoryTotalBytes) {
+			return ErrInvalid
+		}
+		if s.StorageScope != "" && s.StorageScope != "root" && s.StorageScope != "runner" {
+			return ErrInvalid
+		}
+		if s.StorageScope != "" || s.CPUBusyBP != nil || s.MemoryTotalBytes != nil || s.MemoryStallBP != nil || s.IOStallBP != nil {
+			if e.Server == "" || e.JobID != "" || s.StorageScope == "root" && e.Pool != "" || s.StorageScope == "runner" && e.Pool == "" {
+				return ErrInvalid
+			}
+		}
+		if s.StorageScope != "" && s.StorageTotalBytes == nil && s.StorageTotalInodes == nil {
+			return ErrInvalid
+		}
 		if s.StorageTotalBytes != nil || s.StorageAvailableBytes != nil || s.StorageTotalInodes != nil || s.StorageAvailableInodes != nil {
 			if e.Server == "" || e.JobID != "" || !validCounts(s.StorageTotalBytes, s.StorageAvailableBytes, s.StorageTotalInodes, s.StorageAvailableInodes) {
 				return ErrInvalid

@@ -17,6 +17,10 @@ import (
 // DirJobHistoryRow is an original job sighting. A still-unfinished entry
 // describes its last recorded assignment, never current runner occupancy.
 type DirJobHistoryRow struct {
+	// Populated only for the opt-in observation projection. Never carried on
+	// the job-usage dashboard or used to construct an execution request.
+	RequestKey, Pool                                                   string
+	Points                                                             []cihealth.AllocationCounterPoint
 	GroupID                                                            string
 	Timeline                                                           map[string]time.Time
 	Authorization, Bootstrap, Cleanup, Charged, Assignment, Retirement *time.Duration
@@ -89,6 +93,16 @@ GROUP BY 1,2 ORDER BY max(rtrim(json_extract(e.payload,'$.observed_at'),'Z')) DE
 // allocation and execution plan for a positively authorized repository/workflow.
 // Retirement never deletes these records. Conflicting originals are omitted.
 func (s *SQLiteStore) GuardedDirJobHistory(ctx context.Context, scope cihealth.TrendScope, repo demandrepair.CIRepository, through time.Time) ([]DirJobHistoryRow, bool, error) {
+	return s.guardedDirJobHistory(ctx, scope, repo, through, false)
+}
+
+// GuardedDirJobEvidence retains original identity and only those counter
+// points which survived the same single-incarnation allocation validation.
+func (s *SQLiteStore) GuardedDirJobEvidence(ctx context.Context, scope cihealth.TrendScope, repo demandrepair.CIRepository, through time.Time) ([]DirJobHistoryRow, bool, error) {
+	return s.guardedDirJobHistory(ctx, scope, repo, through, true)
+}
+
+func (s *SQLiteStore) guardedDirJobHistory(ctx context.Context, scope cihealth.TrendScope, repo demandrepair.CIRepository, through time.Time, capture bool) ([]DirJobHistoryRow, bool, error) {
 	if scope.Source == "" || scope.WorkflowID <= 0 || scope.RepositoryID <= 0 || scope.RepositoryID != repo.GitHubID || repo.GarmID == "" || through.IsZero() {
 		return nil, false, ErrGuardedDirLifecycle
 	}
@@ -214,8 +228,13 @@ func (s *SQLiteStore) GuardedDirJobHistory(ctx context.Context, scope cihealth.T
 					row.Profile, row.Revision = profile.SizeProfile, profile.Sequence
 				}
 			}
+			var points *[]cihealth.AllocationCounterPoint
+			if capture {
+				row.RequestKey, row.Pool = key, a.GARMPoolID
+				points = &row.Points
+			}
 			if countersInstalled {
-				row.Usage, err = dirAllocationUsage(ctx, tx, key, original, fact)
+				row.Usage, err = dirAllocationUsage(ctx, tx, key, original, fact, points)
 				if err != nil {
 					return err
 				}

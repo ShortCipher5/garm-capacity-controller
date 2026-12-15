@@ -24,6 +24,7 @@ import (
 )
 
 type writerFleetDashboardConfig struct {
+	Capture                    *fleetCaptureConfig            `json:"capture_observations,omitempty"`
 	ObservationsDirectory      string                         `json:"observations_directory,omitempty"`
 	Incidents                  *adminview.IncidentConfig      `json:"incidents,omitempty"`
 	CommissioningConsoleOrigin string                         `json:"commissioning_console_origin,omitempty"`
@@ -131,6 +132,13 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		}
 	}
 	var archive *observations.Archive
+	var capture *fleetCapture
+	if settings := cfg.FleetDashboard.Capture; settings != nil {
+		if cfg.FleetDashboard.ObservationsDirectory == "" || !settings.valid() || len(settings.Workflows) > 0 && (usage != nil || cfg.GuardedDirJobs == nil || jobs == nil) {
+			return nil, errConfig
+		}
+		capture = &fleetCapture{config: *settings, store: store, current: current}
+	}
 	started := false
 	if dir := cfg.FleetDashboard.ObservationsDirectory; dir != "" {
 		archive, err = observations.Open(dir, activation.Spec.LineageID, false)
@@ -140,6 +148,19 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		defer func() {
 			if !started {
 				archive.Close()
+			}
+		}()
+	}
+	if capture != nil {
+		// Only the producer receives a writable handle. HTTP queries and
+		// monitor evaluations retain their physically read-only connection.
+		capture.archive, err = observations.Open(cfg.FleetDashboard.ObservationsDirectory, activation.Spec.LineageID, true)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if !started {
+				capture.archive.Close()
 			}
 		}()
 	}
@@ -224,7 +245,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 	commissioned := cfg.GuardedDirRollout != nil && cfg.GuardedDirRollout.CommissionedLiveReady()
 	historyReady := make(chan struct{})
 	if usage == nil && cfg.GuardedDirJobs != nil {
-		snapshot, sizing, stopHistory, err = startDirFleetHistory(ctx, srv, jobs, historyReady)
+		snapshot, sizing, stopHistory, err = startDirFleetHistory(ctx, srv, jobs, historyReady, capture)
 		if err != nil {
 			return nil, err
 		}
@@ -250,13 +271,24 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			dashboard.WatchIncidents(monitorCtx, current)
 		}
 	}()
+	hostCaptureDone := make(chan struct{})
+	go func() {
+		defer close(hostCaptureDone)
+		if capture != nil && capture.config.HostOS {
+			capture.watchHosts(monitorCtx)
+		}
+	}()
 	started = true
 	return func() {
 		if archive != nil {
 			defer archive.Close()
 		}
+		if capture != nil {
+			defer capture.archive.Close()
+		}
 		cancel()
 		<-done
+		<-hostCaptureDone
 		stop()
 		stopFleetHistory()
 		stopHistory()

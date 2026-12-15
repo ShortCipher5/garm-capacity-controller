@@ -19,7 +19,8 @@ import (
 // An entry describes an already reviewed read route. None of these values
 // come from the remote response, a browser request, or discovered defaults.
 type remoteRunnerDiskConfiguration struct {
-	Routes []remoteRunnerDiskRouteConfiguration `json:"routes"`
+	Archive *diskArchiveConfig                   `json:"archive,omitempty"`
+	Routes  []remoteRunnerDiskRouteConfiguration `json:"routes"`
 }
 
 type remoteRunnerDiskRouteConfiguration struct {
@@ -98,6 +99,9 @@ func preflightRemoteRunnerDiskRoutes(allowed bool, cfg *remoteRunnerDiskConfigur
 		return nil, nil
 	}
 	if !allowed || cfg == nil || len(cfg.Routes) == 0 || len(cfg.Routes) > 8 {
+		return nil, errRemoteRunnerDiskConfig
+	}
+	if cfg.Archive != nil && !cfg.Archive.valid(cfg.Routes) {
 		return nil, errRemoteRunnerDiskConfig
 	}
 	routes := make([]reviewedRemoteRunnerDiskRoute, 0, len(cfg.Routes))

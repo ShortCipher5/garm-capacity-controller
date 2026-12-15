@@ -59,7 +59,7 @@ func incidentAdvice(rule string) (string, string) {
 		return "critical", "Inspect filesystem headroom and original owners. Preserve unresolved charges."
 	case strings.Contains(rule, "pressure"):
 		return "warning", "Compare measured demand and reservations before increasing concurrency."
-	case strings.Contains(rule, "allocation") || strings.Contains(rule, "provisioning") || strings.Contains(rule, "prepar") || strings.Contains(rule, "registration"):
+	case strings.Contains(rule, "Provisioning terminal") || strings.Contains(rule, "allocation") || strings.Contains(rule, "provisioning") || strings.Contains(rule, "prepar") || strings.Contains(rule, "registration"):
 		return "critical", "Inspect the original allocation, provider receipts and registration status."
 	case strings.Contains(rule, "idle"):
 		return "warning", "Check eligible stock pool targets, active assignments and registrations."
@@ -73,6 +73,10 @@ func incidentAdvice(rule string) (string, string) {
 // has elapsed. Replayed observations of one operation count only once.
 func (r *IncidentReport) nativeFailures(now time.Time, events []Event, out map[signal]bool) {
 	since := now.Add(-30 * time.Minute)
+	pending := make(map[string]time.Time, len(r.PendingProvision))
+	for id, at := range r.PendingProvision {
+		pending[id] = at
+	}
 	recent := map[string]time.Time{}
 	for id, seen := range r.Outcomes {
 		if seen.After(since) {
@@ -81,6 +85,7 @@ func (r *IncidentReport) nativeFailures(now time.Time, events []Event, out map[s
 	}
 	events = append([]Event{}, events...)
 	sort.Slice(events, func(i, j int) bool { return events[i].Sequence < events[j].Sequence })
+	previousSequence := r.LastSequence
 	gap := len(events) == 0 || events[len(events)-1].Sequence < r.LastSequence
 	for _, e := range events {
 		if e.Sequence <= r.LastSequence {
@@ -94,26 +99,78 @@ func (r *IncidentReport) nativeFailures(now time.Time, events []Event, out map[s
 			gap = true
 			continue
 		}
-		if e.Kind != "native_operation_recorded" || !e.At.After(since) {
+		if e.Kind != "native_operation_recorded" {
 			continue
 		}
 		id, state, ok := strings.Cut(e.RequestKey, ":")
-		if _, err := hex.DecodeString(id); err != nil || !ok || len(id) != 64 || (state != "failed" && state != "succeeded") {
+		if _, err := hex.DecodeString(id); err != nil || !ok || len(id) != 64 || (state != "failed" && state != "succeeded" && state != "accepted" && state != "unknown") {
 			gap = true
+			continue
+		}
+		if state == "accepted" || state == "unknown" {
+			if _, tracked := pending[id]; !tracked {
+				if len(pending) >= 256 {
+					r.ProvisionOverflow = true
+					gap = true
+					continue
+				}
+				pending[id] = e.At
+			}
+			continue
+		}
+		delete(pending, id)
+		if !e.At.After(since) {
 			continue
 		}
 		if state == "failed" {
 			recent[id] = e.At
+			if r.LastProvisionFailure == nil || e.At.After(*r.LastProvisionFailure) {
+				at := e.At
+				r.LastProvisionFailure = &at
+			}
+		} else if r.LastProvisionSuccess == nil || e.At.After(*r.LastProvisionSuccess) {
+			at := e.At
+			r.LastProvisionSuccess = &at
 		}
 	}
 	if gap {
 		r.AuditGap = &now
 	}
-	r.Outcomes = recent
-	out[signal{"Fleet", "Audit coverage gap"}] = gap
-	if len(recent) >= 2 || r.AuditGap == nil || !r.AuditGap.After(since) {
-		out[signal{"Fleet", "Repeated provisioning failures in 30 min"}] = len(recent) >= 2
+	r.PendingProvision = pending
+	missing := false
+	for _, at := range pending {
+		if now.Sub(at) >= 15*time.Minute {
+			missing = true
+			break
+		}
 	}
+	if missing || !gap && !r.ProvisionOverflow {
+		out[signal{"Fleet", "Provisioning terminal evidence missing"}] = missing
+	}
+	if r.ProvisionOverflow {
+		out[signal{"Fleet", "Provisioning evidence coverage exhausted"}] = true
+	}
+	r.Outcomes = recent
+	if gap || r.LastSequence > previousSequence || r.AuditGap == nil {
+		out[signal{"Fleet", "Audit coverage gap"}] = gap
+	}
+	key := signal{"Fleet", "Repeated provisioning failures in 30 min"}
+	if len(recent) >= 2 {
+		out[key] = true
+		return
+	}
+	// Silence, an expired rolling window and a restart cannot prove the
+	// provider recovered. Require an explicit newer success after the last
+	// failure and any coverage gap, including journals from older versions.
+	if gap || missing || r.ProvisionOverflow || r.LastProvisionSuccess == nil || r.LastProvisionFailure != nil && !r.LastProvisionSuccess.After(*r.LastProvisionFailure) || r.AuditGap != nil && !r.LastProvisionSuccess.After(*r.AuditGap) {
+		return
+	}
+	for _, row := range r.Rows {
+		if row.Scope == key.Scope && row.Rule == key.Rule && row.Recovered == nil && !r.LastProvisionSuccess.After(row.Opened) {
+			return
+		}
+	}
+	out[key] = false
 }
 
 func (h *Handler) monitorSignals(ctx context.Context, now time.Time, view Overview, s admission.SQLiteSnapshot, out map[signal]bool, evidence map[signal]string) {
@@ -149,7 +206,7 @@ func (h *Handler) monitorSignals(ctx context.Context, now time.Time, view Overvi
 	if h.observations != nil {
 		var events []observations.Event
 		synthetic := false
-		filter := observations.Filter{Limit: observations.MaxBatch, From: now.Add(-24 * time.Hour), Until: now, Synthetic: &synthetic}
+		filter := observations.Filter{IncidentWindow: true, Limit: observations.MaxBatch, From: now.Add(-24 * time.Hour), Until: now, Synthetic: &synthetic}
 		complete := false
 		for i := 0; i < 16; i++ {
 			page, err := h.observations.Query(ctx, filter)

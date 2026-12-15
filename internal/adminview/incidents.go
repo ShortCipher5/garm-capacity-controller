@@ -54,15 +54,19 @@ type DiskSample struct {
 	Inodes   string    `json:"inodes"`
 }
 type IncidentReport struct {
-	LocalPreview    []uint64             `json:"local_preview,omitempty"`
-	IntervalSeconds int64                `json:"interval_seconds"`
-	LastSuccess     *time.Time           `json:"last_success,omitempty"`
-	LastGap         *time.Time           `json:"last_gap,omitempty"`
-	LastFailure     *time.Time           `json:"last_failure,omitempty"`
-	LastSequence    int64                `json:"last_sequence,omitempty"`
-	AuditGap        *time.Time           `json:"audit_gap,omitempty"`
-	Outcomes        map[string]time.Time `json:"native_failures,omitempty"`
-	Failures        map[string]time.Time `json:"failure_observations,omitempty"`
+	PendingProvision     map[string]time.Time `json:"pending_provision,omitempty"`
+	ProvisionOverflow    bool                 `json:"provision_overflow,omitempty"`
+	LocalPreview         []uint64             `json:"local_preview,omitempty"`
+	IntervalSeconds      int64                `json:"interval_seconds"`
+	LastSuccess          *time.Time           `json:"last_success,omitempty"`
+	LastGap              *time.Time           `json:"last_gap,omitempty"`
+	LastFailure          *time.Time           `json:"last_failure,omitempty"`
+	LastSequence         int64                `json:"last_sequence,omitempty"`
+	LastProvisionFailure *time.Time           `json:"last_provision_failure,omitempty"`
+	LastProvisionSuccess *time.Time           `json:"last_provision_success,omitempty"`
+	AuditGap             *time.Time           `json:"audit_gap,omitempty"`
+	Outcomes             map[string]time.Time `json:"native_failures,omitempty"`
+	Failures             map[string]time.Time `json:"failure_observations,omitempty"`
 
 	Omitted int          `json:"omitted,omitempty"`
 	Samples []DiskSample `json:"samples,omitempty"`
@@ -119,6 +123,7 @@ func (m *IncidentMonitor) Report() IncidentReport {
 	out := m.report
 	out.Failures = nil
 	out.Outcomes = nil
+	out.PendingProvision = nil
 	if len(out.Rows) > 256 {
 		out.Omitted = len(out.Rows) - 256
 		out.Rows = out.Rows[out.Omitted:]

@@ -1,0 +1,60 @@
+# Automatic fleet observations
+
+These optional producers reuse existing observations. They perform no GitHub or server requests, create no approvals and have no power to start, remove or release a runner. No pilot change is required.
+
+## Writer setup
+
+For a separately approved installation, initialize a private [observation archive](fleet-observations.md) with the active writer lineage. Review retention and the full fleet reader audience before enabling capture. The archive has an independent historical lifetime. Removing a workflow from capture stops new collection after reconfiguration. It does not erase an approved historical record.
+
+Set `fleet_dashboard.observations_directory` to that archive. Add this example member under `fleet_dashboard`, substituting only approved numeric GitHub identities.
+
+```json
+{
+  "capture_observations": {
+    "host_os": true,
+    "workflows": [
+      {"repository_id": 10, "workflow_id": 20},
+      {"repository_id": 11, "workflow_id": 21}
+    ]
+  }
+}
+```
+
+Either source can run alone. Up to 64 distinct repository and workflow pairs may be selected. Workflow capture requires the guarded DIR fleet history reader and its existing approved enrollment. It cannot be enabled on the scoped usage path. The controller checks the exact source, workflow lease and active writer before committing. The dashboard keeps a physically read-only archive connection. The producer owns a separate writable connection.
+
+The [writer producer](../cmd/capacity-tier1-writer/fleet_capture_linux.go) runs after existing authorized history polls. It reconciles up to 64 recent original assignments per matching workflow under a three-second collection deadline. A later poll can supply completion and independently verified release. Each transaction accepts up to 256 events. A repeated event keeps its first observation time. Changed content at the same identity conflicts. Source windows, missing leases, quota eviction and interruptions can leave gaps. Check the writer log for incomplete capture. A workflow with no current positive lease cannot supply additional history.
+
+| Observation | How to interpret it |
+| --- | --- |
+| `queue_observed`, `queued`, `cancelled` | The GitHub observer can see a queued job and a confirmed cancellation, including a job that never started. The normal list endpoint cannot establish exact arrival. Only an explicit transition yields `queued`. A workflow sighting alone cannot prove eligibility for this fleet. |
+| `reserved`, `placement` | The first requires one original lane reservation matching repository, workflow definition and job. The second is the original allocation binding. A runner receiving another job cannot transfer the original demand's reservation time to that job. |
+| `create_authorized`, `start_authorized`, `delete_authorized` | Writer permission only. Never substitute these for machine, process or deletion events. |
+| `created_observed`, `started_observed`, `registration_observed`, `assignment_observed`, `delete_observed` | Times the corresponding observations were made or recorded. In particular a stock registration sighting does not establish when GitHub registration became effective. |
+| `execution_started`, `completed` | Exact GitHub assignment and completion on the original runner. The archive preserves numeric repository, definition, run, attempt, job and runner IDs, original request, pool, host, group and known original profile revision. |
+| `process_retired`, `released` | Verified retained process termination and independently matched original absence and capacity release receipt. An absent row cannot supply either. |
+
+Read **Job archive** for one exact job. Compare queue sightings to execution, then creation and registration sightings to the assignment. A long execution with short setup merits workflow review. A late first registration observation with short execution warrants checking runner startup and observer freshness. Never add overlapping intervals to compute total elapsed time. A missing or reversed pair has no measured duration.
+
+Counter points are projected only for a completed, validated single-incarnation allocation window. CPU seconds are cumulative. Millicores are successive interval averages. RAM and used disk are sampled bytes. OOM kills and throttle nanoseconds are counters where available. Sample timestamps are read completions. The allocation includes runner overhead. Samples do not establish a process-only peak. Acquisition brackets, missing edges and short spikes limit sizing confidence. No revision, logical job, matrix leg, guest readiness, exact registration instant or availability time is reconstructed from current policy.
+
+## Signed host history and runner storage
+
+With `host_os` enabled and a separately configured signed host roster, a one-minute worker rechecks the latest three minutes of validated fleet history. Host binding sequence separates reused server aliases. `sample.cpu_busy_bp`, `memory_stall_bp` and `io_stall_bp` use basis points. Memory totals and available memory use bytes. `storage_scope=root` carries only the signed OS root readings. Clock-ahead samples are skipped. A missing roster, unknown signal or failed read supplies no gauge. The current signed OS wire lacks swap and root inode measurements.
+
+A gateway already approved to use the reviewed runner disk coordinator may separately set `remote_runner_disk.archive` to an object containing `directory` and `lineage`. Use a private preinitialized archive. The [gateway capture](../cmd/capacity-gateway/disk_archive_linux.go) samples verified cached readings every 15 seconds while review and sample deadlines remain current. It records runner bytes and inodes with `storage_scope=runner` and a source digest scoped to host, boot and ext4 device. Select one route per device. Duplicate routes to the same device fail review. Never sum root and runner capacity. No mount custody, new probe, active writer gateway mode or ZFS qualification is enabled by archive capture.
+
+Do not share files across isolated roles. Separate archives require separately authorized evidence transfer for joint review. The existing sender's mount custody requirements still apply. A rise in used filesystem space without independent instance, scratch, image or cache accounting remains unattributed. No file deletion is authorized.
+
+## Monitor continuity and rollback
+
+The writer journal remembers accepted and unknown native operations through restart. An operation lacking a terminal observation after 15 minutes is flagged. A newer success is required for recovery from a burst of failures once the rolling count has fallen. Quiet polls, acknowledgement and replay cannot prove recovery. Up to 256 unresolved claims are tracked privately. Overflow raises a persistent coverage warning requiring independent investigation. Incident queries retain the lifecycle window and restrict high-frequency samples to relevant storage and temporary-space readings in the latest 15 minutes. A gap or a stale feed can leave an earlier alert unresolved.
+
+Use the [existing snapshot and verification procedure](fleet-observations.md#read-and-maintain) before an approved upgrade. There is no new ledger schema or automatic migration. Older archive readers can reject new event kinds. Preserve the archive separately and remove the capture and archive settings before rolling back an older reader. Never reactivate a recovery copy.
+
+## Isolated evidence
+
+* `TestFleetCaptureOriginalLifecycle` reopens SQLite after each delivery, repeats unchanged input, receives counters and completion later, then receives exactly one release. `TestCaptureExpiryLeaseConflictAndMonitorProjection` checks revocation immediately before commit, changed event rejection and the monitor projection.
+* `TestFleetCaptureHostScopeAndClocks` keeps zero free bytes distinct from absence and rejects a future clock. `TestDiskArchiveVerifiedCacheAndAliases` checks shared-device rejection, replay, expiry and zero free inodes.
+* `TestIncidentAcceptedAndMissingTerminalAcrossRestart` reopens the journal on every observation. Failures at T and T+1s precede acceptance at T+2s. At T+40m the repeated stale row supplies no recovery. At T+41m a matching successful terminal receipt resolves the missing evidence. The fixture expects zero false recoveries.
+
+These checks use disposable fixtures. No deployed source, mount, credentials or workflow was tested.

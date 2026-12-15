@@ -15,7 +15,7 @@ import (
 
 // Use the existing exact GitHub repository enrollment. Read-only observations
 // never provision runners or advance a retirement and share no writer token.
-func startDirFleetHistory(ctx context.Context, srv *tier1writer.Server, jobs *demandobserver.FleetJobSources, ready <-chan struct{}) (*adminview.CIHealthSnapshot, *adminview.CISizingSnapshot, func(), error) {
+func startDirFleetHistory(ctx context.Context, srv *tier1writer.Server, jobs *demandobserver.FleetJobSources, ready <-chan struct{}, capture *fleetCapture) (*adminview.CIHealthSnapshot, *adminview.CISizingSnapshot, func(), error) {
 	if jobs == nil || srv == nil {
 		return nil, nil, nil, errConfig
 	}
@@ -89,6 +89,9 @@ func startDirFleetHistory(ctx context.Context, srv *tier1writer.Server, jobs *de
 					interval = 4 * time.Minute
 				} else {
 					continuations[batch] = cycle.ActiveContinuation()
+					if capture != nil && len(capture.config.Workflows) > 0 {
+						capture.recordCycle(life, source, cycle)
+					}
 					publishDirFleetSizing(life, srv.Store(), source, sizing, time.Now().UTC())
 				}
 				batch++

@@ -1,6 +1,7 @@
 package observations
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -137,6 +138,20 @@ func (a *Archive) Close() error { return a.db.Close() }
 // Import commits an entire batch or none. An empty batch performs expiry on
 // quiet sites. Identity collisions never replace previously observed facts.
 func (a *Archive) Import(ctx context.Context, events []Event) (int, error) {
+	return a.appendBatch(ctx, events, nil)
+}
+
+// Capture is for supervised producers replaying a bounded source window.
+// It skips expired evidence and rechecks the independent source permission
+// immediately before commit. Operator JSONL import remains strictly atomic.
+func (a *Archive) Capture(ctx context.Context, events []Event, current func() bool) (int, error) {
+	if current == nil || !current() {
+		return 0, ErrArchive
+	}
+	return a.appendBatch(ctx, events, current)
+}
+
+func (a *Archive) appendBatch(ctx context.Context, events []Event, current func() bool) (int, error) {
 	if !a.writable || len(events) > MaxBatch {
 		return 0, ErrInvalid
 	}
@@ -153,6 +168,9 @@ func (a *Archive) Import(ctx context.Context, events []Event) (int, error) {
 	cutoff := now.AddDate(0, 0, -days)
 	inserted := 0
 	for _, e := range events {
+		if current != nil && e.OccurredAt.Before(cutoff) {
+			continue
+		}
 		if e.validate(now) != nil || e.OccurredAt.Before(cutoff) {
 			return 0, ErrInvalid
 		}
@@ -164,7 +182,25 @@ func (a *Archive) Import(ctx context.Context, events []Event) (int, error) {
 		err = tx.QueryRowContext(ctx, "SELECT payload=? FROM events WHERE source=? AND event_id=?", payload, e.Source, e.EventID).Scan(&same)
 		if err == nil {
 			if !same {
-				return 0, ErrConflict
+				// A later approved poll can witness the same provider endpoint
+				// again. Preserve the first recorded observation time. Any
+				// different identity, value or occurrence remains a conflict.
+				if current == nil {
+					return 0, ErrConflict
+				}
+				var previous []byte
+				var old Event
+				if err := tx.QueryRowContext(ctx, "SELECT payload FROM events WHERE source=? AND event_id=?", e.Source, e.EventID).Scan(&previous); err != nil {
+					return 0, err
+				}
+				if json.Unmarshal(previous, &old) != nil {
+					return 0, ErrArchive
+				}
+				e.ObservedAt = old.ObservedAt
+				samePayload, err := json.Marshal(e)
+				if err != nil || !bytes.Equal(previous, samePayload) {
+					return 0, ErrConflict
+				}
 			}
 			continue
 		}
@@ -201,6 +237,9 @@ func (a *Archive) Import(ctx context.Context, events []Event) (int, error) {
 		if _, err := tx.ExecContext(ctx, "UPDATE settings SET removed=removed+?", removed); err != nil {
 			return 0, err
 		}
+	}
+	if current != nil && !current() {
+		return 0, ErrArchive
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err

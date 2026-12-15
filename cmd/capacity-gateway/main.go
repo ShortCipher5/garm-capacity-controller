@@ -416,6 +416,14 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 	if err != nil {
 		return err
 	}
+	if remoteDisk != nil && config.RemoteRunnerDisk.Archive != nil {
+		stopArchive, err := startDiskArchive(ctx, config.RemoteRunnerDisk, remoteDisk)
+		if err != nil {
+			remoteDisk.Close()
+			return err
+		}
+		defer stopArchive()
+	}
 	sources := adminStartupSources{ciHealth: ciSnapshot}
 	if config.Admin != nil && config.Admin.EnableRepositoryCatalog {
 		sources.repositoryCatalogGatewayTLS = tlsConfig
