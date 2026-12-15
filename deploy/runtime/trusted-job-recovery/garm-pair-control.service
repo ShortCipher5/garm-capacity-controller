@@ -1,0 +1,29 @@
+[Unit]
+Description=Private disposable GARM pair qualification control
+After=network-online.target
+RequiresMountsFor=/var/lib/garm-pair /run/garm-qualification /etc/garm-qualification
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+UMask=0077
+ExecStart=/usr/bin/python3 -I -B /opt/garm-pair/deploy/runtime/trusted-job-recovery/pair_control.py
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ReadWritePaths=/var/lib/garm-pair /run/garm-qualification
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target

@@ -56,6 +56,7 @@ func checkTurnoverWitness(t *testing.T, x *tier1writer.UnattendedFixture, receip
 		t.Fatal(err)
 	}
 	revision := strings.Repeat("1", 40)
+	mode := "--turnover"
 	duplicate := false
 	run := func(valid, alter bool) {
 		t.Helper()
@@ -71,12 +72,23 @@ func checkTurnoverWitness(t *testing.T, x *tier1writer.UnattendedFixture, receip
 		if err := os.WriteFile(file, raw, 0600); err != nil {
 			t.Fatal(err)
 		}
-		out, err := exec.CommandContext(t.Context(), reviewer, "--turnover", path, file, revision, hex.EncodeToString(pub), hex.EncodeToString(sig)).CombinedOutput()
-		if (err == nil) != valid || valid && strings.Count(string(out), "release_sequence=") != 3 || !valid && strings.Contains(string(out), "verified") {
+		out, err := exec.CommandContext(t.Context(), reviewer, mode, path, file, revision, hex.EncodeToString(pub), hex.EncodeToString(sig)).CombinedOutput()
+		if (err == nil) != valid || valid && strings.Count(string(out), "release_sequence") != len(items) || !valid && strings.Contains(string(out), "verified") {
 			t.Fatalf("valid=%v err=%v: %s", valid, err, out)
 		}
 	}
 	run(true, false)
+	all := items
+	items = all[1:]
+	run(false, false) // two originals can never satisfy the full gate
+	mode = "--pair"
+	run(true, false)
+	run(false, true)
+	items = all[:2]
+	run(false, false) // later activity outside the trial
+	items = all
+	run(false, false)
+	mode = "--turnover"
 	run(false, true)
 	duplicate = true
 	run(false, false)
