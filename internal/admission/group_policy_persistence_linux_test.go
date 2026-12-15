@@ -74,3 +74,30 @@ func TestUnusableGroupPolicyCannotBeReopenedOrPublishedAsBackup(t *testing.T) {
 		})
 	}
 }
+
+func TestPlacementPolicyLegacyEdits(t *testing.T) {
+	ctx := t.Context()
+	s := sqliteFixtureStore(t, fixture(time.Now()), true)
+	p, err := s.BrokerPolicy(ctx)
+	if err != nil || p.Placement != "" {
+		t.Fatal(p, err)
+	}
+	p.Placement = "unknown"
+	if !errors.Is(s.ReplaceBrokerPolicy(ctx, p), ErrDenied) {
+		t.Fatal("invalid strategy accepted")
+	}
+	for _, step := range []struct{ edit, want string }{
+		{PlacementPreserveSoleFits, PlacementPreserveSoleFits},
+		{"", PlacementPreserveSoleFits},
+		{PlacementDefault, PlacementDefault},
+	} {
+		p.Placement = step.edit
+		if err = s.ReplaceBrokerPolicy(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		p, err = s.BrokerPolicy(ctx)
+		if err != nil || p.Placement != step.want {
+			t.Fatal(p, err)
+		}
+	}
+}
