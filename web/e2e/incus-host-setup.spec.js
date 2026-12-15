@@ -1195,3 +1195,54 @@ test("selected GitHub repositories reach a group draft only through matching nat
   await expect(policy.getByText("Save capacity policy",{exact:true})).toBeDisabled();
   for(const pool of pools) await expect(policy.getByLabel("Pool "+pool,{exact:true})).toBeChecked();
 });
+
+test("resume from journal, inspect the platform and distinguish connector from enrollment",async({page})=>{
+  const attempt={target_id:target.target_id,review_digest:digest,status:"verified"};
+  const connector_profile="fixture-project";
+  const requests=[];
+  await page.route("**/admin/api/v1/incus-setup",route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[{
+      ...target,connector_profile,last_attempt:attempt,recent_attempts:[attempt]
+    }]}});
+    requests.push(route.request().postDataJSON());
+    return route.fulfill({json:{target_id:target.target_id,connector_profile,connector_route:"authenticated_same_daemon",
+      workflow:{verify:{state:"verified"},prerequisites:{state:"complete"},enrollment:{state:"verified"}},
+      report:{outcome:"observed",state:"configured",incus_preflight_reason:"configured_preserve",server_version:"6.0.4",placement_eligible:false}}});
+  });
+  const panel=await open(page);
+  await panel.getByText("Recent Incus installation attempts (1)").click();
+  await expect(panel.getByText(digest,{exact:true})).toBeVisible();
+  await inspect(panel);
+  await expect(panel.getByText("Resume at Host enrollment")).toBeVisible();
+  await expect(panel.getByText(/Connector check only/)).toBeVisible();
+  await expect(panel.getByText(/Debian 13 and systemd checks passed/)).toBeVisible();
+  await panel.getByRole("link",{name:/Inspect CPU/}).click();
+  await expect(page.getByRole("button",{name:"Load approved SSH targets"})).toBeVisible();
+  expect(requests).toEqual([{target_id:target.target_id,action:"inspect"}]);
+});
+
+test("stock setup loses approval on expiry and compares package versions on reinspection",async({page})=>{
+  let observations=0;
+  await page.route("**/admin/api/v1/incus-setup",route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[target]}});
+    expect(route.request().postDataJSON()).toEqual({target_id:target.target_id,action:"inspect"});
+    return route.fulfill({json:{target_id:target.target_id,review_digest:digest,
+      report:{outcome:"observed",state:"missing",server_version:"6.0."+ ++observations,placement_eligible:false}}});
+  });
+  const panel=await open(page);
+  await inspect(panel);
+  await panel.getByRole("checkbox").check();
+  const apply=panel.getByRole("button",{name:"Apply reviewed Incus setup"});
+  await expect(apply).toBeEnabled();
+  await page.evaluate(()=>{
+    const expired=Date.now()+301000;
+    Date.now=()=>expired;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await expect(apply).toHaveCount(0);
+  await expect(panel.getByText(/Setup review expired/)).toBeVisible();
+  await inspect(panel);
+  await expect(panel.getByText(/Changed since previous inspection · Version/)).toBeVisible();
+  await expect(apply).toBeDisabled();
+  expect(observations).toBe(2);
+});

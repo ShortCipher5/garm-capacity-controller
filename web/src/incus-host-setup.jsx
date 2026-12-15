@@ -18,7 +18,7 @@ const cleanBaselineSummary = {
   manual_review:"Existing, partial or uncertain Incus state was observed. Preserve it and review the host manually.",
   unsupported:"This host does not match the supported clean baseline. Preserve it; guided initialization is not offered.",
 };
-const cleanReviewLimitMs = 5 * 60 * 1000;
+const setupReviewLimitMs = 5 * 60 * 1000;
 const unresolvedHoldCode = "unresolved_installation_hold";
 const holdMessage = "Installation on hold: an earlier installation outcome is unknown. You can inspect this host, but inspection does not clear the hold. Contact the operator before trying again.";
 
@@ -29,6 +29,7 @@ const validDebianVersion = version=>typeof version==="string" && /^[0-9][0-9A-Za
 function installationStatus(target) {
   if (target.running===true) return "Running — setup activity is in progress.";
   if (target.unresolved_installation_hold===true) return "Held — not safe to retry.";
+  if(target.last_attempt?.status==="" && target.last_attempt?.target_id==="" && target.last_attempt?.review_digest==="")return "None recorded.";
   switch (target.last_attempt?.status) {
     case "verified": return "Verified — previous setup finished; inspect this host to verify its current state.";
     case "unknown": return "Unknown — setup may have changed the host. Reload the journal and inspect before considering further work.";
@@ -37,6 +38,45 @@ function installationStatus(target) {
     case "refused": return "Stopped — the host did not qualify for the reviewed recipe.";
     default: return target.last_attempt?"Unverified — the recorded outcome is not recognized.":"None recorded.";
   }
+}
+
+const receiptLabels={
+  verified:"Verified", changed:"Host changed", refused:"Refused", unknown:"Unresolved"
+};
+function AttemptHistory({target}) {
+  const rows=target.recent_attempts;
+  if(!Array.isArray(rows)||!rows.length)return null;
+  const latest=target.last_attempt;
+  if(rows.length>8 || rows.some(row=>row?.target_id!==target.target_id ||
+      !validReviewDigest(row.review_digest) || typeof row.status!=="string" ||
+      !Object.hasOwn(receiptLabels,row.status)) || latest?.target_id!==target.target_id ||
+      latest.review_digest!==rows[0].review_digest || latest.status!==rows[0].status)
+    return <p>Installation history could not be matched. Reload status and confirm the original receipt.</p>;
+  return <details>
+    <summary>Recent Incus installation attempts ({rows.length})</summary>
+    <p>Up to eight attempts, newest first. Compare the review digest with the original request. Bridge packages have separate receipts.</p>
+    <ol>{rows.map((row,i)=><li key={i}>{receiptLabels[row.status]} · <code>{row.review_digest}</code></li>)}</ol>
+  </details>;
+}
+
+function platformObservation(report) {
+  const reason=report.incus_preflight_reason;
+  if(report.state==="unsupported"){
+    if(reason==="unsupported_platform")return "Debian 13 or systemd check failed. Ask the administrator to verify the OS and init system.";
+    if(reason==="unsupported_daemon_version")return "Debian 13 and systemd checks passed. The daemon version is unsupported.";
+  }
+  const evidence={missing:"clean_candidate", configured:"configured_preserve", pristine:"ready_for_initialization", pristine_missing_dnsmasq:"bridge_prerequisite_missing"};
+  return Object.hasOwn(evidence,report.state)&&evidence[report.state]===reason
+    ? "Debian 13 and systemd checks passed."
+    : "OS and init system unconfirmed. Verify them with the host administrator.";
+}
+
+function HardwareGuide() {
+  return <p><a href="#ssh-inventory" onClick={event=>{
+    if(event.altKey||event.ctrlKey||event.metaKey||event.shiftKey)return;
+    const panel=document.getElementById("ssh-inventory");
+    if(panel instanceof HTMLDetailsElement)panel.open=true;
+  }}>Inspect CPU, memory and root disk over SSH</a> with the restricted inventory role. Match the destination and host key independently. Reserve host overhead and verify the Incus storage pool separately before budgeting.</p>;
 }
 
 const workflowSteps=[
@@ -56,24 +96,30 @@ const workflowStates={
   complete:"Complete.",
 };
 
-function SetupWorkflow({workflow}) {
+function SetupWorkflow({workflow,matched=false}) {
   if(!workflow || typeof workflow!=="object" || Array.isArray(workflow))return null;
-  const next=workflowSteps.find(([key])=>!["verified","complete"].includes(workflow[key]?.state));
+  // This endpoint can verify a connector, never the enrollment itself.
+  const blocked=["held","pending","failed"].includes(workflow.prerequisites?.state);
+  const next=blocked?workflowSteps[1]
+    : workflow.verify?.state!=="verified"?workflowSteps[0]
+    : matched?workflowSteps[2]:workflowSteps[1];
   const guidance={
     verify:"Check the pinned target and inspect without installing.",
-    prerequisites:"Review package and connector requirements with the host operator. Preserve an existing installation.",
+    prerequisites:blocked
+      ? "Reload status and check the previous operation before continuing."
+      : "Review package and connector requirements with the host operator. Preserve an existing installation.",
     enrollment:"Check discovery and existing disabled enrollment before requesting any change.",
-    linkage:"Read back the native repository and pool before linking."
   };
   return <><h5>Reported setup progress</h5>
-    {next?<p><strong>Resume at {next[1]}</strong> · {guidance[next[0]]} Resolve held or uncertain operations from their original receipts first.</p>
-      :<p>Check current inventory and commissioned routes separately. Setup alone cannot authorize placements.</p>}
+    <p><strong>Resume at {next[1]}</strong> · {guidance[next[0]]} Resolve held or uncertain operations from their original receipts first.</p>
     <p>These are separate checks. This status does not authorize host changes, repository links or placement.</p>
     <dl>{workflowSteps.map(([key,label])=>{
       const state=Object.hasOwn(workflow,key)?workflow[key]?.state:undefined;
       // Only fixed UI labels are rendered; never echo backend detail that
       // might carry command output or sensitive connection information.
-      const status=typeof state==="string" && Object.hasOwn(workflowStates,state)?workflowStates[state]:"Not reported.";
+      const status=key==="enrollment" && ["verified","complete"].includes(state)
+        ? "Connector check only. Verify disabled enrollment separately."
+        : typeof state==="string" && Object.hasOwn(workflowStates,state)?workflowStates[state]:"Not reported.";
       return <React.Fragment key={key}><dt>{label}</dt><dd>{status}</dd></React.Fragment>;
     })}</dl></>;
 }
@@ -1005,9 +1051,9 @@ export function IncusHostSetup({onDiscoveryHint}) {
       if(!event.persisted)return;
       // Also fence a preview whose request began before a BFCache restore.
       previewEpoch.current++;
-      setBridgePlan(null);setBridgeApproved(false);
-      setReview(current=>current&&(current.bridgePreview||current.cleanReviewWindow)?
-        {...current,bridgePreview:null,cleanReviewWindow:null}:current);
+      setBridgePlan(null);setBridgeApproved(false);setApproved(false);
+      setReview(current=>current&&(current.bridgePreview||current.setupReviewWindow)?
+        {...current,bridgePreview:null,setupReviewWindow:null}:current);
     };
     window.addEventListener("pageshow",restored);
     return ()=>{
@@ -1026,35 +1072,36 @@ export function IncusHostSetup({onDiscoveryHint}) {
   },[target,scopeIDs,selectedRepository]);
   const stockKey=selectedRepository ? id+"/"+selectedRepository : id;
   const cleanBaseline=target?.clean_baseline_profile===true;
-  const cleanReviewWindow=review?.cleanReviewWindow;
-  const held=target?.unresolved_installation_hold===true;
+  const setupReviewWindow=review?.setupReviewWindow;
+  const held=target?.unresolved_installation_hold===true ||
+    ["pending","held"].includes((review?.workflow??target?.workflow)?.prerequisites?.state);
   const preview=review?.bridgePreview;
   const bridgeStatus=Object.hasOwn(bridgeAttempts,id)?bridgeAttempts[id]:null;
   const bridgeUnresolved=Boolean(bridgeStatus&&bridgeStatus!=="verified");
   const bridgeBlocked=held||target?.running===true;
-  function cleanReviewCurrent() {
-    return cleanReviewWindow?.target===target && review?.report.state==="pristine" &&
-      bridgePreviewRemaining(cleanReviewWindow,readBridgePreviewClock(),cleanReviewWindow.receivedAt)>0;
+  function setupReviewCurrent() {
+    return setupReviewWindow?.target===target && canApplyState(review?.report.state) &&
+      bridgePreviewRemaining(setupReviewWindow,readBridgePreviewClock(),setupReviewWindow.receivedAt)>0;
   }
-  const reviewAvailable=(!cleanBaseline || cleanReviewCurrent()) && !held && !bridgeUnresolved && !target?.running && review?.target_id===id &&
+  const reviewAvailable=setupReviewCurrent() && (!cleanBaseline || review?.report.state==="pristine") && !held && !bridgeUnresolved && !target?.running && review?.target_id===id &&
     review?.host_preflight?.stock_dir_apply_withheld!==true && canApplyState(review.report?.state) && validReviewDigest(review.review_digest) &&
     (review.report.state!=="missing" || validDebianVersion(review.report.server_version));
   useEffect(()=>{
-    if(!cleanReviewWindow)return;
-    let previous=cleanReviewWindow.receivedAt,timer;
+    if(!setupReviewWindow)return;
+    let previous=setupReviewWindow.receivedAt,timer;
     const check=()=>{
       clearTimeout(timer);
-      const now=readBridgePreviewClock(), remaining=bridgePreviewRemaining(cleanReviewWindow,now,previous);
+      const now=readBridgePreviewClock(), remaining=bridgePreviewRemaining(setupReviewWindow,now,previous);
       if(remaining<=0){
         setApproved(false);
-        setReview(current=>current?.cleanReviewWindow===cleanReviewWindow?{...current,cleanReviewWindow:null}:current);
+        setReview(current=>current?.setupReviewWindow===setupReviewWindow?{...current,setupReviewWindow:null}:current);
         return;
       }
       previous=now;timer=setTimeout(check,Math.min(1000,remaining));
     };
     window.addEventListener("focus",check);document.addEventListener("visibilitychange",check);check();
     return ()=>{clearTimeout(timer);window.removeEventListener("focus",check);document.removeEventListener("visibilitychange",check);};
-  },[cleanReviewWindow]);
+  },[setupReviewWindow]);
   useEffect(()=>{
     if(!preview)return;
     let previous=preview.receivedAt;
@@ -1096,13 +1143,13 @@ export function IncusHostSetup({onDiscoveryHint}) {
   },[bridgePlan]);
   const showPreview=!held&&preview&&bridgePreviewRemaining(preview,readBridgePreviewClock(),preview.receivedAt)>0;
   const profile=review?.connector_profile;
-  const matchedProfile=!held&&!bridgeUnresolved&&review?.report.state==="configured"&&review.connector_route==="authenticated_same_daemon"&&
+  const matchedProfile=!held&&!bridgeUnresolved&&!["pending","held"].includes(review?.workflow?.enrollment?.state)&&review?.report.state==="configured"&&review.connector_route==="authenticated_same_daemon"&&
     typeof profile==="string"&&/^[A-Za-z0-9_-]{1,64}$/.test(profile)&&profile===target?.connector_profile?profile:"";
   function latchHold(targetID){
     setTargets(previous=>previous.map(t=>t.target_id===targetID?{...t,unresolved_installation_hold:true}:t));
   }
   async function send(action){
-    if(active.current || (action!=="list"&&!target) || (action==="apply"&&(!reviewAvailable||!approved||(cleanBaseline&&!cleanReviewCurrent()))))return;
+    if(active.current || (action!=="list"&&!target) || (action==="apply"&&(!reviewAvailable||!approved||!setupReviewCurrent())))return;
     const recover=action==="recover_completed_setup";
     if(recover && (!held || target.completed_setup_recovery_available!==true))return;
     const bridge=["bridge_review","bridge_apply","bridge_receipt"].includes(action);
@@ -1170,7 +1217,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
           return data.targets.map(t=>heldIDs.has(t.target_id)&&t.unresolved_installation_hold!==false?
             {...t,unresolved_installation_hold:true}:t);
         });
-        setMessage("Select a target to inspect. List does not contact hosts.");
+        setMessage(!data.targets.length?"No pinned setup targets. Ask the commissioning administrator to configure a setup target and separate administrator credential. Saving an inventory target alone cannot authorize setup.": "Select a target to inspect. List does not contact hosts.");
         return;
       }
       if(data.target_id!==body.target_id)throw Error("Unexpected target in response.");
@@ -1178,7 +1225,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
         const receipt=data.last_attempt;
         if(response.status!==200 || data.unresolved_installation_hold!==false || receipt?.target_id!==id || receipt.status!=="verified" ||
             !validReviewDigest(receipt.review_digest) || receipt.review_digest!==target.last_attempt?.review_digest)throw Error("Completed setup receipt not verified; reload target status.");
-        setTargets(previous=>previous.map(t=>t.target_id===id?{...t,last_attempt:receipt,unresolved_installation_hold:false,workflow:null,completed_setup_recovery_available:false}:t));
+        setTargets(previous=>previous.map(t=>t.target_id===id?{...t,last_attempt:receipt,unresolved_installation_hold:false,workflow:null,recent_attempts:undefined,completed_setup_recovery_available:false}:t));
         setMessage("Completed setup and its connector were verified. Inspect the host before continuing to enrollment.");
         return;
       }
@@ -1191,28 +1238,32 @@ export function IncusHostSetup({onDiscoveryHint}) {
       if(data.report?.outcome!=="observed"||data.report.placement_eligible!==false||!Object.hasOwn(states,data.report.state))throw Error("Unrecognized host observation.");
       // Inspection can discover a hold the list has not seen; only a new
       // explicit target list can clear it.
-      if(data.unresolved_installation_hold===true)latchHold(body.target_id);
+      if(data.unresolved_installation_hold===true||["held","pending"].includes(data.workflow?.prerequisites?.state))latchHold(body.target_id);
       const bridgePreview=epoch===previewEpoch.current?bridgePreviewFrom(data,startedAt):null;
       delete data.bridge_dependency_preview;
       const receivedAt=readBridgePreviewClock();
-      // Bound clean approval to this exact target and inspection; the
-      // gateway still rechecks the prepared receipt and may refuse earlier.
-      const windowDraft=cleanBaseline&&data.report.state==="pristine"&&validReviewDigest(data.review_digest)&&
+      // Debit the request time from the gateway’s five-minute window.
+      // Prepared images additionally require the exact pristine receipt.
+      const windowDraft=canApplyState(data.report.state)&&validReviewDigest(data.review_digest)&&
         epoch===previewEpoch.current&&startedAt&&receivedAt?
-        {target,startedAt,receivedAt,remainingMs:cleanReviewLimitMs}:null;
-      const cleanReviewWindow=windowDraft&&bridgePreviewRemaining(windowDraft,receivedAt,startedAt)>0?windowDraft:null;
-      // Keep only fixed labels for comparison, never remote command output or approval material.
+        {target,startedAt,receivedAt,remainingMs:setupReviewLimitMs}:null;
+      const setupReviewWindow=windowDraft&&bridgePreviewRemaining(windowDraft,receivedAt,startedAt)>0?windowDraft:null;
+      // Compare validated version identifiers and fixed labels, never approval material.
       const snapshot={
+        Platform:platformObservation(data.report),
+        Version:validDebianVersion(data.report.server_version)?data.report.server_version:"unknown",
+        Connector:data.connector_route==="authenticated_same_daemon"&&target.connector_profile&&target.connector_profile===data.connector_profile?"matched":"unconfirmed",
         Incus:preflightRow(data.host_preflight,"incus",incusPreflight,data.report.state).join(" "),
         ZFS:preflightRow(data.host_preflight,"zfs",zfsPreflight,data.report.state).join(" "),
         Monitor:preflightRow(data.host_preflight,"monitor",monitorPreflight,data.report.state).join(" "),
         Backend:["dir","zfs"].includes(data.report.root_storage_driver)?data.report.root_storage_driver:"unverified",
-        Bridge:data.report.state==="pristine_missing_dnsmasq"?"missing":"check current inspection"
+        Bridge:data.report.state==="pristine_missing_dnsmasq"?"missing":"check current inspection",
+        Candidate:bridgePreview?[bridgePreview.version,bridgePreview.architecture,bridgePreview.archiveVerified].join(" "):"unverified"
       };
       const previous=previousInspection.current.get(id);
       const changed=dependencyChanges(previous,snapshot);
       previousInspection.current.set(id,snapshot);
-      setReview({...data,bridgePreview,cleanReviewWindow,dependencyReview:previous?changed:null});
+      setReview({...data,bridgePreview,setupReviewWindow,dependencyReview:previous?changed:null});
     }catch(e){
        if(active.current===controller){
          if(change)latchHold(body.target_id);
@@ -1226,18 +1277,21 @@ export function IncusHostSetup({onDiscoveryHint}) {
   }
   return <section aria-label="Install or configure Incus"><h4>Install or configure Incus</h4>
     <p>Use a separately approved administrator SSH credential for this step. Supported recipe: Debian 13 with systemd. By default no remote listener or trust is created. A private connector is configured only if explicitly shown below and only during a fresh initialization. This does not enroll capacity or start runners.</p>
+    <HardwareGuide/>
     <details><summary>Choose a setup path</summary>
+      <p>Administrator preparation · Confirm the independent host key, noninteractive sudo, Python 3 and access to the local Incus socket. For package installation check python3-apt and the signed Debian package index. Have the administrator review any necessary base OS upgrades separately.</p>
       <p>Inspection only · Load the pinned target and inspect. Stop before approving any change. A monitoring connection cannot accept placements.</p>
       <p>Fresh host · Inspect first. Review supported package and initialization changes with the host administrator. After an interruption, reload status and verify receipts before continuing.</p>
       <p>Existing Incus · Preserve the installation. Match the connector to the observed daemon and read the existing enrollment before adding a server.</p>
     </details>
     <label>Incus setup token <input type="password" autoComplete="off" ref={token} disabled={busy}/></label>
     <button type="button" disabled={busy} onClick={()=>send("list")}>Load targets and installation status</button>
-    <label>Incus setup target <select value={id} disabled={busy} onChange={e=>{setID(e.target.value);setReview(null);setBridgePlan(null);setBridgeRefusal(null);setBridgeApproved(false);setApproved(false);setMessage("");onDiscoveryHint?.(null);}}><option value="">Choose a pinned server</option>{targets.map(t=><option key={t.target_id}>{t.target_id}</option>)}</select></label>
+    <label>Incus setup target <select value={id} disabled={busy} onChange={e=>{token.current.value="";setID(e.target.value);setReview(null);setBridgePlan(null);setBridgeRefusal(null);setBridgeApproved(false);setApproved(false);setMessage("");onDiscoveryHint?.(null);}}><option value="">Choose a pinned server</option>{targets.map(t=><option key={t.target_id}>{t.target_id}</option>)}</select></label>
     {target&&<><p>Destination: {target.admin_user}@{target.address}:{target.port}. Host pin: <code>{target.host_key}</code>. Administrator key: <code>{target.admin_key_fingerprint}</code>. Recipe: <code>{target.recipe_sha256}</code>.</p>
     {target.bootstrap&&<p>Fresh host connector: create restricted project <code>{target.bootstrap.project}</code>; attach the verified minimal root pool and managed bridge to its default profile; trust only the client certificate <code>{target.bootstrap.client_certificate_sha256}</code> in this project; then bind the Incus HTTPS listener to <code>{target.bootstrap.listen}</code>. This client can manage resources in the project, not on the entire host. The private key never goes to the server. Existing setups are not modified.</p>}
     {cleanBaseline&&<p>Prepared clean-image target. This route checks for an existing pristine Incus installation and does not install packages.</p>}
     <p>Last installation: {installationStatus(target)}</p>
+    <AttemptHistory target={target}/>
     <details>
       <summary>Resume interrupted setup</summary>
       <ol>
@@ -1253,7 +1307,8 @@ export function IncusHostSetup({onDiscoveryHint}) {
     {held&&target.completed_setup_recovery_available===true&&<button type="button" disabled={busy||target.running} onClick={()=>send("recover_completed_setup")}>Verify original completed setup receipt</button>}
     {!review&&<SetupWorkflow workflow={target.workflow}/>}
     <button type="button" disabled={busy||target.running} onClick={()=>send("inspect")}>Inspect host without installing</button></>}
-    {review&&<><h5>Read-only host observation</h5><SetupWorkflow workflow={review.workflow}/><p>{(cleanBaseline?cleanBaselineSummary:states)[review.report.state]} {(!cleanBaseline||review.report.state!=="missing")&&review.report.server_version&&(review.report.state==="missing"?"Debian package candidate: ":"Daemon version: ")+review.report.server_version+"."}</p>
+    {review&&<><h5>Read-only host observation</h5><SetupWorkflow workflow={review.workflow} matched={Boolean(matchedProfile)}/><p>{(cleanBaseline?cleanBaselineSummary:states)[review.report.state]} {(!cleanBaseline||review.report.state!=="missing")&&review.report.server_version&&(review.report.state==="missing"?"Debian package candidate: ":"Daemon version: ")+review.report.server_version+"."}</p>
+    <p>Platform check · {platformObservation(review.report)} {typeof review.report.native_architecture==="string"&&/^[a-z0-9][a-z0-9-]{0,31}$/.test(review.report.native_architecture)&&<>Package architecture · <code>{review.report.native_architecture}</code>.</>}</p>
     {review.dependencyReview&&<p role="status">{review.dependencyReview.length?
       "Changed since previous inspection · "+review.dependencyReview.join(", ")+". Review current prerequisites with the host operator. Prior approvals cannot be reused.":
       "No change in the reported dependency categories. Recheck current evidence before any action."}</p>}
@@ -1276,8 +1331,15 @@ export function IncusHostSetup({onDiscoveryHint}) {
       <><p>No current reviewed Debian candidate for this inspection.</p><BridgeAPTHint hint={review.report.bridge_apt_hint}/></>)}
     {review.report.state==="configured"&&(held||bridgeUnresolved)&&<p>Connector handoff is unavailable while installation is on hold. Placement is not enabled.</p>}
     {review.report.state==="configured"&&!held&&!bridgeUnresolved&&<p>Controller connection: {matchedProfile?"authenticated and matched to this server via "+matchedProfile:["unavailable_or_mismatch","authenticated_same_daemon"].includes(review.connector_route)?"could not verify that the configured profile connects to this server":"no verified connector profile supplied"}. Placement is not enabled. {matchedProfile?<a href="#server-discovery" onClick={e=>{if(!e.altKey&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey)onDiscoveryHint?.(matchedProfile);}}>Continue to server discovery and disabled host enrollment</a>:"Verify the configured connector identity before continuing."}</p>}
+    {matchedProfile&&<ol>
+      <li>Load the suggested connector in discovery. Check its existing binding and original enrollment receipt before creating a disabled host.</li>
+      <li>Ask the administrator to commission the monitor if needed. Inspect again and verify fresh observations from this machine.</li>
+      <li>Check the original repository and disabled pool receipts. Review group membership and <a href="#scaling-limits">scaling limits</a> before any separate activation.</li>
+    </ol>}
+    {!cleanBaseline&&canApplyState(review.report.state)&&validReviewDigest(review.review_digest)&&!setupReviewWindow&&<p>Setup review expired. Inspect again and approve a fresh plan.</p>}
     {cleanBaseline&&review.report.state==="pristine"&&!reviewAvailable&&<p>No current prepared initialization is offered. Inspect again or review any reported hold. Nothing was installed.</p>}
-    {reviewAvailable&&<><h5>Changes awaiting approval</h5>{cleanBaseline?<p>Prepared initialization only: run <code>incus admin init --minimal</code> on this pinned host while Incus is pristine. No APT commands or package changes are part of this initialization. Re-enter the setup token to apply. This does not enroll capacity or start runners.</p>:<p>Fixed recipe: {review.report.state==="missing"&&<><code>apt-get install incus={review.report.server_version}</code>, then verify the daemon is pristine. </>}<code>incus admin init --minimal</code> runs only while pristine. No custom commands are accepted here. Re-enter the setup token to apply. Installation changes the pinned host; it does not elevate inventory credentials, enroll capacity or start runners.</p>}
+    {reviewAvailable&&<><h5>Changes awaiting approval</h5>
+    <p>Target <code>{id}</code> · Review digest <code>{review.review_digest}</code>. Review expires by {new Date(setupReviewWindow.startedAt.wall+setupReviewLimitMs).toLocaleTimeString()}. Initialization can create local storage, a bridge and default profile devices. After submission reload status and match this digest before inspecting again.</p>{cleanBaseline?<p>Prepared initialization only: run <code>incus admin init --minimal</code> on this pinned host while Incus is pristine. No APT commands or package changes are part of this initialization. Re-enter the setup token to apply. This does not enroll capacity or start runners.</p>:<p>Fixed recipe: {review.report.state==="missing"&&<><code>apt-get install incus={review.report.server_version}</code>, then verify the daemon is pristine. </>}<code>incus admin init --minimal</code> runs only while pristine. No custom commands are accepted here. Re-enter the setup token to apply. Installation changes the pinned host; it does not elevate inventory credentials, enroll capacity or start runners.</p>}
     <label><input type="checkbox" checked={approved} onChange={e=>setApproved(e.target.checked)}/> {cleanBaseline?"I approve only the reviewed prepared initialization on this pinned host.":"I approve these host changes for the pinned target above."}</label>
     <button type="button" disabled={busy||!approved} onClick={()=>send("apply")}>Apply reviewed Incus setup</button></>}</>}
     {target?.bridge_apply_configured===true&&<BridgePackage target={target} plan={bridgePlan} refusalCode={bridgeRefusal} busy={busy} blocked={bridgeBlocked}

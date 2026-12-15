@@ -165,7 +165,11 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 		targets := []map[string]any{}
 		for _, id := range ids {
 			t := s.targets[id].Target
-			a, pending, e := h.store.IncusSetupStatus(r.Context(), id)
+			journal, pending, e := h.store.IncusSetupJournal(r.Context(), id)
+			var a admission.IncusSetupAttempt
+			if len(journal) > 0 {
+				a = journal[0]
+			}
 			if e != nil {
 				fail(503, "installation journal unavailable")
 				return
@@ -214,6 +218,7 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 				workflow.Linkage = incusSetupWorkflowStep{"review_required", "A management credential must review the enrolled host and the exact disabled pool."}
 			}
 			view["workflow"] = workflow
+			view["recent_attempts"] = journal
 			targets = append(targets, view)
 		}
 		json.NewEncoder(w).Encode(map[string]any{"targets": targets})

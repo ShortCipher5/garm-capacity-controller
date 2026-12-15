@@ -94,13 +94,17 @@ func TestIncusSetupReviewedAPIAndJournal(t *testing.T) {
 	<-started
 	var listing struct {
 		Targets []struct {
-			Workflow incusSetupWorkflow `json:"workflow"`
+			Workflow incusSetupWorkflow            `json:"workflow"`
+			Recent   []admission.IncusSetupAttempt `json:"recent_attempts"`
 		} `json:"targets"`
 	}
 	w := send("GET", "", token, "")
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &listing) != nil || len(listing.Targets) != 1 ||
 		listing.Targets[0].Workflow.Prerequisites.State != "pending" {
 		t.Fatalf("expected approved operation to be visibly pending: %d %s", w.Code, w.Body.String())
+	}
+	if got := listing.Targets[0].Recent; len(got) != 1 || got[0] != (admission.IncusSetupAttempt{Target: targetID, Digest: reply.Digest, Status: "unknown"}) {
+		t.Fatalf("unexpected setup journal: %+v", got)
 	}
 	if send("POST", raw, token, "").Code != 409 {
 		t.Fatal("review replay")
@@ -608,5 +612,36 @@ func TestPreparedSetupRecoveryOnlySettlesTheExactPendingAttempt(t *testing.T) {
 	}
 	if out := send(""); out.Code != http.StatusConflict || calls != 2 {
 		t.Fatalf("settled setup repeated recovery: %d, %d", out.Code, calls)
+	}
+}
+
+func TestIncusSetupJournalBoundedAndTargetScoped(t *testing.T) {
+	_, store, _ := fixture(t)
+	ctx := t.Context()
+	if err := store.InitializeIncusSetup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, char := range "0123456789" {
+		digest := strings.Repeat(string(char), 64)
+		if err := store.BeginIncusSetup(ctx, "server1", digest); err != nil {
+			t.Fatal(err)
+		}
+		if char != '9' {
+			if err := store.FinishIncusSetup(ctx, "server1", digest, "changed"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := store.BeginIncusSetup(ctx, "server2", strings.Repeat("a", 64)); err != nil {
+		t.Fatal(err)
+	}
+	attempts, held, err := store.IncusSetupJournal(ctx, "server1")
+	if err != nil || !held || len(attempts) != 8 {
+		t.Fatalf("attempts=%v held=%t err=%v", attempts, held, err)
+	}
+	for i, char := range "98765432" {
+		if attempts[i].Target != "server1" || attempts[i].Digest != strings.Repeat(string(char), 64) {
+			t.Fatalf("unexpected attempt %d: %+v", i, attempts[i])
+		}
 	}
 }

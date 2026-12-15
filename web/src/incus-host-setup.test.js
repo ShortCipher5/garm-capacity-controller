@@ -157,8 +157,8 @@ test("BridgePackage renders frozen effect summary before approval and vetted pre
       digest: "b".repeat(64),
       effectSummary: { archiveSHA256: archiveSHA, files: 3, dirs: 2, symlinks: 1, conffiles: 0, dependencies: 1 },
       expiresAt: now + 60000,
-      startedAt: { monotonic: 0, wall: now },
-      receivedAt: { monotonic: 0, wall: now },
+      startedAt: { monotonic: performance.now(), wall: now },
+      receivedAt: { monotonic: performance.now(), wall: now },
       remainingMs: 60000,
     };
     const planHTML = renderToStaticMarkup(React.createElement(BridgePackage, {
@@ -206,8 +206,8 @@ test("ReviewedRepositoryOrigin renders immutable numeric GitHub identity, receip
       credentialRevision: "rev-2026-01",
       forgeEndpoint: "github.com",
       expiresAt: now + 60000,
-      startedAt: { monotonic: 0, wall: now },
-      receivedAt: { monotonic: 0, wall: now },
+      startedAt: { monotonic: performance.now(), wall: now },
+      receivedAt: { monotonic: performance.now(), wall: now },
       remainingMs: 60000,
     };
 
@@ -276,8 +276,8 @@ test("BridgePackage surfaces confined Debian 13 closure packages, scripts, and p
         confinedTriggers: ["file_interest:/usr/share/man"],
       },
       expiresAt: now + 60000,
-      startedAt: { monotonic: 0, wall: now },
-      receivedAt: { monotonic: 0, wall: now },
+      startedAt: { monotonic: performance.now(), wall: now },
+      receivedAt: { monotonic: performance.now(), wall: now },
       remainingMs: 60000,
     };
     const html = renderToStaticMarkup(React.createElement(BridgePackage, {
