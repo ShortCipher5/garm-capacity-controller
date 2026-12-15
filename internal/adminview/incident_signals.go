@@ -295,6 +295,20 @@ func (c IncidentConfig) lifecycleSignals(now time.Time, events []observations.Ev
 			}
 		}
 		key := func(rule string) signal { return signal{id[1], fmt.Sprintf("%s · %q/%q", rule, id[0], id[2])} }
+		k := key("Repeated cleanup failures")
+		if times["cleanup_verified"].After(times["cleanup_failed"]) || times["released"].After(times["cleanup_failed"]) {
+			if complete {
+				out[k] = false
+			}
+		} else if failures >= 2 {
+			out[k] = true
+			evidence[k] = fmt.Sprintf("%d failure events in 30 minutes", failures)
+		}
+		// Pages are ordered by ingestion sequence, not occurrence time.
+		// Even a matching pair can omit a later trigger on an unread page.
+		if !complete {
+			continue
+		}
 		for _, stage := range []struct {
 			name, begin string
 			ends        []string
@@ -306,27 +320,20 @@ func (c IncidentConfig) lifecycleSignals(now time.Time, events []observations.Ev
 			k := key(stage.name)
 			begin := times[stage.begin]
 			for _, end := range stage.ends {
-				if (complete || !begin.IsZero()) && times[end].After(begin) {
+				if times[end].After(begin) {
 					out[k] = false
 					break
 				}
 			}
-			if _, ok := out[k]; !ok && complete && !begin.IsZero() && now.Sub(begin) >= time.Duration(c.StageSeconds)*time.Second {
+			if _, ok := out[k]; !ok && !begin.IsZero() && now.Sub(begin) >= time.Duration(c.StageSeconds)*time.Second {
 				out[k] = true
 				evidence[k] = fmt.Sprintf("Last %s at %s · check missing observations", stage.begin, begin.UTC().Format(time.RFC3339))
 			}
 		}
-		k := key("Repeated cleanup failures")
-		if (complete || !times["cleanup_failed"].IsZero()) && (times["cleanup_verified"].After(times["cleanup_failed"]) || times["released"].After(times["cleanup_failed"])) {
-			out[k] = false
-		} else if failures >= 2 {
-			out[k] = true
-			evidence[k] = fmt.Sprintf("%d failure events in 30 minutes", failures)
-		}
 		k = key("Temporary storage growth")
-		if (complete || !times["sample"].IsZero()) && times["released"].After(times["sample"]) {
+		if times["released"].After(times["sample"]) {
 			out[k] = false
-		} else if complete && len(samples) >= 2 {
+		} else if len(samples) >= 2 {
 			a, b := samples[len(samples)-2], samples[len(samples)-1]
 			if b.OccurredAt.After(a.OccurredAt) && b.OccurredAt.Sub(a.OccurredAt) <= 5*time.Minute && now.Sub(b.OccurredAt) <= 3*time.Minute {
 				growth := *b.Sample.TempBytes - *a.Sample.TempBytes

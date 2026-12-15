@@ -194,3 +194,47 @@ func TestIncidentProviderStorageScopeAndTrend(t *testing.T) {
 	check(now, 2)
 	check(now.Add(4*time.Minute), 1)
 }
+
+func TestIncidentLifecyclePartialRecoveryAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := IncidentConfig{Directory: dir, QueueSeconds: 60, FreePercent: 10, StageSeconds: 60, TempGrowthMiB: 1}
+	now := time.Now().UTC().Add(-time.Minute)
+	event := func(kind string, seconds int) observations.Event {
+		return observations.Event{Kind: kind, RequestID: "one", Server: "demo", Source: "feed", Confidence: "provider", OccurredAt: now.Add(time.Duration(seconds) * time.Second)}
+	}
+	a, b := int64(0), int64(2<<20)
+	rows := []observations.Event{event("started", -120), event("cleanup_failed", -60), event("cleanup_failed", -40), event("sample", -30), event("sample", -10)}
+	rows[3].Sample = &observations.Sample{TempBytes: &a}
+	rows[4].Sample = &observations.Sample{TempBytes: &b}
+	check := func(seconds int, complete, wantRecovered bool) {
+		t.Helper()
+		m, err := OpenIncidents(cfg, "demo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := now.Add(time.Duration(seconds) * time.Second)
+		flags := map[signal]bool{}
+		cfg.lifecycleSignals(at, rows, complete, flags, map[signal]string{})
+		if err := m.evaluate(at, flags, nil); err != nil {
+			t.Fatal(err)
+		}
+		r := m.Report()
+		if len(r.Rows) != 3 {
+			t.Fatal(r.Rows)
+		}
+		for _, row := range r.Rows {
+			if row.Unknown != !complete || (row.Recovered != nil) != wantRecovered || !row.Opened.Equal(now) {
+				t.Fatalf("at +%ds: %+v", seconds, row)
+			}
+		}
+	}
+	check(0, true, false)
+	rows = append(rows, event("released", -150))
+	check(3, true, false)
+	rows = append(rows, event("released", 5))
+	check(15, false, false)
+	check(30, true, true)
+}
