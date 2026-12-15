@@ -46,6 +46,7 @@ export function compareJobs(attempts, recorded, filter, byWorkflow) {
     }
     row.assignment_observed_at = a.observed_at;
     row.create_to_start_claim_ns = a.create_to_start_claim?.nanoseconds;
+    for(const key of ["placement_to_create","bootstrap_claim_to_receipt","start_to_assignment_record","completion_record_to_release","stop_to_release","placement_to_release"])if(a[key])row[key+"_ns"]=a[key].nanoseconds;
     row.server=a.server;
     row.started_at=a.started_at;
     row.completed_at=a.completed_at;

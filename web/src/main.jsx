@@ -123,7 +123,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
           {readScalingSummary&&<button className="quiet" onClick={()=>summaryReader.current?.load()}>Read capacity</button>}
           <a href="#commissioning">Commissioning →</a>
         </div>
-        <Daily hosts={monitor.hosts} data={data} activity={currentActivity} history={showCIHealth} settings={settings}
+        <Daily refresh={refresh} hosts={monitor.hosts} data={data} activity={currentActivity} history={showCIHealth} settings={settings}
           read={readFleetHistory} scaling={currentScaling} interrupted={monitor.interrupted}/>
         <div className="overview-monitor">
           <label><input type="checkbox" checked={monitor.enabled} onChange={e => monitor.toggle(e.target.checked)} /> Refresh overview every minute</label>

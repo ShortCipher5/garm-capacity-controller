@@ -1,3 +1,5 @@
+import {PoolHandoff} from "./handoff.jsx";
+import {PrivatePlan} from "./private-plan.jsx";
 import React,{useState} from "react";
 import {checks,changes} from "./continuity.js";
 import {downloadHistory} from "./comparisons.js";
@@ -36,6 +38,7 @@ export function Continuity({data,hosts,summary,scopes}){
   }
   return <section id="continuity" className="daily-card">
     <h2>Readiness and continuity</h2>
+    <PoolHandoff data={data} summary={summary} scopes={scopes}/>
     <details><summary>Review independent prerequisites</summary>
       <p>Observations describe this console only. External evidence stays with the site reviewer. Capture a baseline here before refreshing the overview and scopes.</p>
       <button className="quiet" onClick={()=>setBaseline(report)}>Remember comparison in this tab</button>
@@ -50,7 +53,7 @@ export function Continuity({data,hosts,summary,scopes}){
       <label>Compare earlier inventory <input type="file" accept=".json" onChange={e=>load(e.target.files[0],"copy")}/></label>
       {copy&&<><p>Earlier {copy.at} · {copy.charged} charged. Current snapshot {data.observed_at} · {data.global.allocated.runners} charged.
         {copy.revision!==data.policy_revision&&" Policy changed or site differs."} {data.fleet_console?"Verify current writer identity.":"Current writer status unknown."}</p>
-        <CopyReview key={copy.at+data.observed_at} lanes={lanes} copy={copy}/></>}
+        <CopyReview key={copy.at+data.observed_at} lanes={data.fleet_console?lanes:null} copy={copy}/></>}
     </details>
     <details><summary>Site rollout record · DIR and ZFS</summary>
       <p>DIR awaits #948. ZFS awaits #892. A different release or topology requires separate review. Owner approval remains under #53. Keep aliases non-sensitive.</p>
@@ -65,6 +68,7 @@ export function Continuity({data,hosts,summary,scopes}){
         <label>Evidence date <input type="date" required name="date"/></label>
         <button className="quiet">Add historical record</button>
       </form>
+      <PrivatePlan kind="rollout" selection={board.slice(0,40)} onResume={items=>{setBoard(items);return "Prior candidates loaded for review only."}}/>
       {board.map((b,i)=><p key={i}>{Object.values(b).join(" · ")} · {board.slice(0,i).some(a=>a.backend===b.backend&&a["Site alias"]===b["Site alias"])?"Historical":"Review required"}</p>)}
       <button className="quiet" disabled={!board.length} onClick={()=>downloadHistory("rollout-review.json",board)}>Export rollout notes</button>
     </details>
