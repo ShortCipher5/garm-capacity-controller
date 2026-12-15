@@ -162,3 +162,18 @@ test("held and prepared residency require closed originals and cleanup is scoped
     );
   assert.equal(cleanupEvidence([withdrawal, proof])[0].verified, proof);
 });
+test("continuous queue sightings require explicit lower bound replay and cannot override contradictory arrivals", () => {
+  const events = run(1);
+  events[0].kind = "queue_observed";
+  const jobs = jobEvidence(events);
+  assert.equal(archiveTrace(jobs, "build", "p").trace.length, 0);
+  const row = archiveTrace(jobs, "build", "p", true).trace[0];
+  assert.equal(row.lowerBound, true);
+  assert.equal(row.at, Date.parse(events[0].occurred_at));
+  const reversed = { ...events[0], kind: "queued", occurred_at: at(235) };
+  assert.equal(
+    archiveTrace(jobEvidence([...events, reversed]), "build", "p", true).trace
+      .length,
+    0,
+  );
+});

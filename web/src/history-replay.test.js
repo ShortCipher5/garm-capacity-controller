@@ -183,3 +183,19 @@ test("overlapping memberships share a physical slot, repository cap and group ce
   assert.ok(r.byRepo[0].worst >= 10);
   assert.equal(new Set(r.placements.map((j) => j.index)).size, 4);
 });
+test("site loss strands work even when another site has unapproved free capacity", () => {
+  const machines = [budget, budget, budget];
+  const scenario = trace.map((j, i) => ({
+    ...j,
+    routes: i === 2 ? [0, 1] : [1, 2],
+  }));
+  const result = model(scenario, budget, {
+    ...base,
+    machines,
+    withdrawn: [0, 1],
+  });
+  assert.equal(result.unserved, 1);
+  assert.equal(result.placements[2].host, undefined);
+  assert.match(result.placements[2].reason, /Route/);
+  assert.equal(result.placements[1].host, 2);
+});

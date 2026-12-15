@@ -28,6 +28,8 @@ const initial = {
   faster: "0",
   upgrade: false,
   equal: false,
+  sightings: false,
+  excluded: [],
 };
 export function RecordedReplay({ jobs, Grid, partial }) {
   const snapshots = new Map();
@@ -47,7 +49,8 @@ export function RecordedReplay({ jobs, Grid, partial }) {
     [f, set] = useState(initial);
   const selected = snapshots.get(key),
     multi = selected?.[0] === null;
-  const sample = selected && archiveTrace(jobs, selected[0], selected[1]);
+  const sample =
+    selected && archiveTrace(jobs, selected[0], selected[1], f.sightings);
   const update = (k, v) =>
     set({
       ...f,
@@ -128,7 +131,9 @@ export function RecordedReplay({ jobs, Grid, partial }) {
     }));
     const spare =
       f.spare && first ? { repo: first.repo, profile: first.profile } : null;
-    const withdraw = names.indexOf(f.withdraw);
+    const withdrawn = names.flatMap((name, i) =>
+      name === f.withdraw || f.excluded.includes(name) ? [i] : [],
+    );
     const addition = [+f.cpu, +f.memory * 1048576, +f.disk * 1048576, +f.slots];
     const hold =
       spare && +f.hold
@@ -143,7 +148,7 @@ export function RecordedReplay({ jobs, Grid, partial }) {
       (!spare ||
         (first.routes.includes(0) &&
           !f.remove &&
-          withdraw !== 0 &&
+          !withdrawn.includes(0) &&
           first.cap !== 0 &&
           f.cap !== "0")) &&
       [
@@ -173,7 +178,7 @@ export function RecordedReplay({ jobs, Grid, partial }) {
           clone: f.add,
           addition,
           delay: +f.delay,
-          withdrawn: [withdraw],
+          withdrawn,
           standby: spare,
           windowHold: hold,
           ready: +f.ready,
@@ -199,7 +204,15 @@ export function RecordedReplay({ jobs, Grid, partial }) {
           {names.join(", ")} · shared limit {reference.groupCap}{" "}
           {multi || trace[0].ceiling == null ? "(assumed total slots)" : ""}.
         </p>
-        {(partial || trace.length !== jobs.length) && (
+        {trace.some((j) => j.lowerBound) && (
+          <p role="status">
+            {trace.filter((j) => j.lowerBound).length} arrivals use first
+            sighting. Earlier waiting and rank are unknown.
+          </p>
+        )}
+        {(partial ||
+          trace.length !== jobs.length ||
+          trace.some((j) => j.lowerBound)) && (
           <p role="status">
             Incomplete demand. Results are conditional on these recorded routes.
             Defer purchase decisions.
@@ -218,6 +231,43 @@ export function RecordedReplay({ jobs, Grid, partial }) {
         </label>
         {choices("Change repository", "repo", repos)}
         {choices("Exclude server", "withdraw", names)}
+        <details>
+          <summary>Site loss and recovery order</summary>
+          <p>
+            Select all servers at the unavailable site. Their assignments remain
+            with the original writer. Restore a route in this estimate only
+            after reconciling inventory, current eligibility and retained
+            charges.
+          </p>
+          {names.map((name) => (
+            <label key={name}>
+              <span>
+                <input
+                  type="checkbox"
+                  checked={f.excluded.includes(name)}
+                  onChange={(e) =>
+                    update(
+                      "excluded",
+                      e.target.checked
+                        ? [...f.excluded, name]
+                        : f.excluded.filter((v) => v !== name),
+                    )
+                  }
+                />{" "}
+                Exclude {name} with site
+              </span>
+            </label>
+          ))}
+          <p>
+            {
+              trace.filter((j) => j.routes.every((h) => withdrawn.includes(h)))
+                .length
+            }{" "}
+            original jobs lose all recorded routes before any hypothetical
+            purchase. A machine added to this model is assumed to be at an
+            available site.
+          </p>
+        </details>
         {input("Shared maximum", "ceiling")}
         {input("Cold seconds", "cold")}
         {flag("Equal weights", "equal")}
@@ -383,6 +433,7 @@ export function RecordedReplay({ jobs, Grid, partial }) {
           ))}
         </select>
       </label>
+      {flag("Include observed queue lower bounds", "sightings")}
       {sample?.trace.length ? (
         compare(sample)
       ) : (
