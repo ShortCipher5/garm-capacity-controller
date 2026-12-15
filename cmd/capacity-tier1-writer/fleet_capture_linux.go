@@ -110,6 +110,14 @@ func measuredPoints(out []observations.Event, base observations.Event, row admis
 		if p.Before.Before(row.StartedAt) || p.After.After(row.CompletedAt) || p.After.Before(p.Before) {
 			continue
 		}
+		// Replay I/O under a distinct identity so upgrading does not change
+		// the payload of an already archived CPU/memory observation.
+		io := observations.Sample{DiskReadBytes: captureValue(p.DiskReadBytes), DiskWriteBytes: captureValue(p.DiskWriteBytes)}
+		if io != (observations.Sample{}) && base.RequestID != "" && base.RunnerID != "" && base.Server != "" {
+			e := base
+			e.Source, e.Confidence, e.Sample = "dir-writer-io", "provider", &io
+			out = appendPoint(out, e, "sample", p.After, p.After)
+		}
 		s := observations.Sample{MemoryBytes: captureValue(p.MemoryBytes), DiskBytes: captureValue(p.DiskUsedBytes), OOMKills: captureValue(p.OOMKills), ThrottledNanos: captureValue(p.ThrottledNanos)}
 		if p.CPUTimeNanos.Known {
 			seconds := float64(p.CPUTimeNanos.Value) / 1e9
@@ -117,7 +125,7 @@ func measuredPoints(out []observations.Event, base observations.Event, row admis
 			if i > 0 {
 				prev := row.Points[i-1]
 				elapsed := p.After.Sub(prev.After)
-				if prev.CPUTimeNanos.Known && p.CPUTimeNanos.Value >= prev.CPUTimeNanos.Value && elapsed > 0 && p.After.Sub(prev.Before) <= cihealth.MaxJobResourceGap {
+				if !prev.Before.Before(row.StartedAt) && !prev.After.Before(prev.Before) && !prev.After.After(p.Before) && prev.Device == p.Device && prev.Inode == p.Inode && prev.CPUTimeNanos.Known && p.CPUTimeNanos.Value >= prev.CPUTimeNanos.Value && elapsed > 0 && p.After.Sub(prev.Before) <= cihealth.MaxJobResourceGap {
 					rate := float64(p.CPUTimeNanos.Value-prev.CPUTimeNanos.Value) * 1000 / float64(elapsed)
 					if rate < 1<<53 {
 						n := int64(rate)
@@ -269,11 +277,59 @@ func hostSample(host string, p admission.FleetObservation) []observations.Event 
 		s.StorageScope = "root"
 		s.StorageAvailableBytes = kib(os.AvailableRootKiB)
 	}
-	if s == (observations.Sample{}) {
-		return nil
+	// Independent event identities preserve immutable legacy gauges when
+	// replaying signed samples captured by an earlier writer.
+	var out []observations.Event
+	emit := func(source string, when time.Time, sample observations.Sample) {
+		if sample == (observations.Sample{}) {
+			return
+		}
+		e := observations.Event{Source: source + captureNumber(p.OSBindingSequence), Server: host, Confidence: "provider", Sample: &sample}
+		out = appendPoint(out, e, "sample", when, p.ObservedAt)
 	}
-	e := observations.Event{Source: "signed-os-" + captureNumber(p.OSBindingSequence), Server: host, Confidence: "provider", Sample: &s}
-	return appendPoint(nil, e, "sample", at, p.ObservedAt)
+	emit("signed-os-", at, s)
+	value := func(x *uint64) *int64 {
+		if x == nil || *x >= 1<<53 {
+			return nil
+		}
+		n := int64(*x)
+		return &n
+	}
+	root := observations.Sample{RootReadBytesPerSecond: value(os.RootReadPerSecond), RootWriteBytesPerSecond: value(os.RootWritePerSecond)}
+	c := os.Counters
+	if c != nil {
+		root.RootFreeInodes = value(c.Inodes)
+	}
+	emit("signed-os-root-", at, root)
+	if c == nil {
+		return out
+	}
+	// Exclude waiting and stolen time, and do not count Linux guest ticks
+	// twice. The first eight /proc/stat fields already include guest usage.
+	var total, exec int64
+	for i, v := range c.Ticks {
+		if v >= 1<<53 || total+int64(v) >= 1<<53 {
+			return out
+		}
+		total += int64(v)
+		if i != 3 && i != 4 && i != 7 {
+			exec += int64(v)
+		}
+	}
+	if total == 0 {
+		return out
+	}
+	physical := observations.Sample{HostTicksExecuting: &exec, HostTicksTotal: &total, OnlineCPUs: &c.Online, HostBootSHA256: c.Boot}
+	if c.Uptime > 0 && c.Uptime < 1<<53 {
+		physical.HostUptimeMS = &c.Uptime
+	}
+	emit("signed-os-cpu-", time.UnixMilli(c.At), physical)
+	// The last verified actuator readback need not coincide with the
+	// inventory sample. Keep its original interval including on replay.
+	if r := c.Runtime; r != nil && r.Boot == c.Boot && r.Boundary > 0 && r.Applied >= 10 && r.Applied <= r.Ceiling && r.Ceiling <= 4096000 && r.Managed != nil && *r.Managed >= 0 && *r.Managed <= c.Online*1000+100 && r.Since > 0 && r.Since < r.At && r.At-r.Since <= 150000 && r.At <= at.UnixMilli() && at.UnixMilli()-r.At <= 90000 {
+		emit("signed-os-managed-", time.UnixMilli(r.At), observations.Sample{HostBootSHA256: c.Boot, ManagedCPUMillis: r.Managed, ManagedSinceMS: &r.Since})
+	}
+	return out
 }
 
 func (c *fleetCapture) watchHosts(ctx context.Context) {

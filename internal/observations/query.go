@@ -8,6 +8,7 @@ import (
 )
 
 type Filter struct {
+	Accounting bool
 	// IncidentWindow is an internal read projection. High-frequency allocation
 	// counters and unrelated planning events must not exhaust the monitor's
 	// bounded lifecycle page budget. Never set from an HTTP query parameter.
@@ -30,13 +31,14 @@ type Coverage struct {
 }
 
 type Page struct {
-	Coverage      []Coverage `json:"coverage,omitempty"`
-	Events        []Event    `json:"events"`
-	NextBefore    int64      `json:"next_before,omitempty"`
-	AsOf          time.Time  `json:"as_of"`
-	RetentionDays int        `json:"retention_days"`
-	MaxEvents     int        `json:"max_events"`
-	Removed       int64      `json:"removed"`
+	Accounting    *Accounting `json:"accounting,omitempty"`
+	Coverage      []Coverage  `json:"coverage,omitempty"`
+	Events        []Event     `json:"events"`
+	NextBefore    int64       `json:"next_before,omitempty"`
+	AsOf          time.Time   `json:"as_of"`
+	RetentionDays int         `json:"retention_days"`
+	MaxEvents     int         `json:"max_events"`
+	Removed       int64       `json:"removed"`
 }
 
 func (a *Archive) Query(ctx context.Context, f Filter) (Page, error) {
@@ -82,6 +84,13 @@ func (a *Archive) Query(ctx context.Context, f Filter) (Page, error) {
 		args = append(args, filter.value)
 	}
 
+	if f.Accounting {
+		if !f.From.Before(now) || !f.From.Before(f.Until) || f.Synthetic == nil || f.Until.IsZero() || f.Until.Sub(f.From) > 31*24*time.Hour || f.Before != 0 || f.IncidentWindow || f.Coverage || f.Kind+f.Server+f.Repository+f.Workflow+f.Group+f.JobID+f.Profile+f.RequestID != "" {
+			return Page{}, ErrInvalid
+		}
+		page.Accounting, err = accountUsage(ctx, tx, now, f)
+		return page, err
+	}
 	if f.IncidentWindow {
 		if f.Until.IsZero() {
 			return Page{}, ErrInvalid

@@ -3,6 +3,7 @@
 package observations
 
 import (
+	"encoding/hex"
 	"errors"
 	"slices"
 	"strings"
@@ -57,6 +58,21 @@ type Resources struct {
 }
 
 type Sample struct {
+	// Host and managed counters have independent clocks and scopes. Keep both
+	// separate from the original allocation's cumulative workload counters.
+	HostTicksExecuting      *int64 `json:"host_ticks_executing,omitempty"`
+	HostTicksTotal          *int64 `json:"host_ticks_total,omitempty"`
+	OnlineCPUs              *int64 `json:"online_cpus,omitempty"`
+	HostUptimeMS            *int64 `json:"host_uptime_ms,omitempty"`
+	HostBootSHA256          string `json:"host_boot_sha256,omitempty"`
+	ManagedCPUMillis        *int64 `json:"managed_cpu_millis,omitempty"`
+	ManagedSinceMS          *int64 `json:"managed_since_ms,omitempty"`
+	RootFreeInodes          *int64 `json:"root_free_inodes,omitempty"`
+	RootReadBytesPerSecond  *int64 `json:"root_read_bytes_per_second,omitempty"`
+	RootWriteBytesPerSecond *int64 `json:"root_write_bytes_per_second,omitempty"`
+
+	DiskReadBytes        *int64 `json:"disk_read_bytes,omitempty"`
+	DiskWriteBytes       *int64 `json:"disk_write_bytes,omitempty"`
 	StorageScope         string `json:"storage_scope,omitempty"`
 	CPUBusyBP            *int64 `json:"cpu_busy_bp,omitempty"`
 	MemoryAvailableBytes *int64 `json:"memory_available_bytes,omitempty"`
@@ -197,7 +213,7 @@ func (e Event) validate(now time.Time) error {
 		return ErrInvalid
 	}
 	if s := e.Sample; s != nil {
-		if !validCounts(s.CPUBusyBP, s.MemoryTotalBytes, s.MemoryAvailableBytes, s.MemoryStallBP, s.IOStallBP, s.OOMKills, s.ThrottledNanos) {
+		if !s.validScope(e) || !validCounts(s.CPUBusyBP, s.MemoryTotalBytes, s.MemoryAvailableBytes, s.MemoryStallBP, s.IOStallBP, s.OOMKills, s.ThrottledNanos) {
 			return ErrInvalid
 		}
 		for _, bp := range []*int64{s.CPUBusyBP, s.MemoryStallBP, s.IOStallBP} {
@@ -235,4 +251,48 @@ func (e Event) validate(now time.Time) error {
 		}
 	}
 	return nil
+}
+
+func (s *Sample) validScope(e Event) bool {
+	if !validCounts(s.DiskReadBytes, s.DiskWriteBytes, s.HostTicksExecuting, s.HostTicksTotal, s.HostUptimeMS, s.OnlineCPUs, s.ManagedCPUMillis, s.ManagedSinceMS, s.RootReadBytesPerSecond, s.RootWriteBytesPerSecond, s.RootFreeInodes) {
+		return false
+	}
+	if (s.DiskReadBytes != nil || s.DiskWriteBytes != nil) && (e.JobID == "" || e.RequestID == "" || e.RunnerID == "" || e.Server == "") {
+		return false
+	}
+	physical := s.HostTicksExecuting != nil || s.HostTicksTotal != nil || s.OnlineCPUs != nil || s.HostUptimeMS != nil
+	managed := s.ManagedCPUMillis != nil || s.ManagedSinceMS != nil
+	root := s.RootFreeInodes != nil || s.RootReadBytesPerSecond != nil || s.RootWriteBytesPerSecond != nil
+	if !physical && !managed && !root {
+		return s.HostBootSHA256 == ""
+	}
+	if e.Server == "" || e.Pool != "" || e.JobID != "" || e.Repository != "" || e.Group != "" ||
+		e.RunnerID != "" || e.RequestID != "" || e.Workflow != "" || e.RunID != "" || e.Profile != "" ||
+		e.Matrix != "" || e.LogicalJob != "" || e.Revision != "" || e.ProfileRevision != "" ||
+		len(e.Labels) != 0 || e.Result != "" || e.Resources != nil {
+		return false
+	}
+	if s.CPUSeconds != nil || s.CPUMillis != nil || s.MemoryBytes != nil || s.DiskBytes != nil ||
+		s.OOMKills != nil || s.ThrottledNanos != nil || s.RXBytes != nil || s.TXBytes != nil ||
+		s.TempBytes != nil || s.Inodes != nil {
+		return false
+	}
+	if (s.RootReadBytesPerSecond == nil) != (s.RootWriteBytesPerSecond == nil) || physical && managed {
+		return false
+	}
+	if physical || managed {
+		raw, err := hex.DecodeString(s.HostBootSHA256)
+		if err != nil || len(raw) != 32 || s.HostBootSHA256 == strings.Repeat("0", 64) || s.HostBootSHA256 != hex.EncodeToString(raw) {
+			return false
+		}
+	} else if s.HostBootSHA256 != "" {
+		return false
+	}
+	if physical {
+		return s.HostTicksExecuting != nil && s.HostTicksTotal != nil && *s.HostTicksTotal > 0 && *s.HostTicksExecuting <= *s.HostTicksTotal && s.OnlineCPUs != nil && *s.OnlineCPUs > 0 && *s.OnlineCPUs <= 4096
+	}
+	if managed {
+		return s.ManagedCPUMillis != nil && *s.ManagedCPUMillis <= 4096100 && s.ManagedSinceMS != nil && *s.ManagedSinceMS < e.OccurredAt.UnixMilli() && e.OccurredAt.UnixMilli()-*s.ManagedSinceMS <= 150000
+	}
+	return true
 }

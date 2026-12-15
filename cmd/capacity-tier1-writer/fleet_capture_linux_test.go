@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hostinventory"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/observations"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/pressurepolicy"
 )
 
 func TestFleetCaptureOriginalLifecycle(t *testing.T) {
@@ -155,5 +157,190 @@ func TestFleetCaptureDelayedHostReplay(t *testing.T) {
 				t.Fatal("missing original delayed reading", page)
 			}
 		}
+	}
+}
+
+func TestFleetCaptureDedicatedIOUpgradeAndReplay(t *testing.T) {
+	now := time.Now().UTC().Add(-time.Hour)
+	key := cihealth.JobKey{Attempt: cihealth.AttemptKey{Source: "fixture", RepositoryID: 10, WorkflowID: 20, RunID: 30, Attempt: 2}, JobID: 40}
+	row := admission.DirJobHistoryRow{RequestKey: "original", Pool: "pool", Host: "first", GroupID: "previous", Profile: "small", Revision: 7, RunnerID: 50, Job: key,
+		StartedAt: now, ObservedAt: now.Add(50 * time.Second), CompletedAt: now.Add(40 * time.Second), Usage: &cihealth.ObservedAllocationUsage{}, Timeline: map[string]time.Time{"assignment_observed": now.Add(time.Second)}}
+	for i := range 3 {
+		at := now.Add(time.Duration(i+1) * time.Second)
+		row.Points = append(row.Points, cihealth.AllocationCounterPoint{Before: at, After: at, Device: 11, Inode: 12, CPUTimeNanos: cihealth.ResourceValue{Known: true, Value: 100000000 * uint64(i)}})
+	}
+	dir := t.TempDir()
+	if os.Chmod(dir, 0700) != nil || observations.Init(dir, "site", 1, 40) != nil {
+		t.Fatal("archive")
+	}
+	save := func(want int) {
+		t.Helper()
+		a, e := observations.Open(dir, "site", true)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer a.Close()
+		count, err := a.Capture(t.Context(), originalEvidence(row), func() bool { return true })
+		if err != nil || count != want {
+			t.Fatal(count, err)
+		}
+	}
+	save(6)
+	for i := range row.Points {
+		row.Points[i].DiskReadBytes = cihealth.ResourceValue{Known: true, Value: uint64(i * 100)}
+		row.Points[i].DiskWriteBytes = cihealth.ResourceValue{Known: true, Value: uint64(i * 200)}
+	}
+	// An unknown dimension stays unknown, even on a point with a valid read.
+	row.Points[1].DiskWriteBytes = cihealth.ResourceValue{}
+	save(3)
+	save(0)
+	a, err := observations.Open(dir, "site", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	page, err := a.Query(t.Context(), observations.Filter{Repository: "10", JobID: "40", Coverage: true})
+	if err != nil || len(page.Events) != 9 || len(page.Coverage) != 1 || page.Coverage[0].Sampled != 1 {
+		t.Fatal(page, err)
+	}
+	for i, e := range page.Events[:3] {
+		if e.Source != "dir-writer-io" || e.JobID != "40" || e.RunnerID != "50" || e.RunID != "30" || e.Attempt != 2 || e.Group != "previous" || e.Server != "first" || e.ProfileRevision != "7" || e.Sample.DiskReadBytes == nil || *e.Sample.DiskReadBytes != int64(200-i*100) || (e.Sample.DiskWriteBytes == nil) != (i == 1) || e.Sample.CPUSeconds != nil {
+			t.Fatal(e)
+		}
+	}
+	// Do not include a pre-job baseline in a CPU rate.
+	row.Points[0].Before = now.Add(-time.Second)
+	for _, e := range originalEvidence(row) {
+		if e.OccurredAt.Equal(row.Points[1].After) && e.Sample.CPUMillis != nil {
+			t.Fatal("rate crossed assignment start")
+		}
+	}
+}
+
+func TestFleetCaptureSignedHostClocksAndScopes(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond)
+	zero, write := uint64(0), uint64(50)
+	boot := strings.Repeat("a", 64)
+	managed := int64(505)
+	r := &pressurepolicy.RuntimeReport{Managed: &managed, Boot: boot, At: at.Add(-time.Second).UnixMilli(), Since: at.Add(-31 * time.Second).UnixMilli(), Boundary: 20, Applied: 1000, Ceiling: 2000}
+	c := &hostinventory.CPUCounters{At: at.Add(-time.Millisecond).UnixMilli(), Boot: boot, Online: 4, Uptime: 35000, Inodes: &zero, Runtime: r, Ticks: [8]uint64{20, 5, 10, 30, 10, 2, 3, 20}}
+	row := admission.FleetObservation{ObservedAt: at, OSBindingSequence: 3, OS: &hostinventory.OSMetrics{ObservedUnixMillis: at.UnixMilli(), CPUNonIdleBP: &zero, CPUWindowMillis: 1000, Counters: c, DiskWindowMillis: 1000, RootReadPerSecond: &zero, RootWritePerSecond: &write}}
+	events := hostSample("demo", row)
+	if len(events) != 4 {
+		t.Fatal(events)
+	}
+	root, physical, runner := events[1], events[2], events[3]
+	if root.Source != "signed-os-root-3" || *root.Sample.RootReadBytesPerSecond != 0 || *root.Sample.RootWriteBytesPerSecond != 50 || *root.Sample.RootFreeInodes != 0 {
+		t.Fatal(root)
+	}
+	if physical.Source != "signed-os-cpu-3" || physical.OccurredAt.UnixMilli() != c.At || *physical.Sample.HostTicksExecuting != 40 || *physical.Sample.HostTicksTotal != 100 || *physical.Sample.OnlineCPUs != 4 || *physical.Sample.HostUptimeMS != 35000 {
+		t.Fatal(physical)
+	}
+	if runner.Source != "signed-os-managed-3" || *runner.Sample.ManagedSinceMS != r.Since || runner.OccurredAt.UnixMilli() != r.At || *runner.Sample.ManagedCPUMillis != 505 {
+		t.Fatal(runner)
+	}
+	d := t.TempDir()
+	if os.Chmod(d, 0700) != nil || observations.Init(d, "site", 1, 100) != nil {
+		t.Fatal("init")
+	}
+	a, err := observations.Open(d, "site", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	current := func() bool { return true }
+	if n, err := a.Capture(t.Context(), events, current); err != nil || n != 4 {
+		t.Fatal(n, err)
+	}
+	row.ObservedAt = at.Add(10 * time.Second)
+	if n, err := a.Capture(t.Context(), hostSample("demo", row), current); err != nil || n != 0 {
+		t.Fatal(n, err)
+	}
+	for _, e := range events[1:] {
+		e.Repository = "100"
+		e.JobID = "200"
+		if _, err := a.Import(t.Context(), []observations.Event{e}); !errors.Is(err, observations.ErrInvalid) {
+			t.Fatal("host sample misattributed", err)
+		}
+	}
+	r.At = at.Add(time.Second).UnixMilli()
+	if got := hostSample("demo", row); len(got) != 3 {
+		t.Fatal("clock ahead accepted")
+	}
+	r.At = at.Add(-time.Second).UnixMilli()
+	r.Boot = strings.Repeat("b", 64)
+	if got := hostSample("demo", row); len(got) != 3 {
+		t.Fatal("wrong boot accepted")
+	}
+	c.Ticks[0] = 1 << 53
+	if got := hostSample("demo", row); len(got) != 2 {
+		t.Fatal("unsafe integer")
+	}
+}
+
+// The producer consumes disposable counters here. Persist the actual event
+// stream, reopen it and reconcile the dedicated job against the host clocks.
+func TestFleetCaptureMinuteReplayToAccounting(t *testing.T) {
+	d := t.TempDir()
+	if os.Chmod(d, 0700) != nil || observations.Init(d, "site", 7, 500) != nil {
+		t.Fatal("archive")
+	}
+	a, err := observations.Open(d, "site", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	last := time.Now().UTC().Truncate(time.Minute).Add(-time.Minute)
+	since := last.Add(-time.Hour)
+	zero := uint64(0)
+	managed := int64(1000)
+	boot := strings.Repeat("b", 64)
+	const host = "shared"
+	var points []admission.FleetObservation
+	for i := 0; i <= 60; i++ {
+		at := since.Add(time.Duration(i) * time.Minute)
+		r := &pressurepolicy.RuntimeReport{Boot: boot, Boundary: 17, Applied: 1250, Ceiling: 2000, Since: at.Add(-30 * time.Second).UnixMilli(), At: at.UnixMilli(), Managed: &managed}
+		counters := &hostinventory.CPUCounters{At: at.UnixMilli(), Boot: boot, Online: 4, Uptime: int64(i+1) * 60000, Runtime: r, Ticks: [8]uint64{uint64(i+1) * 12000, 0, 0, uint64(i+1) * 12000}}
+		points = append(points, admission.FleetObservation{ObservedAt: at, OSBindingSequence: 2, OS: &hostinventory.OSMetrics{ObservedUnixMillis: at.UnixMilli(), CPUNonIdleBP: &zero, CPUWindowMillis: 1000, Counters: counters, DiskWindowMillis: 1000, RootReadPerSecond: &zero, RootWritePerSecond: &zero}})
+	}
+	c := fleetCapture{archive: a, config: fleetCaptureConfig{HostOS: true, HostReplayMinutes: 60}, current: func(context.Context) bool { return true }}
+	for range 2 {
+		err = c.replayHosts(t.Context(), map[string]admission.HostBinding{host: {Sequence: 2}}, last, func(_ context.Context, id string, from, to time.Time, limit int) ([]admission.FleetObservation, error) {
+			if id != host || !since.Equal(from) || !last.Equal(to) || limit != len(points) {
+				t.Fatal("wrong replay interval")
+			}
+			return points, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := since.Add(2 * time.Minute)
+	key := cihealth.JobKey{Attempt: cihealth.AttemptKey{Source: "fixture", RepositoryID: 10, WorkflowID: 20, RunID: 30, Attempt: 2}, JobID: 40}
+	row := admission.DirJobHistoryRow{RequestKey: "original", Pool: "pool", Host: host, GroupID: "first", Profile: "small", Revision: 7, RunnerID: 50, Job: key,
+		StartedAt: start, ObservedAt: start.Add(50 * time.Second), CompletedAt: start.Add(40 * time.Second), Usage: &cihealth.ObservedAllocationUsage{}, Timeline: map[string]time.Time{"assignment_observed": start.Add(time.Second)}}
+	for i := range 2 {
+		at := start.Add(time.Duration(10+i*20) * time.Second)
+		row.Points = append(row.Points, cihealth.AllocationCounterPoint{Before: at, After: at, Device: 11, Inode: 12, CPUTimeNanos: cihealth.ResourceValue{Known: true, Value: uint64(5+i*10) * 1e9}, DiskReadBytes: cihealth.ResourceValue{Known: true, Value: uint64(i) * 10000}})
+	}
+	if _, err = a.Capture(t.Context(), originalEvidence(row), func() bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	if err = a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := observations.Open(d, "site", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	fixture := false // Raw writer output in this disposable database has the normal source flag.
+	q, err := reader.Query(t.Context(), observations.Filter{Accounting: true, Synthetic: &fixture, From: since, Until: last.Add(time.Second)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := q.Accounting
+	if r == nil || r.Jobs != 1 || r.Measured != 1 || len(r.Hosts) != 1 || len(r.Usage) != 1 || r.Usage[0].Group != "first" || r.Usage[0].Seconds != 10 || r.Hosts[0].Covered != 3600 || r.Hosts[0].Physical != 7200 || r.Hosts[0].Managed != 1800 || r.Hosts[0].ManagedCoverage != 1800 || r.Hosts[0].Matched != 10 {
+		t.Fatalf("%+v", r)
 	}
 }
