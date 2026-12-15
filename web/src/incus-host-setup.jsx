@@ -1148,6 +1148,53 @@ export function IncusHostSetup({onDiscoveryHint}) {
   function latchHold(targetID){
     setTargets(previous=>previous.map(t=>t.target_id===targetID?{...t,unresolved_installation_hold:true}:t));
   }
+  const [following,setFollowing]=useState(false);
+  // Follow only the local journal. Never reissue the installation or start a
+  // remote inspection using a credential supplied for status readback.
+  async function followReceipt(){
+    const digest=target?.last_attempt?.review_digest;
+    if(active.current||!validReviewDigest(digest))return;
+    const secret=token.current.value.trim();token.current.value="";
+    if(!/^[a-f0-9]{64}$/.test(secret)){setMessage("Enter the separate Incus setup token for this action.");return;}
+    const controller=new AbortController();
+    active.current=controller;setBusy(true);setFollowing(true);
+    setReview(null);setApproved(false);setBridgePlan(null);setBridgeApproved(false);onDiscoveryHint?.(null);
+    const timer=setTimeout(()=>controller.abort(),120000);
+    try{
+      for(let count=0;count<24;count++){
+        setMessage("Following installation receipt · "+(count+1)+" of 24 checks. No installation will be sent.");
+        const response=await fetch("/admin/api/v1/incus-setup",{signal:controller.signal,redirect:"error",cache:"no-store",credentials:"omit",headers:{Authorization:"Bearer "+secret,Accept:"application/json"}});
+        if(response.status!==200)throw Error();
+        const data=await response.json();
+        const matches=data.targets.filter(t=>t.target_id===id);
+        const row=matches[0];
+        if(controller.signal.aborted||active.current!==controller)return;
+        if(matches.length!==1||row.last_attempt?.target_id!==id||row.last_attempt.review_digest!==digest||
+          ["address","port","admin_user","host_key","admin_key_fingerprint","recipe_sha256","connector_profile"].some(k=>row[k]!==target[k])||
+          JSON.stringify(row.bootstrap)!==JSON.stringify(target.bootstrap))throw Error();
+        if(row.running===false){
+          if(row.last_attempt.status!=="verified"||row.unresolved_installation_hold!==false||
+             ["held","pending"].includes(row.workflow?.prerequisites?.state))throw Error();
+          setTargets(prev=>prev.map(t=>t.target_id===id?row:t));
+          setMessage("Matching installation receipt verified. Inspect this server to confirm its current connector and continue to enrollment.");
+          return;
+        }
+        if(row.running!==true)throw Error();
+        await new Promise(resolve=>{
+          const done=()=>{clearTimeout(delay);controller.signal.removeEventListener("abort",done);resolve();};
+          const delay=setTimeout(done,5000);
+          controller.signal.addEventListener("abort",done,{once:true});
+        });
+        if(controller.signal.aborted)throw Error();
+      }
+      throw Error();
+    }catch{
+      if(active.current===controller)setMessage("Receipt follow stopped. Reload status and verify the original target and review digest before continuing. No retry was sent.");
+    }finally{
+      clearTimeout(timer);
+      if(active.current===controller){active.current=null;setFollowing(false);setBusy(false);}
+    }
+  }
   async function send(action){
     if(active.current || (action!=="list"&&!target) || (action==="apply"&&(!reviewAvailable||!approved||!setupReviewCurrent())))return;
     const recover=action==="recover_completed_setup";
@@ -1232,6 +1279,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
       if(change){
         if(response.status!==202||data.review_digest!==body.review_digest||data.status!=="unknown")throw Error("Unexpected installation receipt.");
         latchHold(body.target_id);
+        setTargets(previous=>previous.map(t=>t.target_id===body.target_id?{...t,last_attempt:{target_id:body.target_id,review_digest:body.review_digest,status:"unknown"},recent_attempts:undefined}:t));
         setMessage("Installation request recorded; completion is not verified. Reload targets and status to check the outcome.");
         return;
       }
@@ -1292,6 +1340,9 @@ export function IncusHostSetup({onDiscoveryHint}) {
     {cleanBaseline&&<p>Prepared clean-image target. This route checks for an existing pristine Incus installation and does not install packages.</p>}
     <p>Last installation: {installationStatus(target)}</p>
     <AttemptHistory target={target}/>
+    {following ? <button type="button" onClick={()=>active.current?.abort()}>Stop following receipt</button> :
+      (held||target.running) && validReviewDigest(target.last_attempt?.review_digest) &&
+      <button type="button" disabled={busy} onClick={followReceipt}>Follow installation receipt for up to two minutes</button>}
     <details>
       <summary>Resume interrupted setup</summary>
       <ol>

@@ -11,6 +11,14 @@ function LifecycleProgress({host, data, read, onManage}) {
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const pending = useRef(null);
+  const [follow, setFollow] = useState(false);
+  useEffect(() => {
+    if (!follow || !read) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible" && !pending.current) check();
+    }, 30000);
+    return () => clearInterval(timer);
+  }, [follow, read, host.id, data.policy_revision]);
   useEffect(() => () => {
     pending.current?.abort();
     pending.current = null;
@@ -53,6 +61,7 @@ function LifecycleProgress({host, data, read, onManage}) {
     }}>{label}</a>;
   }
 
+  const current = status?.commissioning;
   const monitor = status?.monitor_adoption?.collector;
   const profile = status?.enrollment_review?.profile_id;
   const budget = host.budget;
@@ -61,6 +70,27 @@ function LifecycleProgress({host, data, read, onManage}) {
     {read && <button type="button" className="quiet" disabled={busy} onClick={check}>
       {busy ? "Checking lifecycle…" : "Check enrollment and lifecycle"}
     </button>}
+    {read && <label><input type="checkbox" checked={follow} onChange={e => {
+      setFollow(e.target.checked);
+      if (e.target.checked) check();
+    }}/> Follow receipts and readiness every 30 seconds while visible</label>}
+    {current && <section aria-label="Commissioning evidence" aria-live="polite">
+      <strong>{current.stage}</strong> · {current.next}
+      <p>Checked {current.checked_at} · Last host observation {status.observed_at}</p>
+      {current.blockers?.length > 1 && <ul>{current.blockers.slice(1).map(b => <li key={b}>{b}</li>)}</ul>}
+      {current.policy_sha256 && <details>
+        <summary>{current.quota_at_ms ? "Matching CPU readback" : "CPU readback required"}</summary>
+        <p>Host custodian · Compare the effective policy digest <code>{current.policy_sha256}</code> with the signed host report.
+        Verify the current boot, dedicated capsule slice inodes and pool IDs. Recheck after any reboot or replacement.</p>
+        {current.quota_at_ms && <p>Sample {new Date(current.quota_at_ms).toLocaleString()}</p>}
+        {current.uncovered_dir_pools?.length > 0 && <p>Without verified DIR coverage · {current.uncovered_dir_pools.join(", ")}</p>}
+      </details>}
+      <details><summary>Enrollment and remaining obligations</summary>
+        <p>Discovery receipt · {status.enrollment_review?.id || "Unavailable"} · Storage · {status.connected_enrollment?.storage_driver || "Unverified"}</p>
+        <p>Inventory records · {status.inventory_count ?? "Unknown"} · Unused grants · {status.unused_grants ?? "Unknown"}</p>
+        {status.decommission_blockers?.map(b => <p key={b}>{b}</p>)}
+      </details>
+    </section>}
     {message && <p role="alert">{message}</p>}
     {status && <p role="status">Lifecycle checked for {host.id} at this policy revision. Recheck after changes.</p>}
     <ol>
@@ -85,6 +115,7 @@ export function ServerProgress({data, hosts, selected, onSelect, read, onManage}
   const host = hosts.find(item => item.id === selected);
   return <section id="server-progress" aria-label="Server setup progress" className="card management">
     <h3>Server setup progress</h3>
+    {!data.fleet_console && <a className="button" href="#ssh-target-registration" onClick={openSetup}>Add server</a>}
     {!data.fleet_console && <p><a href="#ssh-target-registration" onClick={openSetup}>Inspect or prepare a pinned host</a> ·{" "}
       <a href="#server-discovery">Discover a connector and enroll paused</a>. After an interruption, verify the original setup receipt before repeating any change.</p>}
     {hosts.length > 0 && <label>Review enrolled server

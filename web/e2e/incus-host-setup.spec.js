@@ -1246,3 +1246,22 @@ test("stock setup loses approval on expiry and compares package versions on rein
   await expect(apply).toBeDisabled();
   expect(observations).toBe(2);
 });
+
+test("follow installation receipt accepts only the reviewed identity and never posts",async({page})=>{
+  let reads=0;
+  await page.route("**/admin/api/v1/incus-setup",async route=>{
+    expect(route.request().method()).toBe("GET");
+    reads++;
+    const row={...target,running:reads===1,unresolved_installation_hold:reads===1,
+      last_attempt:{target_id:target.target_id,review_digest:digest,status:reads===1?"unknown":"verified"}};
+    if(reads===2)row.recipe_sha256="c".repeat(64);
+    return route.fulfill({json:{targets:[row]}});
+  });
+  const panel=await open(page);
+  for(const expected of ["Receipt follow stopped","Matching installation receipt verified"]){
+    await panel.getByLabel("Incus setup token").fill(token);
+    await panel.getByRole("button",{name:/Follow installation receipt/}).click();
+    await expect(panel).toContainText(expected);
+  }
+  expect(reads).toBe(3);
+});

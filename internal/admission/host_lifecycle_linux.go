@@ -92,10 +92,23 @@ type HostMonitorSummary struct {
 	AdoptedAt       time.Time `json:"adopted_at"`
 }
 
+// CommissioningCheck is a read-only projection of the same transaction as
+// the enrollment receipts. It never grants authority or releases a charge.
+type CommissioningCheck struct {
+	Checked   time.Time `json:"checked_at"`
+	Stage     string    `json:"stage"`
+	Next      string    `json:"next"`
+	Blockers  []string  `json:"blockers"`
+	Policy    string    `json:"policy_sha256,omitempty"`
+	QuotaAt   int64     `json:"quota_at_ms,omitempty"`
+	Uncovered []string  `json:"uncovered_dir_pools,omitempty"`
+}
+
 // HostLifecycleSummary is a read-only snapshot of a server's controller state,
 // active runner/charge state, pool/group links, verified identity summaries,
 // activation blockers, and safe controller-decommission blockers.
 type HostLifecycleSummary struct {
+	Commissioning        CommissioningCheck     `json:"commissioning"`
 	CommissionedBudget   *Resources             `json:"commissioned_budget,omitempty"`
 	HostID               string                 `json:"host_id"`
 	PolicyRevision       string                 `json:"policy_revision"`
@@ -296,6 +309,12 @@ func (s *SQLiteStore) ReadHostLifecycle(ctx context.Context, hostID string, prov
 				out.ActivationBlockers = append(out.ActivationBlockers, "This server is outside the active writer’s commissioned scope.")
 			}
 		}
+		now := s.now()
+		current := out.ActivationBlockers
+		if host.Mode == "enabled" {
+			current = append(s.currentHostBlockers(tx, config, hostID, ready, provisioning), current...)
+		}
+		out.Commissioning = commissioningCheck(out, host, now, current, fairStatus(tx, config, hostID, now))
 		out.DecommissionBlockers = computeHostDecommissionBlockers(config, hostID, out)
 		out.DecommissionReady = len(out.DecommissionBlockers) == 0
 		return nil
@@ -308,6 +327,11 @@ func (s *SQLiteStore) computeHostActivationBlockersTx(tx *sql.Tx, config Config,
 	if host.Mode == "enabled" {
 		return []string{}
 	}
+	return s.currentHostBlockers(tx, config, id, ready, provisioning)
+}
+
+func (s *SQLiteStore) currentHostBlockers(tx *sql.Tx, config Config, id string, ready, provisioning bool) []string {
+	host := config.Hosts[id]
 	blockers := []string{}
 	if !provisioning {
 		blockers = append(blockers, "Gateway provisioning is disabled.")
@@ -491,4 +515,47 @@ VALUES(?, ?, ?, ?, ?)`, hostID, now.Format(time.RFC3339Nano), reason, revokedEnr
 		return err
 	}
 	return sqliteAudit(tx, "host_decommissioned", hostID, now)
+}
+
+func commissioningCheck(out HostLifecycleSummary, h Host, now time.Time, blocks []string, f FairStatus) CommissioningCheck {
+	c := CommissioningCheck{Checked: now, Blockers: slices.Clone(blocks)}
+	if p := h.FairUse; p != nil && p.Mode == "enforce" {
+		c.Policy = p.Digest()
+		r := f.Runtime
+		if r != nil && r.Policy == c.Policy {
+			c.QuotaAt = r.At
+			for _, id := range out.Pools {
+				if !r.CoversDIR(id, "") {
+					c.Uncovered = append(c.Uncovered, id)
+				}
+			}
+		}
+	}
+	switch {
+	case h.Mode == "draining":
+		c.Stage = "Draining"
+		c.Next = "Check every pool for idle runners, unused grants and unresolved charges before decommissioning."
+	case len(blocks) > 0:
+		c.Stage = "Awaiting verification"
+		c.Next = blocks[0]
+	case c.Policy != "" && c.QuotaAt == 0:
+		c.Stage = "Awaiting CPU enrollment"
+		c.Next = "Ask the host custodian to check the effective policy digest, current boot, pinned slices and signed inventory."
+	case f.Held:
+		c.Stage = "Resource hold"
+		c.Next = f.Reason
+	case len(c.Uncovered) > 0:
+		c.Stage = "Check DIR routes"
+		c.Next = "Verify the listed pools against the approved capsule slices before relying on guarded DIR capacity."
+	case h.Mode != "enabled":
+		c.Stage = "Paused"
+		c.Next = "Review mode and standing approval before enabling new claims."
+	case len(out.Groups) == 0:
+		c.Stage = "Review membership"
+		c.Next = "Select eligible profiles and add the server and repository pools to a shared scaling group."
+	default:
+		c.Stage = "Enabled"
+		c.Next = "Check the selected pool’s approval and current demand in the placement review."
+	}
+	return c
 }

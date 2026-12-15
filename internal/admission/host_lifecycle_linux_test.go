@@ -273,3 +273,18 @@ func TestDetachStoppedHostFromOrdinaryPoolPreservesRemainingMember(t *testing.T)
 		t.Fatalf("detached last member: %v", err)
 	}
 }
+
+func TestEnabledHostCommissioningExpiry(t *testing.T) {
+	now := time.Now().UTC()
+	r := Resources{CPU: 2000, RAM: 4000, Runners: 1}
+	store, err := OpenSQLite(filepath.Join(t.TempDir(), "db"), Config{Global: r, Hosts: map[string]Host{"host": {Budget: r, Healthy: true, ObservedAt: now, Mode: "enabled"}}, Pools: map[string]Pool{"pool": {Budget: r, Hosts: []string{"host"}}}, MaxObservationAge: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	store.now = func() time.Time { return now.Add(2 * time.Minute) }
+	v, err := store.ReadHostLifecycle(context.Background(), "host", true)
+	if err != nil || v.Commissioning.Stage != "Awaiting verification" || !strings.Contains(strings.Join(v.Commissioning.Blockers, " "), "fresh healthy") {
+		t.Fatal(v, err)
+	}
+}

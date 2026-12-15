@@ -18,6 +18,9 @@ test("server setup checks current receipts and opens scoped policy controls with
   await check.click();
   const lifecycle = await (await original).json();
   await expect(setup).toContainText("active reservations");
+  await expect(setup.getByRole("region", {name:"Commissioning evidence"})).toContainText(lifecycle.commissioning.stage);
+  await setup.getByText("Enrollment and remaining obligations").click();
+  await expect(setup).toContainText("Unused grants");
   for (const [label, action] of [
     ["Review reserves", "host_headroom"],
     ["Review host budget", "host_budget"],
