@@ -228,7 +228,7 @@ export function FleetSummary({ data, historyAvailable, activity }) {
         <li key={host + JSON.stringify(size)}><strong>{host}</strong> · {originalSize(size)} · {reserved} reserved · {consumed} charged to grants or runners</li>)}</ul>
     </section>}
     {Array.isArray(summary?.recent_lanes) && <details><summary>Recent allocation receipts</summary>
-      {summary.recent_lanes.length === 0 ? <p>No unattended allocations recorded.</p> : <ul>
+      {summary.recent_lanes.length === 0 ? <p>No receipts in this snapshot. Unattended operation is unverified.</p> : <ul>
         {summary.recent_lanes.map(lane => <li key={lane.request_key}><strong>Job {lane.job_id} · {lane.host}</strong>
           <p>{Object.hasOwn(laneStatus,lane.state) ? laneStatus[lane.state] : "Outcome unavailable."}</p>
           <p>{originalSize(lane.size)}</p>

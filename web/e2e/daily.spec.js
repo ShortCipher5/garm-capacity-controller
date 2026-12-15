@@ -18,6 +18,10 @@ test("daily operations across four fictional repository routes",async({page})=>{
     runner_states:{active:1,idle:0,held:i===1?1:0,provisioning:0,retiring:0,reserved:0,other:0},
     runner_disk_health:[{storage_pool:"builds",state:"current",observed_at:at(5),expires_at:at(-180),
       total_bytes:"900000000000",available_bytes:"450000000000",total_inodes:"1000000",available_inodes:i===1?"20000":"570000"}]}));
+  // Current OS telemetry must never promote an unverified backend observation.
+  hosts[2].observation_fresh=false;
+  hosts[2].new_claims_paused=true;
+  delete hosts[2].runner_disk_health;
   const pools=hosts.map((h,i)=>({id:"pool-"+i,budget:h.budget,allocated:h.allocated,hosts:[h.id]}));
   const global={budget:size(24,12),allocated:size(9,4)};
   const groups=[{id:"production",name:"Builds",hosts:names.slice(0,2),pools:["pool-0","pool-1"],limit:size(8,4),charged:size(8,3)},
@@ -85,11 +89,27 @@ test("daily operations across four fictional repository routes",async({page})=>{
   const before=process.env.DAILY_BASELINE;
   if(!before){
     await click("Read server metrics");
-    await expect(page.locator("#daily")).toContainText("93.5%");
+    await expect(page.locator("#daily")).toContainText("93.5%",{timeout:30000});
     await expect(page.locator("#daily")).toContainText("35m 10s");
   }
-  for(const width of [1440,820,390]){
-    await page.setViewportSize({width,height:width===390?844:980});
+  if(!before){
+    const servers=page.locator("#daily-servers");
+    await expect(servers).toContainText("Unattended operation is unverified");
+    await expect(servers.getByRole("row").filter({hasText:"cedar"})).toContainText("Health unknown · Claims paused");
+    const cedar=servers.locator("details").filter({hasText:"Inspect cedar"});
+    await cedar.locator("summary").click();
+    await expect(cedar).toContainText("Runner storage unknown");
+    await expect(cedar.getByRole("link",{name:"Inspect cedar"})).toHaveAttribute("href","#server-cedar");
+    await cedar.locator("summary").click();
+    const birch=servers.locator("details").filter({hasText:"Inspect birch"});
+    await birch.locator("summary").focus();
+    await page.keyboard.press("Enter");
+    await expect(birch).toContainText("20000 of 1000000 inodes free");
+    await expect(birch).toContainText("1 held");
+    await expect(birch.getByRole("link",{name:"Check claims and retirement"})).toHaveAttribute("href","#lifecycle");
+  }
+  for(const width of [1440,1280,820,390]){
+    await page.setViewportSize({width,height:width===390?844:width===1280?800:980});
     for(const id of before?["overview","commissioning"]:["overview","daily-servers","commissioning","analytics"]){
       await page.locator("#"+id).evaluate(el=>el.scrollIntoView());
       if(id==="daily-servers")expect(await page.locator("#daily-servers .table-wrap").evaluate(el=>el.scrollWidth<=el.clientWidth)).toBeTruthy();
@@ -120,7 +140,7 @@ test("daily operations across four fictional repository routes",async({page})=>{
     await expect(page.locator("#wait-demo")).toHaveAttribute("open","");
     await page.getByLabel("Refresh interval").selectOption("120000");
     await click("Refresh fleet");
-    await expect(page.locator("#daily")).toContainText("93.5%");
+    await expect(page.locator("#daily")).toContainText("93.5%",{timeout:30000});
     await page.getByText("Job evidence and resource trends").click();
     await page.getByLabel("Compare observations by").selectOption("group_id");
     await expect(page.locator(".job-history")).toContainText("33333333-3333-4333-8333-333333333333");

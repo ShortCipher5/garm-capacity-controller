@@ -5,6 +5,7 @@ import {PrivatePlan} from "./private-plan.jsx";
 import {Incidents,Pressure} from "./operations.jsx";
 import React,{useEffect,useRef,useState} from "react";
 import {elapsed,forecast,matchWait,readings,routes} from "./operations.js";
+import {hostPauseReasons} from "./lifecycle.js";
 import {describeWait} from "./operator-overview.jsx";
 import {completeRunnerStates} from "./server-runner-states.jsx";
 import {downloadHistory} from "./comparisons.js";
@@ -13,6 +14,28 @@ const clock=t=>new Date(t).toLocaleTimeString();
 function Meter({value,percent}){
   if(!Number.isFinite(value))return <>—</>;
   return <div className={value>=percent?"meter pressure":"meter"}><progress max="100" value={value}/>{value.toFixed(1)}%</div>;
+}
+function HostEvidence({host,data,percent,children}){
+  const rows=host.diskRows||[];
+  const checks=hostPauseReasons(host,data);
+  if(data.guarded_inventory_hold)checks.push("Inventory paused. Review the writer hold.");
+  if(!rows.length||rows.some(d=>d.state!=="current"))checks.push("Runner storage unknown. Check the filesystem monitor.");
+  for(const d of rows.filter(d=>d.state==="current")){
+    for(const metric of ["Bytes","Inodes"]){
+      const free=d["available"+metric],total=d["total"+metric];
+      if(free*100n<=total*BigInt(100-percent))
+        checks.push(d.pool+" · "+String(free)+" of "+String(total)+" "+metric.toLowerCase()+" free. Inspect runner storage.");
+    }
+  }
+  if(!completeRunnerStates(host))checks.push("Runner states unknown. Reconcile the charged slots.");
+  else if(host.runner_states.held)checks.push(host.runner_states.held+" held. Verify the original outcome before reuse.");
+  return <details>
+    <summary>{host.id} · {checks.length?checks.length+" to review":"Review evidence"} · Storage and reserves</summary>
+    {checks.length>0&&<ul>{checks.map(reason=><li key={reason}>{reason}</li>)}</ul>}
+    <p>Backend observation · {Date.parse(host.observed_at)>0?new Date(host.observed_at).toLocaleString():"unknown"}</p>
+    <a href={"#server-"+encodeURIComponent(host.id)}>Inspect {host.id}</a> · <a href="#lifecycle">Check claims and retirement</a>
+    {children}
+  </details>;
 }
 function ServerMetrics({data,hosts,read,percent,interrupted,cycle}){
   const [view,setView]=useState(null);
@@ -50,18 +73,23 @@ function ServerMetrics({data,hosts,read,percent,interrupted,cycle}){
       const os=samples?.at(-1)?.os;
       const usage=readings(os,Date.now());
       return <tr key={h.id}><td><a href={"#server-"+encodeURIComponent(h.id)}>{h.id}</a>
-        <small>{!h.observation_fresh||h.backend_binding_status!=="bound_observation"?"Unverified":!h.last_observed_healthy?"Unhealthy":h.new_claims_paused?"Paused":usage.some(n=>n>=percent)?"Pressure":"Connected"}
-        {samples&&(usage.length?" · "+clock(os.observed_unix_ms):" · No fresh metrics")}</small></td>
+        <small>{!h.observation_fresh||h.backend_binding_status!=="bound_observation"?"Health unknown":!h.last_observed_healthy?"Unhealthy":"Healthy"}
+        {h.new_claims_paused&&" · Claims paused"}</small>
+        {samples&&<small>{usage.some(Number.isFinite)?(usage.some(n=>n>=percent)?"Pressure":"Metrics")+" · "+clock(os.observed_unix_ms):"No fresh metrics"}</small>}</td>
         {[0,1,2].map(i=><td key={i} data-field={["CPU","RAM","Root disk"][i]}><Meter percent={percent} value={usage[i]}/></td>)}
         <td data-field="Charged">{h.allocated.runners} / {h.budget.runners}</td></tr>;
     })}</tbody></table></div>
     {!hosts.length&&<a href="#servers">Inspect your first server</a>}
     <p>Measured Linux usage · — means unavailable. Charged slots include holds.</p>
+    {hosts.length>0&&<>
+      <h3>Host readiness</h3>
+      <p>Unattended operation is unverified. Health and usage do not authorize placement.</p>
+    </>}
     {hosts.map(h=>{
       const rows=h.diskRows||[];
       const samples=!interrupted&&view?.data===data?view.samples.get(h.id):null;
       const trend=readings(samples?.at(-1)?.os,Date.now()).length&&forecast((samples||[]).map(s=>[s.os?.observed_unix_ms,s.os?.root_kib-s.os?.available_root_kib]),samples?.at(-1)?.os?.root_kib,180000);
-      return <details key={h.id}><summary>{h.id} · Storage and reserves</summary>
+      return <HostEvidence key={h.id} host={h} data={data} percent={percent}>
         <p>Detected / budget / charged · CPU mCPU, RAM and disk MiB</p>
         {["cpu_millis","ram_mib","disk_mib"].map(k=><p key={k}>{k.replace("_"," ")} · {h.detected?.[k]??"—"} / {k==="disk_mib"&&!h.budget[k]?"uncapped":h.budget[k]} / {h.allocated[k]??"—"}
           {h.detected?.[k]>=h.budget[k]&&h.budget[k]>0&&" · "+(h.detected[k]-h.budget[k])+" outside budget"}</p>)}
@@ -69,7 +97,7 @@ function ServerMetrics({data,hosts,read,percent,interrupted,cycle}){
         {rows.map(d=><p key={d.pool}>{d.pool} · {d.state==="current"?String(d.availableBytes)+" bytes and "+d.availableInodes+" inodes free at "+clock(d.observed)+". Review below "+(100-percent)+"% free. Check prepared and held originals before investigating other growth.":"Stale reading. Inspect the monitor."}</p>)}
         {rows.map(d=><Pressure key={d.pool} host={h} reading={d} report={data.incidents}/>)}
         <p>{trend?"Root growth at recent pace · "+Math.round(trend.remaining/60000)+" minutes to saturation. Last prediction error "+Math.round(trend.error)+" KiB.":"No reliable root growth estimate. Collect consecutive increasing readings."}</p>
-      </details>;
+      </HostEvidence>;
     })}
   </article>;
 }
