@@ -80,3 +80,12 @@ test("weighted quotas distinguish prior usage from new borrowed bandwidth",async
   assert.equal(distribution({...report,usage_millis:null})[0].used,null);
   assert.deepEqual(distribution({...report,shares_millis:[9000,2001]}),[]);
 });
+
+import { steadyHeadroom } from "./fair-use.js";
+test("sustained scenario respects equality, reserve, existing quota and competing load",()=>{
+  const p={instant_bp:10000,preferred_bp:8000,windows:[{minutes:15,limit_bp:9000},{minutes:180,limit_bp:5000}]};
+  assert.deepEqual(steadyHeadroom(p,12000,1000,1000),{binding:"180 minute window",effective:12000,available:4999,loads:4});
+  assert.equal(steadyHeadroom({...p,reserve_bp:1000,quota_millis:4000},12000,800,1000).loads,0);
+  assert.equal(steadyHeadroom(p,4000,2500,100).available,0);
+  assert.equal(steadyHeadroom(p,0,0,100),null);
+});

@@ -65,11 +65,11 @@ export function ResourceReview({ review, selected, hosts, templates = {} }) {
   if (action === "host_fair_use_parent") return <>
     <Source host={selected}/>
     <p>{parent ? "Replace local settings and follow future edits to " + label(parent) : "Keep current settings as an independent copy."}</p>
-    <FairReview before={selected.fair_use} after={parent ? templates[parent] : selected.fair_use}/>
+    <FairReview host={selected} before={selected.fair_use} after={parent ? templates[parent] : selected.fair_use}/>
   </>;
   if (action === "host_fair_use") return <>
     {selected.fair_use_parent && <p>This local override stops inheritance from {label(selected.fair_use_parent)}.</p>}
-    <FairReview before={selected.fair_use} after={fair_use}/>
+    <FairReview host={selected} before={selected.fair_use} after={fair_use}/>
   </>;
   return null;
 }

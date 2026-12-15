@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { controls, distribution } from "./fair-use.js";
+import { controls, distribution, steadyHeadroom } from "./fair-use.js";
 const modes = {
   "": "Admission with saved placement",
   observe: "Observe only",
@@ -212,7 +212,7 @@ export function FairUseFields({ selected, hosts }) {
     </>
   );
 }
-export function FairReview({ before, after }) {
+export function FairReview({ before, after, host = undefined }) {
   function summary(p) {
     return (
       p?.windows
@@ -231,6 +231,8 @@ export function FairReview({ before, after }) {
   return (
     <>
       <p>Current · {summary(before)}</p>
+      {after&&<LoadScenario key={host?.id} policy={after} host={host}/>}
+      {Boolean(before?.prefer_dedicated)!==Boolean(after?.prefer_dedicated)&&<p>Prefer dedicated servers · {after?.prefer_dedicated?"On":"Off"}</p>}
       <p>Proposed · {summary(after)}</p>
       <p>
         {before ? modes[before.mode || ""] : "Disabled"} →{" "}
@@ -262,4 +264,20 @@ export function FairReview({ before, after }) {
       </p>
     </>
   );
+}
+
+function LoadScenario({policy,host}){
+  const [cpu,setCpu]=useState(String(host?.detected?.cpu_millis||""));
+  const [base,setBase]=useState("0");
+  const [ask,setAsk]=useState("1000");
+  const model=steadyHeadroom(policy,Number(cpu),base===""?NaN:Number(base),Number(ask));
+  return <details>
+    <summary>Try a sustained workload</summary>
+    <p>Assume steady usage for every full window after bursts expire. All values are millicores. Edit the assumptions without changing the proposed policy.</p>
+    <label>Online host CPU<input type="number" min="1" value={cpu} onChange={e=>setCpu(e.target.value)}/></label>
+    <label>Background and existing workload CPU<input type="number" min="0" value={base} onChange={e=>setBase(e.target.value)}/></label>
+    <label>Expected sustained CPU per new job<input type="number" min="1" value={ask} onChange={e=>setAsk(e.target.value)}/></label>
+    <p role="status">{model?<>{model.binding} binds at an effective host size of {model.effective} mCPU. {model.available} mCPU remain below the threshold · {model.loads} additional steady workloads by CPU alone.</>:"Enter whole millicores for all three assumptions."}</p>
+    <small>Equality triggers the threshold. Actual starts depend on policy mode, signed history, recovery, heavy runner ceilings, charges, memory and storage. Only verified runtime quotas constrain running guests.</small>
+  </details>;
 }

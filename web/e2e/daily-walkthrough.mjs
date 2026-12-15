@@ -351,6 +351,12 @@ try {
     await page.screenshot({path:output+"runtime-tablet.png"})
     await control.locator("xpath=ancestor::form").getByText("Review change").click()
     await page.getByText(/Proposed · .*90 full-host minutes/).waitFor()
+    await page.getByText("Try a sustained workload",{exact:true}).click()
+    await page.getByLabel("Online host CPU",{exact:true}).fill("12000")
+    await page.getByLabel("Background and existing workload CPU").fill("1000")
+    await page.getByText(/4699 mCPU remain/).waitFor()
+    await page.getByText("Try a sustained workload",{exact:true}).evaluate(el=>el.scrollIntoView())
+    await page.screenshot({path:output+"sustained-tablet.png"})
     assert.deepEqual(errors,[])
     console.log("Shared CPU preview passed")
   }else{

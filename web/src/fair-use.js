@@ -102,3 +102,21 @@ export function distribution(report) {
     return {pin,amount,change:amount-baseline,used:known?used:null,unused:known?Math.max(0,previous-used):null};
   });
 }
+
+// Stress-test a stationary load over complete windows. Live admission uses
+// signed history, including burst duration and recovery hysteresis.
+export function steadyHeadroom(policy, online, background, workload) {
+  if (!policy?.windows?.length || ![online,background,workload].every(Number.isSafeInteger) ||
+      online<1 || online>4096000 || background<0 || workload<1) return null;
+  const effective = Math.min(online, policy.quota_millis || online);
+  const limits = policy.windows.map(w=>({
+    name:w.minutes+" minute window",
+    ratio:w.limit_bp*(10000-(policy.reserve_bp||0))/1e8,
+  }));
+  if (policy.instant_bp) limits.push({name:"Instant ceiling",ratio:policy.instant_bp/10000});
+  if (policy.preferred_bp) limits.push({name:"Sustained target",ratio:policy.preferred_bp/10000});
+  const binding = limits.sort((a,b)=>a.ratio-b.ratio)[0];
+  const threshold = Math.round(effective*binding.ratio*1e8)/1e8;
+  const available = Math.max(0,Math.ceil(threshold)-1-background);
+  return {binding:binding.name, effective, available, loads:Math.floor(available/workload)};
+}
