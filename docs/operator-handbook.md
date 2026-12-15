@@ -1,5 +1,14 @@
 # Operator handbook and CJ commissioning handoff
 
+## Investigate a waiting or expensive job
+
+1. In **Overview** check the age of the last successful evaluation. Open **Queue** and select the exact repository and job. Compare proposed competitors, the first ranking, held resources and limits with the decision time. Recheck the active writer before intervening.
+2. With full fleet read access, open **Job archive** and choose the evidence source. Read the UTC window and load older pages before drawing conclusions. Narrow to the original request to inspect conflicting or late evidence. A filter can itself exclude lifecycle stages.
+3. Select a job in the comparison chart. Check allocation, sample coverage and the last independent run under **Measured resources and profile review**. Review any smaller size manually. Compare waiting and displacement under **Replay recorded routes**. The model holds execution duration fixed.
+4. Under **Residency and ownership cost** enter each server's amount, period and supplied slots separately. Reconcile unexplained amounts before comparing workflows. In **Incidents** review gaps before acknowledging or handing over. Maintenance can suppress reminders while evidence collection continues.
+
+See [archive setup and recovery](fleet-observations.md), [writer journal configuration](../deploy/fleet-monitor/README.md) and [synthetic examples](daily-review/README.md#integrated-review).
+
 For routine work start on **Overview**. See the [daily workflow, screenshots and evidence limits](fleet-operations-938.md) and the [CJ handoff](fleet-operations-938.md#cj-handoff).
 
 Use **Commissioning** after connecting to the TLS admin listener. The gateway
@@ -233,7 +242,7 @@ On a separately authorized new setup, an operator can add the following member i
 }
 ```
 
-Example thresholds need local review under #939. Every minute the writer checks authority, host availability, freshness, resource limits, held slots, runner filesystem bytes and inodes, delayed jobs and repeated failed allocations. Two distinct failed reservation identities observed within 15 minutes count as repeated failures. Polling can miss transitions between reads. A failed allocation alone cannot identify the failing provisioning step. A missing reading is unknown. Inspect the last evaluation time, refresh on reconnect and verify instrumentation before clearing an underlying fault. The disk estimate requires three declining readings with gaps no larger than three minutes. It is conditional on the current loss rate continuing.
+Example thresholds need local review under #939. At the configured interval (default one minute) the writer checks authority, host availability, freshness, resource limits, held slots, runner filesystem bytes and inodes, delayed jobs and repeated failed allocations. Two distinct failed reservation identities observed within 15 minutes count as repeated failures. Polling can miss transitions between reads. A failed allocation alone cannot identify the failing provisioning step. A missing reading is unknown. Inspect the last evaluation time, refresh on reconnect and verify instrumentation before clearing an underlying fault. The disk estimate requires three declining readings with gaps no larger than three minutes. It is conditional on the current loss rate continuing.
 
 The local `incidents.json` file holds the last 128 occurrences plus outstanding ones and up to 4,096 recent storage samples. The dashboard bounds incident rows at 256 and drops sample detail first when necessary to preserve overview availability. Review the private file locally for older outstanding rows. It contains sensitive operational history and handoff text. Keep it separate from ledger backups. The site lineage must match. Never edit an active journal.
 

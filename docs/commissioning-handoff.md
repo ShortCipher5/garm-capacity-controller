@@ -1,5 +1,7 @@
 # Commissioning handoff for CJ
 
+The integrated history, incident and planning changes add no first-runner prerequisite. CJ owns the verified empty-host reservation, staging and authorization with actual custody and fencing. Keep that implementation and the installed revision separate. Carry accepted evidence forward under #948 and address only outstanding rows. Do not issue a dispatch to exercise reporting.
+
 Record installed evidence under [#948](https://github.com/ShortCipher5/garm-capacity-controller/issues/948). The [seven outstanding checks](roadmap-938.md#seven-installed-checks-from-907) preserve the previous checkpoint. Keep the approved installed candidate pinned independently of #980 and subsequent management changes.
 
 **Decision • Hold dispatch and production activation.** Use [#948](https://github.com/ShortCipher5/garm-capacity-controller/issues/948) for installed DIR evidence. The [current operations register](fleet-operations-938.md#cj-handoff) supersedes the console baseline from `332b3278`. The optional monitor adds no pilot prerequisite. Preserve existing work. Older generic audit rows may lack phase times. Do not repeat a physical run solely to populate the new dashboard. Use the [operator handbook](operator-handbook.md) for console steps. The [installation runbook](../deploy/guarded-dir/OPERATOR_RUNBOOK.md) controls host work. Keep the two disposable trials and the production release decision separate.

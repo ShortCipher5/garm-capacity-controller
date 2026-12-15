@@ -2,7 +2,7 @@
 
 The installed baseline belongs to CJ. No management change or local check requires a new pilot revision. Keep [#948](https://github.com/ShortCipher5/garm-capacity-controller/issues/948) for installed evidence and [#939](https://github.com/ShortCipher5/garm-capacity-controller/issues/939) for decisions. See the [operator handbook](operator-handbook.md), [earlier console review](fleet-operations-938.md) and [commissioning handoff](commissioning-handoff.md).
 
-This review covers the merged #980, main through cee2c4c6 and the follow-up branch. “Local” means an engineering path exists for the stated case. It does not assert installed acceptance. “Partial” identifies a narrower implementation or missing evidence producer. “Site” requires independent installed work. Existing repository tests cited here are evidence locations, not a claim that every suite was rerun.
+Integration commit `c810b8ec` joins main `9183b86a` and the four unique commits through #981 `f318e87b`. It retains the original-request intervals and verified release evidence, queue replay, writer journal and private setup plans. The writer advertises its evaluator so the standalone collector can decline duplicate work. See [archive operation](fleet-observations.md), [monitor deployment](../deploy/fleet-monitor/README.md) and [integrated browser evidence](daily-review/README.md#integrated-review). “Local” means an engineering path exists for the stated case. It does not assert installed acceptance. “Partial” identifies a narrower implementation or missing evidence producer. “Site” requires independent installed work. Existing repository tests cited here are evidence locations, not a claim that every suite was rerun.
 
 ## Per-issue checklist
 
@@ -11,35 +11,41 @@ This review covers the merged #980, main through cee2c4c6 and the follow-up bran
 | #948 | Site | The seven rows below carry #907 forward. No new authenticated A/B/A evidence. |
 | #949 | Local | Continuity compares independent setup failures, distinguishes first use and retains missing rows against a captured baseline. Release, workflow authority and custody require independent checks. |
 | #950 | Local + site | Recent original requests, held siblings, wait decisions and release receipts remain visible. Lost-reply and turnover fixtures in internal/tier1writer cover replay. A bounded feed cannot prove every successor or physical absence. |
-| #951 | Site | Separate mixed-slot charges, held capacity and preparation counts. Physical pressure, restart contention, registration behavior and cold versus prepared latency require the installed trial. |
+| #951 | Local + site | Original-level preparation, hit, miss, idle and held intervals in web/src/occupancy.jsx. Verify actual contention, continued charging and cold versus prepared behavior independently. |
 | #952 | Local | Freeze policy-matched capacity, queue and charges. Compare ranked starts, shares, holds and caps. One latest recorded route per unambiguous waiting job. No all-route allocator prediction. |
-| #953 | Partial | Exact repository, workflow and job matching, original refusal details and current route checks. A missing decision has no proven reason. Full losing-candidate rankings and historical eligibility are not in the writer feed. |
+| #953 | Partial | internal/brokerinput/lane_review_linux.go records planner candidates, first-round ranks, constraints, competing proposals and original policy. Review from Queue and Job archive. Pre-planner errors and every later ranking round are outside capture. |
 | #954 | Local | Broker regression around 1,799 / 1,800 / 1,801 seconds under small-job arrivals and an oversized request. Existing sibling and restart checks remain separate. |
-| #955 | Partial | Hourly execution starts, wait and authorization P95 by host and profile revision, spare resource hours, break-even and per-repository displacement replay. No authoritative prepared-hit or counterfactual routing history. |
-| #956 | Partial | Separate attempt groups, distinct run counts, profile revisions and exact-job operator annotations. Automatic verified workflow revision, logical job and matrix-leg capture is absent from ordinary assignments. |
-| #957 | Partial | Queue, placement to create, create to start, bootstrap claim to receipt, start to recorded assignment, execution, recorded completion to release, stop to release and placement to release. Machine boot and actual GitHub registration timestamps remain missing. |
-| #958 | Partial | Reviewed cohorts require independent runs, adequate CPU and sampled memory and disk. Hold out the last independent run. This tests peak fit, not empirical runtime under another size. |
-| #959 | Partial | Filter repository and compare covered CPU, assignment CPU, RAM and disk, individual peaks and coverage. Historical group identity and an all-jobs usage denominator remain unavailable. |
+| #955 | Local + site | Compare explicit preparation outcomes, cold starts, waits, resource hours and displacement in occupancy.jsx and recorded-replay.jsx. Prepared capacity never implies registered idle eligibility. Actual hits and residency require original receipts. |
+| #956 | Local + producer | internal/observations/event.go accepts run, attempt, revision, logical job, matrix and requested labels. The original stock assignment alone lacks these fields. A trusted exporter must supply them through capacity-observations. |
+| #957 | Local + producer | internal/adminview/observations.go and web/src/observation-review.jsx expose ordered original events including boot, guest readiness, registration, termination and release. Authorization intervals stay separate. No backfill from unrelated clocks. |
+| #958 | Local | fitReview in observation-review.js gates on six independent successful first attempts, a stable revision and allocation, adequate samples, all peaks with 20% headroom and a later holdout. A jump above 1.5 times the training median stops review. No runtime forecast. |
+| #959 | Local + producer | internal/observations/query.go counts distinct observed repository and job pairs across pages. Compare measured gauges, counter deltas, outcomes, recorded group and profile revisions. Unseen jobs and unsampled peaks remain unknown. |
 | #960 | Local | Runner bytes and inodes are distinct from Linux root storage. A short projection needs current, decreasing samples without a large gap. No cleanup action. |
-| #961 | Local | Opt-in writer evaluator runs without a browser. A private journal persists through restart. The separate CLI monitor remains usable for standalone installations. |
-| #962 | Local | Per-scope opening, last observation, acknowledgement, mute expiry, handoff, verified recovery and linked recurrence. Grouping is by scope, not claimed causality. External notification delivery stays off. |
-| #963 | Partial | Four comparable UTC weeks, overlap seconds, weekly peak, wait, profile, held-out error and unknown windows. No automatic outage or synthetic-run provenance on the historical feed. |
+| #961 | Local | Optional writer journal, 15–300 second interval, restart recovery, gaps and persisted sequential failures. scripts/fleet-monitor.mjs defers to the advertised evaluator. No external delivery. |
+| #962 | Local | internal/adminview/incident_signals.go adds scope, maintenance suppression, severity, advice and stage evidence. Acknowledge, mute temporarily, record handover and verify recovery or recurrence. No automated repair. |
+| #963 | Local + producer | Compare four UTC weeks, overlap, coverage and holdout error in occupancy.jsx. Use reported outage intervals and separately selected synthetic history. Missing reports cannot certify uninterrupted observation. |
 | #964 | Local | Save a seven-day private-browser checklist, resume against current catalog and recheck before linking. This assumes an operator-private browser profile. No account roaming. |
 | #965 | Local | Selection provenance, retained assignment disposition and current membership review before saving. A selection never constitutes registration. |
 | #966 | Local + site | App selection, stock handoff, identity readback, group, route and workflow checks. Actual eligibility and first assignment need writer observations. |
-| #967 | Partial | Save affected routes, restore against current membership and compare charges, idle and held evidence and recent release IDs per server. An absent route cannot attest native cleanup. |
+| #967 | Local + site | web/src/withdrawal.js retains original IDs across re-save, checks identity, policy, blockers and matched releases. Native verification and provider cleanup are separate observations. Missing originals stay unresolved. |
 | #968 | Local + site | Encrypted target and journey resume after reading current profiles. Discard reviews and repeat inspection before any change. Exact installed preflight, setup and monitoring remain separately authorized. |
 | #969 | Local | Detected totals, reserve and mixed size previews, independent host and group ceilings. Missing inventory cannot qualify a host. |
 | #970 | Local | Withdraw multiple hosts in the impact view. Compare linked demand, other budget fits, idle registrations and retained originals. Verify alternatives with the writer. |
 | #971 | Local | Compare three UTC starts and local offsets. Model a second overlapping withdrawal and export with stop conditions. Slots after exclusion are a reviewed input. |
-| #972 | Partial | Site-scoped pool fingerprints allow deliberate transfer without tokens or policy changes. Destination obtains its own snapshot. No automatic cross-origin return to a scroll offset or cryptographically verified site pairing. |
+| #972 | Local | web/src/handoff.js and handoff.jsx recheck site-scoped references against a fresh independently authorized summary. Return deliberately to the matched mapping. No credentials transfer or implicit site trust. |
 | #973 | Local | Daily overview shows queue, active jobs, longest wait, server measurements, repository fits, holds, incidents and recorded decisions. Explicit independent reads and expiry apply. |
-| #974 | Local | Named route views cover current groups and mapped pools. Personal history views recheck hashed workflow, repository, server, profile and date selections. No historical scaling-group filter without membership evidence. |
+| #974 | Local | Named route views and saved history filters include recorded group IDs in ci-health-filters.js. Rows lacking historical membership cannot match by current policy. |
 | #975 | Local | Compare current, original and draft fields. Selectively reapply supported edits after validation. Membership changes need separate review. No automatic mutation retry. |
 | #976 | Local + site | Keep backend, site, topology, release and reviewer history in an opt-in encrypted board. No candidate inherits approval. |
 | #977 | Local + site | Compare disabled inventory fingerprints and charges. Missing writer or recent operation remains unresolved. Independent custody, consistency and fencing are separate. |
-| #978 | Local | Replay eligible extra slots, resized supply, priority, a spare, unchanged and faster-workflow scenarios. Compare median, P95 and worst wait per repository. Inputs are assumptions, with fixed runtimes for resizing. |
-| #979 | Partial | Reconcile host cost to cents by observed repository, workflow and outcome. Compare CPU bases, enter reviewed non-execution hours and export. Automatic historical prepared and held residency remains unavailable. |
+| #978 | Local | recorded-replay.jsx compares known eligible routes, host withdrawal or copy, group and repository caps, weights, priority, profile size and a spare. Fixed durations, no prediction for an unobserved route or unsupported idle mode. |
+| #979 | Local + producer | residency in observation-review.js reconciles supplied period cost to cents using observed execution and explicit closed intervals. Inspect held, preparation, failed and unknown shares. No extrapolation from an open charge. |
+
+## Evidence boundaries
+
+“Producer” means the repository supplies ingestion, storage and presentation. Continuous export of every provider, guest and GitHub observation is still missing. Planner capture is optional and best effort. It cannot recover decisions made outside the recorded selector. Historical replay only uses observed routes with comparable budgets and completed runtimes. It does not model arbitrary new pool eligibility or the entire stock idle lifecycle.
+
+For a synthetic #979 reconciliation over 30 days, assume one continuous slot costing 720 and two continuous slots costing 1,440 on a second host. Each slot-hour costs one unit. On the first host, X runs two hours, Y three and one hour is held. On the second, Y runs four hours, Z six and preparation occupies two. The two reports reconcile to 2,160 with 15 execution units, three held or prepared and 2,142 unattributed. Missing occupancy cannot establish idle waste.
 
 ## Seven installed checks from #907
 

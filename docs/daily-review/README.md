@@ -29,3 +29,22 @@ node e2e/daily-walkthrough.mjs
 ```
 
 Use a private scratch directory with free space and inodes. Set CHROMIUM_PATH when using a locally supplied Playwright browser. Stop only the disposable test server when done.
+
+## Integrated review
+
+| Review | Synthetic evidence |
+| --- | --- |
+| Daily triage | [Desktop](integrated-overview-1440.png) and [phone](integrated-overview-390.png) |
+| Planner and retained history | [Five projects](integrated-archive-1440.png) and [tablet candidate review](integrated-ranking-820.png) |
+| Sizing, server withdrawal and cost | [Phone holdout](integrated-sizing-390.png) and [planning](integrated-planning-1440.png) |
+
+Run the following in a disposable checkout with the web dependencies, Go, SQLite build prerequisites and Chromium available.
+
+```sh
+cd web
+GARM_E2E_OBSERVATIONS=synthetic DAILY_CAPTURE="$(mktemp -d)/review" npx playwright test observation-review.spec.js daily.spec.js fleet-management.spec.js --workers=1
+```
+
+The [archive fixture](../../web/e2e/server/observations.go) uses the broker and a reopened SQLite archive behind the TLS API. Birch supplies 4 CPU and 8 GiB, Atlas 12 CPU and 24 GiB. The [browser exercise](../../web/e2e/observation-review.spec.js) loads both pages, checks 12 observed jobs, selects a Koryun build, reviews a held-out fit, excludes Birch, models a copy and reconciles an illustrative 220-unit amount. Reconnecting reads the history again.
+
+The [management exercise](../../web/e2e/fleet-management.spec.js) uses disposable enrollment and actual policy routes. The [daily screens](../../web/e2e/daily.spec.js) use intercepted synthetic feeds. Writer restart, failure, acknowledgement and recovery use separate [journal tests](../../internal/adminview/incidents_test.go). These fixtures do not constitute a single uninterrupted installed turnover run.
