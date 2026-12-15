@@ -35,7 +35,7 @@ export function Comparisons({attempts, recorded, filter, duration, allowed, obse
       <p>Runs count once across retries. P95 uses nearest rank and excludes lower bounds. Rates use jobs with known outcomes. Failure excludes timeout and cancellation. CPU compares measured use with assigned CPU over covered intervals only. Conflicting assignment timings or results are excluded from CPU comparisons.</p>
       <p>Provisioning covers the original create authorization through start authorization only. Boot and registration are excluded. Reserved core time multiplies execution by assigned CPU. It does not measure CPU use. Queue wait and creation to start cannot supply these. See Servers for sampled runner states and physical measurements.</p>
     </details>
-    <ResourceReport allowed={allowed} jobs={groups.flatMap(g=>g.jobs)} duration={duration} observed={observed}/>
+    {recorded?.length>0&&<ResourceReport allowed={allowed} jobs={groups.flatMap(g=>g.jobs)} duration={duration} observed={observed}/>}
     {allowed && groups.some(g=>g.jobs.length>0) && <>
       <button type="button" className="quiet" onClick={()=>{
         if (allowed()) downloadHistory("filtered-jobs.json",{observed_at:observed,coverage:"filtered detail only",jobs:groups.flatMap(g=>g.jobs)});

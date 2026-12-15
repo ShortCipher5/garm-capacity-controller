@@ -1,3 +1,8 @@
+import {originalsFor,compareOriginals} from "./withdrawal.js";
+import {WithdrawalReadback} from "./withdrawal.jsx";
+import {FleetViews,matchesRoute} from "./fleet-views.jsx";
+import {PrivatePlan} from "./private-plan.jsx";
+import {Incidents,Pressure} from "./operations.jsx";
 import React,{useEffect,useRef,useState} from "react";
 import {elapsed,forecast,matchWait,readings,routes} from "./operations.js";
 import {describeWait} from "./operator-overview.jsx";
@@ -62,13 +67,15 @@ function ServerMetrics({data,hosts,read,percent,interrupted,cycle}){
           {h.detected?.[k]>=h.budget[k]&&h.budget[k]>0&&" · "+(h.detected[k]-h.budget[k])+" outside budget"}</p>)}
         {!rows.length&&<p>Verify runner filesystem monitoring before relying on free space.</p>}
         {rows.map(d=><p key={d.pool}>{d.pool} · {d.state==="current"?String(d.availableBytes)+" bytes and "+d.availableInodes+" inodes free at "+clock(d.observed)+". Review below "+(100-percent)+"% free. Check prepared and held originals before investigating other growth.":"Stale reading. Inspect the monitor."}</p>)}
+        {rows.map(d=><Pressure key={d.pool} host={h} reading={d} report={data.incidents}/>)}
         <p>{trend?"Root growth at recent pace · "+Math.round(trend.remaining/60000)+" minutes to saturation. Last prediction error "+Math.round(trend.error)+" KiB.":"No reliable root growth estimate. Collect consecutive increasing readings."}</p>
       </details>;
     })}
   </article>;
 }
 
-function Impact({hosts,scaling,options,activity,data}){
+function Impact({readRepositoryLifecycle,readHostLifecycle,hosts,scaling,options,activity,data}){
+  const [prior,restore]=useState([])
   const [excluded,setExcluded]=useState([]);
   const [removed,setRemoved]=useState("");
   const selected=options.filter(o=>o.repo.repository_id===removed||excluded.includes(o.id));
@@ -78,20 +85,40 @@ function Impact({hosts,scaling,options,activity,data}){
     queue:activity?.rows.filter(j=>j.state==="queued"&&matchWait(j,waits,activity.rows).some(w=>w.pool===o.p.pool_id&&w.host===o.id)).map(j=>j.job),
     otherRoutes:options.filter(a=>a.repo===o.repo&&a.p.size_profile===o.p.size_profile&&a.fit>0&&!excluded.includes(a.id)&&a.repo.repository_id!==removed).map(a=>a.id)}));
   const report={observed_at:data.observed_at,affected:affected.map(({queue,...route})=>({...route,linked_waits:queue?.length})),stop:"Cancel if inventory changes, any original is uncertain or alternate routing is unverified."};
-  return <details className="daily-card"><summary>Maintenance and repository removal preview</summary>
+  return <details id="withdrawal" className="daily-card"><summary>Maintenance and repository removal preview</summary>
     <p>Model overlapping server withdrawals or one repository removal. No jobs move. Confirm any alternate with the writer.</p>
     {hosts.map(h=><label key={h.id}><input type="checkbox" checked={excluded.includes(h.id)} onChange={e=>setExcluded(e.target.checked?[...excluded,h.id]:excluded.filter(id=>id!==h.id))}/> {h.id} · {h.mode} · {h.budget.runners} configured slots · {h.allocated.runners} charged · {h.runner_states?.idle??"?"} idle · {h.runner_states?.retiring??"?"} retiring</label>)}
     <label>Repository to remove <select value={removed} onChange={e=>setRemoved(e.target.value)}><option value="">None</option>
       {scaling?.repositories?.map(r=><option key={r.repository_id} value={r.repository_id}>{r.name||r.repository_id}</option>)}</select></label>
     {!scaling&&<a href="#scaling-limits">Read route membership first</a>}
+    {(excluded.length>0||removed||prior.length>0)&&<p>Each check reads current controller obligations. A saved receipt applies only to its original. Recheck idle registrations and native cleanup separately.</p>}
     {affected.map((r,i)=><p key={i}>{r.repository} · {r.pool} on {r.host||"unassigned"} · {r.group.join(", ")} · {r.charged} pool charges · preparation {r.preparation}
       {" · "}linked waits {r.queue?.join(", ")||"unknown"} · {r.otherRoutes.length?"Review other routes on "+r.otherRoutes.join(", "):"No confirmed alternative"}</p>)}
+    <PrivatePlan kind="withdrawal" selection={affected.length?[{excluded,removed,at:data.observed_at,routes:report.affected.map(r=>({...r,originals:originalsFor(r,data.fleet_summary?.recent_lanes)}))}]:[]} disabled={!scaling} onResume={([previous])=>{
+      restore(previous.routes)
+      setExcluded(previous.excluded.filter(id=>hosts.some(h=>h.id===id)))
+      setRemoved(scaling.repositories.some(r=>r.repository_id===previous.removed)?previous.removed:"")
+      return "Prior selection from "+previous.at+". Check changed membership and current inventory before continuing."
+    }}/>
+    {[...new Set([removed,...prior.map(r=>r.repository)].filter(Boolean))].map(id=>
+      <WithdrawalReadback key={"repo-"+id} kind="repository" id={id} revision={scaling?.broker_policy_revision} snapshot={data} read={readRepositoryLifecycle}/>)}
+    {[...new Set([...excluded,...prior.map(r=>r.host)].filter(Boolean))].map(id=>
+      <WithdrawalReadback key={"host-"+id} kind="server" id={id} revision={data.policy_revision} snapshot={data} read={readHostLifecycle}/>)}
+    {prior.map((r,i)=>{
+      const now=options.find(o=>o.id===r.host&&o.p.pool_id===r.pool&&o.repo.repository_id===r.repository)
+      const host=hosts.find(h=>h.id===r.host)
+      const lanes=compareOriginals(r,data.fleet_summary?.recent_lanes)
+      return <article key={i}><strong>{r.host} / {r.pool}</strong> · {r.charged} previously charged · {!scaling?"Read saved limits to check this route.":!now?"Route absent. Verify detachment and native cleanup separately.":!host?.observation_fresh?"Refresh inventory":now.p.live_allocated_runners||host.runner_states?.held||host.runner_states?.idle?"Outstanding charges or registrations. Review originals.":"Verify zero holdings with the writer and stock GARM."}
+        {!r.originals&&<small>Earlier original requests unavailable. Check the original inventory.</small>}
+        {lanes.map(l=><small key={l.request_key}>Job {l.job_id} · {l.added?"Newly observed":"Saved original"} · {l.state} · {l.release||"No matched retirement receipt"} · {l.request_key}</small>)}
+      </article>
+    })}
     <p>Jobs without a recorded route remain unattributed. Pause, drain registered idle runners and reconcile every original before detaching. Check sibling pools and complete native removal separately. {report.stop}</p>
     <button type="button" className="quiet" disabled={!affected.length} onClick={()=>downloadHistory("impact.json",report)}>Export impact review</button>
   </details>;
 }
 
-export function Daily({data,hosts,activity,scaling,read,settings,interrupted,history,cycle=0}){
+export function Daily({readRepositoryLifecycle,readHostLifecycle,refresh,data,hosts,activity,scaling,read,settings,interrupted,history,cycle=0}){
   const [phase,setPhase]=useState("queued");
   const jobs=activity?.rows||[];
   const queued=jobs.filter(j=>j.state==="queued");
@@ -101,6 +128,8 @@ export function Daily({data,hosts,activity,scaling,read,settings,interrupted,his
   const healthy=hosts.filter(h=>h.backend_binding_status==="bound_observation"&&h.observation_fresh&&h.last_observed_healthy).length;
   const alerts=hosts.flatMap(h=>(h.diskRows||[]).flatMap(d=>d.state==="current"?["Bytes","Inodes"].filter(k=>d["available"+k]*100n<=d["total"+k]*BigInt(100-settings.percent)).map(k=>h.id+" · "+d.pool+" · "+(k==="Inodes"?"Inode":"Byte")+" pressure"):[]));
   const options=routes(data,scaling,hosts,Date.now());
+  const [view,choose]=useState({});
+  const visible=options.filter(o=>matchesRoute(o,view))
   const shown=jobs.filter(j=>j.state===phase);
   const waits=data.fleet_summary?.recent_waits;
   const status=activity?"Observed subset · "+clock(activity.observed_at):history?"Load workflow observations":"Timing source unavailable";
@@ -109,11 +138,12 @@ export function Daily({data,hosts,activity,scaling,read,settings,interrupted,his
     ["Health checks",healthy+" / "+hosts.length,"daily-servers"],["Slots charged",data.global.allocated.runners+" / "+data.global.budget.runners,"scaling-limits"],
     ["Held",held,"lifecycle"]];
   return <section id="daily" aria-label="Daily operations">
-    <div className="daily-title"><span>{data.fleet_console?"Active fleet console":"Management console"} · revision {data.policy_revision.slice(0,8)}</span>
+    <div className="daily-title"><span>{data.fleet_console?"Active fleet console":"Management console"} · {typeof window==="undefined"?"local":window.location.host} · revision {data.policy_revision?.slice(0,8)??"unknown"}</span>
       <a href={history?"#ci-health":"#jobs"}>{status}</a></div>
     <div className="daily-counts">{counts.map(([label,n,id,fn])=><a key={String(label)} href={"#"+id} onClick={typeof fn==="function"?fn:undefined}>{label}<b>{n??"—"}</b></a>)}</div>
     {(alerts.length>0||held||healthy<hosts.length||data.guarded_inventory_hold)?<a className="attention-strip" href="#fleet-attention">
       Review · {[...alerts,held?held+" held":null,healthy<hosts.length?"Check host observations":null,data.guarded_inventory_hold?"Inventory paused":null].filter(Boolean).join(" · ")} →</a>:null}
+    <Incidents data={data} refresh={refresh}/>
     <div className="daily-grid">
       <article className="daily-card" id="daily-jobs">
         <div className="daily-title"><h2>{phase==="queued"?"Waiting for runners":"Running jobs"}</h2>
@@ -123,16 +153,24 @@ export function Daily({data,hosts,activity,scaling,read,settings,interrupted,his
           const decisions=matchWait(j,waits,jobs);
           return <div key={i}><strong>Job {j.job} · {elapsed(j.span)}</strong><small>{j.source} · repo {j.repo} / workflow {j.workflow} · run {j.run} #{j.attempt}</small>
             {phase==="queued"&&(!decisions.length?<p>Cause unverified. <a href="#scaling-limits">Check workflow authorization, pool availability and priority.</a></p>:
-              decisions.map(w=><p key={w.operation_id}>{w.host} · {clock(w.observed_at)} · {describeWait(w.reason)} <a href={"#wait-"+w.operation_id} onClick={()=>{const target=document.getElementById("wait-"+w.operation_id);if(target instanceof HTMLDetailsElement)target.open=true;}}>Check recorded decision</a></p>))}</div>;
+              decisions.map(w=>{
+                const route=options.find(o=>o.id===w.host&&o.p.pool_id===w.pool)
+                return <div key={w.operation_id}><p>{w.host} · {clock(w.observed_at)} · {describeWait(w.reason)} <a href={"#wait-"+w.operation_id} onClick={()=>{const el=document.getElementById("wait-"+w.operation_id);if(el instanceof HTMLDetailsElement)el.open=true}}>Check recorded decision</a></p>
+                <details><summary>Check current constraints</summary>
+                  {route?<p>{route.p.size_profile||"Unknown profile"} · {route.repo.live_allocated_runners} of {route.repo.controller_max_runners} repository slots charged · weight {route.repo.controller_weight??"unknown"} · {route.fit===null?route.reasons.join(" · "):"Budget fits up to "+route.fit+". Verify approval and demand."}</p>:<p>No current matching pool and host. Refresh capacity and verify registration.</p>}
+                  <a href="#broker-policy">Compare priority and queue order</a>
+                </details></div>
+              }))}</div>;
         })}</div>
         <p>Selected jobs only. ≥ indicates a minimum wait. Writer decisions may predate this snapshot.</p>
       </article>
       <ServerMetrics cycle={cycle} data={data} hosts={hosts} read={read} interrupted={interrupted} percent={settings.percent}/>
       <article className="daily-card"><div className="daily-title"><h2>Repository capacity</h2><a href="#scaling-limits">{scaling?"Check limits":"Load limits"}</a></div>
         {!scaling&&<p>Load the scaling summary to compare charges and profile limits.</p>}
-        {scaling?.repositories?.map(r=><div key={r.repository_id} className="route-row"><strong>{r.owner?r.owner+"/"+r.name:r.repository_id}</strong> · {r.live_allocated_runners} / {r.controller_max_runners} charged
+        {scaling&&<FleetViews options={options} value={view} onChange={choose}/>}
+        {scaling?.repositories?.filter(r=>!Object.values(view).some(Boolean)||visible.some(o=>o.repo===r)).map(r=><div key={r.repository_id} className="route-row"><strong>{r.owner?r.owner+"/"+r.name:r.repository_id}</strong> · {r.live_allocated_runners} / {r.controller_max_runners} charged
           {!r.pools?.length&&<small>No mapped pools. Verify enrollment.</small>}
-          {options.filter(o=>o.repo===r).map((o,i)=><small key={i}>{o.p.size_profile||"Size unknown"} · {o.id||"No server"} · {o.fit===null?o.reasons.join(" · "):"up to "+o.fit+" additional by budget"}</small>)}</div>)}
+          {visible.filter(o=>o.repo===r).map((o,i)=><small key={i}>{o.p.size_profile||"Size unknown"} · {o.id||"No server"} · {o.fit===null?o.reasons.join(" · "):"up to "+o.fit+" additional by budget"}</small>)}</div>)}
         <details><summary>How much can start?</summary><p>Each estimate fits one runner size against the remaining budget for that route. Routes share resources, so adding the estimates overstates capacity. Only a fresh writer decision confirms admission.</p></details>
       </article>
       <article className="daily-card"><h2>Recent changes</h2>
@@ -148,6 +186,6 @@ export function Daily({data,hosts,activity,scaling,read,settings,interrupted,his
         <a href="#analytics">Compare workflow history</a>
       </article>
     </div>
-    <Impact key={data.policy_revision} hosts={hosts} options={options} data={data} activity={activity} scaling={scaling}/>
+    <Impact readRepositoryLifecycle={readRepositoryLifecycle} readHostLifecycle={readHostLifecycle} hosts={hosts} options={options} data={data} activity={activity} scaling={scaling}/>
   </section>;
 }

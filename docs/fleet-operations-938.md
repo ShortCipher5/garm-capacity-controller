@@ -1,5 +1,7 @@
 # Everyday fleet operations
 
+Follow-up review of the writer journal, queue matching, history intervals and resumable plans is in [the issue ledger](roadmap-938.md). The operator handbook covers the opt-in writer configuration. The standalone monitor remains available.
+
 Use a private browser. The gateway manages setup. The active writer owns placements. Confirm the console role and revision before acting. See the [operator handbook](operator-handbook.md) for GitHub App setup, Incus enrollment, limits and activation.
 
 ## Start a shift

@@ -127,11 +127,32 @@ func TestProvisioningIntervalsRequireOneOrderedOriginalPair(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got, events, err := dirProvisioningIntervals(t.Context(), tx, keys, now.Add(time.Minute))
+	phases := []string{dirCreateClaimAudit, dirBootstrapClaimAudit, dirBootstrapRetainedAudit, dirStartClaimAudit, "dir_job_assigned", "dir_job_completed", "dir_original_stop_claim_issued", dirReleaseAudit}
+	for i, kind := range phases {
+		if err := sqliteAudit(tx, kind, "complete", now.Add(time.Second*time.Duration(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := dirAuditTimings(t.Context(), tx, append(keys, "complete"), now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := map[string]map[string]time.Time{}
+	for k, timeline := range got {
+		events[k] = timeline.timeline()
+	}
 	if !events["ok"]["started_observed"].Equal(now) || !events["ok"]["placement"].Equal(now) || !events["ok"]["created_observed"].IsZero() || !events["duplicate"]["start_authorized"].IsZero() || !events["future"]["start_authorized"].IsZero() {
 		t.Fatal(events)
 	}
-	if err != nil || len(got) != 1 || got["ok"] == nil || *got["ok"] != time.Second {
-		t.Fatalf("%v %v", got, err)
+	for _, key := range keys {
+		d := got[key].interval(dirCreateClaimAudit, dirStartClaimAudit)
+		if key == "ok" && (d == nil || *d != time.Second) || key != "ok" && d != nil {
+			t.Fatalf("unexpected interval %s %v", key, d)
+		}
+	}
+	for i, kind := range phases[1:] {
+		if d := got["complete"].interval(phases[i], kind); d == nil || *d != time.Second {
+			t.Fatal(kind, d)
+		}
 	}
 }

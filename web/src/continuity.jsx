@@ -1,4 +1,6 @@
 import {IncidentReport} from "./incident-report.jsx";
+import {PoolHandoff} from "./handoff.jsx";
+import {PrivatePlan} from "./private-plan.jsx";
 import React,{useState} from "react";
 import {checks,changes} from "./continuity.js";
 import {downloadHistory} from "./comparisons.js";
@@ -9,6 +11,9 @@ export function Continuity({data,hosts,summary,scopes}){
   const [copy,setCopy]=useState(null);
   const [issue,setIssue]=useState("");
   const [board,setBoard]=useState([]);
+  function mergeBoard(value){
+        setBoard(old=>[...new Map([...old,...value].map(v=>[JSON.stringify(Object.keys(v).sort().map(k=>v[k])),v])).values()]);
+  }
   const report=changes(baseline,checks(data,hosts,summary,scopes));
   const [incidents,setIncidents]=useState(null);
   const lanes=data.fleet_summary?.recent_lanes;
@@ -28,7 +33,7 @@ export function Continuity({data,hosts,summary,scopes}){
           !["Site alias","Release","Topology","Reviewer"].every(k=>typeof r[k]==="string"&&r[k].trim()&&r[k].length<=60)||
           !["DIR","ZFS"].includes(r.backend)||!["Fixed","On demand","Concurrent"].includes(r.mode)||
           !/^\d{4}-\d{2}-\d{2}$/.test(r.date)||new Date(r.date).toISOString().slice(0,10)!==r.date))throw Error();
-        setBoard(old=>[...new Map([...old,...value].map(v=>[JSON.stringify(Object.keys(v).sort().map(k=>v[k])),v])).values()]);
+        mergeBoard(value);
       }else if(kind==="monitor"){
         if(!Number.isSafeInteger(value.generated)||!Array.isArray(value.incidents)||value.incidents.length>5000||
           value.incidents.some(r=>!Number.isSafeInteger(r?.id)||!Number.isSafeInteger(r.opened)||!Number.isSafeInteger(r.seen)||
@@ -43,6 +48,7 @@ export function Continuity({data,hosts,summary,scopes}){
   }
   return <section id="continuity" className="daily-card">
     <h2>Readiness and continuity</h2>
+    <PoolHandoff data={data} summary={summary} scopes={scopes}/>
     <details><summary>Review independent prerequisites</summary>
       <p>Observations describe this console only. External evidence stays with the site reviewer. Capture a baseline here before refreshing the overview and scopes.</p>
       <button className="quiet" onClick={()=>setBaseline(report)}>Remember comparison in this tab</button>
@@ -57,7 +63,7 @@ export function Continuity({data,hosts,summary,scopes}){
       <label>Compare earlier inventory <input type="file" accept=".json" onChange={e=>load(e.target.files[0],"copy")}/></label>
       {copy&&<><p>Earlier {copy.at} · {copy.charged} charged. Current snapshot {data.observed_at} · {data.global.allocated.runners} charged.
         {copy.revision!==data.policy_revision&&" Policy changed or site differs."} {data.fleet_console?"Verify current writer identity.":"Current writer status unknown."}</p>
-        <CopyReview key={copy.at+data.observed_at} lanes={lanes} copy={copy}/></>}
+        <CopyReview key={copy.at+data.observed_at} lanes={data.fleet_console?lanes:null} copy={copy}/></>}
     </details>
     <details><summary>Site rollout record · DIR and ZFS</summary>
       <p>DIR awaits #948. ZFS awaits #892. A different release or topology requires separate review. Owner approval remains under #53. Keep aliases non-sensitive.</p>
@@ -72,6 +78,7 @@ export function Continuity({data,hosts,summary,scopes}){
         <label>Evidence date <input type="date" required name="date"/></label>
         <button className="quiet">Add historical record</button>
       </form>
+      <PrivatePlan kind="rollout" selection={board} onResume={items=>{mergeBoard(items);return "Prior candidates loaded for review only."}}/>
       {board.map((b,i)=><p key={i}>{Object.values(b).join(" · ")} · {board.some(a=>a.backend===b.backend&&a.mode===b.mode&&a["Site alias"]===b["Site alias"]&&a.date>b.date)?"Historical":"Review required"}</p>)}
       <label>Merge private rollout notes <input type="file" accept=".json" onChange={e=>load(e.target.files[0],"rollout")}/></label>
       <button className="quiet" disabled={!board.length} onClick={()=>downloadHistory("rollout-review.json",board)}>Export rollout notes</button>

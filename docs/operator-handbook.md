@@ -206,3 +206,41 @@ These local GET-only fixtures use three servers, three repositories, twelve jobs
 | Jobs | [Timing](operator-evidence/before-jobs.png) | [Timing](operator-evidence/after-jobs.png) · [Comparisons](operator-evidence/after-analytics.png) |
 
 To reproduce, build in `web`, start the disposable `go run ./e2e/server` from that directory and run `node e2e/operator-walkthrough.mjs` with local Chromium. The [walkthrough](../web/e2e/operator-walkthrough.mjs) checks the preview, exported job count, exact provisioning intervals, writer readback and mobile width. Reserve `--before` for the original bundle.
+
+## Reviewing fleet activity
+
+Use **Overview** to read job activity, saved capacity and server metrics independently. Select a waiting job and open **Check current constraints**. A recorded decision can predate the current policy. When comparing policy drafts, freeze the current queue. Only the latest refusal for an unambiguous waiting job enters replay. Release the snapshot and verify current limits before making a change.
+
+Under **Repository capacity**, save a named view for one group, repository, server or profile. These private-browser preferences store aliases and fingerprints. They filter the current route list only. Recheck all affected routes in the withdrawal preview. Historical assignments keep their original identities.
+
+**Servers** supports inspection, new setup and existing-host review. Save only the intended connection and step. After resuming, inspect the approved connection again. A monitoring receipt cannot grant capacity. In **Continuity**, use the same non-sensitive alias on both independently authenticated consoles to check a pool reference. The fingerprint includes the alias, registered repository, pool and profile binding. Verify the site and role independently. For withdrawal, compare prior routes to fresh inventory and retain unknown originals. Confirm native cleanup separately even when the route has disappeared.
+
+Server, withdrawal and rollout plans are opt-in and local to this browser and origin. Each save replaces that plan type. The passphrase protects the stored record and cannot be recovered here. Resume checks its seven-day expiry. Discard after use. Keep the browser profile private. The separate GitHub checklist stores identity fingerprints and requires another catalog read and review. None of these mechanisms restores authorization.
+
+### Optional writer incident history
+
+The [standalone monitor](fleet-operations-938.md#independent-monitoring) can still watch an older installation. A writer built with this change can instead evaluate the attached overview and timing feeds internally. Use one incident history per operational scope. These journals do not synchronize.
+
+On a separately authorized new setup, an operator can add the following member inside the existing `fleet_dashboard` configuration. The absolute directory must already exist, be dedicated to this one writer, private to its service account and writable. Leave the member absent to keep the evaluator off.
+
+```json
+{
+  "incidents": {
+    "directory": "/var/lib/garm-capacity/incidents",
+    "queue_seconds": 300,
+    "free_percent": 10
+  }
+}
+```
+
+Example thresholds need local review under #939. Every minute the writer checks authority, host availability, freshness, resource limits, held slots, runner filesystem bytes and inodes, delayed jobs and repeated failed allocations. Two distinct failed reservation identities observed within 15 minutes count as repeated failures. Polling can miss transitions between reads. A failed allocation alone cannot identify the failing provisioning step. A missing reading is unknown. Inspect the last evaluation time, refresh on reconnect and verify instrumentation before clearing an underlying fault. The disk estimate requires three declining readings with gaps no larger than three minutes. It is conditional on the current loss rate continuing.
+
+The local `incidents.json` file holds the last 128 occurrences plus outstanding ones and up to 4,096 recent storage samples. The dashboard bounds incident rows at 256 and drops sample detail first when necessary to preserve overview availability. Review the private file locally for older outstanding rows. It contains sensitive operational history and handoff text. Keep it separate from ledger backups. The site lineage must match. Never edit an active journal.
+
+Use the writer's existing operator certificate and management token to acknowledge an incident. A handoff is limited to 160 bytes. Avoid private information. A temporary mute expires within 24 hours and leaves risk visible. Refresh after a revision conflict. Opening, recovery and recurrence remain local records. No external dispatch, cleanup, grant, release or recovery occurs.
+
+### Reading job evidence
+
+The writer joins original audit entries by request identity in one read transaction. Each endpoint must occur exactly once, in sequence, within the reporting window and in clock order. Bootstrap precedes start authorization. Recorded assignment may lag execution. Intervals can overlap and must not be added. Missing boot or registration measurements stay blank. In **Job stages and resource evidence**, review the exact job, group primary attempts separately and enter a verified workflow revision, logical job and matrix leg together. The optional peak check holds out a later independent run, needs five prior runs and adds a 20 percent margin. CPU coverage below 90 percent or incomplete gauges suppress it. Sample peaks cannot exclude short bursts. Keep the existing risk checks and independent review for any profile change.
+
+Cost allocation uses explicit monthly assumptions. Optional prepared, held, failed and unused slot hours must exclude executions and each other. Blank categories stay unknown. The same host supply bounds the total. Compare the worst wait in every repository before reserving a spare or considering new hardware. See the [issue ledger and installed boundary](roadmap-938.md).

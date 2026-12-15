@@ -17,17 +17,18 @@ import (
 // DirJobHistoryRow is an original job sighting. A still-unfinished entry
 // describes its last recorded assignment, never current runner occupancy.
 type DirJobHistoryRow struct {
-	GroupID                            string
-	Timeline                           map[string]time.Time
-	Job                                cihealth.JobKey
-	CreateToStartClaim                 *time.Duration
-	ObservedAt, StartedAt, CompletedAt time.Time
-	RunnerID                           int64
-	Host, Profile                      string
-	Revision                           int64
-	Conclusion                         string
-	Resources                          Resources
-	Usage                              *cihealth.ObservedAllocationUsage
+	GroupID                                                            string
+	Timeline                                                           map[string]time.Time
+	Authorization, Bootstrap, Cleanup, Charged, Assignment, Retirement *time.Duration
+	Job                                                                cihealth.JobKey
+	CreateToStartClaim                                                 *time.Duration
+	ObservedAt, StartedAt, CompletedAt                                 time.Time
+	RunnerID                                                           int64
+	Host, Profile                                                      string
+	Revision                                                           int64
+	Conclusion                                                         string
+	Resources                                                          Resources
+	Usage                                                              *cihealth.ObservedAllocationUsage
 }
 
 // Immutable GitHub receipts use UTC RFC3339Nano. Strip the trailing Z before
@@ -104,7 +105,7 @@ func (s *SQLiteStore) GuardedDirJobHistory(ctx context.Context, scope cihealth.T
 			return err
 		}
 		limited = incomplete
-		timings, audits, err := dirProvisioningIntervals(ctx, tx, keys, through)
+		timings, err := dirAuditTimings(ctx, tx, keys, through)
 		if err != nil {
 			return err
 		}
@@ -155,9 +156,18 @@ func (s *SQLiteStore) GuardedDirJobHistory(ctx context.Context, scope cihealth.T
 			if err != nil || plan.Request.Host != a.Host || plan.Request.Pool != a.GARMPoolID {
 				return ErrGuardedDirLifecycle
 			}
-			row := DirJobHistoryRow{CreateToStartClaim: timings[key], Job: fact.Job, ObservedAt: fact.ObservedAt, StartedAt: fact.StartedAt, CompletedAt: fact.CompletedAt, RunnerID: fact.RunnerID, Host: a.Host, Conclusion: fact.Conclusion, Resources: plan.Request.Resources}
+			events := timings[key]
+			row := DirJobHistoryRow{
+				Authorization:      events.interval("dir_allocation_bound_at_placement", dirCreateClaimAudit),
+				Bootstrap:          events.interval(dirBootstrapClaimAudit, dirBootstrapRetainedAudit),
+				CreateToStartClaim: events.interval(dirCreateClaimAudit, dirStartClaimAudit),
+				Assignment:         events.interval(dirStartClaimAudit, "dir_job_assigned"),
+				Retirement:         events.interval("dir_job_completed", dirReleaseAudit),
+				Cleanup:            events.interval("dir_original_stop_claim_issued", dirReleaseAudit),
+				Charged:            events.interval("dir_allocation_bound_at_placement", dirReleaseAudit),
+				Job:                fact.Job, ObservedAt: fact.ObservedAt, StartedAt: fact.StartedAt, CompletedAt: fact.CompletedAt, RunnerID: fact.RunnerID, Host: a.Host, Conclusion: fact.Conclusion, Resources: plan.Request.Resources}
 			row.GroupID = a.GroupID
-			row.Timeline = dirJobTimeline(tx, plan.Request, original, through, assignedAt, stock.Runner.ObservedAt, audits[key])
+			row.Timeline = dirJobTimeline(tx, plan.Request, original, through, assignedAt, stock.Runner.ObservedAt, events.timeline())
 			// GitHub can choose another job for a registered runner. Only
 			// show the originating admission when the exact demand matches.
 			if lanes {
@@ -173,6 +183,11 @@ func (s *SQLiteStore) GuardedDirJobHistory(ctx context.Context, scope cihealth.T
 				if at, e := time.Parse(time.RFC3339Nano, raw); e == nil && !at.IsZero() && !at.After(through) {
 					row.Timeline["lane_reserved"] = at.UTC()
 				}
+			}
+			if _, ok := row.Timeline["released"]; !ok {
+				row.Charged = nil
+				row.Retirement = nil
+				row.Cleanup = nil
 			}
 			// A profile may since have been edited or retired. Select the immutable
 			// revision in force when this exact consumed grant was issued.
@@ -255,9 +270,7 @@ ORDER BY a.assigned_order DESC LIMIT ?`, scope.Source, scope.RepositoryID, scope
 	return keys, limited, rows.Err()
 }
 
-// dirProvisioningIntervals measures a single writer clock between two unique,
-// durable decisions. It never infers registration or boot from job timestamps.
-func dirProvisioningIntervals(ctx context.Context, tx *sql.Tx, keys []string, through time.Time) (map[string]*time.Duration, map[string]map[string]time.Time, error) {
+func (t dirAuditTimeline) timeline() map[string]time.Time {
 	stages := map[string]string{
 		"dir_allocation_bound_at_placement": "placement",
 		dirCreateClaimAudit:                 "create_authorized",
@@ -268,64 +281,66 @@ func dirProvisioningIntervals(ctx context.Context, tx *sql.Tx, keys []string, th
 		"dir_original_delete_observed":      "delete_observed",
 		dirReleaseAudit:                     "released",
 	}
-	observations := map[string]map[string]time.Time{}
-	result := map[string]*time.Duration{}
-	if len(keys) == 0 {
-		return result, observations, nil
+	out := map[string]time.Time{}
+	for kind, stage := range stages {
+		if p := t[kind]; !p.at.IsZero() {
+			out[stage] = p.at.UTC()
+		}
 	}
-	args := []any{}
+	return out
+}
+
+// Read the bounded set of lifecycle endpoints in one audit scan. A duplicate
+// invalidates only the intervals which need that endpoint. Audit order and
+// wall clock order must agree. No timestamp is inferred from a later event.
+type dirAuditPoint struct {
+	sequence int64
+	at       time.Time
+}
+type dirAuditTimeline map[string]dirAuditPoint
+
+func (t dirAuditTimeline) interval(begin, end string) *time.Duration {
+	a, b := t[begin], t[end]
+	if a.at.IsZero() || b.at.IsZero() || a.sequence >= b.sequence || b.at.Before(a.at) {
+		return nil
+	}
+	elapsed := b.at.Sub(a.at)
+	if !a.at.Add(elapsed).Equal(b.at) {
+		return nil
+	}
+	return &elapsed
+}
+func dirAuditTimings(ctx context.Context, tx *sql.Tx, keys []string, through time.Time) (map[string]dirAuditTimeline, error) {
+	result := map[string]dirAuditTimeline{}
+	if len(keys) == 0 {
+		return result, nil
+	}
+	args := []any{"dir_original_pre_start_observed", "dir_original_started_observed", "dir_original_delete_observed", "dir_original_delete_claim_issued", "dir_allocation_bound_at_placement", dirCreateClaimAudit, dirBootstrapClaimAudit, dirBootstrapRetainedAudit, dirStartClaimAudit, "dir_job_assigned", "dir_job_completed", "dir_original_stop_claim_issued", dirReleaseAudit}
+	kinds := strings.TrimSuffix(strings.Repeat("?,", len(args)), ",")
 	for _, key := range keys {
 		args = append(args, key)
-		observations[key] = map[string]time.Time{}
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT request_key, kind, recorded_at FROM audit
- WHERE request_key IN (`+strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",")+`) ORDER BY sequence`, args...)
+	rows, err := tx.QueryContext(ctx, `SELECT request_key,kind,recorded_at,sequence FROM audit WHERE kind IN (`+kinds+`) AND request_key IN (`+strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",")+`)`, args...)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer rows.Close()
-	first := map[string]time.Time{}
-	count := map[string]int{}
-	seen := map[[2]string]bool{}
 	for rows.Next() {
 		var key, kind, raw string
-		if err = rows.Scan(&key, &kind, &raw); err != nil {
-			return nil, nil, err
+		var seq int64
+		if err := rows.Scan(&key, &kind, &raw, &seq); err != nil {
+			return nil, err
 		}
-		stage := stages[kind]
-		if stage == "" {
-			continue
+		if result[key] == nil {
+			result[key] = dirAuditTimeline{}
 		}
 		at, e := time.Parse(time.RFC3339Nano, raw)
-		k := [2]string{key, kind}
-		if seen[k] {
-			delete(observations[key], stage)
-		} else if e == nil && !at.IsZero() && !at.After(through) {
-			observations[key][stage] = at.UTC()
+		if _, duplicate := result[key][kind]; duplicate || e != nil || at.After(through) {
+			at = time.Time{}
 		}
-		seen[k] = true
-		if kind != dirCreateClaimAudit && kind != dirStartClaimAudit {
-			continue
-		}
-		count[key]++
-		if count[key] > 2 {
-			delete(result, key)
-			continue
-		}
-		if e != nil || at.IsZero() || at.After(through) {
-			continue
-		}
-		if count[key] == 1 && kind == dirCreateClaimAudit {
-			first[key] = at
-		}
-		if start, ok := first[key]; ok && count[key] == 2 && kind == dirStartClaimAudit && !at.Before(start) {
-			elapsed := at.Sub(start)
-			if start.Add(elapsed).Equal(at) {
-				result[key] = &elapsed
-			}
-		}
+		result[key][kind] = dirAuditPoint{seq, at}
 	}
-	return result, observations, rows.Err()
+	return result, rows.Err()
 }
 
 // Receipt and audit times use distinct names. In particular an issued

@@ -50,6 +50,12 @@ type ciRecordedJob struct {
 	GroupID  string               `json:"group_id,omitempty"`
 	Timeline map[string]time.Time `json:"timeline,omitempty"`
 
+	Assignment         *ciSpanView            `json:"start_to_assignment_record,omitempty"`
+	Retirement         *ciSpanView            `json:"completion_record_to_release,omitempty"`
+	Charged            *ciSpanView            `json:"placement_to_release,omitempty"`
+	Cleanup            *ciSpanView            `json:"stop_to_release,omitempty"`
+	Bootstrap          *ciSpanView            `json:"bootstrap_claim_to_receipt,omitempty"`
+	Authorization      *ciSpanView            `json:"placement_to_create,omitempty"`
 	CreateToStartClaim *ciSpanView            `json:"create_to_start_claim,omitempty"`
 	Conclusion         cihealth.Conclusion    `json:"conclusion,omitempty"`
 	Source             string                 `json:"source"`
@@ -156,6 +162,24 @@ func (s *CIHealthSnapshot) PublishDirFleetTiming(ctx context.Context, cycle cihe
 					job.Timeline["first_queued_observed_at"] = timing.FirstQueuedObservedAt.UTC()
 				}
 			}
+			if row.Assignment != nil {
+				job.Assignment = ciSpan(cihealth.Span{Basis: cihealth.ObservedEndpoints, Duration: *row.Assignment})
+			}
+			if row.Retirement != nil {
+				job.Retirement = ciSpan(cihealth.Span{Basis: cihealth.ObservedEndpoints, Duration: *row.Retirement})
+			}
+			if row.Authorization != nil {
+				job.Authorization = ciSpan(cihealth.Span{Basis: cihealth.ObservedEndpoints, Duration: *row.Authorization})
+			}
+			if row.Bootstrap != nil {
+				job.Bootstrap = ciSpan(cihealth.Span{Basis: cihealth.ObservedEndpoints, Duration: *row.Bootstrap})
+			}
+			if row.Cleanup != nil {
+				job.Cleanup = ciSpan(cihealth.Span{Basis: cihealth.ObservedEndpoints, Duration: *row.Cleanup})
+			}
+			if row.Charged != nil {
+				job.Charged = ciSpan(cihealth.Span{Basis: cihealth.ObservedEndpoints, Duration: *row.Charged})
+			}
 			if row.CreateToStartClaim != nil {
 				job.CreateToStartClaim = ciSpan(cihealth.Span{Basis: cihealth.ObservedEndpoints, Duration: *row.CreateToStartClaim})
 			}
@@ -214,6 +238,8 @@ func (s *CIHealthSnapshot) PublishDirFleetTiming(ctx context.Context, cycle cihe
 	for i := range view.Jobs {
 		view.Jobs[i].GroupID = ""
 		view.Jobs[i].Timeline = nil
+		j := &view.Jobs[i]
+		j.Assignment, j.Retirement, j.Charged, j.Cleanup, j.Bootstrap, j.Authorization = nil, nil, nil, nil, nil, nil
 	}
 	withResults, err := json.Marshal(view)
 	if err != nil {
