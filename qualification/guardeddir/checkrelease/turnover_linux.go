@@ -48,9 +48,13 @@ type jobEvent struct {
 
 var errTurnover = errors.New("independent turnover evidence missing, inconsistent or unauthenticated")
 
-func verifyTurnover(args []string) error {
+func verifyTurnover(args []string, pair bool) error {
+	required := 3
+	if pair {
+		required = 2
+	}
 	if len(args) != 5 {
-		return errors.New("usage: checkrelease --turnover SNAPSHOT WITNESS.json REVISION PUBLIC_KEY_HEX SIGNATURE_HEX")
+		return errors.New("usage: checkrelease (--turnover|--pair) SNAPSHOT WITNESS.json REVISION PUBLIC_KEY_HEX SIGNATURE_HEX")
 	}
 	path, revision := args[0], args[2]
 	raw, err := read(args[1], 32768)
@@ -66,7 +70,7 @@ func verifyTurnover(args []string) error {
 	var w witnessRecord
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&w) != nil || dec.Decode(new(any)) != io.EOF || len(w.Jobs) != 3 || w.Revision != revision {
+	if dec.Decode(&w) != nil || dec.Decode(new(any)) != io.EOF || len(w.Jobs) != required || w.Revision != revision {
 		return errTurnover
 	}
 	// Require the precise field names and one value per field. UseNumber
@@ -109,7 +113,7 @@ func verifyTurnover(args []string) error {
 		var firstHost, firstPool, firstRepo, group string
 		var generation uint64
 		var count int
-		if db.QueryRow("SELECT count(*) FROM guarded_dir_lane_reservations").Scan(&count) != nil || count != 3 {
+		if !pair && (db.QueryRow("SELECT count(*) FROM guarded_dir_lane_reservations").Scan(&count) != nil || count != 3) {
 			return errTurnover
 		}
 		for i, j := range w.Jobs {
@@ -138,11 +142,31 @@ func verifyTurnover(args []string) error {
 				if i == 0 {
 					generation = gen
 				}
-				if err != nil || gen == 0 || generation != gen || epoch != int64(1+i/2) || reserve <= previous || reserve >= seq {
+				if err != nil || gen == 0 || generation != gen || epoch < 1 || (!pair && epoch != int64(1+i/2)) || reserve <= previous || reserve >= seq {
 					return errTurnover
 				}
 				if err := checkJob(db, j, r, reserve, seq, at); err != nil {
 					return err
+				}
+				if pair {
+					// Trials may follow earlier released epochs. Never ignore
+					// an overlapping original or another reservation since A.
+					if i == 0 {
+						err := db.QueryRow(`SELECT count(*) FROM guarded_dir_lane_reservations l
+ WHERE l.recorded_seq >= ? OR l.state <> 'released' OR NOT EXISTS (
+ SELECT 1 FROM guarded_dir_grant_links g JOIN guarded_dir_charges c ON c.allocation_sha=g.allocation_sha
+ JOIN audit u ON u.request_key=c.request_key AND u.kind='released_guarded_dir_original'
+ WHERE g.request_key=l.request_key AND u.sequence < ?)`, reserve, reserve).Scan(&count)
+						if err != nil || count != required {
+							return errTurnover
+						}
+					}
+					previous = seq
+					return json.NewEncoder(&report).Encode(map[string]any{
+						"controller": a.Controller, "host": a.Host, "boot": a.BootID, "pool": a.GARMPoolID, "group": a.GroupID,
+						"reserve_sequence": reserve, "release_sequence": seq, "receipt": digest, "released_at": at,
+						"allocation": a.Digest(), "original": j.Binding.OriginalSHA,
+					})
 				}
 				previous = seq
 				fmt.Fprintf(&report, "job=%d runner=%d reserve_sequence=%d release_sequence=%d receipt=%s released_at=%s\n", j.Job, j.Runner, reserve, seq, digest, at)
@@ -160,6 +184,10 @@ func verifyTurnover(args []string) error {
 	after, err := os.Lstat(path)
 	if err != nil || !os.SameFile(info, after) || after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) {
 		return errTurnover
+	}
+	if pair {
+		_, err := os.Stdout.Write(report.Bytes())
+		return err
 	}
 	fmt.Printf("historical_turnover_verified revision=%s snapshot=%s\n%s", revision, w.Snapshot, &report)
 	return nil

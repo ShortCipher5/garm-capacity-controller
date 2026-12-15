@@ -165,7 +165,10 @@ func inspect(db *sql.DB, b binding, result func(releaseRecord, string, string, i
 
 func check(args []string) error {
 	if len(args) > 0 && args[0] == "--turnover" {
-		return verifyTurnover(args[1:])
+		return verifyTurnover(args[1:], false)
+	}
+	if len(args) > 0 && args[0] == "--pair" {
+		return verifyTurnover(args[1:], true)
 	}
 	if len(args) != 2 {
 		return errors.New("usage: checkrelease ISOLATED-SNAPSHOT.db INDEPENDENT-BINDING.json")
