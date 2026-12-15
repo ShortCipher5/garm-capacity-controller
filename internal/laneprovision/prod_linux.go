@@ -303,7 +303,7 @@ func (e *ProductionEffects) Reserve(ctx context.Context, key LaneKey, laneID str
 	}
 	planning, err := e.writer.ReadPlanningState(ctx)
 	if err != nil {
-		return nil, HoldError{Class: "authority_unavailable", Err: err}
+		return nil, beforeMutation{HoldError{Class: "authority_unavailable", Err: err}}
 	}
 	operation := laneReserveOperationID(laneID)
 	requestKey := laneAllocationID(key)
@@ -448,7 +448,7 @@ func (e *ProductionEffects) Allocate(ctx context.Context, key LaneKey, reservati
 		}
 		planning, err := e.writer.ReadPlanningState(ctx)
 		if err != nil {
-			return nil, err
+			return nil, beforeMutation{HoldError{Class: "authority_unavailable", Err: err}}
 		}
 		row, err := reader.ReadDirLaneStatus(ctx, tier1writer.GuardedDirLaneStatusRequest{Generation: planning.Generation, RequestKey: laneAllocationID(key)})
 		if err != nil || row.State != "reserved" || row.LaneID != key.id() || row.Host != key.Host || row.Controller != key.Controller ||
@@ -568,7 +568,7 @@ func (e *ProductionEffects) AttachRoute(ctx context.Context, key LaneKey, alloca
 	}
 	planning, err := e.writer.ReadPlanningState(ctx)
 	if err != nil {
-		return nil, HoldError{Class: "authority_unavailable", Err: err}
+		return nil, beforeMutation{HoldError{Class: "authority_unavailable", Err: err}}
 	}
 	delta.MutationHeader = tier1writer.MutationHeader{OperationID: tier1writer.DeterministicOperationID("dir-lane-attach", key.id()), Generation: planning.Generation}
 	receipt, err := e.writer.AttachGuardedDirLane(ctx, delta)
