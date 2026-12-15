@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/laneprovision"
@@ -71,6 +72,31 @@ func runContinuity(t *testing.T, x *tier1writer.UnattendedFixture, originals int
 		t.Fatal("expected zero initial lanes")
 	}
 	for i, idx := range []int{0, 1, 0} {
+		if i > 0 {
+			// The lane selector requires observations newer than one minute.
+			// Simulate the installed observation loop between sealed jobs,
+			// including on slow race builds. Never refresh over a held charge.
+			store := x.Server.Store()
+			barrier, err := store.BeginReconciliation(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range rows() {
+				if r.State != "released" {
+					t.Fatalf("inventory before release: %s", r.State)
+				}
+			}
+			var inventory admission.InventorySnapshot
+			for _, host := range x.Hosts {
+				if host.AllocationCount() > 0 && !host.Retired() {
+					t.Fatal("unretired fixture host")
+				}
+				inventory.Hosts = append(inventory.Hosts, admission.HostObservation{Host: host.Spec.Host, ObservedAt: time.Now().UTC(), Healthy: true, GarmComplete: true, IncusComplete: true, OperationsComplete: true, Bounded: true})
+			}
+			if err := store.CompleteReconciliation(ctx, barrier, inventory); err != nil {
+				t.Fatal(err)
+			}
+		}
 		job := int64(91 + i)
 		h := x.Hosts[idx]
 		x.Queue(idx, job)
