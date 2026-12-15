@@ -1028,3 +1028,13 @@ main#overview h1 { font-size: 26px; margin: 0; }
 #daily :is(input,select,button), #continuity :is(input,select,button) { max-width: 100%; }
 #daily-routes:focus, #daily .route-link:focus-visible { outline: 2px solid #9edbf9; outline-offset: 2px; }
 #continuity, #pool-handoff, #daily .withdrawal-read { overflow-wrap: anywhere; }
+
+#daily-servers .commission-review {
+  margin-top:8px;
+  padding:8px 12px;
+  border-left:3px solid #80ade7;
+  background:#202939;
+  overflow-wrap:anywhere;
+}
+#daily-servers .commission-review p { line-height:1.5; margin-bottom:0; }
+#daily-servers .commission-review strong { color:#d6e7ff; }

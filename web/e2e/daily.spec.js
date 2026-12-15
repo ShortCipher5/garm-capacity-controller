@@ -101,6 +101,9 @@ test("daily operations across four fictional repository routes",async({page})=>{
     const cedar=servers.locator("details").filter({hasText:"Inspect cedar"});
     await cedar.locator("summary").click();
     await expect(cedar).toContainText("Runner storage unknown");
+    await expect(cedar).toContainText("Writer policy unknown");
+    await expect(cedar).toContainText("Request a current policy observation");
+    await expect(servers.getByRole("row").filter({hasText:"atlas"})).toContainText("Full host policy configured");
     await expect(cedar.getByRole("link",{name:"Inspect cedar"})).toHaveAttribute("href","#server-cedar");
     await cedar.locator("summary").click();
     const birch=servers.locator("details").filter({hasText:"Inspect birch"});
@@ -108,6 +111,9 @@ test("daily operations across four fictional repository routes",async({page})=>{
     await page.keyboard.press("Enter");
     await expect(birch).toContainText("20000 of 1000000 inodes free");
     await expect(birch).toContainText("1 held");
+    await expect(birch).toContainText(/Backend age at snapshot · (?:[0-9]+m )?[0-9]+s/);
+    await expect(birch).toContainText("Host operator");
+    await expect(birch).toContainText("Writer operator");
     await expect(birch).toContainText("obtain separate writer approval");
     await expect(servers.getByRole("row").filter({hasText:"birch"})).toContainText("Successor approval required");
     await expect(birch.getByRole("link",{name:"Check claims and retirement"})).toHaveAttribute("href","#lifecycle");

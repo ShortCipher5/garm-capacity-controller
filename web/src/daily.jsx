@@ -22,14 +22,30 @@ function rolloutLabel(stage){
     case "full_policy":return "Full host policy configured";
     case "mixed":return "Review each pool’s approval";
     case "held":return "Host policy held";
-    default:return null;
+    default:return "Writer policy unknown";
   }
+}
+function Commissioning({stage}){
+  switch(stage){
+    case "initial_only":return <><strong>Host operator</strong> · Verify signed commissioning, custody and generation fence for the first original only.</>;
+    case "successor_approval":return <>
+      <strong>Host operator</strong> · Preserve the original journal. Verify setup, custody, storage exclusion and generation fence. Match the onboarding check to the writer pin.<br/>
+      <strong>Writer operator</strong> · Review this host’s policy change offline and obtain separate writer approval. Restart alone cannot enable successors.
+    </>;
+    case "full_policy":return <><strong>Capacity operator</strong> · Verify fresh inventory, route eligibility and custody for each request. Policy alone cannot establish turnover.</>;
+    case "mixed":return <><strong>Writer operator</strong> · Check each pool’s original scope and approval separately. Policies differ on this host.</>;
+    case "held":return <><strong>Writer operator</strong> · Review host eligibility and workflow allowlists. Preserve outstanding charges.</>;
+    default:return <><strong>Writer operator</strong> · Request a current policy observation for this host and pool before assessing successor eligibility.</>;
+  }
+}
+function observationAge(host,data){
+  const observed=Date.parse(host.observed_at),snapshot=Date.parse(data.observed_at);
+  if(!(observed>0&&snapshot>=observed))return "Backend age unknown";
+  return "Backend age at snapshot · "+elapsed({nanoseconds:(snapshot-observed)*1e6});
 }
 function HostEvidence({host,data,percent,children}){
   const rows=host.diskRows||[];
   const checks=hostPauseReasons(host,data);
-  if(host.writer_rollout==="successor_approval")checks.unshift("First launch approval ends with the original runner. Verify full host onboarding and obtain separate writer approval. Keep the existing journal.");
-  if(host.writer_rollout==="initial_only")checks.unshift("Only the signed first original can be considered. Verify commissioning, custody and fencing.");
   if(data.guarded_inventory_hold)checks.push("Inventory paused. Review the writer hold.");
   if(!rows.length||rows.some(d=>d.state!=="current"))checks.push("Runner storage unknown. Check the filesystem monitor.");
   for(const d of rows.filter(d=>d.state==="current")){
@@ -43,6 +59,10 @@ function HostEvidence({host,data,percent,children}){
   else if(host.runner_states.held)checks.push(host.runner_states.held+" held. Verify the original outcome before reuse.");
   return <details>
     <summary>{host.id} · {checks.length?checks.length+" to review":"Review evidence"} · Storage and reserves</summary>
+    <div className="commission-review">
+      <strong>{rolloutLabel(host.writer_rollout)}</strong> · {observationAge(host,data)}
+      <p><Commissioning stage={host.writer_rollout}/></p>
+    </div>
     {checks.length>0&&<ul>{checks.map(reason=><li key={reason}>{reason}</li>)}</ul>}
     <p>Backend observation · {Date.parse(host.observed_at)>0?new Date(host.observed_at).toLocaleString():"unknown"}</p>
     <a href={"#server-"+encodeURIComponent(host.id)}>Inspect {host.id}</a> · <a href="#lifecycle">Check claims and retirement</a>
@@ -87,7 +107,7 @@ function ServerMetrics({data,hosts,read,percent,interrupted,cycle}){
       return <tr key={h.id}><td><a href={"#server-"+encodeURIComponent(h.id)}>{h.id}</a>
         <small>{!h.observation_fresh||h.backend_binding_status!=="bound_observation"?"Health unknown":!h.last_observed_healthy?"Unhealthy":"Healthy"}
         {h.new_claims_paused&&" · Claims paused"}</small>
-        {rolloutLabel(h.writer_rollout)&&<small>{rolloutLabel(h.writer_rollout)}</small>}
+        <small>{rolloutLabel(h.writer_rollout)}</small>
         {samples&&<small>{usage.some(Number.isFinite)?(usage.some(n=>n>=percent)?"Pressure":"Metrics")+" · "+clock(os.observed_unix_ms):"No fresh metrics"}</small>}</td>
         {[0,1,2].map(i=><td key={i} data-field={["CPU","RAM","Root disk"][i]}><Meter percent={percent} value={usage[i]}/></td>)}
         <td data-field="Charged">{h.allocated.runners} / {h.budget.runners}</td></tr>;
@@ -96,7 +116,7 @@ function ServerMetrics({data,hosts,read,percent,interrupted,cycle}){
     <p>Measured Linux usage · — means unavailable. Charged slots include holds.</p>
     {hosts.length>0&&<>
       <h3>Host readiness</h3>
-      <p>Unattended operation is unverified. Health and usage do not authorize placement.</p>
+      <p>Unattended operation is unverified. Expand a host for commissioning steps. Health and usage do not authorize placement.</p>
     </>}
     {hosts.map(h=>{
       const rows=h.diskRows||[];
