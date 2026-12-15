@@ -93,6 +93,7 @@ function Impact({hosts,scaling,options,activity,data}){
 
 export function Daily({data,hosts,activity,scaling,read,settings,interrupted,history,cycle=0}){
   const [phase,setPhase]=useState("queued");
+  const revision=typeof data.policy_revision==="string"&&data.policy_revision||"unknown";
   const jobs=activity?.rows||[];
   const queued=jobs.filter(j=>j.state==="queued");
   const oldest=queued[0];
@@ -109,7 +110,7 @@ export function Daily({data,hosts,activity,scaling,read,settings,interrupted,his
     ["Health checks",healthy+" / "+hosts.length,"daily-servers"],["Slots charged",data.global.allocated.runners+" / "+data.global.budget.runners,"scaling-limits"],
     ["Held",held,"lifecycle"]];
   return <section id="daily" aria-label="Daily operations">
-    <div className="daily-title"><span>{data.fleet_console?"Active fleet console":"Management console"} · revision {data.policy_revision.slice(0,8)}</span>
+    <div className="daily-title"><span>{data.fleet_console?"Active fleet console":"Management console"} · revision {revision.slice(0,8)}</span>
       <a href={history?"#ci-health":"#jobs"}>{status}</a></div>
     <div className="daily-counts">{counts.map(([label,n,id,fn])=><a key={String(label)} href={"#"+id} onClick={typeof fn==="function"?fn:undefined}>{label}<b>{n??"—"}</b></a>)}</div>
     {(alerts.length>0||held||healthy<hosts.length||data.guarded_inventory_hold)?<a className="attention-strip" href="#fleet-attention">
@@ -139,7 +140,7 @@ export function Daily({data,hosts,activity,scaling,read,settings,interrupted,his
         {[...data.events].sort((a,b)=>b.sequence-a.sequence).slice(0,4).map(e=><p key={e.sequence}>{clock(e.at)} · {e.kind.replaceAll("_"," ")} {e.host}</p>)}
         {!data.events.length&&<p>No changes included.</p>}<a href="#events">Review audit history</a>
         <details><summary>Configuration activity</summary>
-          <p>Snapshot revision {data.policy_revision.slice(0,12)} · saved policy {scaling?.broker_policy_revision??"unread"}. Recent audit events only. Check original receipts for outcomes.</p>
+          <p>Snapshot revision {revision.slice(0,12)} · saved policy {scaling?.broker_policy_revision??"unread"}. Recent audit events only. Check original receipts for outcomes.</p>
           {[...data.events].filter(e=>/policy|config|enroll|host_mode|group|profile|budget/.test(e.kind)).sort((a,b)=>b.sequence-a.sequence)
             .map(e=><p key={e.sequence}>#{e.sequence} · {new Date(e.at).toLocaleString()} · {e.kind.replaceAll("_"," ")} {e.host}</p>)}
         </details>

@@ -14,10 +14,13 @@ export function ResourceReport({jobs,observed,duration,allowed}){
   const [currency,setCurrency]=useState("USD");
   const [basis,setBasis]=useState("slots");
   const [capacity,setCapacity]=useState("");
+  // Timing alone cannot establish the original runner, its size or resource use.
+  const assigned=jobs.some(j=>j.assignment_observed_at&&!j.assignment_conflict);
   const servers=[...new Set(jobs.map(j=>j.server).filter(Boolean))];
   const cost=servers.includes(server)?costReport(jobs,server,amount,Number(capacity),basis,Date.parse(observed)):null;
   const time=n=>n===undefined?"—":duration(n);
   return <>
+    {assigned ? <>
     <JobHistory jobs={jobs} duration={duration}/>
     <details><summary>Attempt timeline and measured resources</summary>
       <p>Individual job observations. Queue and execution can overlap other jobs. Provisioning here ends at start authorization. Registration observations do not measure runner readiness. Workflow revision and matrix leg require separate evidence. Use verified sizing cohorts for recommendations.</p>
@@ -31,6 +34,7 @@ export function ResourceReport({jobs,observed,duration,allowed}){
       </table></div>
       <p>Measured CPU uses covered intervals. Assigned resources cover execution only. A peak is one sampled maximum. Missing measurements remain unknown.</p>
     </details>
+    </> : <p>Resource reports require a matching recorded runner assignment.</p>}
     <details><summary>Hourly demand and maintenance review</summary>
       <p>Grouped by completion or last observation. Each row includes only observed work. Missing hours have unknown demand. Compare like weekdays before selecting a window. No maintenance is scheduled.</p>
       <div className="table-wrap"><table><thead><tr><th>UTC</th><th>Local start</th><th>Profiles</th><th>Samples / jobs</th><th>Wait P50 / P95</th></tr></thead>
@@ -42,7 +46,7 @@ export function ResourceReport({jobs,observed,duration,allowed}){
     </details>
     <Replay jobs={jobs}/>
     <WindowReview jobs={jobs} observed={observed} allowed={allowed}/>
-    <Standby jobs={jobs}/>
+    {assigned&&<Standby jobs={jobs}/>}
     <details><summary>Estimate monthly host cost</summary>
       <p>Illustrative 30 days ending {observed}. Costs use the selected host’s full continuous supply. Only filtered completed assignments entirely within the window contribute. Missing assignments stay in the remainder.</p>
       <label>Cost host <select value={servers.includes(server)?server:""} onChange={e=>{setServer(e.target.value);setCapacity("");setAmount("");}}><option value="">Select recorded host</option>{servers.map(s=><option key={s}>{s}</option>)}</select></label>
