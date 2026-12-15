@@ -81,6 +81,8 @@ type LaneState struct {
 
 func (s LaneState) terminalReady() bool { return s.Phase == "ready" }
 
+const SuccessorAdmissionRequired = "successor_admission_required"
+
 // Classified hold errors returned by effects. The provisioner persists the
 // class; resume policy is per class (see contract in
 // docs/unattended-replenishment-916.md).
@@ -289,6 +291,14 @@ func (p *Provisioner) Drive(ctx context.Context, key LaneKey) (LaneState, error)
 		rec, err := phase.run()
 		if err != nil {
 			st.LastEffectFailure = Classify(err)
+			if phase.name == "reserving" && st.LastEffectFailure == SuccessorAdmissionRequired {
+				// Refund only this definite pre-mutation refusal. Preserve an
+				// older uncertain attempt and the exact demand it identifies.
+				st.Attempts[phase.name]--
+				if st.Attempts[phase.name] == 0 {
+					st.Demand = nil
+				}
+			}
 			if phase.name == "reserving" && (Classify(err) == "capacity_in_flight" || Classify(err) == "lane_plan_changed") {
 				// An authoritative refusal made no claim. Re-evaluate the queue
 				// when headroom returns, without exhausting the retry budget.

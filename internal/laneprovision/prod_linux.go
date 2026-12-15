@@ -327,6 +327,9 @@ func (e *ProductionEffects) Reserve(ctx context.Context, key LaneKey, laneID str
 		},
 	})
 	if err != nil {
+		if errors.Is(err, tier1writer.ErrSuccessorAdmissionRequired) {
+			return nil, HoldError{Class: SuccessorAdmissionRequired, Err: err}
+		}
 		if errors.Is(err, admission.ErrBrokerConflict) {
 			return nil, HoldError{Class: "lane_plan_changed", Err: err}
 		}

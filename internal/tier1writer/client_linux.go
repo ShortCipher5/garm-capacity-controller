@@ -165,6 +165,11 @@ func (c *Client) doJSON(ctx context.Context, method, route string, in, out any) 
 			switch errEnv.Code {
 			case "legacy_lane_reconciliation_required":
 				return admission.ErrDirLaneUpgradeRequired
+			case successorAdmissionCode:
+				if route == RouteGuardedDirLaneReserve {
+					return ErrSuccessorAdmissionRequired
+				}
+				return ErrConflict
 			case "lane_plan_changed":
 				return admission.ErrBrokerConflict
 			case "capacity_held":
