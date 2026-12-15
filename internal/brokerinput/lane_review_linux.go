@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/capacitybroker"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/observations"
@@ -55,6 +56,9 @@ func (r LaneReview) Events(view tier1writer.PlanningStateResponse, obs garmapi.D
 			continue
 		}
 		d := &observations.Decision{Candidates: []observations.Candidate{}, SnapshotAt: &plan.ObservedAt, PolicyRevision: strconv.FormatInt(view.State.Policy.Revision, 10), Fairness: "First-round pool order · weighted share and priority with 30-minute aging when enabled"}
+		if view.State.Policy.Placement == admission.PlacementPreserveSoleFits {
+			d.Fairness += " · Prefer equivalent destinations that strand fewer sole-fit pools"
+		}
 		e := observations.Event{Source: "stock-lane-planner", Kind: "decision", Confidence: "controller", OccurredAt: now, ObservedAt: now, JobID: strconv.FormatInt(job.WorkflowJobID, 10), Repository: strconv.FormatInt(numeric[job.RepositoryID], 10), Workflow: strconv.FormatInt(defs[key], 10), Labels: job.Labels, Decision: d}
 		e.EventID = fmt.Sprintf("%x", sha256.Sum256([]byte(plan.Revision+"|"+key+"|"+now.UTC().Format(time.RFC3339Nano))))
 		for _, repo := range view.State.Policy.Repositories {
@@ -94,6 +98,9 @@ func (r LaneReview) Events(view tier1writer.PlanningStateResponse, obs garmapi.D
 					c.Rank = &cr.Rank
 				}
 			}
+			if status := view.State.FairUse[route.Host]; status.Held && status.Reason != "" {
+				c.Reasons = append(c.Reasons, status.Reason)
+			}
 			if job.Locked {
 				c.Reasons = append(c.Reasons, "Stock placement already attempted")
 			}
@@ -108,6 +115,11 @@ func (r LaneReview) Events(view tier1writer.PlanningStateResponse, obs garmapi.D
 			eligible := len(c.Reasons) == 0
 			if !eligible || c.Rank != nil {
 				c.Eligible = &eligible
+			}
+			if cr := r.Pools[pool]; cr != nil && eligible {
+				if destination, ok := cr.Hosts[route.Host]; ok {
+					c.Reasons = append(c.Reasons, fmt.Sprintf("Other pools losing their only host in round one · %d", destination.LostSoleFits))
+				}
 			}
 			for _, a := range plan.Assignments {
 				if a.JobID == key && a.Pool == pool {
