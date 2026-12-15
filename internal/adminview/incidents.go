@@ -20,6 +20,7 @@ import (
 // Incident history is an optional local notification sink. It never mutates
 // admission state. Keep this file in a dedicated private site directory.
 type IncidentConfig struct {
+	AnomalyPercent  int                 `json:"anomaly_percent,omitempty"`
 	IntervalSeconds int64               `json:"interval_seconds,omitempty"`
 	StageSeconds    int64               `json:"stage_seconds,omitempty"`
 	TempGrowthMiB   int64               `json:"temp_growth_mib,omitempty"`
@@ -29,6 +30,7 @@ type IncidentConfig struct {
 	FreePercent     int64               `json:"free_percent"`
 }
 type Incident struct {
+	Measured         *time.Time `json:"measured,omitempty"`
 	Severity         string     `json:"severity,omitempty"`
 	Action           string     `json:"action,omitempty"`
 	Evidence         string     `json:"evidence,omitempty"`
@@ -200,6 +202,7 @@ func (m *IncidentMonitor) evaluate(at time.Time, signals map[signal]bool, failur
 }
 
 type evaluation struct {
+	measured map[signal]time.Time
 	events   []Event
 	evidence map[signal]string
 	failed   bool
@@ -267,14 +270,29 @@ func (m *IncidentMonitor) evaluateInput(at time.Time, signals map[signal]bool, f
 			id = row.ID
 		}
 		if row.Recovered != nil {
+			// Late edits or disappearing pages must not reopen the same
+			// measurement after an incident has recovered.
+			if when, ok := input.measured[k]; ok && row.Measured != nil && !when.After(*row.Measured) {
+				delete(signals, k)
+			}
 			continue
 		}
 		active, ok := signals[k]
+		if row.Measured != nil && ok {
+			when := input.measured[k]
+			if when.Before(*row.Measured) || !active && !when.After(*row.Measured) {
+				ok = false
+				delete(input.evidence, k)
+			}
+		}
 		row.Unknown = !ok
 		if ok {
 			row.Last = at
 			if !active {
 				row.Recovered = &at
+				if when, ok := input.measured[k]; ok {
+					row.Measured = &when
+				}
 			}
 		}
 		delete(signals, k)
@@ -300,6 +318,9 @@ func (m *IncidentMonitor) evaluateInput(at time.Time, signals map[signal]bool, f
 		row.Severity, row.Action = incidentAdvice(row.Rule)
 		if evidence := input.evidence[signal{row.Scope, row.Rule}]; evidence != "" {
 			row.Evidence = evidence
+			if when, ok := input.measured[signal{row.Scope, row.Rule}]; ok {
+				row.Measured = &when
+			}
 		}
 		row.MaintenanceUntil = nil
 		for _, window := range m.config.Maintenance {
@@ -435,6 +456,8 @@ func (h *Handler) WatchIncidents(ctx context.Context, current func(context.Conte
 			}
 			evidence := map[signal]string{}
 			h.monitorSignals(c, now, view, s, signals, evidence)
+			input := evaluation{events: view.Events, evidence: evidence, measured: map[signal]time.Time{}}
+			h.workloadSignals(c, now, signals, input)
 			if current(c) && c.Err() == nil {
 				var samples []DiskSample
 				for _, host := range view.Hosts {
@@ -447,7 +470,7 @@ func (h *Handler) WatchIncidents(ctx context.Context, current func(context.Conte
 						}
 					}
 				}
-				failed = m.evaluateInput(now, signals, failedAllocations(s, view), samples, evaluation{events: view.Events, evidence: evidence}) != nil
+				failed = m.evaluateInput(now, signals, failedAllocations(s, view), samples, input) != nil
 			}
 		}()
 		select {

@@ -1,3 +1,4 @@
+import { anomalyReview, median } from "./anomalies.js";
 import { WorkloadStudy, Phases } from "./workload-study.jsx";
 import { coverageReason } from "./workload-study.js";
 import { OccupancyReview } from "./occupancy.jsx";
@@ -241,7 +242,15 @@ const metrics = {
   cpu_seconds: "CPU seconds",
 };
 function Analysis({ events, asOf, partial }) {
-  const jobs = jobEvidence(events);
+  const jobs = React.useMemo(() => jobEvidence(events), [events]);
+  const [sensitivity, setSensitivity] = useState("30");
+  const review = React.useMemo(
+    () =>
+      partial ? new Map() : anomalyReview(jobs, asOf, Number(sensitivity)),
+    [jobs, asOf, partial, sensitivity],
+  );
+  const highlights = (j) => (review.get(j) || []).filter((s) => s.flagged);
+  const flagged = jobs.filter((j) => highlights(j).length);
   const [axis, setAxis] = useState("repository"),
     [metric, setMetric] = useState("wait"),
     [id, pick] = useState(""),
@@ -304,6 +313,73 @@ function Analysis({ events, asOf, partial }) {
       </p>
       {!!jobs.length && (
         <>
+          <h3>Workload anomalies</h3>
+          <label>
+            Minimum deviation in this review
+            <select
+              value={sensitivity}
+              onChange={(e) => setSensitivity(e.target.value)}
+            >
+              {["10", "20", "30", "50", "100", "200"].map((v) => (
+                <option key={v} value={v}>
+                  {v}%
+                </option>
+              ))}
+            </select>
+          </label>
+          {partial ? (
+            <p>Comparisons withheld until all matching pages are loaded.</p>
+          ) : (
+            <>
+              <p>
+                {flagged.length} highlighted jobs among{" "}
+                {jobs.filter((j) => review.get(j)?.length).length} scored in the
+                filtered history. Select a job for its baseline. This preview
+                leaves incident settings unchanged.
+              </p>
+              {!!flagged.length && (
+                <Grid
+                  head={["Repository / workflow", "Job", "Outlier reasons"]}
+                  rows={flagged.slice(0, 20).map((j) => [
+                    j.repository + " / " + j.workflow,
+                    <button
+                      className="quiet"
+                      onClick={() => {
+                        pick(j.key);
+                        document.getElementById("selected-original")?.focus();
+                      }}
+                    >
+                      #{j.job}
+                    </button>,
+                    highlights(j)
+                      .map((s) => s.reason + " " + s.label)
+                      .join(" · "),
+                  ])}
+                />
+              )}
+            </>
+          )}
+          <details>
+            <summary>How comparisons work</summary>
+            <p>
+              The last 30 days of retained, filtered evidence supply 5–30
+              earlier successful first attempts from distinct runs. Repository,
+              workflow, revision, job, matrix, group, host and profile revision
+              must match. After a host or profile change, execution can use a
+              separate prior placement until five local runs are available.
+              Resource peaks require ten distinct readings with gaps no longer
+              than a tenth of execution.
+            </p>
+            <p>
+              Failure and retry shares use five completed attempts against five
+              earlier groups of five. Only successes and failures count. A flag
+              requires a deviation above the selected percentage of the median,
+              three scaled median absolute deviations and a floor of 5 seconds,
+              100 mCPU, 64 MiB or 20 percentage points. Confidence reflects
+              sample count, with moderate at ten and high at twenty. Placement
+              changes always have limited confidence.
+            </p>
+          </details>
           <label>
             Compare archived jobs by
             <select value={axis} onChange={(e) => setAxis(e.target.value)}>
@@ -353,7 +429,7 @@ function Analysis({ events, asOf, partial }) {
               return [
                 name,
                 values.length + " / " + list.length,
-                number(percentile(values, 0.5)),
+                number(median(values)),
                 number(percentile(values)),
                 ["success", "failure", "cancelled"]
                   .map((r) =>
@@ -391,7 +467,7 @@ function Analysis({ events, asOf, partial }) {
                 ) : (
                   <span />
                 )}
-                {number(value(j))}
+                {number(value(j))} {highlights(j).length > 0 && "· Outlier"}
               </button>
             ))}
           </div>
@@ -406,6 +482,57 @@ function Analysis({ events, asOf, partial }) {
             {job.group ?? "Group unknown"} · {job.profile ?? "Profile unknown"}{" "}
             {job.profile_revision}
           </p>
+          <h4>Comparison with earlier jobs</h4>
+          {review.get(job)?.length ? (
+            <>
+              <Grid
+                head={[
+                  "Metric",
+                  "Observed",
+                  "Median",
+                  "P95",
+                  "Deviation / limit",
+                  "Result",
+                  "Confidence",
+                  "History",
+                ]}
+                rows={review.get(job).map((s) => [
+                  s.label,
+                  number(s.value),
+                  number(s.center),
+                  number(s.p95),
+                  number(s.delta) + " / ±" + number(s.limit),
+                  s.reason,
+                  s.confidence + " · n=" + s.count,
+                  <details>
+                    <summary>Inspect jobs</summary>
+                    {s.originals.map((r) => (
+                      <button
+                        className="quiet"
+                        key={r.key}
+                        onClick={() => pick(r.key)}
+                      >
+                        #{r.job}
+                      </button>
+                    ))}
+                  </details>,
+                ])}
+              />
+              {!!highlights(job).length && (
+                <p>
+                  Check step coverage, cache hits, host contention and changes
+                  in runner configuration. These comparisons cannot establish a
+                  cause.
+                </p>
+              )}
+            </>
+          ) : (
+            <p>
+              {partial
+                ? "Incomplete pages."
+                : "Insufficient comparable history or eligible measurements. Include earlier jobs from the repository."}
+            </p>
+          )}
           {job.conflicts.length > 0 && (
             <p role="alert">
               Conflicting {job.conflicts.join(", ")}. Check source identity.

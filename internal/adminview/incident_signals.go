@@ -20,6 +20,12 @@ type MaintenanceWindow struct {
 }
 
 func (c *IncidentConfig) defaults() bool {
+	if c.AnomalyPercent == 0 {
+		c.AnomalyPercent = 30
+	}
+	if c.AnomalyPercent < 10 || c.AnomalyPercent > 200 {
+		return false
+	}
 	if c.IntervalSeconds == 0 {
 		c.IntervalSeconds = 60
 	}
@@ -49,6 +55,8 @@ func saturated(a, b admission.Resources) bool {
 
 func incidentAdvice(rule string) (string, string) {
 	switch {
+	case strings.HasPrefix(rule, "Workload anomaly"):
+		return "warning", "Compare successful runs, skipped steps, cache behavior, host contention and profile changes. The deviation alone cannot establish a cause."
 	case rule == "Evaluation failed" || rule == "Collection gap" || strings.Contains(rule, "coverage"):
 		return "critical", "Check evaluator logs, snapshot access and the last complete observation."
 	case rule == "Host unavailable" || rule == "Stale observation" || strings.Contains(rule, "feed"):

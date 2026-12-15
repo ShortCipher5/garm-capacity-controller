@@ -177,3 +177,62 @@ test("continuous queue sightings require explicit lower bound replay and cannot 
     0,
   );
 });
+
+import { anomalyReview, median } from "./anomalies.js";
+
+test("fast success, slow success and resource outliers use independent prior evidence", () => {
+  assert.equal(median([1, 3, 4, 9]), 3.5);
+  const events = Array.from({ length: 6 }, (_, i) => run(i)).flat();
+  const current = run(6);
+  current.find((e) => e.kind === "completed").occurred_at = at(1250);
+  const jobs = jobEvidence([...events, ...current]);
+  const review = anomalyReview(jobs, Date.parse(at(1500)));
+  assert.equal(review.get(jobs[0])[0].reason, "Fast");
+  assert.equal(review.get(jobs[0])[0].center, 100);
+  assert.equal(review.get(jobs[0])[0].count, 6);
+  assert.equal(
+    review.get(jobs[0]).some((s) => s.label === "CPU mCPU"),
+    false,
+  );
+  jobs[0].duration = 160;
+  const slow = anomalyReview(jobs, Date.parse(at(1500)));
+  assert.equal(slow.get(jobs[0])[0].reason, "Slow");
+  assert.equal(
+    anomalyReview(jobs, Date.parse(at(1500)), 100).get(jobs[0])[0].flagged,
+    false,
+  );
+  jobs[0].duration = 100;
+  jobs[0].stats.cpu_millis.peak = 900;
+  const peaks = anomalyReview(jobs, Date.parse(at(1500)));
+  assert.equal(
+    peaks.get(jobs[0]).find((s) => s.label === "CPU mCPU").reason,
+    "High",
+  );
+  jobs[0].server = "other";
+  const change = anomalyReview(jobs, Date.parse(at(1500))).get(jobs[0]);
+  assert.equal(change.length, 1);
+  assert.match(change[0].confidence, /placement changed/);
+  jobs[0].revision = "v2";
+  assert.equal(
+    anomalyReview(jobs, Date.parse(at(1500))).get(jobs[0]).length,
+    0,
+  );
+});
+
+test("attempt rates count failures and retries separately from successful run baselines", () => {
+  const jobs = jobEvidence(Array.from({ length: 30 }, (_, i) => run(i)).flat());
+  for (const j of jobs.slice(0, 2)) {
+    j.attempt = 2;
+    j.result = "failure";
+  }
+  const review = anomalyReview(jobs, Date.parse(at(6000)));
+  assert.deepEqual(
+    review.get(jobs[0]).map((s) => [s.label, s.value, s.reason]),
+    [
+      ["Failure %", 40, "High"],
+      ["Retry %", 40, "High"],
+    ],
+  );
+  jobs.at(-1).rows[0].synthetic = true;
+  assert.deepEqual(anomalyReview(jobs, Date.parse(at(6000))).get(jobs[0]), []);
+});
