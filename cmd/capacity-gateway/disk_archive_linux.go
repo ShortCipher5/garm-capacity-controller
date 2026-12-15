@@ -51,14 +51,14 @@ func startDiskArchive(ctx context.Context, cfg *remoteRunnerDiskConfiguration, s
 		defer a.Close()
 		timer := time.NewTicker(15 * time.Second)
 		defer timer.Stop()
-		for {
+		for life.Err() == nil {
+			if err := archiveDiskSnapshot(life, cfg.Routes, source, a); err != nil && life.Err() == nil {
+				log.Print("reviewed runner disk archive capture incomplete")
+			}
 			select {
 			case <-life.Done():
 				return
 			case <-timer.C:
-				if err := archiveDiskSnapshot(life, cfg.Routes, source, a); err != nil && life.Err() == nil {
-					log.Print("reviewed runner disk archive capture incomplete")
-				}
 			}
 		}
 	}()
@@ -68,8 +68,12 @@ func startDiskArchive(ctx context.Context, cfg *remoteRunnerDiskConfiguration, s
 func archiveDiskSnapshot(parent context.Context, routes []remoteRunnerDiskRouteConfiguration, source adminview.RunnerDiskHealthSource, a *observations.Archive) error {
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
+	var incomplete error
 	snapshot := source.SnapshotRunnerDiskHealth()
 	for _, r := range routes {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		for _, p := range snapshot[r.HostID] {
 			if p.StoragePool != r.Scope.StoragePool || p.ExpiresAt.After(r.ReviewExpiresAt) || !p.ObservedAt.Before(p.ExpiresAt) {
 				continue
@@ -92,9 +96,9 @@ func archiveDiskSnapshot(parent context.Context, routes []remoteRunnerDiskRouteC
 				continue
 			}
 			if _, err := a.Capture(ctx, []observations.Event{e}, current); err != nil {
-				return err
+				incomplete = err
 			}
 		}
 	}
-	return nil
+	return incomplete
 }

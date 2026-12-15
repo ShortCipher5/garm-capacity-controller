@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -96,5 +98,62 @@ func TestFleetCaptureHostScopeAndClocks(t *testing.T) {
 	}
 	if (fleetCaptureConfig{}).valid() || (fleetCaptureConfig{Workflows: []captureScope{{1, 2}, {1, 2}}}).valid() || !(fleetCaptureConfig{Workflows: []captureScope{{1, 2}}}).valid() {
 		t.Fatal("invalid scope acceptance")
+	}
+}
+
+func TestFleetCaptureDelayedHostReplay(t *testing.T) {
+	for _, config := range []fleetCaptureConfig{{HostOS: true, HostReplayMinutes: 2}, {HostOS: true, HostReplayMinutes: 61}, {HostReplayMinutes: 15, Workflows: []captureScope{{1, 2}}}} {
+		if config.valid() {
+			t.Fatal("accepted invalid replay window", config)
+		}
+	}
+	d := t.TempDir()
+	if os.Chmod(d, 0700) != nil || observations.Init(d, "site", 7, 100) != nil {
+		t.Fatal("init")
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	point := func(minutes int, seq int64) admission.FleetObservation {
+		at := now.Add(-time.Duration(minutes) * time.Minute)
+		total := uint64(2048)
+		return admission.FleetObservation{ObservedAt: at, OSBindingSequence: seq, OS: &hostinventory.OSMetrics{ObservedUnixMillis: at.Add(-time.Second).UnixMilli(), RootKiB: &total}}
+	}
+	offline := errors.New("unavailable")
+	for i, minutes := range []int{0, 15, 15} {
+		a, err := observations.Open(d, "site", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := fleetCapture{archive: a, config: fleetCaptureConfig{HostOS: true, HostReplayMinutes: minutes}, current: func(context.Context) bool { return true }}
+		if !c.config.valid() {
+			t.Fatal(c.config)
+		}
+		err = c.replayHosts(t.Context(), map[string]admission.HostBinding{"healthy": {Sequence: 3}, "offline": {Sequence: 4}}, now, func(_ context.Context, host string, from, to time.Time, limit int) ([]admission.FleetObservation, error) {
+			if host == "offline" {
+				return nil, offline
+			}
+			if limit != max(3, minutes)+1 || !to.Equal(now) || !from.Equal(now.Add(-time.Duration(limit-1)*time.Minute)) {
+				t.Fatal(from, to, limit)
+			}
+			return []admission.FleetObservation{point(16, 3), point(15, 3), point(2, 2), point(1, 3)}, nil
+		})
+		if !errors.Is(err, offline) {
+			t.Fatal(err)
+		}
+		page, err := a.Query(t.Context(), observations.Filter{})
+		a.Close()
+		if err != nil || len(page.Events) != min(i+1, 2) {
+			t.Fatal(page, err)
+		}
+		if i > 0 {
+			found := false
+			for _, e := range page.Events {
+				if e.Server == "healthy" && e.ObservedAt.Equal(now.Add(-15*time.Minute)) && e.OccurredAt.Equal(e.ObservedAt.Add(-time.Second)) {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatal("missing original delayed reading", page)
+			}
+		}
 	}
 }

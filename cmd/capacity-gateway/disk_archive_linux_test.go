@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -47,5 +48,26 @@ func TestDiskArchiveVerifiedCacheAndAliases(t *testing.T) {
 	page, err := a.Query(t.Context(), observations.Filter{})
 	if err != nil || len(page.Events) != 1 || *page.Events[0].Sample.StorageAvailableInodes != 0 || page.Events[0].Sample.StorageScope != "runner" {
 		t.Fatal(page, err)
+	}
+
+	// The first route conflicts with an immutable reading. Preserve the
+	// original and continue to the second independently reviewed device.
+	other := r
+	other.HostID = "other"
+	other.Scope.DeviceMinor++
+	reading := d["demo"][0]
+	reading.ObservedAt = now.Add(-time.Second)
+	reading.ExpiresAt = now.Add(30 * time.Second)
+	reading.AvailableBytes--
+	d["demo"][0] = reading
+	d["other"] = []adminview.RunnerDiskHealthReading{reading}
+	if err := archiveDiskSnapshot(t.Context(), []remoteRunnerDiskRouteConfiguration{r, other}, d, a); !errors.Is(err, observations.ErrConflict) {
+		t.Fatal("lost conflict", err)
+	}
+	for host, want := range map[string]int64{"demo": 7000, "other": 6999} {
+		page, err := a.Query(t.Context(), observations.Filter{Server: host})
+		if err != nil || len(page.Events) != 1 || *page.Events[0].Sample.StorageAvailableBytes != want {
+			t.Fatal(page, err)
+		}
 	}
 }

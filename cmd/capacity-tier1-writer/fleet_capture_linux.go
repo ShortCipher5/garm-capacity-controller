@@ -19,8 +19,9 @@ import (
 // Retention for the full fleet audience is separately opted in, even when
 // short-lived display is already enabled. No additional GitHub or host reads.
 type fleetCaptureConfig struct {
-	HostOS    bool           `json:"host_os,omitempty"`
-	Workflows []captureScope `json:"workflows,omitempty"`
+	HostReplayMinutes int            `json:"host_replay_minutes,omitempty"`
+	HostOS            bool           `json:"host_os,omitempty"`
+	Workflows         []captureScope `json:"workflows,omitempty"`
 }
 type captureScope struct {
 	Repository int64 `json:"repository_id"`
@@ -28,6 +29,9 @@ type captureScope struct {
 }
 
 func (c fleetCaptureConfig) valid() bool {
+	if c.HostReplayMinutes != 0 && (!c.HostOS || c.HostReplayMinutes < 3 || c.HostReplayMinutes > 60) {
+		return false
+	}
 	if len(c.Workflows) > 64 || !c.HostOS && len(c.Workflows) == 0 {
 		return false
 	}
@@ -296,25 +300,39 @@ func (c *fleetCapture) collectHosts(parent context.Context) error {
 	if err != nil {
 		return err
 	}
-	now := time.Now().UTC()
-	var events []observations.Event
-	for host, binding := range view.HostBindings {
-		points, err := c.store.FleetHistory(ctx, host, now.Add(-3*time.Minute), now, 4)
-		if err != nil {
-			return err
+	return c.replayHosts(ctx, view.HostBindings, time.Now().UTC(), c.store.FleetHistory)
+}
+
+// One source row per UTC minute, including both boundary minutes. Replay
+// original timestamps and identities so overlap and restarts are idempotent.
+func (c *fleetCapture) replayHosts(ctx context.Context, bindings map[string]admission.HostBinding, now time.Time, history func(context.Context, string, time.Time, time.Time, int) ([]admission.FleetObservation, error)) error {
+	minutes := max(3, c.config.HostReplayMinutes)
+	since := now.Add(-time.Duration(minutes) * time.Minute)
+	var incomplete error
+	for host, binding := range bindings {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
+		points, err := history(ctx, host, since, now, minutes+1)
+		if err != nil {
+			incomplete = err
+			continue
+		}
+		var events []observations.Event
 		for _, p := range points {
-			if p.OSBindingSequence == binding.Sequence {
+			if p.OSBindingSequence == binding.Sequence && !p.ObservedAt.Before(since) && !p.ObservedAt.After(now) {
 				events = append(events, hostSample(host, p)...)
 			}
 		}
-	}
-	for len(events) > 0 {
-		n := min(len(events), observations.MaxBatch)
-		if _, err = c.archive.Capture(ctx, events[:n], func() bool { return c.current(ctx) }); err != nil {
-			return err
+		if len(events) == 0 {
+			continue
 		}
-		events = events[n:]
+		if _, err := c.archive.Capture(ctx, events, func() bool { return c.current(ctx) }); err != nil {
+			incomplete = err
+			if !c.current(ctx) {
+				return err
+			}
+		}
 	}
-	return nil
+	return incomplete
 }
