@@ -97,6 +97,25 @@ test("daily operations across four fictional repository routes",async({page})=>{
     }
   }
   if(!before){
+    await page.setViewportSize({width:720,height:600});
+    const investigate=page.getByRole("button",{name:/Investigate oldest/});
+    await investigate.focus();await page.keyboard.press("Enter");
+    await expect(page.locator("#triage")).toContainText("Capacity operator");
+    await page.getByText("Review proposed limits",{exact:true}).click();
+    await page.getByText("Return to workflow review",{exact:true}).click();
+    await page.getByText("Return to original overview",{exact:true}).click();
+    await expect(investigate).toBeFocused();
+    await page.getByText("Shift handoff and recovery changes").click();
+    await page.getByLabel("Private site reference").fill("sample");
+    await page.getByLabel("Maintenance scheduled").check();
+    const download=page.waitForEvent("download");
+    await click("Export private shift report");
+    const file=await (await download).path();
+    await page.getByLabel("Compare shift or disabled snapshot").setInputFiles(file);
+    await expect(page.locator("#shift-report")).toContainText("Matching evidence");
+    await page.getByText("Upgrade impact by changed component").click();
+    await page.getByLabel("UI only",{exact:true}).check();
+    await expect(page.locator("#shift-report")).toContainText("Retain physical results");
     await page.getByText("Check recorded decision",{exact:true}).click();
     await expect(page.locator("#wait-demo")).toHaveAttribute("open","");
     await page.getByLabel("Refresh interval").selectOption("120000");

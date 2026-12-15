@@ -188,7 +188,7 @@ export function OccupancyReview({ events, jobs, asOf, Grid, number, partial }) {
                       w.estimate +
                       " · later error " +
                       w.error +
-                      " slots"}
+                      " slots · absolute recent error " + Math.abs(history[3].peak-history[2].peak) + " slots"}
                 </p>
               </section>
             );

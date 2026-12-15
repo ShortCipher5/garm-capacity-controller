@@ -34,14 +34,14 @@ func fixtureArchive(root string, h *adminview.Handler) (func() error, error) {
 	budget := func(cpu int64) *observations.Resources {
 		return &observations.Resources{CPU: n(cpu * 1000), RAM: n(cpu * 2 << 30), Disk: n(cpu * 20 << 30), Runners: n(cpu)}
 	}
-	repo := []string{"Koryun", "KorFlow", "Parrotific", "DocAIO", "Examples"}
+	repo := []string{"Koryun", "KorFlow", "Parrotific", "DocAIO", "RobotechBridge", "Examples"}
 	s := capacitybroker.Snapshot{Complete: true, ObservedAt: now, Revision: "demo-v3", Global: capacitybroker.Resources{16000, 32768, 327680, 16}, Hosts: map[string]capacitybroker.Host{"birch": {Budget: capacitybroker.Resources{4000, 8192, 81920, 4}, AcceptNew: true}, "atlas": {Budget: capacitybroker.Resources{12000, 24576, 245760, 12}, AcceptNew: true}}, Repositories: map[string]capacitybroker.Repository{}, Pools: map[string]capacitybroker.Pool{}}
 	var queue []capacitybroker.QueuedDemand
-	profiles := []string{"medium", "heavy", "small", "small", "heavy"}
-	sizes := []int64{2, 4, 1, 1, 4}
+	profiles := []string{"medium", "heavy", "small", "small", "heavy", "medium"}
+	sizes := []int64{2, 6, 1, 1, 6, 2}
 	for i, name := range repo {
 		cpu := sizes[i]
-		s.Repositories[name] = capacitybroker.Repository{Weight: uint32(i + 1), MaxRunners: int64(2 + i)}
+		s.Repositories[name] = capacitybroker.Repository{Weight: uint32(i + 1), Priority: uint32(i % 3), MaxRunners: int64(2 + i)}
 		s.Pools[name] = capacitybroker.Pool{Repository: name, Hosts: []string{"atlas", "birch"}, Size: capacitybroker.Resources{cpu * 1000, cpu * 2048, cpu * 20480, 1}, SizeProfile: profiles[i], MaxRunners: int64(2 + i)}
 		queue = append(queue, capacitybroker.QueuedDemand{ID: name, Candidates: []string{name}, CreatedAt: now.Add(-time.Duration(300+i) * time.Second)})
 	}
@@ -50,7 +50,7 @@ func fixtureArchive(root string, h *adminview.Handler) (func() error, error) {
 	if err != nil {
 		return nil, err
 	}
-	for i := 0; i < 12; i++ {
+	for i := 0; i < 13; i++ {
 		k := max(0, i-7)
 		name := repo[k]
 		cpu := sizes[k]
@@ -68,14 +68,16 @@ func fixtureArchive(root string, h *adminview.Handler) (func() error, error) {
 			return &events[len(events)-1]
 		}
 		if i >= 7 {
+			start = now.Add(-time.Hour)
 			e := emit("decision", -75)
 			e.Confidence = "controller"
+			e.ObservedAt = now
 			e.Server = ""
 			e.RequestID = ""
-			d := &observations.Decision{PolicyRevision: s.Revision, MinimumIdle: n(0), MaximumRunners: n(int64(2 + k)), Weight: n(int64(1 + k)), Fairness: "First-round rank · weighted share", WaitSeconds: n(int64(300 + k))}
+			d := &observations.Decision{PolicyRevision: s.Revision, MinimumIdle: n(0), MaximumRunners: n(int64(2 + k)), Priority: n(int64(k % 3)), GroupLimit: n(3), Weight: n(int64(1 + k)), Fairness: "First-round rank · weighted share", WaitSeconds: n(int64(300 + k))}
 			e.Decision = d
 			for _, candidate := range []string{"atlas", "birch"} {
-				eligible := true
+				eligible := cpu*1000 <= s.Hosts[candidate].Budget[0]
 				c := observations.Candidate{Server: candidate, Pool: name, Profile: profiles[k], Rank: n(review[name].Rank), Eligible: &eligible, Capacity: budget(s.Hosts[candidate].Budget[0] / 1000), Reserved: budget(0)}
 				if review[name].Rank == 0 {
 					c.Rank = nil
@@ -88,18 +90,26 @@ func fixtureArchive(root string, h *adminview.Handler) (func() error, error) {
 						d.Competitors = append(d.Competitors, x.JobID+" → "+x.Host)
 					}
 				}
-				if e.Server == "" && !c.Selected {
+				if !eligible {
+					c.Reasons = []string{"Host CPU and memory"}
+				} else if e.Server == "" && !c.Selected {
 					c.Reasons = []string{"Compare selected work in this bounded round"}
 				}
 				d.Candidates = append(d.Candidates, c)
 			}
 			if e.Server == "" {
-				emit("queued", -350)
+				emit("queued", -375-k)
+				if k == 3 {
+					emit("cancelled", -10)
+				}
 				continue
 			}
 			base.Server = e.Server
 		}
-		wait := 90
+		wait := 375 + k
+		if i < 7 {
+			wait = 90
+		}
 		if i%2 == 0 && i < 7 {
 			wait = 20
 			emit("preparing", -595)
@@ -126,13 +136,24 @@ func fixtureArchive(root string, h *adminview.Handler) (func() error, error) {
 		emit("available", -10)
 		emit("assigned", -4)
 		emit("execution_started", 0)
+		duration := 120 + 12*k
 		for j := 0; j < 11; j++ {
-			emit("sample", j*12).Sample = &observations.Sample{CPUMillis: n(int64(380 + j*12 + i)), MemoryBytes: n(900 << 20), DiskBytes: n(3 << 30), Inodes: n(980), TempBytes: n(20 << 20), RXBytes: n(int64(j * 15000))}
+			emit("sample", j*duration/10).Sample = &observations.Sample{CPUMillis: n(int64(380 + j*12 + i)), MemoryBytes: n(900 << 20), DiskBytes: n(3 << 30), Inodes: n(980), TempBytes: n(int64(20+k*j*40) << 20), RXBytes: n(int64(j * 15000))}
 		}
-		emit("completed", 120).Result = "success"
-		emit("cleanup", 122)
-		emit("terminated", 130)
-		emit("released", 135)
+		result := "success"
+		if k == 2 {
+			result = "failure"
+		}
+		emit("completed", duration).Result = result
+		cleanup := emit("cleanup", duration+2)
+		end := start.Add(time.Duration(duration+10) * time.Second)
+		cleanup.Until = &end
+		emit("terminated", duration+10)
+		emit("released", duration+15)
+	}
+	for i := 0; i < 5; i++ {
+		at := now.Add(time.Duration(i-4) * time.Minute)
+		events = append(events, observations.Event{Source: "fixture", Synthetic: true, Confidence: "provider", EventID: fmt.Sprintf("storage-%d", i), Kind: "sample", Server: "birch", Pool: "scratch", OccurredAt: at, ObservedAt: now, Sample: &observations.Sample{StorageScope: "runner", StorageTotalBytes: n(80 << 30), StorageAvailableBytes: n(int64(30-5*i) << 30), StorageTotalInodes: n(1000000), StorageAvailableInodes: n(int64(61000 - 12000*i))}})
 	}
 	for len(events) > 0 {
 		count := min(len(events), observations.MaxBatch)

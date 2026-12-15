@@ -1,3 +1,4 @@
+import {Triage} from "./shift.jsx";
 import {ObservationReview} from "./observation-review.jsx";
 import {ReplayHosts} from "./history-replay.jsx";
 import {Continuity} from "./continuity.jsx";
@@ -140,6 +141,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
           {readScalingSummary&&<button className="quiet" onClick={()=>summaryReader.current?.load()}>Read capacity</button>}
           <a href="#commissioning">Commissioning →</a>
         </div>
+        <Triage data={data} hosts={monitor.hosts} activity={currentActivity} summary={currentScaling}/>
         <Daily onHandoff={setHandoff} readRepositoryLifecycle={readRepositoryLifecycle} readHostLifecycle={readHostLifecycle} refresh={refresh} cycle={cycle} hosts={monitor.hosts} data={data} activity={currentActivity} history={showCIHealth} settings={settings}
           read={readFleetHistory} scaling={currentScaling} interrupted={monitor.interrupted}/>
         <div className="overview-monitor">
@@ -162,7 +164,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         <Commissioning status={summaryStatus} requestSummary={() => summaryReader.current?.load()} scopes={!monitor.interrupted && scopeObservation?.overview===data ? scopeObservation.view : null}
           writer={data.fleet_console && typeof readFleetScopes==="function"} data={data} hosts={monitor.hosts} catalog={showRepositoryCatalog} interrupted={monitor.interrupted}
           canRead={typeof readScalingSummary === "function"} scaling={!monitor.interrupted && groupObservation?.overview === data ? groupObservation.summary : null} />
-        <Continuity handoff={handoff} readSummary={readScalingSummary} data={data} hosts={monitor.hosts} summary={currentScaling} scopes={!monitor.interrupted && scopeObservation?.overview===data ? scopeObservation.view : null}/>
+        <Continuity activity={currentActivity} handoff={handoff} readSummary={readScalingSummary} data={data} hosts={monitor.hosts} summary={currentScaling} scopes={!monitor.interrupted && scopeObservation?.overview===data ? scopeObservation.view : null}/>
         <SetupGuide data={data} />
         <FleetAttention hosts={monitor.hosts} groupReaderAvailable={typeof readScalingSummary === "function"} data={data} settings={settings} setSettings={setSettings} scaling={!monitor.interrupted && groupObservation?.overview === data ? groupObservation.summary : null} />
         {data.guarded_inventory_hold && <div className="notice" role="status"><strong>Admission paused for inventory</strong><span>{({
@@ -196,7 +198,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         <Lifecycle data={{...data, hosts:monitor.hosts}} readRetirementStatus={data.fleet_console ? undefined : readRetirementStatus} />
         {(data.garm_management_available || data.stock_repository_handoff_id || data.stock_repository_handoff_ids?.length || data.fleet_console || data.fleet_policy_generation) && <GarmManagement onReadback={view => setScopeObservation({overview:data,view})} refresh={refresh} readFleetScopes={readFleetScopes} fleetConsole={data.fleet_console} fleetGeneration={data.fleet_policy_generation} readBrokerPolicy={readBrokerPolicy} readPoolMappings={readPoolMappings} readProfiles={readProfiles} read={readGarm} readRepositoryPreactivation={readRepositoryPreactivation} readDisabledPoolStage={readDisabledPoolStage} readRepositoryLifecycle={readRepositoryLifecycle} stockRepositoryID={data.stock_repository_handoff_id} stockRepositoryIDs={data.stock_repository_handoff_ids} {...entityReaders} />}
         {typeof readScalingSummary === "function" && <ScalingLimitsSummary reader={summaryReader} onStatus={setSummaryStatus} overview={data} follow={monitor.enabled && !monitor.interrupted} read={readScalingSummary} onObservation={summary => setGroupObservation({ overview: data, summary })} />}
-        {showRepositoryCatalog && <RepositoryCatalog read={readRepositoryCatalog} />}
+        {showRepositoryCatalog && <RepositoryCatalog scenario={{data,scaling:currentScaling,activity:currentActivity}} read={readRepositoryCatalog} />}
         {data.onboarding_preflight_available && <OnboardingPreflight read={readOnboarding} />}
         <Overhead value={data.non_pool_overhead} />
         <section id="hosts">
@@ -311,7 +313,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
           </div>
           <PoolMappings fleetGeneration={data.fleet_policy_generation} readMappings={readPoolMappings} readProfiles={readProfiles} />
         </section>
-        <Servers displayHosts={monitor.hosts} data={data} readOnboarding={readOnboarding} readUsage={readUsage} readFleetHistory={readFleetHistory} readHostLifecycle={readHostLifecycle} refresh={refresh} readOverheadRefresh={readOverheadRefresh} readNativeEnrollment={readNativeEnrollment} />
+        <Servers scaling={currentScaling} displayHosts={monitor.hosts} data={data} readOnboarding={readOnboarding} readUsage={readUsage} readFleetHistory={readFleetHistory} readHostLifecycle={readHostLifecycle} refresh={refresh} readOverheadRefresh={readOverheadRefresh} readNativeEnrollment={readNativeEnrollment} />
         <Profiles fleetGeneration={data.fleet_policy_generation} managementEnabled={data.management_enabled === true} readProfiles={readProfiles} readMix={readMix} hosts={data.hosts} />
         {!data.fleet_console && <DemandObserverStatus read={readDemandObserverStatus} />}
         <BrokerPolicy scenario={{data,hosts:monitor.hosts,scaling:currentScaling,activity:currentActivity}} fleetConsole={data.fleet_console} verifiedNativeLinks={Boolean(data.stock_repository_handoff_ids?.length)} readGarm={data.garm_management_available ? readGarm : undefined} fleetGeneration={data.fleet_policy_generation} readPolicy={readBrokerPolicy} readPlan={data.fleet_console ? undefined : readAllocatorPlan} />

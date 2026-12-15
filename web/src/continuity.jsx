@@ -1,3 +1,4 @@
+import {Shift} from "./shift.jsx";
 import {IncidentReport} from "./incident-report.jsx";
 import {PoolHandoff} from "./handoff.jsx";
 import {PrivatePlan} from "./private-plan.jsx";
@@ -6,7 +7,7 @@ import {checks,changes,compareInventory,rolloutStatus} from "./continuity.js";
 import {downloadHistory} from "./comparisons.js";
 import {digest} from "./operator-preferences.js";
 
-export function Continuity({handoff,readSummary,data,hosts,summary,scopes}){
+export function Continuity({activity,handoff,readSummary,data,hosts,summary,scopes}){
   const [baseline,setBaseline]=useState([]);
   const [copy,setCopy]=useState(null);
   const [issue,setIssue]=useState("");
@@ -48,6 +49,7 @@ export function Continuity({handoff,readSummary,data,hosts,summary,scopes}){
   }
   return <section id="continuity" className="daily-card">
     <h2>Readiness and continuity</h2>
+    <Shift activity={activity} data={data} summary={summary}/>
     <PoolHandoff handoff={handoff} readSummary={readSummary} data={data} summary={summary} scopes={scopes}/>
     <details><summary>Review independent prerequisites</summary>
       <p>Observations describe this console only. External evidence stays with the site reviewer. Capture a baseline here before refreshing the overview and scopes.</p>

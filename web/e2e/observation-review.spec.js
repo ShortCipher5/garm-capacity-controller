@@ -20,7 +20,7 @@ test("real archive, recorded fleet, holdout, costs and retention on reconnect", 
     await archive.locator("summary").first().click();
     await archive.getByLabel("Evidence source").selectOption("true");
     await archive.getByRole("button", { name: "Read archive" }).click();
-    await expect(archive).toContainText("12 retained jobs");
+    await expect(archive).toContainText("13 retained jobs");
   }
   await connect();
   await archive.getByRole("button", { name: "Load older events" }).click();
@@ -45,6 +45,15 @@ test("real archive, recorded fleet, holdout, costs and retention on reconnect", 
     .locator(".history-bars button")
     .filter({ hasText: "Koryun / build #101" })
     .click();
+  await archive
+    .getByText("Lifecycle timeline", { exact: false })
+    .first()
+    .click();
+  await expect(archive).toContainText("Guest startup");
+  await archive
+    .getByText("Lifecycle timeline", { exact: false })
+    .first()
+    .click();
   await archive.getByText("Measured resources and profile review").click();
   await expect(archive).toContainText("Held-out peaks fit");
   await shot(archive.locator("h3").first(), "sizing", 1440);
@@ -54,6 +63,15 @@ test("real archive, recorded fleet, holdout, costs and retention on reconnect", 
   await archive.getByLabel("Exclude server").selectOption("birch");
   await archive.getByLabel(/Add compatible copy/).check();
   await expect(archive).toContainText("Proposed model");
+  await archive.getByLabel("Placement strategy").selectOption("best");
+  await archive.getByLabel("Monthly fleet cost").fill("180");
+  await archive.getByLabel("Monthly added cost").fill("60");
+  await expect(archive).toContainText("Monthly 240.00");
+  await archive.getByText("Host pressure and scratch growth").click();
+  await expect(archive).toContainText("storage_available_inodes");
+  await archive.getByText("Observed demand and coverage").click();
+  await expect(archive).toContainText("RobotechBridge");
+  await shot(archive.getByText("Observed demand and coverage"), "demand", 820);
   await archive.getByText("Residency and ownership cost").click();
   await archive.getByLabel("Cost server").selectOption("atlas");
   await archive.getByLabel("Ownership cost", { exact: true }).fill("220");

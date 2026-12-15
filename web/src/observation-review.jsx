@@ -1,3 +1,5 @@
+import { WorkloadStudy, Phases } from "./workload-study.jsx";
+import { coverageReason } from "./workload-study.js";
 import { OccupancyReview } from "./occupancy.jsx";
 import { RecordedReplay } from "./recorded-replay.jsx";
 import React, { useEffect, useRef, useState } from "react";
@@ -134,7 +136,9 @@ function Occupancy({ events, asOf }) {
               Unattributed {currency} {money(cost.residual)} of{" "}
               {money(cost.price)} · {number(cost.hours)} slot hours supplied ·
               total spend per successful execution hour{" "}
-              {cost.useful ? money(cost.price / cost.useful) : "unknown"}
+              {cost.useful ? money(cost.price / cost.useful) : "unknown"} · per
+              success{" "}
+              {cost.successes ? money(cost.price / cost.successes) : "unknown"}
             </p>
           </>
         )
@@ -230,6 +234,10 @@ const metrics = {
   inodes: "Inodes",
   rx_bytes: "Received bytes",
   tx_bytes: "Sent bytes",
+  memory_stall_bp: "Memory stall bp",
+  io_stall_bp: "I/O stall bp",
+  oom_kills: "OOM kills",
+  throttled_nanos: "Throttling ns",
   cpu_seconds: "CPU seconds",
 };
 function Analysis({ events, asOf, partial }) {
@@ -263,6 +271,18 @@ function Analysis({ events, asOf, partial }) {
     j.rows.some((e) => !["decision", "queued"].includes(e.kind)),
   );
   const target = limits.map((v, i) => Number(v) * (i ? 1048576 : 1));
+  const screen = (target) => {
+    const excluded = cohort.find(
+      (j) => coverageReason(j, asOf) !== "Comparable",
+    );
+    if (excluded)
+      return "Review #" + excluded.job + " · " + coverageReason(excluded, asOf);
+    const servers = new Set(cohort.map((j) => j.server));
+    return (
+      fitReview(cohort, target) +
+      (servers.size > 1 ? " · multiple physical hosts" : "")
+    );
+  };
   const selected = job?.rows.filter((e) => e.decision).reverse() || [];
   const changed = jobs.filter(
     (j) =>
@@ -375,7 +395,7 @@ function Analysis({ events, asOf, partial }) {
               </button>
             ))}
           </div>
-          <h3>
+          <h3 id="selected-original" tabIndex={-1}>
             {job.repository} / {job.workflow} · job {job.job}
           </h3>
           <p>
@@ -393,6 +413,19 @@ function Analysis({ events, asOf, partial }) {
             </p>
           )}
           {selected.length > 0 && <Decision event={selected[0]} />}
+          <nav aria-label="Investigate this original">
+            <a href="#daily-jobs">Return to queue</a> ·{" "}
+            <a
+              href="#route-model"
+              onClick={() => {
+                const x = document.getElementById("route-model");
+                if (x instanceof HTMLDetailsElement) x.open = true;
+              }}
+            >
+              Preview changes
+            </a>{" "}
+            · <a href="#broker-policy">Review policy</a>
+          </nav>
           <details>
             <summary>Lifecycle timeline · {job.rows.length} events</summary>
             <Grid
@@ -420,6 +453,7 @@ function Analysis({ events, asOf, partial }) {
               Endpoint differences in seconds. Intervals may overlap. Blank
               measurements have missing, repeated or reversed endpoints.
             </p>
+            <Phases job={job} Grid={Grid} number={number} />
             <Grid
               head={Object.values(metrics).slice(0, 7)}
               rows={[
@@ -502,24 +536,47 @@ function Analysis({ events, asOf, partial }) {
                 [cpu, ram, disk].join(" / "),
                 partial
                   ? "Incomplete pages"
-                  : fitReview(cohort, [+cpu, +ram * 1048576, +disk * 1048576]),
+                  : screen([+cpu, +ram * 1048576, +disk * 1048576]),
               ])}
             />
             <a href="#profiles">Review available runner profiles</a>
             <p role="status">
               {partial
                 ? "Finish loading the selected history first"
-                : fitReview(cohort, target)}
+                : screen(target)}
             </p>
             <p>
-              Latest run held out. Includes every peak plus 20% headroom.
-              Requires consecutive sample gaps no longer than 10% of execution.
-              A later peak above 1.5 times the earlier median signals drift.
-              Short bursts and runtime effects on another size remain unknown.
+              Estimated reservation reduction at unchanged runtime ·{" "}
+              {["cpu_millis", "memory_bytes", "disk_bytes"]
+                .map((k, i) =>
+                  job.resources?.[k] && target[i] > 0
+                    ? number(100 * (1 - target[i] / job.resources[k])) + "%"
+                    : "—",
+                )
+                .join(" / ")}{" "}
+              CPU, RAM and disk. Smaller limits may increase duration or
+              failures.
+            </p>
+            <p>
+              Samples expire after 30 days for sizing. Latest run held out.
+              Includes every peak plus 20% headroom. Requires consecutive sample
+              gaps no longer than 10% of execution. A later peak above 1.5 times
+              the earlier median signals drift. Short bursts and runtime effects
+              on another size remain unknown.
             </p>
           </details>
         </>
       )}
+      <WorkloadStudy
+        jobs={jobs}
+        events={events}
+        job={job}
+        Grid={Grid}
+        number={number}
+        pick={pick}
+        partial={partial}
+        asOf={asOf}
+      />
       <OccupancyReview
         events={events}
         jobs={jobs}
@@ -528,7 +585,7 @@ function Analysis({ events, asOf, partial }) {
         number={number}
         partial={partial}
       />
-      <RecordedReplay jobs={jobs} />
+      <RecordedReplay jobs={jobs} partial={partial} Grid={Grid} />
       <Occupancy events={events} asOf={asOf} />
       <details>
         <summary>

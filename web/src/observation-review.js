@@ -27,6 +27,7 @@ const dimensions = [
   "server",
   "group",
   "request_id",
+  "runner_id",
 ];
 export function jobEvidence(events) {
   return grouped(
@@ -48,6 +49,7 @@ export function jobEvidence(events) {
           server: undefined,
           group: undefined,
           request_id: undefined,
+          runner_id: undefined,
         },
         conflicts = [];
       for (const d of dimensions) {
@@ -92,12 +94,21 @@ export function jobEvidence(events) {
         "rx_bytes",
         "tx_bytes",
         "cpu_seconds",
+        "memory_stall_bp",
+        "io_stall_bp",
+        "oom_kills",
+        "throttled_nanos",
       ]) {
         const values = samples
           .map((e) => e.sample[field])
           .filter(Number.isFinite);
         if (!values.length) continue;
-        const counter = ["cpu_seconds", "rx_bytes", "tx_bytes"].includes(field);
+        const counter = [
+          "cpu_seconds",
+          "rx_bytes",
+          "tx_bytes",
+          "throttled_nanos",
+        ].includes(field);
         if (counter) {
           const observations = samples.filter((e) =>
             Number.isFinite(e.sample[field]),
@@ -153,6 +164,17 @@ export function jobEvidence(events) {
         rows,
         conflicts,
         stats,
+        growth: Object.fromEntries(
+          ["disk_bytes", "temp_bytes", "inodes"].map((k) => {
+            const points = samples.filter((e) => Number.isFinite(e.sample[k]));
+            return [
+              k,
+              points.length > 1 && time(points[0]) < time(points.at(-1))
+                ? points.at(-1).sample[k] - points[0].sample[k]
+                : undefined,
+            ];
+          }),
+        ),
         adequate,
         strategy,
         at: time(start || rows[0]),
@@ -281,6 +303,37 @@ export function residency(events, host, days, slots, amount, asOf) {
         n: job.resources?.runners ?? 1,
       });
     }
+  // Subtract explicit residency and execution from a closed charge. Never
+  // extrapolate an open reservation, even if its job has a terminal result.
+  for (const j of jobEvidence(events)) {
+    if (j.server !== host || !j.request_id || !j.charged) continue;
+    const a = time(
+        j.rows.find(
+          (e) => e.kind === "reserved" && e.confidence !== "inferred",
+        ),
+      ),
+      b = a + j.charged * 1000;
+    const add = (left, right) => {
+      if (left < right)
+        intervals.push({
+          a: left,
+          b: right,
+          id: j.request_id,
+          repo: j.repository,
+          workflow: j.workflow,
+          kind: "Reserved · phase unknown",
+          n: j.resources?.runners ?? 1,
+        });
+    };
+    let cursor = a;
+    for (const phase of intervals
+      .filter((x) => x.id === j.request_id && x.a < b && x.b > a)
+      .sort((x, y) => x.a - y.a)) {
+      add(cursor, phase.a);
+      cursor = Math.max(cursor, phase.b);
+    }
+    add(cursor, b);
+  }
   const stops = new Map(),
     deltas = [],
     rows = new Map();
@@ -311,6 +364,9 @@ export function residency(events, host, days, slots, amount, asOf) {
     ledger,
     price,
     useful,
+    successes: intervals.filter(
+      (x) => x.kind === "success" && x.b > start && x.b <= asOf,
+    ).length,
     residual: price - sum(ledger.map((x) => x.cents)),
     hours: capacity / 36e5,
   };
@@ -325,7 +381,8 @@ export function archiveTrace(jobs, group, revision) {
     if (
       !job.duration ||
       job.wait == null ||
-      job.group !== group ||
+      !job.group ||
+      (group != null && job.group !== group) ||
       !job.profile ||
       !job.resources
     )
@@ -333,7 +390,7 @@ export function archiveTrace(jobs, group, revision) {
     const matches = job.rows.filter(
       (e) =>
         e.decision &&
-        (!e.group || e.group === group) &&
+        (!e.group || e.group === job.group) &&
         e.confidence !== "inferred" &&
         e.decision.policy_revision === revision &&
         time(e) <= job.at &&
@@ -368,6 +425,9 @@ export function archiveTrace(jobs, group, revision) {
     trace.push({
       at: job.at - job.wait * 1000,
       runtime: job.duration * 1000,
+      jobID: job.job,
+      group: job.group,
+      result: job.result,
       repo: job.repository,
       profile: job.profile,
       size,
@@ -378,7 +438,12 @@ export function archiveTrace(jobs, group, revision) {
       ceiling: d.group_limit,
     });
   }
-  if (new Set(trace.map((j) => j.ceiling)).size > 1) return null;
+  if (
+    grouped(trace, (j) => j.group).some(
+      ([, list]) => new Set(list.map((j) => j.ceiling)).size > 1,
+    )
+  )
+    return null;
   const names = [...hosts.keys()];
   for (const j of trace) j.routes = j.routes.map((id) => names.indexOf(id));
   return {

@@ -1,0 +1,225 @@
+import { digest } from "./operator-preferences.js";
+const fields = [
+  "Reservation",
+  "Assignment",
+  "Release",
+  "Server",
+  "Pool",
+  "Repository",
+  "Group",
+  "Incident",
+  "Workflow",
+  "Policy",
+  "Change",
+];
+export const upgrade = {
+  "UI only":
+    "Verify navigation, versioned assets and role visibility. Retain physical results.",
+  Reporting:
+    "Check clock bounds, original event identity, source coverage and history compatibility.",
+  Storage:
+    "Verify snapshot restore, schema compatibility, backing identity and retirement proof for the affected backend.",
+  Controller:
+    "Reconcile queued demand, persisted operations, retry behavior and policy mappings.",
+  Writer:
+    "Verify the single active writer, original reservations, durable receipts and fencing before any transfer.",
+  Provisioning:
+    "Check host custody, original staging, registration and cleanup on the affected route.",
+  Environment:
+    "Review changed binaries, service isolation, host identity, dependencies and storage independently.",
+};
+// Scope hashes are correlation aids for a private operator. They are not
+// anonymous, signed, or a replacement for a consistent SQLite snapshot.
+export async function snapshot(data, summary, activity, alias, tasks = []) {
+  if (!alias.trim()) throw Error();
+  const rows = [],
+    missing = [];
+  const site = await digest(["fleet-history-983", alias.trim()]);
+  function record(category, key, values, state = "review") {
+    if (key == null || values == null) {
+      missing.push(category);
+      return;
+    }
+    rows.push(
+      Promise.all([digest([site, category, key]), digest(values)]).then(
+        ([id, version]) => ({ category, id, version, state }),
+      ),
+    );
+  }
+  const list = (name, arr, read) => {
+    if (!Array.isArray(arr)) missing.push(name);
+    else arr.forEach(read);
+  };
+  record("Policy", "current", data.policy_revision);
+  list("Reservation", data.fleet_summary?.recent_lanes, (l) => {
+    record(
+      "Reservation",
+      l.request_key,
+      [l.pool, l.host, l.state, l.job_id, l.workflow_id, l.release?.release_id],
+      l.state === "released" && l.release?.release_id ? "receipt" : "held",
+    );
+    if (l.job_id)
+      record("Assignment", l.request_key, [
+        l.job_id,
+        l.workflow_id,
+        l.runner_id,
+        l.host,
+        l.pool,
+        l.state,
+      ]);
+    if (l.release?.release_id)
+      record("Release", l.request_key, l.release.release_id, "receipt");
+  });
+  list("Server", data.hosts, (h) =>
+    record("Server", h.id, [
+      h.mode,
+      h.backend_binding_status,
+      h.budget,
+      h.allocated,
+      h.runner_states,
+      h.last_observed_healthy,
+      h.observation_fresh,
+    ]),
+  );
+  list("Pool", data.pools, (p) =>
+    record("Pool", p.id, [p.hosts, p.budget, p.allocated]),
+  );
+  const same =
+    summary &&
+    summary.policy_revision === data.policy_revision &&
+    data.policy_revision;
+  list("Repository", same ? summary.repositories : null, (r) =>
+    record("Repository", r.repository_id, [
+      r.controller_max_runners,
+      r.controller_weight,
+      r.placement_hold,
+      r.pools?.map((p) => [
+        p.pool_id,
+        p.size_profile,
+        p.size_profile_sequence,
+        p.controller_max_runners,
+      ]),
+    ]),
+  );
+  list("Group", same ? summary.groups : null, (g) =>
+    record("Group", g.id, [g.hosts, g.pools, g.limit, g.charged]),
+  );
+  list("Incident", data.incidents?.rows, (r) =>
+    record(
+      "Incident",
+      [r.id, r.opened, r.scope, r.rule],
+      [r.version, r.ack, r.severity, r.recovered, r.muted, r.unknown],
+      r.recovered && !r.unknown && !data.incidents.unavailable
+        ? "recovered"
+        : "review",
+    ),
+  );
+  list("Workflow", activity?.rows, (j) =>
+    record(
+      "Workflow",
+      [j.source, j.repo, j.workflow, j.job, j.run, j.attempt],
+      j.state,
+    ),
+  );
+  list("Change", data.events, (c) =>
+    record("Change", c.sequence, [c.kind, c.at]),
+  );
+  const report = {
+    format: 2,
+    at: data.observed_at,
+    site,
+    rows: await Promise.all(rows),
+    missing: [...new Set(missing)],
+    tasks,
+  };
+  validateReport(report);
+  return report;
+}
+export const checks = [
+  "Maintenance scheduled",
+  "Pending policy draft",
+  "Recovery copy obtained",
+  "Consistency verified separately",
+  "Writer fencing unresolved",
+  "Reconcile outstanding charges",
+  "Owner decision required",
+];
+export function validateReport(v) {
+  const hash = (x) => typeof x === "string" && /^[a-f0-9]{64}$/.test(x);
+  if (
+    v?.format !== 2 ||
+    !hash(v.site) ||
+    typeof v.at !== "string" ||
+    !Number.isFinite(Date.parse(v.at)) ||
+    !Array.isArray(v.rows) ||
+    v.rows.length > 5000 ||
+    v.rows.some(
+      (r) =>
+        !fields.includes(r?.category) ||
+        !hash(r.id) ||
+        !hash(r.version) ||
+        !["receipt", "held", "review", "recovered"].includes(r.state),
+    ) ||
+    new Set(v.rows.map((r) => r.id)).size !== v.rows.length ||
+    !Array.isArray(v.missing) ||
+    !v.missing.every((k) => fields.includes(k)) ||
+    !Array.isArray(v.tasks) ||
+    !v.tasks.every((k) => checks.includes(k))
+  )
+    throw Error();
+  return v;
+}
+export function difference(old, current) {
+  validateReport(old);
+  validateReport(current);
+  if (old.site !== current.site || Date.parse(old.at) > Date.parse(current.at))
+    throw Error();
+  const left = new Map(old.rows.map((r) => [r.id, r])),
+    right = new Map(current.rows.map((r) => [r.id, r]));
+  return [...new Set([...left.keys(), ...right.keys()])].map((id) => {
+    const a = left.get(id),
+      b = right.get(id),
+      category = (a || b).category;
+    let state = !b
+      ? "Missing · unresolved"
+      : !a
+        ? "New or outside earlier window"
+        : a.version === b.version
+          ? "Matching evidence"
+          : "Changed · inspect original";
+    if (a && b && category === "Incident" && b.state === "recovered")
+      state = "Recovery reported";
+    if (a && b && a.state === "receipt" && b.state === "held")
+      state = "Contradiction · retain charge";
+    if (a && b && b.state === "held" && a.state !== "receipt")
+      state = "Unresolved · retain charge";
+    if (current.missing.includes(category) || old.missing.includes(category))
+      state = "Unverified · incomplete feed";
+    return { category, id, state };
+  });
+}
+export function digestGroups(rows, minutes) {
+  const groups = new Map();
+  for (const r of rows
+    .filter((r) => !r.recovered)
+    .slice()
+    .sort((a, b) => Date.parse(a.opened) - Date.parse(b.opened))) {
+    const key = JSON.stringify([r.scope, r.group_id ?? null]);
+    const groupsForScope = groups.get(key) || [];
+    const last = groupsForScope.at(-1);
+    if (
+      last &&
+      Date.parse(r.opened) - Date.parse(last[0].opened) <= minutes * 60000
+    )
+      last.push(r);
+    else groupsForScope.push([r]);
+    groups.set(key, groupsForScope);
+  }
+  return [...groups.values()]
+    .flat()
+    .sort(
+      (a, b) =>
+        Number(b.some((x) => x.severity === "critical")) -
+        Number(a.some((x) => x.severity === "critical")),
+    );
+}

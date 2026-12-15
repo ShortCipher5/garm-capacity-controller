@@ -1,0 +1,223 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  coverageReason,
+  experiment,
+  periods,
+  phaseReview,
+  storage,
+  outcome,
+} from "./workload-study.js";
+import { jobEvidence, residency } from "./observation-review.js";
+import { snapshot, difference, validateReport, digestGroups } from "./shift.js";
+const end = Date.parse("2026-12-01T00:00Z"),
+  day = 86400000;
+const job = (n, overrides = {}) => ({
+  repository: "a",
+  workflow: "w",
+  logical_job: "compile",
+  revision: "v1",
+  matrix: "linux",
+  run_id: "run-" + n,
+  server: "one",
+  attempt: 1,
+  profile: "medium",
+  profile_revision: "1",
+  group: "shared",
+  job: String(n),
+  at: end - day * 1.5 + n * 1000,
+  duration: 100,
+  adequate: true,
+  result: "success",
+  resources: {},
+  stats: {},
+  conflicts: [],
+  rows: [],
+  ...overrides,
+});
+test("two periods retain disappeared cohorts, split cross-boundary time and reconcile exact retry attribution", () => {
+  const list = [
+    job(1),
+    job(2, { at: end - day / 2, duration: 125 }),
+    job(3, { at: end - day / 2, attempt: 2, result: "failure", duration: 15 }),
+    job(4, { at: end - day / 2, attempt: null, duration: 7 }),
+    job(5, { workflow: "removed" }),
+    job(6, { at: end - day - 20000, workflow: "split" }),
+  ];
+  const rows = periods(list, end, 1);
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].after.failed, 15);
+  assert.equal(rows[0].runtime, 25);
+  assert.equal(rows[1].change, -100);
+  assert.equal(rows[2].before.total, 20);
+  for (const x of rows)
+    assert.equal(x.volume + x.runtime + x.retry + x.unknown, x.change);
+});
+test("matched reruns retain one faster, one failed and one incomplete alternative", () => {
+  const jobs = [1, 2, 3].flatMap((n) => [
+    job(n),
+    job(n, {
+      profile: "small",
+      attempt: 2,
+      at: end - day,
+      duration: 90,
+      result: n === 2 ? "failure" : "success",
+      adequate: n !== 3,
+    }),
+  ]);
+  const review = experiment(jobs, '["medium","1"]', '["small","1"]', 10);
+  assert.equal(review.rows.length, 3);
+  assert.equal(review.count, 1);
+  assert.equal(Math.round(review.median), -10);
+  assert.equal(review.rollback, true);
+  for (const key of ["matrix", "revision", "run_id", "server", "repository"])
+    assert.equal(
+      experiment(
+        [jobs[0], { ...jobs[1], [key]: "changed" }],
+        '["medium","1"]',
+        '["small","1"]',
+        10,
+      ).rows.length,
+      0,
+    );
+  assert.equal(coverageReason(jobs[0], end), "Comparable");
+  assert.match(coverageReason(jobs[0], end + 31 * day), /Expired/);
+  assert.match(coverageReason({ ...jobs[0], group: null }, end), /Incomplete/);
+});
+test("missing and conflicting phase clocks give no duration and a cancelled demand is not a full run", () => {
+  const rows = ["queued", "started", "guest_ready", "cancelled"].map(
+    (kind, i) => ({
+      kind,
+      job_id: "1",
+      repository: "x",
+      occurred_at: new Date(end - [4000, 2000, 3000, 1000][i]).toISOString(),
+    }),
+  );
+  const [j] = jobEvidence(rows);
+  assert.equal(phaseReview(j)[0][1], null);
+  assert.match(phaseReview(j)[0][2], /Clock/);
+  assert.equal(outcome(j), "cancelled");
+  assert.equal(j.duration, undefined);
+});
+test("closed reservation minus execution and cleanup is charged once and exact cents reconcile", () => {
+  const events = [
+    "reserved",
+    "execution_started",
+    "completed",
+    "cleanup",
+    "released",
+  ].map((kind, i) => ({
+    kind,
+    repository: "a",
+    job_id: "1",
+    request_id: "req",
+    server: "h",
+    occurred_at: new Date(end - (5 - i) * 10000).toISOString(),
+    ...(i === 2 ? { result: "failure" } : {}),
+    ...(i === 3 ? { until: new Date(end - 10000).toISOString() } : {}),
+  }));
+  const c = residency(events, "h", 1, 1, "86.40", end);
+  assert.equal(c.successes, 0);
+  assert.equal(
+    c.ledger.reduce((n, r) => n + r.cents, c.residual),
+    8640,
+  );
+  assert.equal(c.residual, 8636);
+  assert.equal(
+    residency(events.slice(0, 3), "h", 1, 1, "86.40", end).residual,
+    8639,
+  );
+});
+test("irregular storage observations require monotonic decline and current scope", () => {
+  const e = [180, 115, 60, 0].map((s, i) => ({
+    kind: "sample",
+    server: "h",
+    occurred_at: new Date(end - s * 1000).toISOString(),
+    sample: {
+      storage_available_bytes: 500 - i * 100,
+      storage_total_bytes: 1000,
+    },
+  }));
+  assert.equal(storage(e, end)[0].seconds, 120);
+  assert.equal(storage(e, end + day)[0].seconds, null);
+  e[1].sample.storage_available_bytes = 900;
+  assert.equal(storage(e, end)[0].seconds, null);
+});
+test("private shift reconciles original obligations, missing sources and independent critical alerts", async () => {
+  const data = {
+    observed_at: new Date(end).toISOString(),
+    hosts: [{ id: "private host" }],
+    pools: [],
+    events: [],
+    policy_revision: "before",
+    fleet_summary: {
+      recent_lanes: [
+        {
+          request_key: "original",
+          state: "released",
+          release: { release_id: "receipt" },
+        },
+      ],
+    },
+  };
+  const a = await snapshot(data, null, null, "example");
+  assert.doesNotMatch(JSON.stringify(a), /private host|original|example/);
+  const after = await snapshot(
+    {
+      ...data,
+      hosts: [],
+      policy_revision: "after",
+      fleet_summary: {
+        recent_lanes: [{ request_key: "original", state: "held" }],
+      },
+    },
+    null,
+    null,
+    "example",
+  );
+  const states = difference(a, after).map((x) => x.state);
+  assert.ok(states.some((x) => x.includes("Contradiction")));
+  assert.ok(states.some((x) => x.includes("Missing")));
+  assert.ok(states.some((x) => x.includes("Changed")));
+  assert.throws(() => validateReport({ ...a, rows: [a.rows[0], a.rows[0]] }));
+  assert.throws(() => difference(a, { ...after, site: "a".repeat(64) }));
+  const one = {
+    scope: "h",
+    severity: "warning",
+    opened: data.observed_at,
+    ack: true,
+  };
+  const digest = digestGroups(
+    [
+      one,
+      { ...one, severity: "critical", ack: false },
+      { ...one, scope: "other" },
+      { ...one, opened: new Date(end + day).toISOString() },
+    ],
+    15,
+  );
+  assert.equal(digest.length, 3);
+  assert.equal(digest[0].length, 2);
+});
+import { backtest } from "./workload-study.js";
+test("weekly holdout never trains on the later release, missing observation or downtime", () => {
+  const readings = [1, 2, 9, 4].flatMap((n, w) =>
+    [3, 2, 1, 0].map((i) => ({
+      occurred_at: new Date(end - (3 - w) * 7 * day - i * 60000).toISOString(),
+      sample: {
+        storage_available_bytes: 1000 + n * i * 60,
+        storage_total_bytes: 5000,
+      },
+    })),
+  );
+  const key = "storage_available_bytes";
+  const r = backtest(readings, key);
+  assert.equal(r.seasonal, 2);
+  assert.equal(r.recentError, 5);
+  assert.equal(r.seasonalError, 2);
+  assert.equal(backtest(readings.slice(1), key), null);
+  assert.equal(
+    backtest(readings, key, [{ occurred_at: readings[6].occurred_at }]),
+    null,
+  );
+});
