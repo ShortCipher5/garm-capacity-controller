@@ -13,20 +13,21 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
 )
 
-// Four small jobs can share one server. The fifth job needs a whole
+// Four smaller jobs can share one server. The fifth job needs a whole
 // server and has a single commissioned route. Only the oldest job can
 // choose between two otherwise equivalent templates.
 func TestPlacementFiveRepositoriesTwoHosts(t *testing.T) {
 	s, obs, source, opt := enrolledCycleFixture(t)
 	small := s.PoolProfiles[pool].Resources
-	small.RAM = 2048
+	small.RAM, small.CPU = 1024, 500
 	heavy := admission.Resources{CPU: 12000, RAM: 24576, Disk: 4000, Runners: 1}
-	s.Config.Global = admission.Resources{CPU: 16000, RAM: 32768, Disk: 8000, Runners: 8}
+	s.Config.Global = admission.Resources{CPU: 16000, RAM: 32768, Disk: 368 * 1024, Runners: 8}
 	worker := s.Config.Hosts["host"]
-	worker.Budget.RAM = 8192
+	worker.Budget.RAM, worker.Budget.Disk = 8192, 128*1024
 	s.Config.Hosts["worker"] = worker
 	wide := s.Config.Hosts["host"]
 	wide.Budget.CPU, wide.Budget.RAM = heavy.CPU, heavy.RAM
+	wide.Budget.Disk = 240 * 1024
 	s.Config.Hosts["host"] = wide
 	s.HostBindings["worker"] = s.HostBindings["host"]
 	routes := map[string]tier1writer.LanePlanningRoute{}
@@ -45,6 +46,9 @@ func TestPlacementFiveRepositoriesTwoHosts(t *testing.T) {
 		numbers[owner] = int64(i + 1)
 		hosts := []string{"worker"}
 		size := small
+		if i >= 3 {
+			size.CPU, size.RAM = 1500, 3072
+		}
 		if i == 0 {
 			hosts = []string{"host", "worker"}
 		}
@@ -74,22 +78,23 @@ func TestPlacementFiveRepositoriesTwoHosts(t *testing.T) {
 	for _, test := range []struct {
 		strategy, host string
 		count          int
-		held           bool
+		elapsed        int
 	}{
-		{"", "host", 4, false},
-		{admission.PlacementPreserveSoleFits, "worker", 5, false},
-		{admission.PlacementDefault, "host", 4, false},
-		{admission.PlacementPreserveSoleFits, "host", 1, true},
+		{"", "host", 4, 0},
+		{admission.PlacementPreserveSoleFits, "worker", 5, 0},
+		{admission.PlacementDefault, "host", 4, 0},
+		{admission.PlacementPreserveSoleFits, "host", 1, 180},
+		{admission.PlacementPreserveSoleFits, "worker", 5, 181},
 	} {
-		if test.held {
-			worker.FairUse = &admission.FairUse{Windows: []pressurepolicy.CPUWindow{{Minutes: 5, Limit: 5000}}}
+		if test.elapsed > 0 {
+			worker.FairUse = &admission.FairUse{Windows: []pressurepolicy.CPUWindow{{Minutes: 180, Limit: 5000}}}
 			var samples []pressurepolicy.Counter
-			for i := 0; i <= 5; i++ {
-				samples = append(samples, pressurepolicy.Counter{At: opt.Now.Add(time.Duration(i-5) * time.Minute).UnixMilli(), Boot: "boot", Online: 4, Ticks: [8]uint64{uint64(i) * 100}})
+			for i := 0; i <= test.elapsed; i++ {
+				samples = append(samples, pressurepolicy.Counter{At: opt.Now.Add(time.Duration(i-test.elapsed) * time.Minute).UnixMilli(), Boot: "boot", Online: 4, Ticks: [8]uint64{uint64(min(i, 90)) * 24000, 0, 0, uint64(max(i-90, 0)) * 24000}})
 			}
 			status := worker.FairUse.Evaluate(opt.Now, samples)
-			if !status.Held || len(status.Windows) != 1 || status.Windows[0].Remaining > 0 {
-				t.Fatalf("expected exhausted CPU window %+v", status)
+			if status.Held != (test.elapsed == 180) || len(status.Windows) != 1 || status.Windows[0].Remaining != float64(test.elapsed-180)*60 {
+				t.Fatalf("unexpected rolling CPU window %+v", status)
 			}
 			s.FairUse = map[string]admission.FairStatus{"worker": status}
 			s.Config.Hosts["worker"] = worker
@@ -110,7 +115,7 @@ func TestPlacementFiveRepositoriesTwoHosts(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(preview.Assignments, plan.Assignments) {
 			t.Fatalf("preview %+v %v", preview, err)
 		}
-		if test.held {
+		if test.elapsed == 180 {
 			events := review.Events(view, obs, defs, numbers, plan, opt.Now)
 			c := events[0].Decision.Candidates[1]
 			if c.Eligible == nil || *c.Eligible || !strings.Contains(strings.Join(c.Reasons, " "), s.FairUse["worker"].Reason) {
