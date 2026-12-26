@@ -158,11 +158,14 @@ export function compareInventory(copy, current) {
 }
 
 export function rolloutStatus(board, row) {
-  const scope = board.filter(o => o["Site alias"] === row["Site alias"] && o.backend === row.backend && o.mode === row.mode);
+  const scope = board.filter(o => o["Site alias"] === row["Site alias"] && o.backend === row.backend && o.mode === row.mode && o.Host === row.Host);
   if (scope.some(o => o.date > row.date)) return "Historical";
-  if (scope.some(o => o.date === row.date && (o.Release !== row.Release || o.Topology !== row.Topology)))
-    return "Conflicting candidates on this date. Review release and topology.";
-  if (scope.some(o => o.date < row.date && (o.Release !== row.Release || o.Topology !== row.Topology)))
-    return "Changed release or topology. Recheck compatibility.";
+  const changed = o => o.Release !== row.Release || o.Topology !== row.Topology ||
+    Object.keys({...o.versions,...row.versions}).some(k => o.versions?.[k] !== row.versions?.[k]);
+  if (scope.some(o => o.date === row.date && (changed(o) ||
+    Object.keys(row.results || {}).some(k => row.results[k].state !== o.results?.[k]?.state))))
+    return "Conflicting candidates on this date. Review versions, results and topology.";
+  if (scope.some(o => o.date < row.date && changed(o)))
+    return "Changed release, version or topology. Recheck compatibility.";
   return "Review required";
 }
