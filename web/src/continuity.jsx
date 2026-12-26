@@ -1,3 +1,4 @@
+import {SiteLoss} from "./site-loss.jsx";
 import {IncidentReport} from "./incident-report.jsx";
 import {PoolHandoff} from "./handoff.jsx";
 import {RolloutReview} from "./rollout-review.jsx";
@@ -78,6 +79,7 @@ export function Continuity({interrupted,handoff,readSummary,data,hosts,summary,s
         <CopyReview key={copy.at+data.observed_at} lanes={available && Date.parse(data.observed_at)>Date.parse(copy.at)?lanes:null} copy={copy}/></>}
     </details>
     <RolloutReview/>
+    <SiteLoss/>
     <details id="incident-history"><summary>Local incident journal</summary>
       <p>Load the private monitor report for this site. The report is historical. Acknowledgement and temporary mute use the local monitor CLI. No external delivery.</p>
       <label>Monitor report <input type="file" accept=".json" onChange={e=>load(e.target.files[0],"monitor")}/></label>
