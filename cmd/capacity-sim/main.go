@@ -13,6 +13,7 @@ import (
 )
 
 func main() {
+	study := flag.Bool("queue-study", false, "read offline scheduling scenarios from stdin and compare queue ranks before and after reopening a disposable ledger")
 	bursts := flag.Int("turnover-bursts", 0, "write an offline one-slot turnover CSV for 1 to 100 bursts of ten synthetic jobs")
 	seed := flag.Uint64("turnover-seed", 1, "seed for duplicate arrival selection")
 	receipts := flag.Int("retirement-limit", -1, "stop after this many modeled retirement receipts, leaving the next original charged")
@@ -23,6 +24,17 @@ func main() {
 	pool := flag.String("pool", "example/app", "synthetic pool")
 	host := flag.String("host", "host-a", "synthetic host")
 	flag.Parse()
+	if *study {
+		if flag.NArg() != 0 || flag.NFlag() != 1 {
+			fmt.Fprintln(os.Stderr, "Use --queue-study alone.")
+			os.Exit(1)
+		}
+		if err := queueReport(os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "Synthetic queue report incomplete.", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *replay {
 		if flag.NArg() != 0 || flag.NFlag() != 1 || adminview.ReplaySyntheticIncidents(os.Stdin, os.Stdout) != nil {
 			fmt.Fprintln(os.Stderr, "Synthetic incident replay incomplete. Supply only --incident-replay and a valid sequence of synthetic polls.")
