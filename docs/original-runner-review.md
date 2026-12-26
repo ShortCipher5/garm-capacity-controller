@@ -86,3 +86,5 @@ outstanding charges. The 45 starts per repository have median, P95 and
 maximum virtual waits of 10, 20 and 20 seconds for A and 31, 51 and 51
 seconds for B. The simulation uses modeled host effects. Real endurance,
 mixed-slot host loss and recovery timing remain separate.
+
+The [current scheduler replay](turnover/README.md) includes a per-event CSV and a separate ending with missing evidence.
