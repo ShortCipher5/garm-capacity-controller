@@ -1,3 +1,4 @@
+import {PreparationStudy} from "./preparation-study.jsx";
 import React, { useState } from "react";
 import {
   grouped,
@@ -46,6 +47,7 @@ export function OccupancyReview({ events, jobs, asOf, Grid, number, partial }) {
       : [];
   return (
     <>
+      <PreparationStudy {...{events,jobs,asOf,Grid,partial,number}}/>
       <details>
         <summary>Preparation, idle and held capacity</summary>
         <p>
