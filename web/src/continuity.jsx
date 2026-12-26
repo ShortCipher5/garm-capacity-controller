@@ -1,3 +1,4 @@
+import {InvestmentStudy} from "./investment-study.jsx";
 import {SchedulingStudy} from "./scheduling-study.jsx";
 import {SiteLoss} from "./site-loss.jsx";
 import {IncidentReport} from "./incident-report.jsx";
@@ -82,6 +83,7 @@ export function Continuity({interrupted,handoff,readSummary,data,hosts,summary,s
     <RolloutReview/>
     <SiteLoss/>
     <SchedulingStudy/>
+    <InvestmentStudy/>
     <details id="incident-history"><summary>Local incident journal</summary>
       <p>Load the private monitor report for this site. The report is historical. Acknowledgement and temporary mute use the local monitor CLI. No external delivery.</p>
       <label>Monitor report <input type="file" accept=".json" onChange={e=>load(e.target.files[0],"monitor")}/></label>
