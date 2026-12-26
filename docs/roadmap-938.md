@@ -1,5 +1,7 @@
 # Fleet operations review
 
+See the [current integration review and outstanding evidence](integration-review.md) for the merged source, synthetic results and remaining site decisions.
+
 The installed baseline belongs to CJ. No management change or local check requires a new pilot revision. Keep [#948](https://github.com/ShortCipher5/garm-capacity-controller/issues/948) for installed evidence and [#939](https://github.com/ShortCipher5/garm-capacity-controller/issues/939) for decisions. See the [operator handbook](operator-handbook.md), [earlier console review](fleet-operations-938.md) and [commissioning handoff](commissioning-handoff.md).
 
 Integration commit `c810b8ec` joins main `9183b86a` and the four unique commits through #981 `f318e87b`. It retains the original-request intervals and verified release evidence, queue replay, writer journal and private setup plans. The writer advertises its evaluator so the standalone collector can decline duplicate work. See [archive operation](fleet-observations.md), [monitor deployment](../deploy/fleet-monitor/README.md) and [integrated browser evidence](daily-review/README.md#integrated-review). “Local” means an engineering path exists for the stated case. It does not assert installed acceptance. “Partial” identifies a narrower implementation or missing evidence producer. “Site” requires independent installed work. Existing repository tests cited here are evidence locations, not a claim that every suite was rerun.
