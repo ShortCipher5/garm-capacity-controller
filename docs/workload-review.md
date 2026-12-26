@@ -82,3 +82,5 @@ Virtual clock walkthrough of the writer evaluator with one-minute intervals. Ope
 | 09:41 | Fresh contiguous success for that same operation after the gap | Terminal condition and failure burst clear. B remains open until fresh evidence |
 
 The trace predicts zero false recoveries and zero duplicate openings on replay. The [earlier isolated restart fixture](https://github.com/ShortCipher5/garm-capacity-controller/blob/06421e038f8ffa714085434b52f12110051ea95f/internal/adminview/incident_continuity_linux_test.go) separates accepted and successful receipts. The current trace is a manual review, without a new process restart or fault injection. No external escalation.
+
+For a recorded provisioning history and the offline replay command, see [monitor restarts](incident-replay/README.md).

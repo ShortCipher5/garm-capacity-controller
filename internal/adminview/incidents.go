@@ -141,8 +141,14 @@ func OpenIncidents(c IncidentConfig, site string) (*IncidentMonitor, error) {
 	return m, nil
 }
 func (m *IncidentMonitor) Report() IncidentReport {
+	return m.reportAt(time.Time{})
+}
+func (m *IncidentMonitor) reportAt(now time.Time) IncidentReport {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	out := m.report
 	out.FreePercent = m.config.FreePercent
 	out.Transitions = append([]IncidentTransition{}, out.Transitions...)
@@ -155,7 +161,7 @@ func (m *IncidentMonitor) Report() IncidentReport {
 	}
 	out.Rows = append([]Incident{}, out.Rows...)
 	var preview incidentPreview
-	rehearseIncidents(out, time.Now().UTC(), &preview)
+	rehearseIncidents(out, now, &preview)
 	out.LocalPreview = preview
 	return out
 }
@@ -193,10 +199,16 @@ func (m *IncidentMonitor) save(r IncidentReport) error {
 	return dir.Sync()
 }
 func (m *IncidentMonitor) Acknowledge(a IncidentAction, operator string) error {
+	return m.acknowledgeAt(a, operator, time.Time{})
+}
+func (m *IncidentMonitor) acknowledgeAt(a IncidentAction, operator string, now time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	r := m.report
-	if r.Unavailable || r.Checked.After(time.Now().Add(5*time.Second)) || time.Since(r.Checked) > 2*m.config.interval() || a.Revision != r.Revision || len(strings.TrimSpace(a.Handoff)) == 0 || len(a.Handoff) > 160 || a.MuteMinutes < 0 || a.MuteMinutes > 1440 {
+	if r.Unavailable || r.Checked.After(now.Add(5*time.Second)) || now.Sub(r.Checked) > 2*m.config.interval() || a.Revision != r.Revision || len(strings.TrimSpace(a.Handoff)) == 0 || len(a.Handoff) > 160 || a.MuteMinutes < 0 || a.MuteMinutes > 1440 {
 		return ErrConfiguration
 	}
 	r.Rows = append([]Incident{}, r.Rows...)
@@ -207,7 +219,7 @@ func (m *IncidentMonitor) Acknowledge(a IncidentAction, operator string) error {
 			row.Operator = operator
 			row.Muted = nil
 			if a.MuteMinutes > 0 {
-				until := time.Now().UTC().Add(time.Duration(a.MuteMinutes) * time.Minute)
+				until := now.Add(time.Duration(a.MuteMinutes) * time.Minute)
 				row.Muted = &until
 			}
 			return m.save(r)
