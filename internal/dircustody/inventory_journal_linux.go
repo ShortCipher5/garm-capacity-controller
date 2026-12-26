@@ -46,8 +46,12 @@ func OpenInventoryJournal(root, storage, handoff string, expected InitialHostCom
 			j.Close()
 		}
 	}()
-	original, err := readRecord(r, "prospective-host.json")
-	if err != nil || !bytes.Equal(original, canonical(expected)) {
+	original, err := readRecord(r, originalSeal)
+	if err != nil {
+		return nil, ErrHeld
+	}
+	renewed, err := verifyCommissionRecord(r, expected, original)
+	if err != nil {
 		return nil, ErrHeld
 	}
 	j.storage, err = lockDirectory(storage)
@@ -60,7 +64,7 @@ func OpenInventoryJournal(root, storage, handoff string, expected InitialHostCom
 	}
 	ids := map[string]bool{}
 	for _, e := range entries {
-		if e.Name() == "prospective-host.json" {
+		if e.Name() == originalSeal || renewed && e.Name() == renewalSeal {
 			continue
 		}
 		if !e.IsDir() || !validHash(e.Name()) {

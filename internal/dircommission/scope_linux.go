@@ -78,12 +78,14 @@ func (s Scope) Valid() bool {
 }
 
 type Observation struct {
-	scope      Scope
-	bootID     string
-	observedAt time.Time
-	serverSPKI string
+	scope        Scope
+	bootID       string
+	observedAt   time.Time
+	serverSPKI   string
+	observerLeaf string
 }
 
+func (o Observation) ObserverLeaf() string  { return o.observerLeaf }
 func (o Observation) Scope() Scope          { return o.scope }
 func (o Observation) BootID() string        { return o.bootID }
 func (o Observation) ObservedAt() time.Time { return o.observedAt }
@@ -223,7 +225,7 @@ func Observe(ctx context.Context, endpoint, serverSPKI string, trust *tls.Config
 	if err != nil || !currentCertificate(cert) || hash(cert.RawSubjectPublicKeyInfo) != expected.NativeServerKey || publicAlgorithm(cert.PublicKey) == x509.UnknownSignatureAlgorithm || cert.CheckSignature(publicAlgorithm(cert.PublicKey), signed(out.Statement), out.Signature) != nil {
 		return zero, ErrCommission
 	}
-	return Observation{expected, out.Statement.BootID, time.Now().UTC(), serverSPKI}, nil
+	return Observation{expected, out.Statement.BootID, time.Now().UTC(), serverSPKI, peer}, nil
 }
 
 type ReaderConfig struct {

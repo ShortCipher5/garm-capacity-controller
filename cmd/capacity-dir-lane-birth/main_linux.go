@@ -30,6 +30,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/lanebirth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecapsule"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
@@ -83,13 +84,18 @@ func load(path string, target any) error {
 }
 
 func run(ctx context.Context, mode, path string) error {
+	return runBirth(ctx, mode, path, "")
+}
+
+func runBirth(ctx context.Context, mode, path, reviewPath string) error {
 	if mode == "inventory-discover" {
 		return discoverInventory(ctx, path)
 	}
 	if mode == "inventory" || mode == "inventory-check" {
 		return runInventory(ctx, mode, path)
 	}
-	if mode != "check" && mode != "serve" && mode != "commission" {
+	renew := mode == "renew-commission" || mode == "renew-commission-apply"
+	if renew != (reviewPath != "") || !renew && mode != "check" && mode != "serve" && mode != "commission" {
 		return errors.New("usage: capacity-dir-lane-birth check|serve|commission|inventory-discover|inventory-check|inventory CONFIG")
 	}
 	live := mode != "check"
@@ -104,7 +110,7 @@ func run(ctx context.Context, mode, path string) error {
 	if err != nil || len(terminalKey) != ed25519.PublicKeySize || hex.EncodeToString(terminalKey) != c.Writer.PublicKey {
 		return lanebirth.ErrHeld
 	}
-	if c.Platform.LoopReservationDir == c.Storage.LoopReservationDir || !filepath.IsAbs(c.HandoffDirectory) || c.HandoffDirectory == c.StateDirectory || c.HandoffDirectory == c.Storage.ReservationDir || c.Platform.Boundary != dircustody.PlatformBoundaryName || c.Platform.DaemonDevicePin.CgroupPath == "" || !filepath.IsAbs(c.DeviceRegistry) || !filepath.IsAbs(c.DevicePinRoot) || c.RepositoryNumericID <= 0 || c.PeerUID == 0 || !filepath.IsAbs(c.StateDirectory) || c.StateDirectory != filepath.Clean(c.StateDirectory) || c.StateDirectory == c.Storage.ReservationDir || dircustody.ValidateAllocateSpec(c.Storage) != nil || live && !c.Enabled {
+	if c.Platform.LoopReservationDir == c.Storage.LoopReservationDir || !filepath.IsAbs(c.HandoffDirectory) || c.HandoffDirectory == c.StateDirectory || c.HandoffDirectory == c.Storage.ReservationDir || c.Platform.Boundary != dircustody.PlatformBoundaryName || c.Platform.DaemonDevicePin.CgroupPath == "" || !filepath.IsAbs(c.DeviceRegistry) || !filepath.IsAbs(c.DevicePinRoot) || c.RepositoryNumericID <= 0 || c.PeerUID == 0 || !filepath.IsAbs(c.StateDirectory) || c.StateDirectory != filepath.Clean(c.StateDirectory) || c.StateDirectory == c.Storage.ReservationDir || dircustody.ValidateAllocateSpec(c.Storage) != nil || live && !renew && !c.Enabled {
 		return lanebirth.ErrHeld
 	}
 	for _, p := range []string{c.BaseKey, c.BaseCertificate, c.OnboardingFile, c.Writer.TLS.Key, c.Writer.TLS.Certificate, c.Writer.TLS.CA, c.Fence.TLS.Key, c.Fence.TLS.Certificate, c.Fence.TLS.CA} {
@@ -207,6 +213,29 @@ func run(ctx context.Context, mode, path string) error {
 		return err
 	}
 	defer f.Close()
+	if renew {
+		if commission == nil || managedgarm.ValidateSupervisorFilePath(reviewPath) != nil {
+			return lanebirth.ErrHeld
+		}
+		var review dircustody.HostCommissionRenewal
+		if load(reviewPath, &review) != nil || c.Writer.Pin != review.WriterLeaf || c.Writer.ExpectedLineageID != "" && c.Writer.ExpectedLineageID != review.Lineage {
+			return lanebirth.ErrHeld
+		}
+		scope := firstScope(c)
+		boot, err := nativecapsule.CommissioningBootID(scope.HostIdentitySHA256)
+		if err != nil {
+			return lanebirth.ErrHeld
+		}
+		claim := dircustody.InitialHostCommission{Scope: scope, BootID: boot, ServerSPKI: commission.serverSPKI, ObserverLeaf: c.Commissioning.ObserverLeaf}
+		installed, err := dircustody.RenewHostCommission(ctx, c.StateDirectory, c.Storage.ReservationDir, c.HandoffDirectory, onboard, claim, review, mode == "renew-commission-apply")
+		if err != nil {
+			return lanebirth.ErrHeld
+		}
+		return json.NewEncoder(os.Stdout).Encode(struct {
+			Digest    string `json:"review_sha256"`
+			Installed bool   `json:"installed"`
+		}{review.Digest(), installed})
+	}
 	if !live {
 		return nil
 	}
@@ -250,13 +279,17 @@ func run(ctx context.Context, mode, path string) error {
 }
 
 func main() {
-	if len(os.Args) != 3 {
+	var reviewPath string
+	if len(os.Args) == 4 && (os.Args[1] == "renew-commission" || os.Args[1] == "renew-commission-apply") && os.Args[3] != "" {
+		reviewPath = os.Args[3]
+	} else if len(os.Args) != 3 {
+		fmt.Fprintln(os.Stderr, "usage: capacity-dir-lane-birth renew-commission|renew-commission-apply CONFIG REVIEW")
 		fmt.Fprintln(os.Stderr, "usage: capacity-dir-lane-birth check|serve|commission|inventory-discover|inventory-check|inventory CONFIG")
 		os.Exit(2)
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
-	if err := run(ctx, os.Args[1], os.Args[2]); err != nil {
+	if err := runBirth(ctx, os.Args[1], os.Args[2], reviewPath); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

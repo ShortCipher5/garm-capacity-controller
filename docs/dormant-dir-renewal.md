@@ -59,7 +59,9 @@ run the check daily after separate installation. Monitor failed units locally.
    a separate replacement role CA. Preserve subject, issuer, constraints,
    usage and extensions, including SANs. The supported chains have one leaf
    and one direct self-signed CA, each in its own PEM. No intermediate or
-   dual-purpose EKU. A key match alone never authorizes replacement.
+   dual-purpose EKU. Keep a one-to-one issuer mapping. Independent reviewers
+   must also check that keys are distinct across trust domains. A key match
+   alone never authorizes replacement.
 3. Create a private JSON package with the following fields. Files must be
    regular, owner-only and readable by the ledger operator. Transfer public
    certificate and configuration snapshots through the approved private
@@ -70,14 +72,19 @@ run the check daily after separate installation. Monitor failed units locally.
      `writer` (server), `gateway`, `allocator` and `operator` (clients).
      For **each** pool append a slash and its exact pool ID to each of
      `birth`, `owner-client`, `owner-server`, `provider`, `guardian`,
-     `custody` and `reader`. Owner-server, guardian and custody are servers.
-     The others are clients. Use `external-client/NAME` or
+     `custody`, `observer` and `reader`. Owner-server, guardian and custody are
+     servers. Observer is the commissioning client and reader is the independent
+     inventory client. Each proof must use the corresponding installed leaf. Use `external-client/NAME` or
      `external-server/NAME` for additional distinct transport identities.
      External identities receive no ledger capabilities.
    * `installed_files` maps each role to an object with `previous` and
      `installed` paths for the old and proposed JSON role configurations.
-     Several roles may refer to one configuration. Include all dependent
-     files under unique aliases. Keep PEM path names stable. Apply the exact
+     Use the actual service configuration for `writer` and `gateway`. For
+     `birth/POOL` use that host's birth configuration. For `reader/POOL` use
+     the inventory server configuration that pins the reader. Both original
+     and proposed files are checked against their generation. Several roles
+     may refer to one configuration. Include all dependent files under unique
+     aliases. Keep PEM path names stable. Apply the exact
      old-to-new DER SHA-256 substitutions to pin fields, including provisioner
      lists. Advance writer generation pins from 1 to 2. The comparison rejects
      duplicate keys, stale recognized pins, new members, reordered lists,
@@ -88,7 +95,20 @@ run the check daily after separate installation. Monitor failed units locally.
      host identity, boot, independent inventory endpoint and SPKI, native key,
      owner scope, controller, pool, repository and first request. Substitute
      the new birth and owner pins. Use dedicated observation credentials.
-4. Run the plan with output in a private directory. It performs no network
+4. Optionally generate the candidate JSON files from the previous snapshots
+   and the reviewed role certificates. Use the proposed recipe in the package.
+   Draft mode ignores the installed JSON paths, reads the original files and
+   emits a private object keyed by alias. It produces no authorization digest.
+   Review the output and stage each value as its own file at the corresponding
+   installed snapshot path. Keep all previous files intact.
+
+```sh
+umask 077
+capacity-ledger dir-renewal --mode draft --source "$LEDGER" \
+  --identity-file "$IDENTITY" --config "$PACKAGE" > "$DRAFTS"
+```
+
+5. Run the plan with output in a private directory. It performs no network
    observations. Compare the original activation, current authority, policy,
    audit head and every reported pin against independent records. Compare
    `next` with the proposed files and the retained stock and physical reader
@@ -118,8 +138,41 @@ permission to create or replace them.
    This blocks ordinary startup even from a pre-renewal snapshot on this
    platform. Keep the old binary and all other restore domains fenced.
 2. Install the reviewed public material and configurations with intake still
-   blocked. Re-read every actual file, confirm correct key ownership and
-   challenge each role. The independent signer must verify the whole installed
+   blocked. On each dedicated host, privately transfer its single
+   `host_reviews[POOL].review` object from the plan. Compare the plan digest,
+   lineage, original scope and proposed pins to independent records. With
+   services stopped, run the first command as host root and compare its digest
+   to `host_reviews[POOL].review_sha256`. Expect `installed` false initially.
+
+```sh
+capacity-dir-lane-birth renew-commission "$BIRTH_CONFIG" "$REVIEW"
+```
+
+3. The independent host custodian publishes that exact digest permanently at
+   `/etc/garm-dir-renewal-POOL` on the corresponding host, using the pool UUID
+   and the same root-only publishing procedure. Keep this record outside the
+   journal restore domain. With the approval in place an original journal
+   alone cannot serve. Append the successor and read back the same digest
+   with `installed` true on each host.
+
+```sh
+capacity-dir-lane-birth renew-commission-apply "$BIRTH_CONFIG" "$REVIEW"
+capacity-dir-lane-birth renew-commission "$BIRTH_CONFIG" "$REVIEW"
+```
+
+   The command checks current onboarding, native identity and boot, locks the
+   host generation and reservation journals, and requires empty handoff and
+   storage history. It preserves `prospective-host.json` and writes
+   `prospective-renewal.json` once. Both commissioning and inventory verify
+   the original, successor and platform digest. If interrupted, repeat the
+   read-only command first. A partial pair, mismatch, leftover file or missing
+   proof keeps the entire site fenced. Never delete a record to force progress.
+   Only a confirmed absent successor permits completing the same approved
+   operation. Keep older binaries fenced as they predate these records.
+
+4. Re-read every actual file, confirm correct key ownership and challenge
+   each role in isolation. Only the approved read endpoints may be available
+   during observation. The independent signer must verify the whole installed
    set, an empty current queue and a durable fence against the reviewed head.
    Signing an operator-supplied assertion without those observations is unsafe.
    The signer provides a private JSON witness with the following fields in
@@ -134,7 +187,7 @@ permission to create or replace them.
    the resulting Ed25519 signature as hex. No private signing key goes to the
    operator or ledger. The witness and all fresh observations must fit within
    30 seconds through commit.
-3. Apply once. Only after authorization will the command contact the approved
+5. Apply once. Only after authorization will the command contact the approved
    readers. It rechecks both hosts, boots, commissioning scopes, empty physical
    inventories and empty disabled stock, then rechecks the plan in the writer
    transaction. A failure or lost reply requires readback. Never retry a
@@ -147,12 +200,12 @@ capacity-ledger dir-renewal --mode readback --source "$LEDGER" \
   --identity-file "$IDENTITY" > "$READBACK"
 ```
 
-4. Check the immutable receipt against the approved plan, generation 2,
+6. Check the immutable receipt against the approved plan, generation 2,
    unchanged lineage and scope, new server pin and paused grants. Check the
    handover and audit sequence independently. If the commit is uncertain,
    keep all fences. Only after proving no commit may the independent signer
    issue a fresh witness for the same reviewed plan. Any mismatch stays held.
-5. After verified readback the independent reviewer publishes the exact
+7. After verified readback the independent reviewer publishes the exact
    `receipt_sha256` at `/etc/garm-tier1-sealed-LINEAGE`. A missing seal
    prevents service startup. Preserve both records permanently. The seal
    protects this transition only. Independent continuing checkpoints remain

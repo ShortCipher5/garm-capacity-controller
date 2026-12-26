@@ -74,11 +74,11 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 	f.SetOutput(io.Discard)
 	source := f.String("source", "", "active ledger")
 	id := f.String("identity-file", "", "independent identity")
-	mode := f.String("mode", "", "plan, apply or readback")
+	mode := f.String("mode", "", "draft, plan, apply or readback")
 	config := f.String("config", "", "private role and observation config")
 	witness := f.String("witness", "", "signed current fence and empty queue")
 	if f.Parse(args) != nil || f.NArg() != 0 || *source == "" || *id == "" ||
-		!slices.Contains([]string{"plan", "apply", "readback"}, *mode) || (*mode == "apply") != (*witness != "") || (*mode == "readback") != (*config == "") {
+		!slices.Contains([]string{"draft", "plan", "apply", "readback"}, *mode) || (*mode == "apply") != (*witness != "") || (*mode == "readback") != (*config == "") {
 		fmt.Fprintln(diagnostics, "invalid dir-renewal arguments, see --help")
 		return 2
 	}
@@ -96,6 +96,16 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 		if !privateJSON(*config, &cfg) {
 			return fail("private configuration")
 		}
+		var draft map[string]any
+		if *mode == "draft" {
+			// Use the old files for both reads. Never emit an authorizable plan
+			// before the operator has staged and reviewed the actual new files.
+			draft = map[string]any{}
+			for name, f := range cfg.Files {
+				f.Installed = f.Previous
+				cfg.Files[name] = f
+			}
+		}
 		req, err := cfg.request()
 		if err != nil {
 			return fail("role configuration set")
@@ -104,7 +114,7 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 		if err != nil {
 			return fail("dormant state, certificates or generation")
 		}
-		if cfg.checkFiles(plan) != nil {
+		if cfg.checkFiles(plan, draft) != nil {
 			return fail("configuration pin or scope mismatch")
 		}
 		if cfg.Recipe.Controller != plan.Next.ControllerID {
@@ -119,11 +129,22 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 			}
 			seen[sc.PoolID] = true
 		}
+		if *mode == "draft" {
+			if json.NewEncoder(out).Encode(draft) != nil {
+				return fail("private drafts")
+			}
+			return 0
+		}
+		reviews, err := hostReviews(plan)
+		if err != nil {
+			return fail("host reviews")
+		}
 		if *mode == "plan" {
 			if json.NewEncoder(out).Encode(struct {
-				Plan   admission.DIRRenewalPlan `json:"plan"`
-				Digest string                   `json:"plan_sha256"`
-			}{plan, plan.Digest()}) != nil {
+				Reviews map[string]hostReview    `json:"host_reviews"`
+				Plan    admission.DIRRenewalPlan `json:"plan"`
+				Digest  string                   `json:"plan_sha256"`
+			}{reviews, plan, plan.Digest()}) != nil {
 				return fail("plan output")
 			}
 			return 0
@@ -139,7 +160,7 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 			return fail(step)
 		}
 		req, err = cfg.request()
-		if err != nil || req.InstallationSHA != plan.InstallationSHA || cfg.checkFiles(plan) != nil {
+		if err != nil || req.InstallationSHA != plan.InstallationSHA || cfg.checkFiles(plan, nil) != nil {
 			return fail("installation changed")
 		}
 		if err := store.ApplyDormantRenewal(read, req, proof, lanes, stock); err != nil {
