@@ -1,5 +1,6 @@
 import {ResourceFields, ResourceReview} from "./policy-templates.jsx";
 import {readResourceChange} from "./policy-templates.js";
+import {HostBudgetDraft} from "./host-budget-draft.jsx";
 import {saveFleetChange} from "./fleet-policy-client.js";
 import {PolicyReceipt,pendingPolicyRequest,rememberPolicyRequest,newFleetOperationID} from "./policy-receipt.jsx";
 import React, { useEffect, useRef, useState } from "react";
@@ -35,9 +36,14 @@ export function Management({ data, refresh, hostRequest, readHostLifecycle }) {
   const [action, setAction] = useState("host_mode"), [target, setTarget] = useState(data.hosts[0]?.id || ""), [review, setReview] = useState(null), [message, setMessage] = useState(""), [busy, setBusy] = useState(false);
   const generation = data.fleet_policy_generation;
   const enabled = data.management_enabled || !!generation;
-  const scope = generation ? "fleet-host" : "gateway";
-  const [pendingReceipt,setPendingReceipt] = useState(()=>pendingPolicyRequest(scope));
+  const scope = generation ? "fleet-host-"+generation : "gateway";
+  const originalReceipt=()=>pendingPolicyRequest(scope)||(generation?pendingPolicyRequest("fleet-host"):"");
+  const [pendingReceipt,setPendingReceipt] = useState(originalReceipt);
+  useEffect(()=>{setPendingReceipt(originalReceipt());setReview(null);},[scope]);
   const [budgetDraft,setBudgetDraft] = useState(null);
+  const budgetForm=useRef(null);
+  const [confirmedHostReceipt,setConfirmedHostReceipt]=useState("");
+  const pendingWrite=!!pendingReceipt&&pendingReceipt!==confirmedHostReceipt;
   const [lifecycle,setLifecycle] = useState(null), [lifecycleMessage,setLifecycleMessage] = useState("");
   const lifecycleReader = useRef(readHostLifecycle);
   lifecycleReader.current = readHostLifecycle;
@@ -126,7 +132,7 @@ export function Management({ data, refresh, hostRequest, readHostLifecycle }) {
   }
   async function apply(event) {
     event.preventDefault();
-    if (active.current || activationUnavailable || (review.action === "host_draft_remove" && !draftRemovable) || (review.action === "host_decommission" && !decommissionable)) return;
+    if (pendingWrite || active.current || activationUnavailable || (review.action === "host_draft_remove" && !draftRemovable) || (review.action === "host_decommission" && !decommissionable)) return;
     const credential = token.current.value; token.current.value = "";
     const controller = new AbortController(); active.current = controller; setBusy(true); setMessage("");
     const timeout = setTimeout(() => controller.abort(), 15000);
@@ -152,7 +158,8 @@ export function Management({ data, refresh, hostRequest, readHostLifecycle }) {
       await refresh();
     } catch (error) {
       if (mounted.current) {
-        setPendingReceipt(review.request_id);
+        if(error.operationId===review.request_id)setPendingReceipt(review.request_id);
+        else {rememberPolicyRequest("",scope);setPendingReceipt("");}
         setMessage(error.message);
       }
     }
@@ -166,7 +173,18 @@ export function Management({ data, refresh, hostRequest, readHostLifecycle }) {
     {action === "host_mode" && selected?.backend_binding_status === "legacy_scope_import_required" && <p className="error">This host has a legacy scope exclusion. A mode change cannot import, reset or clear it. Qualified scope import is not implemented.</p>}
     <p className="drain-warning">Pause and request drain close new ledger claims. Already admitted work can finish and existing idle runners may still receive jobs. Drain confirmation and removal of placed servers require authoritative retirement evidence.</p>
     {blockers.length > 0 && <div aria-label="Server placement prerequisites"><p>Activation is blocked.</p><ul>{blockers.map(blocker => <li key={blocker}>{blocker}</li>)}</ul></div>}
-    {!review ? <form key="edit-policy" onSubmit={prepare} onChange={event=>{if(budgetAction){try{setBudgetDraft({key:`${action}:${target}:${data.policy_revision}`,value:readProposedBudget(new FormData(event.currentTarget))});}catch{setBudgetDraft(null);}}}}>
+    {!review&&selected&&(headroomAction||action==="host_budget")&&<HostBudgetDraft key={JSON.stringify([action,target,generation])}
+      target={target} generation={generation} action={action} base={selected.budget} totals={detectedTotals}
+      revision={data.policy_revision} draft={budgetDraft?.key===`${action}:${target}:${data.policy_revision}`?budgetDraft.value:null}
+      pending={pendingReceipt&&pendingReceipt!==confirmedHostReceipt} restore={value=>{
+        const form=budgetForm.current;
+        if(!form||active.current)return;
+        for(const k of ["cpu_millis","ram_mib","disk_mib","runners"])
+          form.elements.namedItem(k).value=String(headroomAction&&k!=="runners"?detectedTotals[k]-value[k]:value[k]);
+        setBudgetDraft({key:`${action}:${target}:${data.policy_revision}`,value});
+        setMessage("Recovered proposed budget. Review current commitments and enter a new audit reason.");
+      }}/>}
+    {!review ? <form ref={budgetForm} key="edit-policy" onSubmit={prepare} onChange={event=>{if(budgetAction){try{setBudgetDraft({key:`${action}:${target}:${data.policy_revision}`,value:readProposedBudget(new FormData(event.currentTarget))});}catch{setBudgetDraft(null);}}}}>
       <label>Policy control<select value={action} onChange={(e) => changeAction(e.target.value)}>{Object.entries(labels).filter(([value])=>!generation || ["host_mode","host_headroom","host_budget","host_metadata","host_fair_use"].includes(value)).map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
       {action !== "global_budget" && <label>Policy target<select value={target} onChange={(e) => {setBudgetDraft(null);setTarget(e.target.value);}}>{choices.map((v) => <option key={v.id} value={v.id}>{v.id}</option>)}</select></label>}
       {action === "host_fair_use" ? <ResourceFields key={JSON.stringify([target,data.policy_revision])} templates={data.fair_use_templates} selected={selected} hosts={data.hosts}/> : action === "host_mode" ? <label>New host mode<select key={target} name="mode" defaultValue="disabled"><option value="disabled">Pause new claims</option><option value="draining">Request drain</option><option value="enabled" disabled={blockers.length > 0}>Enable placement after reconciliation</option></select></label> : action === "host_metadata" ? <div className="metadata-fields" key={`meta:${target}:${data.policy_revision}`}>
@@ -223,12 +241,13 @@ export function Management({ data, refresh, hostRequest, readHostLifecycle }) {
       {review.revision !== data.policy_revision && <p className="error">Policy changed since review. Cancel and review again.</p>}
       <label>Management write token<input ref={token} type="password" autoComplete="off" spellCheck={false} required disabled={busy} /></label>
       <p className="muted">Distinct from the read token. Used once and cleared when submitted. Never stored.</p>
-      <button className="primary" type="submit" disabled={busy || activationUnavailable || (review.action === "host_draft_remove" && !draftRemovable) || (review.action === "host_decommission" && !decommissionable) || review.revision !== data.policy_revision}>{busy ? "Applying…" : "Apply reviewed change"}</button>
+      <button className="primary" type="submit" disabled={pendingWrite || busy || activationUnavailable || (review.action === "host_draft_remove" && !draftRemovable) || (review.action === "host_decommission" && !decommissionable) || review.revision !== data.policy_revision}>{busy ? "Applying…" : "Apply reviewed change"}</button>
       <button className="quiet" type="button" disabled={busy} onClick={() => { if (token.current) token.current.value = ""; setReview(null); setBudgetDraft(null); setMessage(""); }}>Cancel review</button>
     </form>}
     {message && <p role="status">{message}</p>}
+    {pendingWrite&&<p>Verify the original request before another submission. A missing receipt leaves its outcome unresolved.</p>}
     <PolicyReceipt generation={generation} kind="mutate_host_policy" pending={pendingReceipt} onConfirmed={id=>{
-      if (id===pendingReceipt) rememberPolicyRequest("",scope);
+      if (id===pendingReceipt) {rememberPolicyRequest("",scope);if(generation&&pendingPolicyRequest("fleet-host")===id)rememberPolicyRequest("","fleet-host");setConfirmedHostReceipt(id);}
       if (review?.request_id===id) setReview(null);
     }}/>
   </section>;

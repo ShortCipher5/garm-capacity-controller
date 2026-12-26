@@ -135,3 +135,19 @@ export function retainRoutes(prior, routes, lanes) {
   }
   return [...retained.values()];
 }
+
+// The arithmetic fit is an upper bound. A host-wide registration, or even
+// a group membership, is insufficient proof of an independent runner route.
+export function drainImpact(route, options, excluded, removed, scopes, scaling, summary) {
+  const matches = o => o.id===route.id && o.p.pool_id===route.p.pool_id;
+  const evidence = [...(summary?.recent_waits||[]), ...(summary?.recent_lanes||[])]
+    .filter(w=>w.pool===route.p.pool_id&&w.host===route.id);
+  const workflows = [...new Set(evidence.map(w=>w.workflow_id).filter(Boolean))];
+  const current = scopes && scopes.revision===scaling?.broker_policy_revision ? scopes.scopes : [];
+  const survivors = options.filter(o=>!matches(o)&&o.repo.repository_id===route.repo.repository_id&&
+    o.repo.repository_id!==removed && !excluded.includes(o.id) && o.fit>0 && route.p.size_profile &&
+    o.p.size_profile===route.p.size_profile && current.some(s=>s.repository_id===o.repo.repository_id &&
+      s.pool_id===o.p.pool_id && s.host===o.id && s.size_profile===route.p.size_profile &&
+      s.status==="placements_enabled" && s.max_runners>0 && o.groups.some(g=>g.id===s.group_id)));
+  return {workflows, lost:route.fit, remaining:survivors.map(o=>({host:o.id,pool:o.p.pool_id,slots:o.fit}))};
+}

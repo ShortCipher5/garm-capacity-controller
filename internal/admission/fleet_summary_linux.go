@@ -28,6 +28,7 @@ type FleetLaneSize struct {
 }
 
 type FleetLaneObservation struct {
+	RepositoryID string            `json:"repository_id"`
 	Operation    string            `json:"reservation_operation,omitempty"`
 	Stage        string            `json:"observed_stage,omitempty"`
 	Original     string            `json:"original_sha256,omitempty"`
@@ -118,10 +119,10 @@ func fleetSummary(tx *sql.Tx, active bool, now time.Time) *FleetSummary {
 	}
 	lanes := []FleetLaneObservation{}
 	if exists {
-		query := "SELECT host,pool,workflow_job_id,workflow_definition_id,request_key,state,NULL,NULL,NULL FROM guarded_dir_lane_reservations ORDER BY rowid DESC LIMIT 20"
+		query := "SELECT host,pool,repository_numeric_id,workflow_job_id,workflow_definition_id,request_key,state,NULL,NULL,NULL FROM guarded_dir_lane_reservations ORDER BY rowid DESC LIMIT 20"
 		if sizes, err := liveLaneSizes(tx); err == nil {
 			view.LiveSizes = sizes
-			query = `SELECT r.host,r.pool,r.workflow_job_id,r.workflow_definition_id,r.request_key,r.state,s.cpu,s.ram,s.disk
+			query = `SELECT r.host,r.pool,r.repository_numeric_id,r.workflow_job_id,r.workflow_definition_id,r.request_key,r.state,s.cpu,s.ram,s.disk
 				FROM guarded_dir_lane_reservations r LEFT JOIN guarded_dir_lane_resources s ON s.lane_id=r.lane_id
 				ORDER BY r.rowid DESC LIMIT 20`
 		}
@@ -132,14 +133,15 @@ func fleetSummary(tx *sql.Tx, active bool, now time.Time) *FleetSummary {
 		defer rows.Close()
 		for rows.Next() {
 			var lane FleetLaneObservation
-			var job, workflow int64
+			var repository, job, workflow int64
 			var cpu, ram, disk sql.NullInt64
-			if rows.Scan(&lane.Host, &lane.Pool, &job, &workflow, &lane.RequestKey, &lane.State, &cpu, &ram, &disk) != nil || job <= 0 || workflow <= 0 || !nonZeroDigest(lane.RequestKey) {
+			if rows.Scan(&lane.Host, &lane.Pool, &repository, &job, &workflow, &lane.RequestKey, &lane.State, &cpu, &ram, &disk) != nil || repository <= 0 || job <= 0 || workflow <= 0 || !nonZeroDigest(lane.RequestKey) {
 				return view
 			}
 			if cpu.Valid && ram.Valid && disk.Valid {
 				lane.Size = &Resources{CPU: cpu.Int64, RAM: ram.Int64, Disk: disk.Int64, Runners: 1}
 			}
+			lane.RepositoryID = strconv.FormatInt(repository, 10)
 			lane.JobID = strconv.FormatInt(job, 10)
 			lane.WorkflowID = strconv.FormatInt(workflow, 10)
 			lanes = append(lanes, lane)

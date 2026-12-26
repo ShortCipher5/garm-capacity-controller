@@ -1,5 +1,5 @@
-import {retainRoutes,compareOriginals} from "./withdrawal.js";
-import {WithdrawalReadback} from "./withdrawal.jsx";
+import {retainRoutes,compareOriginals,drainImpact} from "./withdrawal.js";
+import {WithdrawalReadback,DrainTimeline} from "./withdrawal.jsx";
 import {FleetViews,matchesRoute} from "./fleet-views.jsx";
 import {PrivatePlan} from "./private-plan.jsx";
 import {Incidents,Pressure} from "./operations.jsx";
@@ -74,8 +74,9 @@ function ServerMetrics({data,hosts,read,percent,interrupted,cycle}){
   </article>;
 }
 
-function Impact({readRepositoryLifecycle,readHostLifecycle,hosts,scaling,options,activity,data}){
-  const [prior,restore]=useState([])
+function Impact({scopes,readRepositoryLifecycle,readHostLifecycle,hosts,scaling,options,activity,data}){
+  const [prior,restore]=useState([]);
+  const [external,recordExternal]=useState({});
   const [excluded,setExcluded]=useState([]);
   const [removed,setRemoved]=useState("");
   const selected=options.filter(o=>o.repo.repository_id===removed||excluded.includes(o.id));
@@ -85,7 +86,7 @@ function Impact({readRepositoryLifecycle,readHostLifecycle,hosts,scaling,options
   const affected=selected.map(o=>({pool:o.p.pool_id,repository:o.repo.repository_id,host:o.id,group:o.groups.map(g=>g.name),
     preparation:data.fleet_summary?.dir_preparations?.find(p=>p.pool===o.p.pool_id&&p.host===o.id)?.state||o.p.preparation_state||"unobserved",charged:o.p.live_allocated_runners,
     queue:activity?.rows.filter(j=>j.state==="queued"&&matchWait(j,waits,activity.rows).some(w=>w.pool===o.p.pool_id&&w.host===o.id)).map(j=>j.job),
-    otherRoutes:options.filter(a=>a.repo===o.repo&&a.p.size_profile===o.p.size_profile&&a.fit>0&&!excluded.includes(a.id)&&a.repo.repository_id!==removed).map(a=>a.id)}));
+    impact:drainImpact(o,options,excluded,removed,scopes,scaling,data.fleet_summary)}));
   const report={observed_at:data.observed_at,affected:affected.map(({queue,...route})=>({...route,linked_waits:queue?.length})),stop:"Cancel if inventory changes, any original is uncertain or alternate routing is unverified."};
   return <details id="withdrawal" className="daily-card"><summary>Maintenance and repository removal preview</summary>
     <p>Model overlapping server withdrawals or one repository removal. No jobs move. Confirm any alternate with the writer.</p>
@@ -94,14 +95,29 @@ function Impact({readRepositoryLifecycle,readHostLifecycle,hosts,scaling,options
       {scaling?.repositories?.map(r=><option key={r.repository_id} value={r.repository_id}>{r.name||r.repository_id}</option>)}</select></label>
     {!scaling&&<a href="#scaling-limits">Read route membership first</a>}
     {(excluded.length>0||removed||prior.length>0)&&<p>Each check reads current controller obligations. A saved receipt applies only to its original. Recheck idle registrations and native cleanup separately.</p>}
+    {hosts.filter(h=>excluded.includes(h.id)||selected.some(o=>o.id===h.id)).map(h=>{
+      const counts=h.runner_states, preparations=data.fleet_summary?.dir_preparations?.filter(p=>p.host===h.id);
+      const running=data.fleet_summary?.recent_lanes?.filter(l=>l.host===h.id&&l.state!=="released");
+      return <article key={h.id}><h4>{h.id} · {h.new_claims_paused?"New claims held":"Verify claims"} · {h.mode==="draining"?"Drain requested":"No drain request shown"}</h4>
+        <p>Active {counts?.active??"unknown"} · registered idle {counts?.idle??"unknown"} · provisioning {counts?.provisioning??"unknown"} · retiring {counts?.retiring??"unknown"} · held {counts?.held??"unknown"} · reserved {counts?.reserved??"unknown"} · other {counts?.other??"unknown"}</p>
+        <p>Unregistered preparations · {preparations?.map(p=>p.pool+" "+p.state+" ("+p.confirmed+" confirmed, "+p.held+" held)").join(", ")||(preparations?"none reported":"unknown")}</p>
+        <p>Recent originals · {running?.map(l=>l.workflow_id+" / "+l.job_id+" "+l.state).join(", ")||"verify full inventory"}</p>
+        <DrainTimeline host={h} preparations={preparations}/>
+        <p>Arrival during pause · {counts?.idle>0?"Registered idle runners can still accept work. Drain them in GARM.":"Check pending registrations and new arrivals."} A late or missing retirement receipt leaves the original unresolved. Check the writer and native inventory before maintenance.</p>
+      </article>;
+    })}
     {affected.map((r,i)=><p key={i}>{r.repository} · {r.pool} on {r.host||"unassigned"} · {r.group.join(", ")} · {r.charged} pool charges · preparation {r.preparation}
-      {" · "}linked waits {r.queue?.join(", ")||"unknown"} · {r.otherRoutes.length?"Review other routes on "+r.otherRoutes.join(", "):"No confirmed alternative"}</p>)}
+      {" · "}linked waits {r.queue?.join(", ")||"unknown"} · workflows {r.impact.workflows.join(", ")||"unknown"} · route slots at risk {r.impact.lost??"unknown"} · {r.impact.remaining.length?"Commissioned candidates "+r.impact.remaining.map(v=>v.host+" / "+v.pool+" up to "+v.slots+" slots").join(", ")+". Verify workflow eligibility and shared ceilings.":"No verified alternative. Keep this route at risk."}</p>)}
     {selected.length>0&&<details><summary>Remaining routes in shared groups · {siblings.length}</summary>
       {siblings.map((o,i)=><p key={i}>{o.repo.name||o.repo.repository_id} · {o.p.pool_id} · {o.id||"No server"} · {o.fit>0?"Fits by budget. Confirm commissioned placement.":o.reasons.join(" · ")}</p>)}
       <p>Review each candidate with the writer before withdrawal. These routes can share headroom.</p></details>}
     {prior.length>0&&<p>Re-saving retains earlier routes and originals, even if absent. Discard the saved plan and reload to start a separate review.</p>}
-    <PrivatePlan kind="withdrawal" selection={affected.length?[{excluded,removed,at:data.observed_at,routes:retainRoutes(prior,report.affected,data.fleet_summary?.recent_lanes)}]:[]} disabled={!scaling} onResume={([previous])=>{
-      restore(previous.routes)
+    {[...new Set([removed,...prior.map(r=>r.repository)].filter(Boolean))].map(id=><label key={id}>External removal report for {id} · local note only, never clears an obligation
+      <select value={external[id]||""} onChange={e=>recordExternal({...external,[id]:e.target.value})}>
+        <option value="">Unconfirmed</option><option value="requested">Requested</option><option value="reported">Owner reports removal · verify native readback</option>
+      </select></label>)}
+    <PrivatePlan kind="withdrawal" selection={affected.length||prior.length?[{excluded,removed,external,at:data.observed_at,routes:retainRoutes(prior,report.affected,data.fleet_summary?.recent_lanes)}]:[]} disabled={!scaling} onResume={([previous])=>{
+      restore(previous.routes);recordExternal(previous.external||{})
       setExcluded(previous.excluded.filter(id=>hosts.some(h=>h.id===id)))
       setRemoved(scaling.repositories.some(r=>r.repository_id===previous.removed)?previous.removed:"")
       return "Prior selection from "+previous.at+". Check changed membership and current inventory before continuing."
@@ -124,7 +140,7 @@ function Impact({readRepositoryLifecycle,readHostLifecycle,hosts,scaling,options
   </details>;
 }
 
-export function Daily({onHandoff,readRepositoryLifecycle,readHostLifecycle,refresh,data,hosts,activity,scaling,read,settings,interrupted,history,cycle=0}){
+export function Daily({scopes,onHandoff,readRepositoryLifecycle,readHostLifecycle,refresh,data,hosts,activity,scaling,read,settings,interrupted,history,cycle=0}){
   const [phase,setPhase]=useState("queued");
   const jobs=activity?.rows||[];
   const queued=jobs.filter(j=>j.state==="queued");
@@ -193,6 +209,6 @@ export function Daily({onHandoff,readRepositoryLifecycle,readHostLifecycle,refre
         <a href="#analytics">Compare workflow history</a>
       </article>
     </div>
-    <Impact readRepositoryLifecycle={readRepositoryLifecycle} readHostLifecycle={readHostLifecycle} hosts={hosts} options={options} data={data} activity={activity} scaling={scaling}/>
+    <Impact scopes={scopes} readRepositoryLifecycle={readRepositoryLifecycle} readHostLifecycle={readHostLifecycle} hosts={hosts} options={options} data={data} activity={activity} scaling={scaling}/>
   </section>;
 }

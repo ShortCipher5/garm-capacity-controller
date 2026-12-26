@@ -86,3 +86,27 @@ export function WithdrawalReadback({ kind, id, revision, read, snapshot }) {
     </article>
   );
 }
+
+// Hypothetical events never modify a saved original, count or receipt.
+export function DrainTimeline({host,preparations}) {
+  const [event,select]=useState("pause");
+  const counts=host.runner_states;
+  const arrival=event!=="pause";
+  const late=event==="late";
+  const canModel=Number.isSafeInteger(counts?.idle)&&counts.idle>0&&Number.isSafeInteger(counts.active);
+  const prepared=preparations?.reduce((n,p)=>n+p.confirmed,0);
+  return <details>
+    <summary>Model an arrival during drain</summary>
+    <label>Hypothetical event for {host.id}
+      <select value={event} onChange={e=>select(e.target.value)}>
+        <option value="pause">Pause new claims</option>
+        <option value="arrival">One idle runner accepts a job</option>
+        <option value="missing">Retirement response is missing</option>
+        <option value="late">Late matching retirement evidence arrives</option>
+      </select>
+    </label>
+    {arrival&&!canModel?<p>Need a recorded idle runner and active count to model this arrival.</p>:
+      <p role="status">New placements 0 · idle {counts?.idle==null?"unknown":counts.idle-Number(arrival)} · active {counts?.active==null?"unknown":counts.active+Number(event==="arrival")} · additional unresolved {Number(event==="missing")} · confirmed preparations {prepared??"unknown"}. {late?"Review the exact original and matching receipt. Other obligations remain.":"Keep the original charge."}</p>}
+    <p>Scenario only. Actual charges remain {host.allocated.runners}. Review current lifecycle evidence before maintenance.</p>
+  </details>;
+}
