@@ -6,7 +6,7 @@ export function differences(base,draft,current){
   const changes=[];
   function compare(path,b,d,c,fields){
     for(const field of fields)if(!equal(b?.[field],d?.[field])||!equal(b?.[field],c?.[field])){
-      changes.push({path,field,before:b?.[field],after:d?.[field],current:c?.[field],canApply:!!(b&&c&&d)&&!["hosts","pools","repositories","profile_limits","parent_id"].includes(field)&&!equal(b[field],d[field])});
+      changes.push({path,field,before:b?.[field],after:d?.[field],current:c?.[field],canApply:!!(b&&c&&d)&&equal(b[field],c[field])&&!["hosts","pools","repositories","profile_limits","parent_id"].includes(field)&&!equal(b[field],d[field])});
     }
   }
   compare(["fleet"],base,draft,current,["placement"]);

@@ -78,10 +78,14 @@ the catalog is unavailable; it is not reported as an empty healthy list.
    excludes changed, archived or disabled repositories. For individual details,
    select a row, **Review repository**, verify owner and repository IDs, then
    **Add to onboarding checklist**.
-   The working list clears on reload. **Save or resume onboarding** optionally
-   stores seven-day fingerprints in this browser. Resume reads a new listing,
-   selects unchanged matches for review and flags renamed or unavailable
-   entries. Check the matches again. No receipt, token or approval is restored. Resolve archived or disabled status before proceeding.
+   **Save or resume onboarding plan** encrypts the identifiers and prior handoff
+   targets for seven days with a separate passphrase. Use a private browser
+   profile. Resuming reads current App access for each identity. Enter a
+   management token only for fresh handoff status reads. Without it, every
+   former link is historical. Renamed or transferred rows need fresh review.
+   No approval is restored. Re-saving retains unavailable identities unless
+   explicitly excluded. Use discard to remove this console's saved copy.
+   Older fingerprint-only exports can still be matched for review.
 3. Verify current access and the exact registration in stock GARM. If new,
    register through GARM with its approved credential and retain the returned
    UUID. Stock v0.2.2 cannot issue the immutable request-keyed receipt needed

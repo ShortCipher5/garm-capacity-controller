@@ -141,7 +141,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
           {readScalingSummary&&<button className="quiet" onClick={()=>summaryReader.current?.load()}>Read capacity</button>}
           <a href="#commissioning">Commissioning →</a>
         </div>
-        <Daily onHandoff={setHandoff} readRepositoryLifecycle={readRepositoryLifecycle} readHostLifecycle={readHostLifecycle} refresh={refresh} cycle={cycle} hosts={monitor.hosts} data={data} activity={currentActivity} history={showCIHealth} settings={settings}
+        <Daily scopes={!monitor.interrupted&&scopeObservation?.overview===data?scopeObservation.view:null} onHandoff={setHandoff} readRepositoryLifecycle={readRepositoryLifecycle} readHostLifecycle={readHostLifecycle} refresh={refresh} cycle={cycle} hosts={monitor.hosts} data={data} activity={currentActivity} history={showCIHealth} settings={settings}
           read={readFleetHistory} scaling={currentScaling} interrupted={monitor.interrupted}/>
         <div className="overview-monitor">
           <label><input type="checkbox" checked={monitor.enabled} onChange={e => monitor.toggle(e.target.checked)} /> {period===60000?"Refresh overview every minute":"Automatic overview refresh"}</label>
@@ -197,7 +197,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         <Lifecycle data={{...data, hosts:monitor.hosts}} readRetirementStatus={data.fleet_console ? undefined : readRetirementStatus} />
         {(data.garm_management_available || data.stock_repository_handoff_id || data.stock_repository_handoff_ids?.length || data.fleet_console || data.fleet_policy_generation) && <GarmManagement onReadback={view => setScopeObservation({overview:data,view})} refresh={refresh} readFleetScopes={readFleetScopes} fleetConsole={data.fleet_console} fleetGeneration={data.fleet_policy_generation} readBrokerPolicy={readBrokerPolicy} readPoolMappings={readPoolMappings} readProfiles={readProfiles} read={readGarm} readRepositoryPreactivation={readRepositoryPreactivation} readDisabledPoolStage={readDisabledPoolStage} readRepositoryLifecycle={readRepositoryLifecycle} stockRepositoryID={data.stock_repository_handoff_id} stockRepositoryIDs={data.stock_repository_handoff_ids} {...entityReaders} />}
         {typeof readScalingSummary === "function" && <ScalingLimitsSummary reader={summaryReader} onStatus={setSummaryStatus} overview={data} follow={monitor.enabled && !monitor.interrupted} read={readScalingSummary} onObservation={summary => setGroupObservation({ overview: data, summary })} />}
-        {showRepositoryCatalog && <RepositoryCatalog read={readRepositoryCatalog} />}
+        {showRepositoryCatalog && <RepositoryCatalog read={readRepositoryCatalog} scenario={{data,scaling:currentScaling,activity:currentActivity,scopes:!monitor.interrupted && scopeObservation?.overview===data ? scopeObservation.view : null}} />}
         {data.onboarding_preflight_available && <OnboardingPreflight read={readOnboarding} />}
         <Overhead value={data.non_pool_overhead} />
         <section id="hosts">
@@ -316,7 +316,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         <Servers displayHosts={monitor.hosts} data={data} readOnboarding={readOnboarding} readUsage={readUsage} readFleetHistory={readFleetHistory} readHostLifecycle={readHostLifecycle} refresh={refresh} readOverheadRefresh={readOverheadRefresh} readNativeEnrollment={readNativeEnrollment} />
         <Profiles fleetGeneration={data.fleet_policy_generation} managementEnabled={data.management_enabled === true} readProfiles={readProfiles} readMix={readMix} hosts={data.hosts} />
         {!data.fleet_console && <DemandObserverStatus read={readDemandObserverStatus} />}
-        <BrokerPolicy scenario={{data,hosts:monitor.hosts,scaling:currentScaling,activity:currentActivity}} fleetConsole={data.fleet_console} verifiedNativeLinks={Boolean(data.stock_repository_handoff_ids?.length)} readGarm={data.garm_management_available ? readGarm : undefined} fleetGeneration={data.fleet_policy_generation} readPolicy={readBrokerPolicy} readPlan={data.fleet_console ? undefined : readAllocatorPlan} />
+        <BrokerPolicy readCatalog={showRepositoryCatalog?readRepositoryCatalog:undefined} scenario={{data,hosts:monitor.hosts,scaling:currentScaling,activity:currentActivity}} fleetConsole={data.fleet_console} verifiedNativeLinks={Boolean(data.stock_repository_handoff_ids?.length)} readGarm={data.garm_management_available ? readGarm : undefined} fleetGeneration={data.fleet_policy_generation} readPolicy={readBrokerPolicy} readPlan={data.fleet_console ? undefined : readAllocatorPlan} />
         <StockApplyControllerView />
         <div className="bottom-grid">
           <CapacityStates read={readCapacityStates} />

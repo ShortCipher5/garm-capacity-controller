@@ -23,8 +23,31 @@ export function PrivatePlan({ kind, selection, onResume, disabled = false }) {
   const [message, tell] = useState(""),
     [busy, set] = useState(false);
   const password = useRef(null);
+  const slot = "fleet.local.v1." + kind;
+  React.useEffect(() => {
+    // Expiry also applies when the operator never tries another unlock.
+    let timer;
+    function expire(){
+      clearTimeout(timer);
+      try {
+        const record = JSON.parse(localStorage.getItem(slot) || "null");
+        if (!record || !Number.isSafeInteger(record.expires)) return;
+        const left = record.expires - Date.now();
+        if (left <= 0) localStorage.removeItem(slot);
+        else timer = setTimeout(expire, Math.min(left, 7 * 86400000));
+      } catch { /* A disabled storage API cannot be used for recovery. */ }
+    }
+    expire();
+    window.addEventListener("storage", expire);
+    window.addEventListener("fleet-plan-saved", expire);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("storage",expire);
+      window.removeEventListener("fleet-plan-saved",expire);
+    };
+  },[slot]);
   async function work(action) {
-    const name = "fleet.local.v1." + kind,
+    const name = slot,
       secret = password.current.value;
     password.current.value = "";
     set(true);
@@ -58,6 +81,7 @@ export function PrivatePlan({ kind, selection, onResume, disabled = false }) {
             expires,
           }),
         );
+        window.dispatchEvent(new Event("fleet-plan-saved"));
         tell(
           "Encrypted on this browser for seven days. Credentials and reviews excluded.",
         );

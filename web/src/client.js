@@ -959,7 +959,7 @@ export async function applyPolicyChange(token, change, /** @type {FetchOptions} 
       body: JSON.stringify(change), credentials: "omit", cache: "no-store", redirect: "error", signal,
     });
   } catch {
-    throw new Error("Change outcome unknown. Refresh policy and audit before attempting another change. No automatic retry was made.");
+    throw Object.assign(new Error("Change outcome unknown. Refresh policy and audit before attempting another change. No automatic retry was made."),{operationId:change.request_id});
   }
   if (response.status === 409) throw new Error("Policy changed since review. Refresh the snapshot, cancel this review and review a new change.");
   if (response.status === 401) throw new Error("Management token rejected. The read token cannot authorize changes.");
@@ -975,13 +975,13 @@ export async function applyPolicyChange(token, change, /** @type {FetchOptions} 
         : "Host placement prerequisites are unavailable. Refresh backend and placement status.");
   }
   if (response.status === 404) throw new Error("Management is disabled on this server.");
-  if (!response.ok) throw new Error("Change outcome unavailable. Refresh policy and audit before attempting another change. No automatic retry was made.");
+  if (!response.ok) throw Object.assign(new Error("Change outcome unavailable. Refresh policy and audit before attempting another change. No automatic retry was made."),{operationId:change.request_id});
   try {
     const ack = await response.json();
     if (ack.applied !== true || (change.request_id && (ack.request_id !== change.request_id || ack.action !== change.action ||
       ack.target !== change.target || ack.revision !== change.revision))) throw new Error();
   } catch {
-    throw new Error("Change confirmation unavailable. Refresh policy and audit before attempting another change. No automatic retry was made.");
+    throw Object.assign(new Error("Change confirmation unavailable. Refresh policy and audit before attempting another change. No automatic retry was made."),{operationId:change.request_id});
   }
 }
 
