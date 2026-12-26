@@ -8,16 +8,25 @@ import (
 	"os"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 )
 
 func main() {
+	replay := flag.Bool("incident-replay", false, "replay synthetic provisioning polls from standard input in a disposable incident journal")
 	example := flag.String("recovery-example", "", "create synthetic SQLite recovery records in a new directory")
 	path := flag.String("ledger", "demo.ledger.json", "disposable local simulation ledger")
 	key := flag.String("key", "", "stable simulation request identity (required)")
 	pool := flag.String("pool", "example/app", "synthetic pool")
 	host := flag.String("host", "host-a", "synthetic host")
 	flag.Parse()
+	if *replay {
+		if flag.NArg() != 0 || flag.NFlag() != 1 || adminview.ReplaySyntheticIncidents(os.Stdin, os.Stdout) != nil {
+			fmt.Fprintln(os.Stderr, "Synthetic incident replay incomplete. Supply only --incident-replay and a valid sequence of synthetic polls.")
+			os.Exit(1)
+		}
+		return
+	}
 	if *example != "" {
 		if err := recoveryExample(*example); err != nil {
 			fmt.Fprintln(os.Stderr, "Synthetic recovery example unavailable:", err)

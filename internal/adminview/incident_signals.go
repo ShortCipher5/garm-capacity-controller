@@ -126,6 +126,12 @@ func (r *IncidentReport) nativeFailures(now time.Time, events []Event, out map[s
 			}
 			continue
 		}
+		// A late terminal observation from before the outstanding receipt
+		// cannot resolve it, even if it arrived with a higher audit sequence.
+		if started, ok := pending[id]; ok && e.At.Before(started) {
+			gap = true
+			continue
+		}
 		delete(pending, id)
 		if !e.At.After(since) {
 			continue
