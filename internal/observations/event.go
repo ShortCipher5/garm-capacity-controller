@@ -154,7 +154,7 @@ func (d *Decision) valid() bool {
 	return true
 }
 
-var kinds = strings.Fields("queued decision reserved preparing prepared preparation_failed prepared_hit prepared_miss create_requested created started guest_ready registered available assigned execution_started completed cleanup cleanup_failed terminated released preparation_returned sample idle held unavailable withdrawn outage cleanup_verified")
+var kinds = strings.Fields("queued queue_observed superseded cancelled unserved decision reserved preparing prepared preparation_failed prepared_hit prepared_miss create_requested created started guest_ready registered available assigned execution_started completed cleanup cleanup_failed terminated released preparation_returned sample idle held unavailable withdrawn outage cleanup_verified")
 
 func (e Event) validate(now time.Time) error {
 	if e.Sequence != 0 || e.EventID == "" || e.Source == "" || !slices.Contains(kinds, e.Kind) || !slices.Contains([]string{"provider", "controller", "inferred"}, e.Confidence) {
@@ -169,7 +169,7 @@ func (e Event) validate(now time.Time) error {
 	if (e.JobID != "" && e.Repository == "") || (e.JobID == "" && e.RequestID == "" && e.Server == "" && e.Repository == "") || (e.Attempt > 0 && e.RunID == "") {
 		return ErrInvalid
 	}
-	if (e.Kind == "decision" || e.Kind == "queued" || e.Kind == "completed" || e.Kind == "execution_started") && e.JobID == "" {
+	if e.JobID == "" && slices.Contains([]string{"decision", "queued", "queue_observed", "cancelled", "superseded", "unserved", "completed", "execution_started"}, e.Kind) {
 		return ErrInvalid
 	}
 	if e.Kind == "cleanup_verified" && (e.RequestID == "" || e.Repository == "" || e.Server == "" || e.Pool == "" || e.Confidence != "provider") {

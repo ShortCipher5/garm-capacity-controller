@@ -1,3 +1,4 @@
+import {DemandCoverage} from "./demand-coverage.jsx";
 import { OccupancyReview } from "./occupancy.jsx";
 import { RecordedReplay } from "./recorded-replay.jsx";
 import React, { useEffect, useRef, useState } from "react";
@@ -232,7 +233,7 @@ const metrics = {
   tx_bytes: "Sent bytes",
   cpu_seconds: "CPU seconds",
 };
-function Analysis({ events, asOf, partial }) {
+function Analysis({ events, asOf, partial, coverage }) {
   const jobs = jobEvidence(events);
   const [axis, setAxis] = useState("repository"),
     [metric, setMetric] = useState("wait"),
@@ -520,6 +521,7 @@ function Analysis({ events, asOf, partial }) {
           </details>
         </>
       )}
+      <DemandCoverage coverage={coverage} jobs={jobs} events={events} asOf={asOf} partial={partial} Grid={Grid}/>
       <OccupancyReview
         events={events}
         jobs={jobs}
@@ -709,6 +711,8 @@ export function ObservationReview({ read }) {
           ) : (
             <Analysis
               events={page.events}
+              coverage={{retention:page.retention_days,removed:page.removed,
+                filtered:Object.entries(query).some(([k,v])=>v && !["synthetic","repository"].includes(k))}}
               partial={!!page.next_before}
               asOf={Date.parse(page.as_of)}
             />
