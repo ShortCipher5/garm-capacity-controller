@@ -28,14 +28,19 @@ type FleetLaneSize struct {
 }
 
 type FleetLaneObservation struct {
-	Size       *Resources        `json:"size,omitempty"`
-	Host       string            `json:"host"`
-	Pool       string            `json:"pool"`
-	JobID      string            `json:"job_id"`
-	WorkflowID string            `json:"workflow_id"`
-	RequestKey string            `json:"request_key"`
-	State      string            `json:"state"`
-	Release    *FleetLaneRelease `json:"release,omitempty"`
+	Operation    string            `json:"reservation_operation,omitempty"`
+	Stage        string            `json:"observed_stage,omitempty"`
+	Original     string            `json:"original_sha256,omitempty"`
+	RunnerID     string            `json:"runner_id,omitempty"`
+	StockRequest string            `json:"stock_request_key,omitempty"`
+	Size         *Resources        `json:"size,omitempty"`
+	Host         string            `json:"host"`
+	Pool         string            `json:"pool"`
+	JobID        string            `json:"job_id"`
+	WorkflowID   string            `json:"workflow_id"`
+	RequestKey   string            `json:"request_key"`
+	State        string            `json:"state"`
+	Release      *FleetLaneRelease `json:"release,omitempty"`
 }
 
 // FleetLaneRelease links the staged request to the stock request that actually
@@ -144,6 +149,7 @@ func fleetSummary(tx *sql.Tx, active bool, now time.Time) *FleetSummary {
 		}
 	}
 	for i := range lanes {
+		observeLaneProgress(tx, &lanes[i])
 		if lanes[i].State == "released" {
 			lanes[i].Release = fleetLaneRelease(tx, lanes[i])
 		}

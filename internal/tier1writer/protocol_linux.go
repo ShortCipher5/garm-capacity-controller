@@ -62,9 +62,12 @@ type MutationReceipt struct {
 }
 
 type LanePlanningRoute struct {
-	Host      string  `json:"host"`
-	Group     string  `json:"group"`
-	Workflows []int64 `json:"workflow_ids"`
+	// Keep the route visible for wait explanations. A first-birth policy
+	// cannot compete for the next free slot after durable promotion.
+	SuccessorHeld bool    `json:"successor_held,omitempty"`
+	Host          string  `json:"host"`
+	Group         string  `json:"group"`
+	Workflows     []int64 `json:"workflow_ids"`
 }
 
 type PlanningStateResponse struct {

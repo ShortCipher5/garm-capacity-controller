@@ -314,7 +314,18 @@ func run(ctx context.Context, cfg configuration, checkOnly bool) error {
 		if report.Ready != nil {
 			fmt.Printf("lane ready: host=%s epoch=%d\n", report.Ready.Host, report.Ready.Epoch)
 		}
+		for _, exhausted := range report.Exhausted {
+			cause := exhausted.Failure
+			if cause == "" {
+				cause = "unavailable"
+			}
+			fmt.Printf("lane retry budget exhausted: lane=%s host=%q epoch=%d phase=%q attempts=%d last_failure=%q reconcile original with writer before retry\n", exhausted.LaneID, exhausted.Host, exhausted.Epoch, exhausted.Phase, exhausted.Attempts, cause)
+		}
 		for host, reason := range report.Holds {
+			if reason == laneprovision.SuccessorAdmissionRequired {
+				fmt.Printf("lane hold: host=%s reason=%s first-runner approval only. Review onboarding and independent full host approval in writer rollout. Preserve the original journal.\n", host, reason)
+				continue
+			}
 			fmt.Printf("lane hold: host=%s reason=%s\n", host, reason)
 		}
 		select {
