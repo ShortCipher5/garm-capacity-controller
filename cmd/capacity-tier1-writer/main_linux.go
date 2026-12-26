@@ -601,13 +601,15 @@ func printJSON(out io.Writer, v any) error {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: capacity-tier1-writer <serve|status|observe-cap-denial|pause|resume|fence|prepare-handover|commit-handover> [flags]")
+		return errors.New("usage: capacity-tier1-writer <serve|review-successor|status|observe-cap-denial|pause|resume|fence|prepare-handover|commit-handover> [flags]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("capacity-tier1-writer "+sub, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
 	switch sub {
+	case "review-successor":
+		return reviewSuccessor(fs, args[1:], stdout)
 	case "serve":
 		cfgPath := fs.String("config", "", "private writer service configuration file")
 		allow := fs.Bool("allow-experimental-tier1-writer", false, "explicitly opt in to serving the canonical active v33 Tier 1 writer")

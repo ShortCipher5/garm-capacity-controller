@@ -1,0 +1,38 @@
+# CJ handoff · first original and successors
+
+**#948 remains the installed record.** The integration baseline includes #982 and #1029. A host carrying only `prospective_birth` will not replenish. After its signed initial reservation, the promoted route can serve the exact original under custody and fence checks. Neither promotion, release nor restart grants standing approval. Two hosts can therefore complete A1 and B1 while A2 is still barred.
+
+**Pilot concern.** Earlier binaries can consume all reserve attempts waiting for this decision. Preserve existing journals. Never reset an exhausted or ambiguous attempt from a missing dashboard row. Reconcile the operation, reservation, generation, owner, custody and fence with the writer. A separate grant-planning problem occurs when an older uncommissioned successor wins over a different job that already owns the slot. The [earlier local regression](https://github.com/ShortCipher5/garm-capacity-controller/blob/8c446b40f86cfc12df06327ac38d2457152e48dc/internal/tier1writer/turnover_continuity_linux_test.go) exercises this collision. No pilot changes are requested.
+
+## One-time transition for an approved installation
+
+Perform these steps only through the established installation roles. The commands below are references for the corresponding private environments. Keep files local to the appropriate role with owner-only access. Transfer only independently reviewed evidence through the site's approved process.
+
+1. Identify the original scope, boot, host, pool, repository and workflow. Retain the exact onboarding configuration used by the signed commission. Have the respective operators collect fresh custodian, storage exclusion authority and generation fence preflights for the original while those authorities can be observed. Use three distinct absolute paths. Save each CLI’s original JSON output privately under the setup user, without reordering or editing fields. Clean-record checks and completion require matching allocation, host, generation and policy across the three role reports. Earlier summary-only files cannot pass this review. Verify the evidence and provenance independently. File summaries alone cannot prove current physical custody.
+2. Keep the original canonical file owner-only in a dedicated directory owned by the setup user, with no group or other write permissions. All ancestors must be trusted. Setup and completion take the same nonblocking directory lock. On a birth-only setup, preview with `capacity-dir-onboard complete-birth "$ONBOARDING"`. Inspect missing items. Before completion the setup check itself is expected to be outstanding. A failed check, different boot or mount discrepancy requires investigation. Do not rerun physical setup to clear it. Under the existing setup approval, use `capacity-dir-onboard complete-birth --apply "$ONBOARDING"`. This completes only the original host setup record, with no new storage allocation. After an interruption repeat the preview and check the saved record. A completed record from this operation is idempotent. Hosts already fully set up can proceed directly to the check.
+3. Obtain a successful `capacity-dir-onboard check "$ONBOARDING"` report. Check the host, mode and digest against the writer pin. Preserve the original writer file. For a separately authorized host, stage a private proposal changing **only** its entry in `guarded_dir_rollout.admitted_hosts`. Remove `prospective_birth` and set both `eligible` and `commissioned` true. Keep the template, identities, numeric allowlists, signing, storage and custody settings intact. Do not change other hosts.
+4. Compare original and proposal offline. Save the output alongside the owner decision and check reports, with matching file digests.
+
+   ```sh
+   umask 077
+   capacity-tier1-writer review-successor --host "$HOST" \
+     --current "$ORIGINAL" --proposed "$PROPOSAL" --onboarding-report "$REPORT" \
+     --decision-record "$DECISION" > "$NEW_RECEIPT"
+   ```
+
+   Use a new private receipt path. To resume, repeat the comparison with the same original files and decision record, adding `--resume-review "$NEW_RECEIPT" --config-copy "$READBACK"` and omitting output redirection. A changed decision or unexpected configuration stops the comparison. `original_file` and `proposed_file` refer only to the supplied offline copy. Neither establishes what is running.
+
+   The command reads private files only. It does not verify signatures, grant authorization, open a ledger or install a file. A changed hash requires review again. Separately run the existing writer `serve --check-config` with the intended approved flags and proposal. Retain the independent writer approval and evidence in the installation record. A restart without the changed approved policy remains prospective.
+5. Use the existing pause and maintenance procedure. Preserve all unresolved obligations. Confirm the installed file still matches the reviewed original, then have the authorized operator apply the approved file and restart the canonical writer under its existing identity and lineage. A recognized proposed digest on resumption calls for readback, never a duplicate operation. Recheck active readers and fresh inventory, pool ownership and normal pause state before separately approved resumption. Verify successor reservation, original identity and terminal release using the authorized workload. An approval on A cannot commission B.
+
+## Compatibility and recovery
+
+Deploy only as a separately approved coordinated update. The writer can return an optional `successor_held` planning flag and a specific reserve conflict. Update consumers of planning responses, including the provisioner and grant broker, before enabling the updated writer. Strict older readers may reject an added field. Keep the writer, gateway and host tools on the reviewed compatible build. No new ledger migration or credential is required. The optional [archive lookback](producers-983.md) requires a writer configuration reload by restart. Leave guarded idle disabled.
+
+Use consistent [backup and restore](backup-restore.md) facilities and keep the recovered ledger disabled. Preserve original journals, signed receipts and unresolved charges independently of the writer snapshot. For rollback pause new claims, retain the newest evidence, remove incompatible optional settings and review binary and archive compatibility before restoring older readers. Never revert a ledger to undo a policy decision. Keep #904 inputs, #892 ZFS evidence, #939 owner choices and #53 production approval separate.
+
+## Source integration
+
+The implementation on top of e69c2269 incorporates the two offline review paths from 8c446b40 and keeps the stricter active generation and lane checks from 6dc157f1. The comparison is a scope check on local files. It cannot establish independent authority, report freshness or physical identity. A private decision fingerprint is a reference only. Preserve the original setup record separately before completion. In the event of a failed final readback, inspect the committed file and the full preflight results. Never repeat physical staging or change policy to clear a hold.
+
+The gateway's aggregate lane readiness is a service gate. **Overview → Server utilization** shows the separate writer policy for each known host. First launch only means the initial scope remains pending. Successor approval required means the original was promoted and the host policy is still prospective. Full host policy configured still requires current inventory, an eligible route and independent evidence for each operation. **Writer policy unknown** means no recognized matching policy observation was available.
