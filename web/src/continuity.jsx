@@ -27,10 +27,12 @@ export function Continuity({interrupted,handoff,readSummary,data,hosts,summary,s
   const report=changes([...reference.values()],current);
   const [incidents,setIncidents]=useState(null);
   const lanes=data.fleet_summary?.recent_lanes;
+  const available=!interrupted && Boolean(data.fleet_console) && Array.isArray(lanes);
   async function exportCopy(){
-    const keys=await Promise.all((lanes||[]).map(l=>digest([l.request_key])));
-    downloadHistory("recovery-inventory.json",{format:1,at:data.observed_at,revision:data.policy_revision,
-      charged:data.global.allocated.runners,keys:Array.isArray(lanes)?keys:null});
+    if(!available)return;
+    const {keys,versions}=await laneEvidence(lanes);
+    downloadHistory("recovery-inventory.json",{format:2,at:data.observed_at,revision:data.policy_revision,
+      charged:data.global.allocated.runners,keys,versions});
   }
   async function load(file,kind){
     setIssue("");
@@ -44,7 +46,9 @@ export function Continuity({interrupted,handoff,readSummary,data,hosts,summary,s
             !["scope","rule","severity","action"].every(k=>typeof r[k]==="string")))throw Error();
         setIncidents(value);
       }else{
-        if(value.format!==1||!Number.isFinite(Date.parse(value.at))||!Number.isSafeInteger(value.charged)||value.charged<0||
+        if(![1,2].includes(value.format)||typeof value.at!=="string"||!Number.isFinite(Date.parse(value.at))||
+           (value.format===2&&(!Array.isArray(value.versions)||value.versions.length!==value.keys?.length||
+             !value.versions.every(v=>typeof v==="string"&&/^[a-f0-9]{64}$/.test(v))))||!Number.isSafeInteger(value.charged)||value.charged<0||
            !(value.keys===null||Array.isArray(value.keys)&&value.keys.length<=20&&new Set(value.keys).size===value.keys.length&&value.keys.every(k=>typeof k==="string"&&/^[a-f0-9]{64}$/.test(k))))throw Error();
         setCopy(value);
       }
@@ -66,11 +70,12 @@ export function Continuity({interrupted,handoff,readSummary,data,hosts,summary,s
     </details>
     <details><summary>Disabled recovery copy review</summary>
       <p>Export inventory while obtaining a consistent backup. Compare its companion report here after verifying site identity offline. This report is unsigned, covers only recent operations and cannot establish database integrity, fencing or permission to resume.</p>
-      <button className="quiet" onClick={exportCopy}>Export inventory reference</button>
+      <p>Use <code>capacity-ledger compare-recovery</code> offline for the restored SQLite snapshot, later archive, retained charges and oldest unresolved event. Never upload databases. Keep the restore disabled under #53.</p>
+      <button className="quiet" disabled={!available} onClick={exportCopy}>Export inventory reference</button>
       <label>Compare earlier inventory <input type="file" accept=".json" onChange={e=>load(e.target.files[0],"copy")}/></label>
-      {copy&&<><p>Earlier {copy.at} · {copy.charged} charged. Current snapshot {data.observed_at} · {data.global.allocated.runners} charged.
-        {copy.revision!==data.policy_revision&&" Policy changed or site differs."} {data.fleet_console?"Verify current writer identity.":"Current writer status unknown."}</p>
-        <CopyReview key={copy.at+data.observed_at} lanes={data.fleet_console?lanes:null} copy={copy}/></>}
+      {copy&&<><p>Earlier {copy.at} · {copy.charged} charged. Last console snapshot {data.observed_at} · {data.global.allocated.runners} charged.
+        {copy.revision!==data.policy_revision&&" Policy changed or site differs."} {available?"Verify current writer identity.":"Current writer status unknown."}</p>
+        <CopyReview key={copy.at+data.observed_at} lanes={available && Date.parse(data.observed_at)>Date.parse(copy.at)?lanes:null} copy={copy}/></>}
     </details>
     <RolloutReview/>
     <details id="incident-history"><summary>Local incident journal</summary>
@@ -82,20 +87,31 @@ export function Continuity({interrupted,handoff,readSummary,data,hosts,summary,s
   </section>;
 }
 
+async function laneEvidence(lanes){
+  const keys=await Promise.all(lanes.map(l=>digest([l.request_key])));
+  const versions=await Promise.all(lanes.map(l=>digest([l.host,l.pool,l.job_id,l.workflow_id,
+    l.reservation_operation,l.observed_stage,l.original_sha256,l.runner_id,l.stock_request_key,l.size,l.state,l.release])));
+  return {keys,versions};
+}
+
 function CopyReview({lanes,copy}){
   const [missing,setMissing]=useState(null);
   React.useEffect(()=>{
     let current=true;
-    if(copy.keys&&lanes)Promise.all(lanes.map(l=>digest([l.request_key]))).then(keys=>{
-      if(current)setMissing(compareInventory(copy.keys,keys));
+    if(copy.keys&&lanes)laneEvidence(lanes).then(({keys,versions})=>{
+      const common=keys.filter(k=>copy.keys.includes(k));
+      const changed=common.filter(k=>copy.format===2 && copy.versions[copy.keys.indexOf(k)]!==versions[keys.indexOf(k)]);
+      if(current)setMissing({...compareInventory(copy.keys,keys),changed,unverified:common.filter(k=>!changed.includes(k)),lanes,copy});
     }).catch(()=>{if(current)setMissing(null);});
     return ()=>{current=false;};
   },[lanes,copy]);
-  if(!missing)return <p>Operation comparison unavailable. Verify the current writer independently. Keep restore disabled.</p>;
+  if(!missing||missing.lanes!==lanes||missing.copy!==copy)return <p>Operation comparison unavailable. Require a newer uninterrupted writer observation. Verify the current writer independently. Keep restore disabled.</p>;
   return <div>
     <p>{missing.onlyCurrent.length} recent operations absent from earlier inventory · {missing.onlyCopy.length} earlier operations absent from current window</p>
     {missing.onlyCurrent.map(k=><p key={k}>Writer reviewer · newer or different original · <code>{k}</code></p>)}
     {missing.onlyCopy.map(k=><p key={k}>Recovery reviewer · retained original outside current window · <code>{k}</code></p>)}
+    {missing.changed.map(k=><p key={k}>Writer reviewer · changed operation, charge or release evidence · <code>{k}</code></p>)}
+    {missing.unverified.map(k=><p key={k}>Host reviewer · matching request, physical outcome unverified · <code>{k}</code></p>)}
     <p>These are request fingerprints. Even matching requests can have different charges or release states. Compare original receipts independently. Keep restore disabled.</p>
   </div>;
 }
