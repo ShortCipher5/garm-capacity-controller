@@ -39,10 +39,13 @@ type HostMetadata struct {
 }
 
 type Host struct {
-	Budget     Resources `json:"budget"`
-	Mode       string    `json:"mode"`
-	Healthy    bool      `json:"healthy"`
-	ObservedAt time.Time `json:"observed_at"`
+	FairUseParent   string    `json:"fair_use_parent,omitempty"`
+	FairUseOverride bool      `json:"fair_use_override,omitempty"`
+	FairUse         *FairUse  `json:"fair_use,omitempty"`
+	Budget          Resources `json:"budget"`
+	Mode            string    `json:"mode"`
+	Healthy         bool      `json:"healthy"`
+	ObservedAt      time.Time `json:"observed_at"`
 	// CPUCapMillis is an optional fair-use sustained CPU display cap. Zero means
 	// unset. It does not constrain admission yet; creation enforcement is a later
 	// slice. When positive it must not exceed the host CPU budget.
@@ -63,10 +66,11 @@ type Pool struct {
 }
 
 type Config struct {
-	Global            Resources       `json:"global"`
-	Hosts             map[string]Host `json:"hosts"`
-	Pools             map[string]Pool `json:"pools"`
-	MaxObservationAge time.Duration   `json:"max_observation_age_ns"`
+	FairUseTemplates  map[string]FairUse `json:"fair_use_templates,omitempty"`
+	Global            Resources          `json:"global"`
+	Hosts             map[string]Host    `json:"hosts"`
+	Pools             map[string]Pool    `json:"pools"`
+	MaxObservationAge time.Duration      `json:"max_observation_age_ns"`
 }
 
 type Request struct {
@@ -251,7 +255,8 @@ func (s *Store) Admit(req Request) (Decision, error) {
 		}
 		now := s.now()
 		age := now.Sub(host.ObservedAt)
-		if host.Mode != "enabled" || !host.Healthy || age < 0 || age > l.Config.MaxObservationAge {
+		// Only SQLite has binding-specific signed history.
+		if host.FairUse.Active() || host.Mode != "enabled" || !host.Healthy || age < 0 || age > l.Config.MaxObservationAge {
 			return fmt.Errorf("%w: host disabled, draining, unhealthy or stale", ErrDenied)
 		}
 		var global, hostUsed, poolUsed Resources
@@ -327,11 +332,11 @@ func validState(state string) bool {
 }
 
 func validateConfig(c Config) error {
-	if !nonnegative(c.Global) || c.MaxObservationAge <= 0 || c.Hosts == nil || c.Pools == nil {
+	if !validTemplates(c) || !nonnegative(c.Global) || c.MaxObservationAge <= 0 || c.Hosts == nil || c.Pools == nil {
 		return errors.New("invalid policy")
 	}
 	for name, h := range c.Hosts {
-		if name == "" || !nonnegative(h.Budget) || h.CPUCapMillis < 0 || (h.Mode != "enabled" && h.Mode != "draining" && h.Mode != "disabled") || h.ObservedAt.IsZero() || (h.Detected != nil && !nonnegative(*h.Detected)) {
+		if name == "" || !nonnegative(h.Budget) || h.FairUse != nil && !h.FairUse.Valid() || h.CPUCapMillis < 0 || (h.Mode != "enabled" && h.Mode != "draining" && h.Mode != "disabled") || h.ObservedAt.IsZero() || (h.Detected != nil && !nonnegative(*h.Detected)) {
 			return errors.New("invalid host policy")
 		}
 	}

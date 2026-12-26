@@ -20,6 +20,8 @@ import (
 // reconstructed from a UUID, PID, path or persisted JSON. Copies share closure.
 type GuestKernel struct{ state *guestKernel }
 type guestKernel struct {
+	expected             nativeboundary.Limits
+	guestCPU             int64
 	originalCgroupPath   string
 	mu                   sync.Mutex
 	owner                *Running
@@ -142,6 +144,7 @@ func openCgroup(path string) (int, error) {
 // ObserveGuestPID resolves Incus's namespace-relative PID through real procfs.
 // The caller must bracket this with authenticated UUID/state reads. No mutation.
 type guestProcessScope struct {
+	guestCPU   int64
 	birth      string
 	cgroupRoot string
 	daemonPID  int
@@ -175,7 +178,7 @@ func (r *Running) ObserveGuestPID(ctx context.Context, reported int, name string
 // ObserveGuardedDirGuestPID retains the kernel objects under an independently
 // authenticated daemon boundary. No names, IDs or JSON can restore these fds.
 func ObserveGuardedDirGuestPID(ctx context.Context, daemonPID, reported int, birth, name string,
-	expected nativeboundary.Limits, check func(context.Context) error, cgroupPath string) (GuestKernel, error) {
+	expected nativeboundary.Limits, check func(context.Context) error, cgroupPath string, guestCPU int64) (GuestKernel, error) {
 	if ctx == nil || daemonPID <= 1 || len(birth) != 64 || strings.ContainsAny(birth, "/.") || check == nil || check(ctx) != nil {
 		return GuestKernel{}, ErrCapsule
 	}
@@ -195,7 +198,7 @@ func ObserveGuardedDirGuestPID(ctx context.Context, daemonPID, reported int, bir
 			return GuestKernel{}, ErrCapsule
 		}
 	}
-	return observeGuestPID(ctx, reported, name, expected, parent, guestProcessScope{birth: birth, cgroupRoot: root, daemonPID: daemonPID, check: check})
+	return observeGuestPID(ctx, reported, name, expected, parent, guestProcessScope{birth: birth, cgroupRoot: root, guestCPU: guestCPU, daemonPID: daemonPID, check: check})
 }
 
 func observeGuestPID(ctx context.Context, reported int, name string, expected nativeboundary.Limits, parent int,
@@ -309,7 +312,7 @@ func observeGuestCandidate(pid, reported int, pp []int, parent int, name string,
 		return GuestKernel{}, ErrCapsule
 	}
 	defer unix.Close(limitFD)
-	if readGuestLimits(limitFD, expected) != nil {
+	if readGuestBudget(limitFD, expected, scope.guestCPU) != nil {
 		return GuestKernel{}, ErrCapsule
 	}
 	s.cgroup, e = openCgroup(path)
@@ -365,7 +368,7 @@ func observeGuestCandidate(pid, reported int, pp []int, parent int, name string,
 	}
 	sameLimit := sameFD(limitFD, limitAgain)
 	unix.Close(limitAgain)
-	if !sameLimit || readGuestLimits(limitFD, expected) != nil {
+	if !sameLimit || readGuestBudget(limitFD, expected, scope.guestCPU) != nil {
 		return GuestKernel{}, ErrCapsule
 	}
 	var nsStat, cgStat unix.Stat_t
@@ -374,6 +377,7 @@ func observeGuestCandidate(pid, reported int, pp []int, parent int, name string,
 	}
 	s.pidnsDev, s.pidnsIno = nsStat.Dev, nsStat.Ino
 	s.cgroupDev, s.cgroupIno = cgStat.Dev, cgStat.Ino
+	s.expected, s.guestCPU = expected, scope.guestCPU
 	s.originalCgroupPath = link
 	good = true
 	return g, nil
@@ -503,4 +507,27 @@ func guestName(s string) bool {
 }
 func exactGuestPath(path, birth, name string) bool {
 	return guestName(name) && path == "capsule-"+birth+"/guests/"+name+"/payload"
+}
+
+// VerifyGuestBudget reads the immediate parent of the retained payload,
+// never a new guest selected by name. Retirement remains possible on drift.
+func (g GuestKernel) VerifyGuestBudget() error {
+	s := g.state
+	if s == nil {
+		return ErrCapsule
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.cgroup < 0 || !pidLive(s.pidfd) {
+		return ErrCapsule
+	}
+	if s.guestCPU == 0 {
+		return nil
+	}
+	fd, e := cgOpen(s.cgroup, "..", unix.O_RDONLY|unix.O_DIRECTORY)
+	if e != nil {
+		return ErrCapsule
+	}
+	defer unix.Close(fd)
+	return readGuestBudget(fd, s.expected, s.guestCPU)
 }

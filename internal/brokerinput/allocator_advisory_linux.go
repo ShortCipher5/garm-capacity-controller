@@ -476,6 +476,7 @@ func ExplainAllocatorPlan(in AllocatorInput, plan capacitybroker.JobPlan, expiry
 }
 
 type allocatorHeldView struct {
+	heavy  map[string]int64
 	global capacitybroker.Resources
 	// Group headroom already excludes retained charge. Only planned additions
 	// are tracked here for the shared-group and profile comparisons.
@@ -491,6 +492,7 @@ type allocatorHeldView struct {
 // retained until authoritative reconciliation proves absence.
 func allocatorHeld(s capacitybroker.Snapshot) (allocatorHeldView, error) {
 	out := allocatorHeldView{
+		heavy: map[string]int64{},
 		hosts: map[string]capacitybroker.Resources{},
 		pools: map[string]capacitybroker.Resources{},
 		repos: map[string]capacitybroker.Resources{},
@@ -509,6 +511,7 @@ func allocatorHeld(s capacitybroker.Snapshot) (allocatorHeldView, error) {
 		if out.hosts[c.Host], ok = allocatorAdd(out.hosts[c.Host], c.Resources); !ok {
 			return allocatorHeldView{}, capacitybroker.ErrSnapshot
 		}
+		out.heavy[c.Host] += s.Hosts[c.Host].HeavyCharge(c.Resources)
 		if c.Pool == "" {
 			continue
 		}
@@ -563,6 +566,7 @@ func allocatorWarmCount(plan capacitybroker.JobPlan, pool string) int64 {
 // capacity, so a proposed reduction can never fund a scale-up.
 func allocatorPlanned(s capacitybroker.Snapshot, plan capacitybroker.JobPlan, held allocatorHeldView) (allocatorHeldView, error) {
 	out := allocatorHeldView{
+		heavy:            map[string]int64{},
 		global:           held.global,
 		groupAdditions:   map[string]capacitybroker.Resources{},
 		profileAdditions: map[string]map[string]int64{},
@@ -572,6 +576,7 @@ func allocatorPlanned(s capacitybroker.Snapshot, plan capacitybroker.JobPlan, he
 	}
 	for host, used := range held.hosts {
 		out.hosts[host] = used
+		out.heavy[host] = held.heavy[host]
 	}
 	for pool, used := range held.pools {
 		out.pools[pool] = used
@@ -593,7 +598,7 @@ func allocatorPlanned(s capacitybroker.Snapshot, plan capacitybroker.JobPlan, he
 		// assignments. Recheck each increment against retained charges AND
 		// prior awards. Unchanged overbudget debt is still reportable.
 		if !allocatorFits(out.global, a.Resources, s.Global) ||
-			!allocatorFits(out.hosts[a.Host], a.Resources, host.Budget) ||
+			!host.AllowsHeavy(out.heavy[a.Host], a.Resources) || !allocatorFits(out.hosts[a.Host], a.Resources, host.Budget) ||
 			pool.Budget != nil && !allocatorFits(out.pools[a.Pool], a.Resources, *pool.Budget) {
 			return allocatorHeldView{}, capacitybroker.ErrSnapshot
 		}
@@ -619,6 +624,7 @@ func allocatorPlanned(s capacitybroker.Snapshot, plan capacitybroker.JobPlan, he
 		if out.hosts[a.Host], okAdd = allocatorAdd(out.hosts[a.Host], a.Resources); !okAdd {
 			return allocatorHeldView{}, capacitybroker.ErrSnapshot
 		}
+		out.heavy[a.Host] += host.HeavyCharge(a.Resources)
 		if out.pools[a.Pool], okAdd = allocatorAdd(out.pools[a.Pool], a.Resources); !okAdd {
 			return allocatorHeldView{}, capacitybroker.ErrSnapshot
 		}
@@ -693,7 +699,7 @@ func allocatorDecisionReason(s capacitybroker.Snapshot, planned allocatorHeldVie
 		if !ok || !h.AcceptNew {
 			continue // Paused, unhealthy or stale hosts never fund an increase.
 		}
-		if !allocatorFits(planned.hosts[host], pool.Size, h.Budget) {
+		if !h.AllowsHeavy(planned.heavy[host], pool.Size) || !allocatorFits(planned.hosts[host], pool.Size, h.Budget) {
 			continue
 		}
 		if blocked[host] {

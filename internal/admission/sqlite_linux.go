@@ -811,6 +811,7 @@ func sqliteInventory(tx *sql.Tx) ([]InventoryResource, error) {
 }
 
 type Allocations struct {
+	Heavy            map[string]int64                `json:"heavy,omitempty"`
 	HostPools        map[string]map[string]Resources `json:"host_pools"`
 	ArtifactOverhead Resources                       `json:"artifact_overhead"`
 	DomainOverhead   Resources                       `json:"domain_overhead"`
@@ -819,9 +820,32 @@ type Allocations struct {
 	Pools            map[string]Resources            `json:"pools"`
 }
 
+// Classify each runner using the current host policy and its durable charge.
+// Aggregated CPU cannot distinguish several small runners from one heavy one.
+func heavyCharge(h Host, r Resources) int64 {
+	if h.FairUse.Active() && h.FairUse.HeavyCPU > 0 && r.CPU >= h.FairUse.HeavyCPU {
+		return r.Runners
+	}
+	return 0
+}
+
+func (a Allocations) fitsHeavy(id string, h Host, r Resources) bool {
+	n := heavyCharge(h, r)
+	return n == 0 || a.Heavy[id] <= h.FairUse.HeavyMax-n
+}
+
+func (a *Allocations) addHeavy(id string, n int64) {
+	if n > 0 {
+		if a.Heavy == nil {
+			a.Heavy = map[string]int64{}
+		}
+		a.Heavy[id] += n // bounded by the checked host runner total
+	}
+}
+
 // addPoolCharge updates all dimensions of the same commitment. HostPools
 // attributes a shared server's charge without adding capacity to any budget.
-func (a *Allocations) addPoolCharge(host, pool string, size Resources) bool {
+func (a *Allocations) addPoolCharge(c Config, host, pool string, size Resources) bool {
 	h, p := a.Hosts[host], a.Pools[pool]
 	if a.HostPools == nil {
 		a.HostPools = map[string]map[string]Resources{}
@@ -834,6 +858,7 @@ func (a *Allocations) addPoolCharge(host, pool string, size Resources) bool {
 		return false
 	}
 	a.Hosts[host], a.Pools[pool], a.HostPools[host][pool] = h, p, hp
+	a.addHeavy(host, heavyCharge(c.Hosts[host], size))
 	return true
 }
 
@@ -846,7 +871,7 @@ func sqliteAllocations(config Config, reservations map[string]Reservation, inven
 		if _, ok := config.Pools[pool]; !ok {
 			return errors.New("unknown allocation pool")
 		}
-		if !total.addPoolCharge(host, pool, resources) {
+		if !total.addPoolCharge(config, host, pool, resources) {
 			return errors.New("allocation accounting overflow")
 		}
 		return nil
@@ -877,6 +902,10 @@ func sqliteAllocations(config Config, reservations map[string]Reservation, inven
 				// retired identity absorb it.
 				charge = resource.Resources
 			} else {
+				h := config.Hosts[resource.Host]
+				observed := r.Request.Resources
+				observed.CPU = max(observed.CPU, resource.Resources.CPU)
+				total.addHeavy(resource.Host, heavyCharge(h, observed)-heavyCharge(h, r.Request.Resources))
 				charge = Resources{
 					CPU:     max(0, resource.Resources.CPU-r.Request.Resources.CPU),
 					RAM:     max(0, resource.Resources.RAM-r.Request.Resources.RAM),
@@ -989,7 +1018,7 @@ func (s *SQLiteStore) Admit(ctx context.Context, req Request) (Decision, error) 
 				return deny("denied_shared_policy", ErrDenied)
 			}
 		}
-		if !fits(allocated.Global, req.Resources, config.Global) || !fits(allocated.Hosts[req.Host], req.Resources, host.Budget) || !fits(allocated.Pools[req.Pool], req.Resources, pool.Budget) {
+		if !host.FairUse.AllowsPool(fairStatus(tx, config, req.Host, s.now()), req.Pool) || !fits(allocated.Global, req.Resources, config.Global) || !allocated.fitsHeavy(req.Host, host, req.Resources) || !fits(allocated.Hosts[req.Host], req.Resources, host.Budget) || !fits(allocated.Pools[req.Pool], req.Resources, pool.Budget) {
 			return deny("denied_capacity", ErrDenied)
 		}
 		_, err = tx.Exec("INSERT INTO reservations(request_key,pool,host,cpu,ram,disk,runners,state,created_at,accounting_version) VALUES(?,?,?,?,?,?,?,'creating',?,27)", req.Key, req.Pool, req.Host, req.Resources.CPU, req.Resources.RAM, req.Resources.Disk, req.Resources.Runners, now.UTC().Format(time.RFC3339Nano))
@@ -1220,6 +1249,7 @@ type AuditEvent struct {
 }
 
 type SQLiteSnapshot struct {
+	FairUse                      map[string]FairStatus
 	FleetSummary                 *FleetSummary
 	GuardedInventoryHold         string
 	ExecutionPlanCount           int64
@@ -1252,6 +1282,7 @@ func (s *SQLiteStore) Snapshot(ctx context.Context) (SQLiteSnapshot, error) {
 		if err != nil {
 			return err
 		}
+		result.FairUse = fairStatuses(tx, result.Config, s.now())
 		if result.Ready && !sqliteObservationsFresh(result.Config, s.now()) {
 			if _, err := tx.Exec("UPDATE metadata SET ready=0,nonce='' WHERE id=1"); err != nil {
 				return err

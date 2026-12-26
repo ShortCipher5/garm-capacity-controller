@@ -71,7 +71,11 @@ func ledgerSnapshot(state admission.BrokerGrantState, charges []admission.Broker
 		if s.ObservedAt.IsZero() || h.ObservedAt.Before(s.ObservedAt) {
 			s.ObservedAt = h.ObservedAt
 		}
-		s.Hosts[id] = capacitybroker.Host{Budget: hostBudgets[id], AcceptNew: h.Mode == "enabled" && h.Healthy}
+		target := capacitybroker.Host{Budget: hostBudgets[id], AcceptNew: h.Mode == "enabled" && h.Healthy}
+		if p := h.FairUse; p.Active() {
+			target.HeavyCPU, target.HeavyMax = p.HeavyCPU, p.HeavyMax
+		}
+		s.Hosts[id] = target
 	}
 	for id, p := range state.Config.Pools {
 		profile, ok := profiles[id]
@@ -232,7 +236,7 @@ func ledgerSnapshot(state admission.BrokerGrantState, charges []admission.Broker
 					continue
 				}
 			}
-			if !withinBudget(state.Allocated.Global, state.Config.Global) ||
+			if host.HeavyMax > 0 && g.Spec.Resources.CPU >= host.HeavyCPU && state.Allocated.Heavy[g.Spec.Host] > host.HeavyMax || !withinBudget(state.Allocated.Global, state.Config.Global) ||
 				!withinBudget(state.Allocated.Hosts[g.Spec.Host], state.Config.Hosts[g.Spec.Host].Budget) ||
 				!withinBudget(state.Allocated.Pools[g.Spec.Authority.PoolID], state.Config.Pools[g.Spec.Authority.PoolID].Budget) ||
 				!exists || !bound || binding.Sequence != g.Spec.HostBindingSequence || !hostKnown || !host.AcceptNew || !eligible || g.Spec.Resources != profile.Size ||
@@ -248,6 +252,37 @@ func ledgerSnapshot(state admission.BrokerGrantState, charges []admission.Broker
 			p.PendingWarm += g.Spec.Resources.Runners
 			p.OutstandingGrants += g.Spec.Resources.Runners
 			s.Pools[g.Spec.Authority.PoolID] = p
+		}
+	}
+	// Retain charges above even for pools no longer covered by an
+	// active DIR quota. Only future assignments lose this destination.
+	for id, pool := range s.Pools {
+		eligible := pool.Hosts[:0]
+		for _, host := range pool.Hosts {
+			status := state.FairUse[host]
+			if p := state.Config.Hosts[host].FairUse; p != nil && p.Mode == "enforce" && status.Runtime != nil && len(status.Runtime.DIR) > 0 && !p.AllowsPool(status, id) {
+				continue
+			}
+			eligible = append(eligible, host)
+		}
+		pool.Hosts = eligible
+		s.Pools[id] = pool
+	}
+	// A pressure hold affects only the next award. Existing grants above
+	// stay in the snapshot and continue to consume physical capacity.
+	for id, h := range state.Config.Hosts {
+		if h.FairUse.Active() {
+			status, ok := state.FairUse[id]
+			if !ok || status.Held {
+				host := s.Hosts[id]
+				host.AcceptNew = false
+				s.Hosts[id] = host
+			} else if h.FairUse.Shared || status.Warning && (h.FairUse.Mode == "redirect" || h.FairUse.Mode == "enforce" || h.FairUse.Mode == "" && state.Policy.Placement == admission.PlacementPreserveSoleFits) {
+				if s.Restricted == nil {
+					s.Restricted = map[string]bool{}
+				}
+				s.Restricted[id] = true
+			}
 		}
 	}
 	raw, err := json.Marshal(struct {

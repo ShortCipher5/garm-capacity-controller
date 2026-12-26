@@ -1,3 +1,4 @@
+import {FairStatus} from "./fair-use.jsx";
 import {ObservationReview} from "./observation-review.jsx";
 import {ReplayHosts} from "./history-replay.jsx";
 import {Continuity} from "./continuity.jsx";
@@ -244,6 +245,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
                     </span>
                   </div>
                   <BackendBinding status={h.backend_binding_status} />
+                  <FairStatus host={h} />
                   <Usage allocation={h} />
                   <div className="host-footer">
                     <span>

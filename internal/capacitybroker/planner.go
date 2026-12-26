@@ -18,9 +18,29 @@ var ErrSnapshot = errors.New("capacity broker snapshot invalid or unavailable")
 type Resources [4]int64
 
 type Host struct {
+	HeavyCPU  int64 `json:",omitempty"`
+	HeavyMax  int64 `json:",omitempty"`
 	Budget    Resources
 	AcceptNew bool
 }
+
+// HeavyCharge classifies a charge before host usage is aggregated.
+func (h Host) HeavyCharge(size Resources) int64 {
+	if h.HeavyCPU > 0 && size[0] >= h.HeavyCPU {
+		return size[3]
+	}
+	return 0
+}
+
+// AllowsHeavy checks an increment against all groups on this host.
+func (h Host) AllowsHeavy(used int64, size Resources) bool {
+	n := h.HeavyCharge(size)
+	return n == 0 || used <= h.HeavyMax-n
+}
+func (h Host) fits(used Resources, heavy int64, size Resources) bool {
+	return h.AllowsHeavy(heavy, size) && fits(used, size, h.Budget)
+}
+
 type Repository struct {
 	// Weight zero defaults to equal weight (one). MaxRunners zero stops new work.
 	Priority   uint32 `json:",omitempty"`
@@ -107,7 +127,10 @@ func (g *GroupHeadroom) AllowsPool(pool, host string) bool {
 }
 
 type Snapshot struct {
-	Groups *GroupHeadroom `json:",omitempty"`
+	// Restricted is a soft tie-break for already eligible routes. Only
+	// opt-in queued placement considers it, after preserving sole fits.
+	Restricted map[string]bool `json:",omitempty"`
+	Groups     *GroupHeadroom  `json:",omitempty"`
 
 	Revision     string
 	ObservedAt   time.Time
@@ -123,17 +146,32 @@ type Snapshot struct {
 // CandidateReview describes the first queued round before any new placement.
 // Rank is a pool rank. An augmenting path can change the final job correlation.
 type CandidateReview struct {
+	// Hosts explains the first queued winner and its equivalent single-host templates when PreserveSoleFits is enabled.
+	Hosts   map[string]HostReview `json:",omitempty"`
 	Rank    int64
 	Reasons []string
 	Idle    int64
 }
+
+// HostReview records placement constraints before any new assignment.
+// LostSoleFits counts other demand-bearing pools losing their only physical
+// fit, only for feasible destinations. Several pools can represent one job.
+type HostReview struct {
+	Reasons      []string
+	LostSoleFits int
+	Selected     bool
+}
+
 type Review map[string]*CandidateReview
 
 type Options struct {
-	Review         *Review `json:"-"`
-	Now            time.Time
-	MaxAge         time.Duration
-	MaxAssignments int
+	// PreserveSoleFits prefers destinations that strand fewer sole-host
+	// candidates. Applies to queued hosts and equivalent single-host templates.
+	PreserveSoleFits bool    `json:"-"`
+	Review           *Review `json:"-"`
+	Now              time.Time
+	MaxAge           time.Duration
+	MaxAssignments   int
 }
 type Assignment struct {
 	Pool, Host string
@@ -403,13 +441,14 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 	}
 	global := Resources{}
 	hosts := map[string]Resources{}
+	heavy := map[string]int64{}
 	repos := map[string]Resources{}
 	pools := map[string]int64{}
 	poolResources := map[string]Resources{}
 	ids := map[string]bool{}
 	keys := []string{}
 	for id, h := range s.Hosts {
-		if id == "" || !valid(h.Budget) {
+		if id == "" || !valid(h.Budget) || h.HeavyCPU < 0 || h.HeavyMax < 0 || (h.HeavyCPU == 0) != (h.HeavyMax == 0) {
 			return Plan{}, ErrSnapshot
 		}
 	}
@@ -452,6 +491,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 		if !ok {
 			return Plan{}, ErrSnapshot
 		}
+		heavy[c.Host] += s.Hosts[c.Host].HeavyCharge(c.Resources)
 		if c.Pool != "" {
 			p, exists := s.Pools[c.Pool]
 			if !exists {
@@ -492,15 +532,22 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 			selected, host := "", ""
 			var best placementRank
 			soleHostDemand := map[string]int{}
+			var constrained map[string][]string
+			if opt.PreserveSoleFits && phase == 0 {
+				constrained = map[string][]string{}
+			}
 			var ranks map[string]placementRank
-			if opt.Review != nil && phase == 0 && len(out.Assignments) == 0 {
-				*opt.Review = Review{}
+			explain := opt.Review != nil && phase == 0 && len(out.Assignments) == 0
+			if explain || (constrained != nil && jobs != nil) {
 				ranks = map[string]placementRank{}
+			}
+			if explain {
+				*opt.Review = Review{}
 			}
 			for _, id := range keys {
 				p := s.Pools[id]
 				r := s.Repositories[p.Repository]
-				if ranks != nil {
+				if explain {
 					review := &CandidateReview{Idle: p.AvailableIdle}
 					(*opt.Review)[id] = review
 					block := func(reason string) { review.Reasons = append(review.Reasons, reason) }
@@ -524,17 +571,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 					}
 					if len(p.Hosts) == 1 {
 						h := p.Hosts[0]
-						if !s.Hosts[h].AcceptNew {
-							block("Host unavailable for new placements")
-						}
-						if !groupFits(id, h, p.Size) {
-							block("Group membership or shared ceiling")
-						}
-						for i, axis := range []string{"CPU", "memory", "storage", "runner slots"} {
-							if p.Size[i] > s.Hosts[h].Budget[i]-hosts[h][i] {
-								block("Host " + axis)
-							}
-						}
+						review.Reasons = append(review.Reasons, hostReasons(s.Hosts[h], hosts[h], heavy[h], p.Size, groupFits(id, h, p.Size))...)
 					}
 				}
 				if !profileFits(id) || (p.Budget != nil && !fits(poolResources[id], p.Size, *p.Budget)) || pools[id] >= p.MaxRunners || repos[p.Repository][3] >= r.MaxRunners || !fits(global, p.Size, s.Global) {
@@ -545,7 +582,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 				placement := ""
 				fitCount := 0
 				for _, h := range p.Hosts {
-					if s.Hosts[h].AcceptNew && groupFits(id, h, p.Size) && fits(hosts[h], p.Size, s.Hosts[h].Budget) {
+					if s.Hosts[h].AcceptNew && groupFits(id, h, p.Size) && s.Hosts[h].fits(hosts[h], heavy[h], p.Size) {
 						if placement == "" {
 							placement = h
 						}
@@ -575,6 +612,9 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 				}
 				if fitCount == 1 {
 					soleHostDemand[placement]++
+					if constrained != nil {
+						constrained[placement] = append(constrained[placement], id)
+					}
 				}
 				rank := placementRank{repo: p.Repository, priority: r.Priority, stockPriority: p.StockPriority, share: share(repos[p.Repository], s.Global, weight(r))}
 				if s.Groups != nil && len(s.Groups.Ranking) > 0 {
@@ -601,7 +641,15 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 					best = rank
 				}
 			}
-			if ranks != nil {
+			if selected != "" && constrained != nil && jobs != nil && len(s.Pools[selected].Hosts) == 1 {
+				var review Review
+				if explain {
+					review = *opt.Review
+				}
+				selected = preferTemplate(s, jobs, selected, ranks, constrained, hosts, heavy, review)
+				host = s.Pools[selected].Hosts[0]
+			}
+			if explain {
 				ordered := make([]string, 0, len(ranks))
 				for _, id := range keys {
 					if _, ok := ranks[id]; ok {
@@ -609,6 +657,11 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 					}
 				}
 				sort.SliceStable(ordered, func(i, j int) bool { return ranks[ordered[i]].precedes(ranks[ordered[j]]) })
+				// An equivalent template may have won the physical tie-break.
+				if i := slices.Index(ordered, selected); i > 0 {
+					copy(ordered[1:i+1], ordered[:i])
+					ordered[0] = selected
+				}
 				for i, id := range ordered {
 					(*opt.Review)[id].Rank = int64(i + 1)
 				}
@@ -628,7 +681,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 							group := s.Groups.ByPool[id]
 							sub := s.Groups.Subdivisions[id]
 							if group != "" && s.Groups.AllowsPool(id, h) && (sub == "" || fits(plannedByGroup[sub], p.Size, s.Groups.Remaining[sub])) && s.Hosts[h].AcceptNew &&
-								fits(hosts[h], p.Size, s.Hosts[h].Budget) {
+								s.Hosts[h].fits(hosts[h], heavy[h], p.Size) {
 								headroom := s.Groups.Remaining[group]
 								withoutRunnerCap := headroom
 								withoutRunnerCap[3] = p.Size[3]
@@ -644,18 +697,70 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 				break
 			}
 			p := s.Pools[selected]
+			// Match the winner before assessing losses. Its other candidate
+			// pools may no longer have any unmet demand. Paths computed here
+			// share the next round's cache and the same operation bound.
+			jobID := ""
+			if phase == 0 && jobs != nil {
+				jobID = jobs.consume(selected, queued, s.Pools)
+			} else {
+				demand[selected]--
+			}
 			// Pool/repository selection above is unchanged. Among fitting hosts
 			// for that selected pool, avoid hosts that are the sole current fit
 			// for demand-bearing pool candidates. These are not distinct job counts;
 			// candidate pools may overlap. Never move or discount existing charges.
 			// This bounded tie-break is not a maximum-packing guarantee.
+			var destinations map[string]HostReview
+			if constrained != nil && explain {
+				destinations = make(map[string]HostReview, len(p.Hosts))
+				(*opt.Review)[selected].Hosts = destinations
+			}
+			bestLoss := math.MaxInt
 			for _, candidate := range p.Hosts {
-				if !s.Hosts[candidate].AcceptNew || !groupFits(selected, candidate, p.Size) || !fits(hosts[candidate], p.Size, s.Hosts[candidate].Budget) {
+				target, used := s.Hosts[candidate], hosts[candidate]
+				allowed := groupFits(selected, candidate, p.Size)
+				if !target.AcceptNew || !allowed || !target.fits(used, heavy[candidate], p.Size) {
+					if destinations != nil {
+						destinations[candidate] = HostReview{Reasons: hostReasons(target, used, heavy[candidate], p.Size, allowed)}
+					}
 					continue
 				}
-				if soleHostDemand[candidate] < soleHostDemand[host] || (soleHostDemand[candidate] == soleHostDemand[host] && candidate < host) {
-					host = candidate
+				// Each constrained pool appears under only one host, so this
+				// lookahead adds at most one fit check per pool per round.
+				loss := 0
+				if len(constrained[candidate]) > 0 {
+					after, _ := add(used, p.Size) // already verified to fit
+					for _, other := range constrained[candidate] {
+						if other == selected {
+							continue
+						}
+						if jobs != nil && len(jobs.path(other)) == 0 {
+							if jobs.exhausted {
+								return Plan{}, ErrSnapshot
+							}
+							soleHostDemand[candidate]--
+							continue
+						}
+						if !target.fits(after, heavy[candidate]+target.HeavyCharge(p.Size), s.Pools[other].Size) {
+							loss++
+						}
+					}
 				}
+				if destinations != nil {
+					destinations[candidate] = HostReview{LostSoleFits: loss}
+				}
+				lessDemand := soleHostDemand[candidate] < soleHostDemand[host] ||
+					(soleHostDemand[candidate] == soleHostDemand[host] && candidate < host)
+				if constrained != nil && s.Restricted[candidate] != s.Restricted[host] {
+					lessDemand = !s.Restricted[candidate]
+				}
+				if loss < bestLoss || (loss == bestLoss && lessDemand) {
+					host, bestLoss = candidate, loss
+				}
+			}
+			if destinations != nil {
+				destinations[host] = HostReview{LostSoleFits: bestLoss, Selected: true}
 			}
 			if s.Groups != nil {
 				if weightedGroups {
@@ -677,15 +782,10 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 			}
 			global, _ = add(global, p.Size)
 			hosts[host], _ = add(hosts[host], p.Size)
+			heavy[host] += s.Hosts[host].HeavyCharge(p.Size)
 			repos[p.Repository], _ = add(repos[p.Repository], p.Size)
 			pools[selected]++
 			poolResources[selected], _ = add(poolResources[selected], p.Size)
-			jobID := ""
-			if phase == 0 && jobs != nil {
-				jobID = jobs.consume(selected, queued, s.Pools)
-			} else {
-				demand[selected]--
-			}
 			out.Assignments = append(out.Assignments, Assignment{Pool: selected, Host: host, JobID: jobID, Warm: phase == 1, Resources: p.Size})
 		}
 	}
@@ -696,4 +796,88 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 		out.runnerCapProposal = nil
 	}
 	return out, nil
+}
+
+func hostReasons(target Host, used Resources, heavy int64, size Resources, allowed bool) []string {
+	var reasons []string
+	if !target.AllowsHeavy(heavy, size) {
+		reasons = append(reasons, "Host heavy runner limit reached")
+	}
+	if !target.AcceptNew {
+		reasons = append(reasons, "Host unavailable for new placements")
+	}
+	if !allowed {
+		reasons = append(reasons, "Group membership or shared ceiling")
+	}
+	for i, axis := range []string{"CPU", "memory", "storage", "runner slots"} {
+		if size[i] > target.Budget[i]-used[i] {
+			reasons = append(reasons, "Host "+axis)
+		}
+	}
+	return reasons
+}
+
+// Commissioned lanes use separate single-host templates. Compare only
+// equally ranked, equally sized direct matches for the exact winning job.
+// Paths requiring reassignment retain the ordinary pool choice.
+func preferTemplate(s Snapshot, jobs *jobQueue, selected string, ranks map[string]placementRank, constrained map[string][]string, used map[string]Resources, heavy map[string]int64, review Review) string {
+	path := jobs.path(selected)
+	if len(path) != 1 {
+		return selected
+	}
+	row := path[0].row
+	p, best := s.Pools[selected], ranks[selected]
+	candidates := jobs.rows[row].Candidates
+	if len(candidates) < 2 {
+		return selected
+	}
+	bestLoss := math.MaxInt
+	losses := map[string]int{}
+	counted := map[string]bool{}
+	for _, id := range candidates {
+		other := s.Pools[id]
+		rank, ok := ranks[id]
+		if !ok || len(other.Hosts) != 1 || other.Repository != p.Repository || other.Size != p.Size || other.SizeProfile != p.SizeProfile || rank.precedes(best) || best.precedes(rank) {
+			continue
+		}
+		if next := jobs.path(id); len(next) != 1 || next[0].row != row {
+			continue
+		}
+		h := other.Hosts[0]
+		loss, seen := losses[h]
+		if !seen {
+			after, _ := add(used[h], p.Size)
+			for _, pool := range constrained[h] {
+				if s.Hosts[h].fits(after, heavy[h]+s.Hosts[h].HeavyCharge(p.Size), s.Pools[pool].Size) {
+					continue
+				}
+				// Alternative templates of this job alone create no independent
+				// demand. Count each pool at most once, even with several jobs.
+				if jobs.path(pool)[0].row != row || jobs.hasOtherDemand(pool, row) {
+					counted[pool] = true
+					loss++
+				}
+			}
+			losses[h] = loss
+		}
+		if counted[id] {
+			loss-- // The chosen pool itself is excluded from HostReview.
+		}
+		if review != nil {
+			review[id].Hosts = map[string]HostReview{h: {LostSoleFits: loss}}
+		}
+		if loss < bestLoss || loss == bestLoss && !s.Restricted[h] && s.Restricted[s.Pools[selected].Hosts[0]] {
+			bestLoss, selected = loss, id
+		}
+	}
+	return selected
+}
+
+func (q *jobQueue) hasOtherDemand(pool string, winner int) bool {
+	for _, row := range q.byPool[pool] {
+		if row != winner && !q.done[q.rows[row].ID] {
+			return true
+		}
+	}
+	return false
 }
