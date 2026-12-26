@@ -33,7 +33,7 @@ func (s *SQLiteStore) ReadBrokerPlanningState(ctx context.Context) (BrokerGrantS
 		if _, pending := state.PendingBirthPools[w.Pool]; !pending || w.charge.ID == "" {
 			continue
 		}
-		if !state.Allocated.addPoolCharge(w.Host, w.Pool, w.charge.Resources) {
+		if !state.Allocated.addPoolCharge(state.Config, w.Host, w.Pool, w.charge.Resources) {
 			return BrokerGrantState{}, nil, ErrDenied
 		}
 		charges = append(charges, w.charge)
@@ -54,7 +54,7 @@ func (s *SQLiteStore) readBrokerPlanningState(ctx context.Context, lanes *[]Lane
 	// in the same SQLite transaction, including grant-origin/history checks.
 	total := Allocations{HostPools: map[string]map[string]Resources{}, Hosts: map[string]Resources{}, Pools: map[string]Resources{}}
 	for _, c := range charges {
-		if !total.addPoolCharge(c.Host, c.Pool, c.Resources) {
+		if !total.addPoolCharge(state.Config, c.Host, c.Pool, c.Resources) {
 			return BrokerGrantState{}, nil, errors.New("planning charge overflow")
 		}
 	}
@@ -78,7 +78,7 @@ func (s *SQLiteStore) readBrokerPlanningState(ctx context.Context, lanes *[]Lane
 		return BrokerGrantState{}, nil, errors.New("transactional planning accounting mismatch")
 	}
 	for _, p := range state.DirPreparations {
-		if !state.Allocated.addPoolCharge(p.Host, p.Pool, p.Size) {
+		if !state.Allocated.addPoolCharge(state.Config, p.Host, p.Pool, p.Size) {
 			return BrokerGrantState{}, nil, ErrDenied
 		}
 		charges = append(charges, BrokerPlanningCharge{"preparation:" + p.ID, p.Host, p.Pool, p.Size})
@@ -123,7 +123,7 @@ func brokerPlanningCharges(s BrokerGrantState) ([]BrokerPlanningCharge, error) {
 		// an unused grant; consumed grants are counted through reservations.
 		g := grant.Spec
 		charges = append(charges, BrokerPlanningCharge{"grant:" + grant.ID, g.Host, g.Authority.PoolID, g.Resources})
-		if !expected.addPoolCharge(g.Host, g.Authority.PoolID, g.Resources) {
+		if !expected.addPoolCharge(s.Config, g.Host, g.Authority.PoolID, g.Resources) {
 			return nil, errors.New("planning grant overflow")
 		}
 	}
@@ -140,7 +140,7 @@ func brokerPlanningCharges(s BrokerGrantState) ([]BrokerPlanningCharge, error) {
 		if _, ok := s.Config.Pools[charge.Pool]; !ok {
 			return nil, errors.New("planning charge pool unavailable")
 		}
-		if !actual.addPoolCharge(charge.Host, charge.Pool, charge.Resources) {
+		if !actual.addPoolCharge(s.Config, charge.Host, charge.Pool, charge.Resources) {
 			return nil, errors.New("planning charge overflow")
 		}
 	}
@@ -224,7 +224,7 @@ func (s *SQLiteStore) ReadNewLanePlanningState(ctx context.Context) (BrokerGrant
 	}
 	for _, w := range work {
 		if c := w.charge; c.ID != "" {
-			if !state.Allocated.addPoolCharge(c.Host, c.Pool, c.Resources) {
+			if !state.Allocated.addPoolCharge(state.Config, c.Host, c.Pool, c.Resources) {
 				return BrokerGrantState{}, nil, nil, ErrDenied
 			}
 			charges = append(charges, c)
@@ -263,7 +263,7 @@ func (s *SQLiteStore) ReadConcurrentDirGrantPlan(ctx context.Context, routes []G
 			state.ReadyDirCharges = append(state.ReadyDirCharges, w.charge)
 			continue
 		}
-		if !state.Allocated.addPoolCharge(w.Host, w.Pool, w.charge.Resources) {
+		if !state.Allocated.addPoolCharge(state.Config, w.Host, w.Pool, w.charge.Resources) {
 			return BrokerGrantState{}, nil, nil, ErrDenied
 		}
 		charges = append(charges, w.charge)
@@ -285,6 +285,7 @@ func (s BrokerGrantState) WithReadyDirCharges(ready map[string]int64, charges []
 	if a.Hosts == nil || a.Pools == nil {
 		return BrokerGrantState{}, nil, ErrDenied
 	}
+	a.Heavy = maps.Clone(a.Heavy)
 	a.Hosts = maps.Clone(a.Hosts)
 	a.Pools = maps.Clone(a.Pools)
 	a.HostPools = maps.Clone(a.HostPools)
@@ -295,7 +296,7 @@ func (s BrokerGrantState) WithReadyDirCharges(ready map[string]int64, charges []
 	out := make([]BrokerPlanningCharge, len(charges), len(charges)+len(ready))
 	copy(out, charges)
 	for _, c := range s.ReadyDirCharges {
-		if ready[c.Pool] <= 0 || seen[c.Pool] || c.Resources.Runners != 1 || c.Resources.CPU <= 0 || c.Resources.RAM <= 0 || c.Resources.Disk <= 0 || !a.addPoolCharge(c.Host, c.Pool, c.Resources) {
+		if ready[c.Pool] <= 0 || seen[c.Pool] || c.Resources.Runners != 1 || c.Resources.CPU <= 0 || c.Resources.RAM <= 0 || c.Resources.Disk <= 0 || !a.addPoolCharge(s.Config, c.Host, c.Pool, c.Resources) {
 			return BrokerGrantState{}, nil, ErrDenied
 		}
 		seen[c.Pool] = true

@@ -20,6 +20,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/runnercpu"
 	"golang.org/x/sys/unix"
 )
 
@@ -257,6 +258,13 @@ func (c *GuardedDirClient) CheckDispatchAttachment(ctx context.Context, runner s
 		return ErrNative
 	}
 	if c.attachmentLive != nil {
+		if c.transport == nil {
+			return ErrNative
+		}
+		a := c.daemon.Allocation
+		if c.transport.policy.spec.Pools[a.GARMPoolID].RequireDIRQuota && !runnercpu.CheckCapsule(a.BootID, a.GARMPoolID, c.daemon.CgroupRoot, true) {
+			return ErrNative
+		}
 		return c.attachmentLive(ctx, runner)
 	}
 	return nil
@@ -292,6 +300,9 @@ func PrepareGuardedDir(policy Policy, original nativeidentity.DirAllocation, a A
 		return Prepared{}, ErrPolicy
 	}
 	capsule := original.StorageLayout == nativeidentity.DirCapsuleLayout
+	if policy.spec.Pools[a.Pool].RequireDIRQuota && !capsule {
+		return Prepared{}, ErrPolicy
+	}
 	if image := policy.spec.Pools[a.Pool].ProtectedImage; image != nil && image.Layout != nil && !capsule {
 		// Reject the wrong topology before the writer can dispatch CREATE.
 		return Prepared{}, ErrPolicy

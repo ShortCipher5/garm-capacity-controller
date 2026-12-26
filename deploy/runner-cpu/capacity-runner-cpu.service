@@ -1,0 +1,22 @@
+[Unit]
+Description=Approved runner-only CPU quota control
+ConditionPathExists=/etc/garm-capacity/runner-cpu.json
+ConditionPathExists=/sys/fs/cgroup/garmrunners.slice/cpu.max
+
+[Service]
+Type=simple
+Environment=GARM_RUNNER_CPU_ENABLED=0
+ExecStart=/usr/local/libexec/capacity-runner-cpu
+StateDirectory=garm-runner-cpu
+StateDirectoryMode=0755
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateNetwork=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/sys/fs/cgroup/garmrunners.slice/cpu.max
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+Restart=on-abnormal
+RestartSec=30

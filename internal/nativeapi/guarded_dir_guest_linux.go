@@ -14,6 +14,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecapsule"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/remotedisktelemetry"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/runnercpu"
 )
 
 // ObserveGuardedDirPreStart binds authenticated CREATE to the first exact
@@ -98,7 +99,7 @@ func (c *GuardedDirClient) ObserveGuardedDirStart(ctx context.Context, p Prepare
 		return zero, ErrNative
 	}
 	held, err := nativecapsule.ObserveGuardedDirGuestPID(ctx, c.daemon.PID, pid, pre.Allocation.DomainID, p.name,
-		nativeboundary.Limits{MemoryBytes: p.allocation.RAM * (1 << 20), CPUMilli: p.allocation.CPU, Tasks: 4096}, c.scope, c.daemon.CgroupRoot)
+		nativeboundary.Limits{MemoryBytes: p.allocation.RAM * (1 << 20), CPUMilli: p.allocation.CPU, Tasks: 4096}, c.scope, c.daemon.CgroupRoot, p.pool.GuestCPU)
 	if err != nil {
 		return zero, ErrNative
 	}
@@ -106,7 +107,7 @@ func (c *GuardedDirClient) ObserveGuardedDirStart(ctx context.Context, p Prepare
 	original := nativeidentity.DirIncarnation{PreStart: pre, StartClaim: claim, StartOperation: start.OperationID(),
 		RootGeneration: generation, PIDNamespaceInode: held.PIDNamespaceInode(), CgroupInode: held.CgroupInode()}
 	if err != nil || resource != after || generation != nextGen || pid != nextPID || !original.Valid() ||
-		held.VerifyRunning(ctx, nextPID) != nil {
+		held.VerifyRunning(ctx, nextPID) != nil || !c.quotaPresent(p) {
 		held.Close()
 		return zero, ErrNative
 	}
@@ -225,7 +226,7 @@ func (p DirProcessTerminal) Attest(challenge string, signer ed25519.PrivateKey) 
 // VerifyGuardedDirRunning relies on a retained kernel identity from START.
 // It cannot acquire a new process by the same Incus name.
 func (c *GuardedDirClient) VerifyGuardedDirRunning(ctx context.Context, p Prepared, guest GuardedDirGuest) error {
-	if c == nil || !c.exactPrepared(p) || guest.owner != c || c.scope(ctx) != nil {
+	if c == nil || !c.exactPrepared(p) || guest.owner != c || c.scope(ctx) != nil || !c.quotaPresent(p) || guest.kernel.VerifyGuestBudget() != nil {
 		return ErrNative
 	}
 	i := guest.original
@@ -280,4 +281,9 @@ func (c *GuardedDirClient) SubmitGuardedDirStagedRetirement(ctx context.Context,
 		err = ErrNative
 	}
 	return result, err
+}
+
+func (c *GuardedDirClient) quotaPresent(p Prepared) bool {
+	a := c.daemon.Allocation
+	return !p.pool.RequireDIRQuota || runnercpu.CheckCapsule(a.BootID, a.GARMPoolID, c.daemon.CgroupRoot, false)
 }
