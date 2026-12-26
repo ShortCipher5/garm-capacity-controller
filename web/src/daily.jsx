@@ -1,3 +1,4 @@
+import {useWorkflowReview} from "./workflow-review.jsx";
 import {jobKey,fresh} from "./shift.js";
 import {retainRoutes,compareOriginals,drainImpact} from "./withdrawal.js";
 import {WithdrawalReadback,DrainTimeline} from "./withdrawal.jsx";
@@ -98,9 +99,9 @@ function ServerMetrics({data,hosts,options,read,percent,interrupted,cycle}){
     await Promise.all(Array.from({length:4},next));
     if(active.current===op){setView({data,samples});setBusy(false);}
   }
-  return <article className="daily-card" id="daily-servers">
+  return <article className="daily-card" id="daily-servers" tabIndex={-1}>
     <div className="daily-title"><h2>Server utilization</h2><button type="button" className="quiet" onClick={load} disabled={busy||!read||!hosts.length||interrupted}>{busy?"Reading…":"Read server metrics"}</button></div>
-    <div className="table-wrap"><table><thead><tr>{["Server","CPU","RAM","Root disk","Charged"].map(t=><th style={{whiteSpace:"nowrap"}} key={t}>{t}</th>)}</tr></thead>
+    <div className="table-wrap" tabIndex={0} role="region" aria-label="Server utilization and charged slots"><table><thead><tr>{["Server","CPU","RAM","Root disk","Charged"].map(t=><th style={{whiteSpace:"nowrap"}} key={t}>{t}</th>)}</tr></thead>
     <tbody>{hosts.map(h=>{
       const samples=!interrupted&&view?.data===data?view.samples.get(h.id):null;
       const os=samples?.at(-1)?.os;
@@ -214,6 +215,7 @@ function Impact({scopes,readRepositoryLifecycle,readHostLifecycle,hosts,scaling,
 }
 
 export function Daily({scopes,onHandoff,readRepositoryLifecycle,readHostLifecycle,refresh,data,hosts,activity,scaling,read,settings,interrupted,history,cycle=0}){
+  const review=useWorkflowReview();
   const [phase,setPhase]=useState("queued");
   const jobs=activity?.rows||[];
   const queued=jobs.filter(j=>j.state==="queued");
@@ -254,17 +256,18 @@ export function Daily({scopes,onHandoff,readRepositoryLifecycle,readHostLifecycl
       Review · {[...alerts,held?held+" held":null,healthy<hosts.length?"Check host observations":null,data.guarded_inventory_hold?"Inventory paused":null].filter(Boolean).join(" · ")} →</a>:null}
     <Incidents data={data} refresh={refresh}/>
     <div className="daily-grid">
-      <article className="daily-card" id="daily-jobs">
+      <article className="daily-card" id="daily-jobs" tabIndex={-1}>
         <div className="daily-title"><h2>{phase==="queued"?"Waiting for runners":"Running jobs"}</h2>
           <select aria-label="Job phase" value={phase} onChange={e=>setPhase(e.target.value)}><option value="queued">Queued</option><option value="running">Running</option></select></div>
         {!shown.length&&<p>{activity?"None reported in this observation. Other jobs may exist.":"No current job observation."} <a href="#jobs">Inspect job timing</a></p>}
         <div className="job-list">{shown.map(j=>{
           const decisions=matchWait(j,waits,jobs);
           return <div key={JSON.stringify(jobKey(j))}><strong>Job {j.job} · {elapsed(j.span)}</strong><small>{j.source} · repo {j.repo} / workflow {j.workflow} · run {j.run} #{j.attempt}</small>
+            {phase==="queued"&&review&&<button type="button" className="quiet" onClick={e=>review.investigate(j,e.currentTarget)}>Investigate job {j.job}</button>}
             {phase==="queued"&&data.observations_available&&<a href="#observation-review" onClick={()=>window.dispatchEvent(new CustomEvent("review-observations",{detail:{repository:j.repo,job_id:j.job,workflow:j.workflow,run_id:j.run,attempt:j.attempt}}))}>Review scheduling evidence for job {j.job}</a>}
             {phase==="queued"&&(!decisions.length?<p>Cause unverified. <a href="#scaling-limits">Check workflow authorization, pool availability and priority.</a></p>:
               decisions.map(w=>{
-                const route=options.find(o=>o.id===w.host&&o.p.pool_id===w.pool)
+                const route=options.find(o=>o.id===w.host&&o.p.pool_id===w.pool&&o.repo.repository_id===j.repo)
                 return <div key={w.operation_id}><p>{w.host} · {clock(w.observed_at)} · {describeWait(w.reason)} <a href={"#wait-"+w.operation_id} onClick={()=>{const el=document.getElementById("wait-"+w.operation_id);if(el instanceof HTMLDetailsElement)el.open=true}}>Check recorded decision</a></p>
                 <details><summary>Check current constraints</summary>
                   {route?<p>{route.p.size_profile||"Unknown profile"} · {route.repo.live_allocated_runners} of {route.repo.controller_max_runners} repository slots charged · weight {route.repo.controller_weight??"unknown"} · {route.fit===null?route.reasons.join(" · "):"Budget fits up to "+route.fit+". Verify approval and demand."}</p>:<p>No current matching pool and host. Refresh capacity and verify registration.</p>}

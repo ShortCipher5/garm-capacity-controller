@@ -1,9 +1,10 @@
+import {ReviewReturn} from "./workflow-review.jsx";
 import {NativeRetirementStatus} from "./native-retirement-status.jsx";
 import React from 'react';
 import {stateGuidance, hostPauseReasons, drainView} from './lifecycle.js';
 export function Lifecycle({data,readRetirementStatus}) {
  const rows=Object.entries(data.states).filter(([,count])=>count>0).sort(([a],[b])=>a.localeCompare(b));
- return <section id="lifecycle" aria-labelledby="lifecycle-title"><h2 id="lifecycle-title">Lifecycle attention</h2><div className="card">
+ return <section id="lifecycle" aria-labelledby="lifecycle-title"><h2 id="lifecycle-title">Lifecycle attention</h2><ReviewReturn/><div className="card">
  <p>Recorded snapshot at {new Date(data.observed_at).toLocaleString()}. Use Refresh snapshot above to reload. This is not live GitHub job status, an operation queue, or proof that the automatic allocator is running.</p>
  <p>Pending and uncertain outcomes require reconciliation, not a new request. This panel cannot retry work, enable runtime, drain runners or release capacity.</p>
  {readRetirementStatus && <NativeRetirementStatus read={readRetirementStatus}/>}

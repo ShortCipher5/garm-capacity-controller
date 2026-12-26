@@ -1,3 +1,4 @@
+import {ReviewReturn} from "./workflow-review.jsx";
 import {checkListing,checkRegistration} from "./repository-journey.js";
 import {PolicyReceipt,pendingPolicyRequest,rememberPolicyRequest,newFleetOperationID} from "./policy-receipt.jsx";
 import {PrivatePlan} from "./private-plan.jsx";
@@ -155,7 +156,7 @@ export function BrokerPolicy({ readCatalog, scenario, fleetGeneration, fleetCons
       setConflict(e instanceof PolicyConflict);setUncertain(e instanceof PolicyConflict?"":e.operationId||"readback");setMessage(e.message);setComparisonStale(true);}}
     finally{clearTimeout(timer);active.current=null;if(token.current)token.current.value='';if(alive.current)setBusy(false);}
   }
-  return <section id="broker-policy"><h2>Repository capacity policy</h2><div className="card">
+  return <section id="broker-policy"><h2>Repository capacity policy</h2><ReviewReturn/><div className="card">
     <p>Saved allocation inputs, not an activation switch. The grant planner consumes saved policy only when its separate runtime prerequisites permit. Saving alone does not enroll pools, reserve capacity, drain runners or change existing charges.</p>
     <p>If the deployment enables managed saved-cap reconciliation, saving a lower positive pool cap may asynchronously lower that GARM pool maximum. It never raises the maximum; zero caps and values below current idle minimums are skipped. <a href="#garm-management">Read actual reconciler status and journal</a> before relying on remote changes. This policy page alone cannot establish whether the service is configured or running.</p>
     <details><summary>Scheduling rules</summary><p>Higher priority repositories receive available capacity first. Jobs waiting 30 minutes take precedence in queue order when they fit. Equal priority uses weighted fair sharing. Equal fairness uses weight 1. Caps are ceilings, not guarantees; zero means no new capacity. Warm idle is a soft spare-runner target per pool. Pool ownership is not yet verified here.</p></details>
