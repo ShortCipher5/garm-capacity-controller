@@ -1,5 +1,7 @@
 # Garm Capacity Controller
 
+See the [current integration review and outstanding evidence](docs/integration-review.md) for the merged source, synthetic results and remaining site decisions.
+
 For the installed boundary, see [CJ’s commissioning checklist and lifecycle evidence](docs/commissioning-handoff.md). The #907 closure leaves witnessed acceptance outstanding.
 
 A lightweight Go control plane **above [Garm](https://github.com/cloudbase/garm)** for GitHub Actions runners on multiple [Incus](https://linuxcontainers.org/incus/) hosts, with a React management view and durable SQLite capacity ledger.
