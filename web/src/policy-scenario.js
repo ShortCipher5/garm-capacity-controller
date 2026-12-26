@@ -30,8 +30,9 @@ export function reapply(policy,changes){
   for(const change of changes){
     const [type,id,part]=change.path;
     const parent=byId(next[type],id);
+    if(!parent)throw Error("Resource no longer present");
     const target=!part?parent:type==="groups"&&part==="limit"?parent?.limit:byId(parent?.pools,part);
-    if(!target||!change.canApply)throw Error("Review removed or new resources separately.");
+    if(!target||!change.canApply||!equal(target[change.field],change.current))throw Error("Review removed or new resources separately.");
     if(change.after===undefined)delete target[change.field];
     else target[change.field]=change.after;
   }
@@ -75,6 +76,10 @@ export function replay(policy,observation,demand){
       const size={...p?.size_profile_resources,runners:1};
       const membership=(policy.groups||[]).filter(g=>g.pools.includes(pool)||g.repositories.includes(r?.id));
       const outer=membership.find(g=>!g.parent_id);
+      const currentGroups=groups.filter(g=>g.pools?.includes(pool));
+      if(!outer || currentGroups.length!==membership.length ||
+        currentGroups.some(g=>!membership.some(m=>m.id===g.id && (m.parent_id||"")===(g.parent_id||""))))
+        reasons.push("Membership changed · refresh commissioned routes");
       const keys=["global","h"+host,"p"+pool,...membership.map(g=>"g"+g.id)];
       if(!r||!p||!profile||!p.upstream_garm?.enabled||p.upstream_state!=="observed")reasons.push("Missing or inactive pool");
       if(membership.some(g=>!g.hosts.includes(host))||!byId(hosts,host))reasons.push("Ineligible host");
@@ -97,7 +102,7 @@ export function replay(policy,observation,demand){
         if(!Number.isSafeInteger(charge)||!Number.isSafeInteger(limit)||!Number.isSafeInteger(size[dim])||size[dim]<=0)reasons.push("Incomplete resource evidence");
         else if(limit-charge<size[dim])reasons.push((k==="global"?"Fleet":k[0]==="g"?"Group":k[0]==="p"?"Pool":"Host")+" "+dim);
       }
-      return {...item,reasons:[...new Set(reasons)],size,keys,repo:r?.id,aged:priorities&&age>=1800,groupPriority:outer?.priority||0,
+      return {...item,group:outer?.id,groupWeight:outer?.weight||0,dominant:share(used.get("r"+r?.id)||{},global.budget,1),reasons:[...new Set(reasons)],size,keys,repo:r?.id,aged:priorities&&age>=1800,groupPriority:outer?.priority||0,
         groupShare:weighted&&outer?share(used.get("g"+outer.id)||{},global.budget,outer.weight):0,
         priority:r?.priority||0,share:share(used.get("r"+r?.id)||{},global.budget,r?.weight),native:p?.upstream_garm?.priority||0};
     });
