@@ -296,3 +296,5 @@ journals for reconciliation. Keep external fences current under the existing
 rollback procedure. An unresolved legacy operation requires original physical
 evidence; changing a row to released or guessing its current profile would
 invalidate the budget.
+
+See the [original runner and interruption review](original-runner-review.md) for the first-birth trace, cancellation boundaries and operator readback.

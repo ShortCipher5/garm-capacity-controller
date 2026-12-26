@@ -67,6 +67,9 @@ type LaneState struct {
 	// commissioning, ready, held, sealed.
 	Phase      string `json:"phase"`
 	HoldReason string `json:"hold_reason,omitempty"`
+	// Only a classified effect failure, never the raw RPC error. Optional for
+	// existing journals. An exhausted retry budget must not erase the cause.
+	LastEffectFailure string `json:"last_effect_failure,omitempty"`
 	// HoldPhase is the phase a held lane resumes from; empty when running.
 	HoldPhase string                     `json:"hold_phase,omitempty"`
 	Records   map[string]json.RawMessage `json:"records,omitempty"`
@@ -78,6 +81,8 @@ type LaneState struct {
 
 func (s LaneState) terminalReady() bool { return s.Phase == "ready" }
 
+const SuccessorAdmissionRequired = "successor_admission_required"
+
 // Classified hold errors returned by effects. The provisioner persists the
 // class; resume policy is per class (see contract in
 // docs/unattended-replenishment-916.md).
@@ -88,6 +93,12 @@ type HoldError struct {
 
 func (e HoldError) Error() string { return fmt.Sprintf("%s: %v", e.Class, e.Err) }
 func (e HoldError) Unwrap() error { return e.Err }
+
+// beforeMutation marks only a local read that failed before an effect was
+// sent. A failed mutation RPC must never acquire this classification.
+type beforeMutation struct{ HoldError }
+
+func (e beforeMutation) Unwrap() error { return e.HoldError }
 
 func Classify(err error) string {
 	if errors.Is(err, admission.ErrDirLaneUpgradeRequired) {
@@ -278,19 +289,25 @@ func (p *Provisioner) Drive(ctx context.Context, key LaneKey) (LaneState, error)
 			return p.hold(lk, st, "retry_budget_exhausted")
 		}
 		// Persist the exact work and attempt before the effect can commit.
+		st.LastEffectFailure = ""
 		st.Attempts[phase.name]++
 		if err := writeLane(lk, st); err != nil {
 			return st, err
 		}
 		rec, err := phase.run()
 		if err != nil {
-			if phase.name == "reserving" && (Classify(err) == "capacity_in_flight" || Classify(err) == "lane_plan_changed") {
-				// An authoritative refusal made no claim. Re-evaluate the queue
-				// when headroom returns, without exhausting the retry budget.
-				st.Demand = nil
+			st.LastEffectFailure = Classify(err)
+			_, unsent := err.(beforeMutation)
+			definiteRefusal := phase.name == "reserving" && (st.LastEffectFailure == SuccessorAdmissionRequired || st.LastEffectFailure == "capacity_in_flight" || st.LastEffectFailure == "lane_plan_changed")
+			if unsent || definiteRefusal {
+				// Refund only this definite pre-mutation refusal. Preserve an
+				// older uncertain attempt and the exact demand it identifies.
 				st.Attempts[phase.name]--
+				if phase.name == "reserving" && st.Attempts[phase.name] == 0 {
+					st.Demand = nil
+				}
 			}
-			return p.hold(lk, st, Classify(err))
+			return p.hold(lk, st, st.LastEffectFailure)
 		}
 		st.Records[phase.name] = rec
 		st.Phase = phase.next

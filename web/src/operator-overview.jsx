@@ -176,11 +176,34 @@ function PreparationSummary({rows}) {
   </section>;
 }
 
-const laneStatus = {
-  reserved: "Capacity reserved. The writer is waiting for the allocation and grant to be matched.",
-  consumed: "Allocation charged. Capacity stays in use through verified retirement.",
-  released: "The original retirement returned capacity to the shared budget.",
+const laneProgress = {
+  reserved: ["Capacity reserved", "The provisioner operator should match the original journal to the writer reservation and check attachment before any retry."],
+  grant: ["Grant linked", "The allocator operator should check the exact grant and stock CREATE receipt. No launch is confirmed by this grant."],
+  create: ["Stock request charged", "The provider operator should read back the original CREATE and START operations. A missing reply cannot establish failure."],
+  started: ["Runner start recorded", "The workflow observer should match the runner to this job attempt. Assignment remains unconfirmed."],
+  assigned: ["Assignment observed", "The workflow observer should obtain the terminal event for this runner and attempt."],
+  completed: ["Completion observed", "The host custodian should verify original deletion and storage retirement, then check the writer release receipt."],
+  conflict: ["Conflicting original evidence", "The writer operator should reconcile the original assignment, host and stock records before any further action."],
 };
+
+function LaneProgress({lane}) {
+  const released = lane.state === "released";
+  const matched = released && lane.release?.receipt_sha256 && lane.release?.release_id;
+  const stage = lane.observed_stage || (lane.state === "reserved" ? "reserved" : "");
+  const [label, action] = Object.hasOwn(laneProgress, stage) ? laneProgress[stage] :
+    ["Stage unavailable", "The writer operator should inspect the original request and reconcile the current charge."];
+  return <>
+    <p><strong>{label}</strong>{lane.runner_id && <> · Runner {lane.runner_id}</>}</p>
+    {lane.reservation_operation && <p>Reservation operation <code>{lane.reservation_operation}</code></p>}
+    {lane.stock_request_key && <p>Stock request <code>{lane.stock_request_key}</code></p>}
+    {lane.original_sha256 && <p>Original runner <code>{lane.original_sha256}</code></p>}
+    {released ? <p>{matched
+      ? "The writer recorded a verified release. The provisioner operator should confirm the journal seal and refresh the eligible queue."
+      : "Release recorded without a matching receipt in this view. The writer operator should verify the retained release before inferring usable capacity."}</p>
+      : <p>{action} Queue withdrawal or cancellation alone cannot release the original. Keep its charge until verified retirement.</p>}
+    {released && stage === "conflict" && <p>{action}</p>}
+  </>;
+}
 
 function originalSize(size) {
   if (![size?.cpu_millis, size?.ram_mib, size?.disk_mib].every(n => Number.isSafeInteger(n) && n > 0)) return "Original size unavailable";
@@ -228,9 +251,10 @@ export function FleetSummary({ data, historyAvailable, activity }) {
         <li key={host + JSON.stringify(size)}><strong>{host}</strong> · {originalSize(size)} · {reserved} reserved · {consumed} charged to grants or runners</li>)}</ul>
     </section>}
     {Array.isArray(summary?.recent_lanes) && <details><summary>Recent allocation receipts</summary>
+      <p>Latest 20 reservations in this snapshot. Earlier requests can still hold capacity. Compare live totals and the original journal after reconnecting.</p>
       {summary.recent_lanes.length === 0 ? <p>No unattended allocations recorded.</p> : <ul>
         {summary.recent_lanes.map(lane => <li key={lane.request_key}><strong>Job {lane.job_id} · {lane.host}</strong>
-          <p>{Object.hasOwn(laneStatus,lane.state) ? laneStatus[lane.state] : "Outcome unavailable."}</p>
+          <LaneProgress lane={lane}/>
           <p>{originalSize(lane.size)}</p>
           <p>Requested pool {lane.pool} · Workflow {lane.workflow_id}</p>
           <p>Original request <code>{lane.request_key}</code></p>
