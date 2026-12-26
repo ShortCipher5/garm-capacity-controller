@@ -27,7 +27,8 @@ export function BrokerPolicy({ scenario, fleetGeneration, fleetConsole, verified
   },[dirty]);
   const retained=assigned.filter(a=>view?.policy.groups?.some(g=>g.id===a.group&&g.pools.includes(a.pool)));
   const staleLinks=retained.filter(a=>!plan.includes(a.origin)||!view.policy.repositories.some(r=>r.id===a.origin.registration&&r.pools.some(p=>p.id===a.pool)));
-  async function compare(){
+  const reviewPanel=useRef(null);
+  async function compare(openReview=false){
     if(active.current||checking||(blocked&&!conflict))return;
     setChecking(true);setCurrent(null);
     try{
@@ -37,7 +38,14 @@ export function BrokerPolicy({ scenario, fleetGeneration, fleetConsole, verified
         setConflict(false);setBlocked(true);setComparisonStale(true);setCurrent(next);
         if(token.current)token.current.value="";
       }else if(conflict)setMessage("Conflict still unresolved. Check the latest revision before another edit.");
-      else setMessage("Saved revision still matches. Check the scenario and review changes.");
+      else {
+        setComparisonStale(false);
+        setMessage("Saved revision still matches. Check the scenario and review changes.");
+        if(openReview===true){
+          const panel=reviewPanel.current?.querySelector("details");
+          if(panel){panel.open=true;panel.querySelector("summary")?.focus();}
+        }
+      }
     }catch{setMessage("Unable to check revision. Keep this draft and retry.");}
     finally{if(alive.current)setChecking(false);}
   }
@@ -62,7 +70,22 @@ export function BrokerPolicy({ scenario, fleetGeneration, fleetConsole, verified
     catch (error) { setMessage(error.message); if (token.current) token.current.value = ''; return; }
     const controller=new AbortController();active.current=controller;setBusy(true);setBlocked(true);setComparisonStale(true);
     const timer=setTimeout(()=>controller.abort(),15000);
-    try{await saveBrokerPolicy(credential,view.policy,{signal:controller.signal, fleetGeneration});if(alive.current)setMessage('Capacity policy saved. If the managed cap reconciler is enabled, lower positive pool caps may asynchronously reduce GARM maxima. No runner drain or capacity release is implied. Reload before further edits.');}
+    try{
+      let next;
+      try{next=await readPolicy();}
+      catch{
+        if(alive.current){setMessage("Could not recheck the saved revision. Draft preserved. Nothing submitted.");setBlocked(false);}
+        return;
+      }
+      if(!alive.current)return;
+      if(controller.signal.aborted){
+        setBlocked(false);setMessage("Source check timed out. Nothing submitted. Check the revision again.");return;
+      }
+      if(next.policy.revision!==savedPolicy.revision){
+        setCurrent(next);setMessage("Revision changed. Compare the saved ceiling and local edits. Nothing submitted.");return;
+      }
+      if(!next.writes_enabled){setMessage("Write access changed. Nothing submitted. Keep this draft for review.");return;}
+      await saveBrokerPolicy(credential,view.policy,{signal:controller.signal, fleetGeneration});if(alive.current)setMessage('Capacity policy saved. If the managed cap reconciler is enabled, lower positive pool caps may asynchronously reduce GARM maxima. No runner drain or capacity release is implied. Reload before further edits.');}
     catch(e){if(alive.current){setConflict(e instanceof PolicyConflict);setMessage(e.message);setComparisonStale(true);}}
     finally{clearTimeout(timer);active.current=null;if(token.current)token.current.value='';if(alive.current)setBusy(false);}
   }
@@ -78,7 +101,7 @@ export function BrokerPolicy({ scenario, fleetGeneration, fleetConsole, verified
     }}/>}
     {view&&<BrokerStatus status={view.status} stale={comparisonStale} />}
     {readPlan && <AllocatorPlan readPlan={readPlan} policyRevision={savedPolicy?.revision} ledgerSequence={view?.status?.sequence} policyStale={comparisonStale} />}
-    {view&&<form onSubmit={save}>{!view.writes_enabled&&<p>Read-only mode: explore unsaved changes locally. No save is available. Allocation previews still use saved policy, not this draft.</p>}<p>Last loaded revision {savedPolicy?.revision}{comparisonStale ? ' (not verified as current; reload required)' : ''}</p><fieldset disabled={busy||blocked}>
+    {view&&<form onSubmit={save}>{!view.writes_enabled&&<p>Read-only mode: explore unsaved changes locally. No save is available. Allocation previews still use saved policy, not this draft.</p>}<p>Last loaded revision {savedPolicy?.revision}{comparisonStale ? ' (not verified as current; reload required)' : ''}</p><fieldset disabled={busy||blocked||checking}>
       {commissioned
         ? <p>The active writer uses commissioned repository, pool and server assignments. You can edit priorities, weights, caps, shared group ceilings and per-size limits, and create, edit or remove scaling groups within commissioned groups. Membership changes require fresh inventory and zero retained charges on affected hosts and pools. To enroll an additional server, repository or pool, create a new outer group, or detach a drained scope, open <a href="#garm-management">Repositories → Commissioned pools</a>.</p>
         : verifiedNativeLinks ? <p>Review the native registration in Add Server, then open <a href="#garm-management">Repository lifecycle</a> to link its verified pool.</p> : <RegisteredPools read={readGarm} policy={view.policy} disabled={busy||blocked} onAdd={repositories=>edit(()=>repositories)}/>}
@@ -116,11 +139,11 @@ export function BrokerPolicy({ scenario, fleetGeneration, fleetConsole, verified
       </div>;})}
       <button type="button" disabled={fixedAssignments} onClick={()=>edit(rows=>[...rows,{id:'',weight:1,max_runners:0,pools:[]}])}>Add repository</button>
       <ServerGroups onAssigned={added=>setAssigned(prev=>[...prev.filter(a=>!added.some(b=>b.group===a.group&&b.pool===a.pool)),...added])} commissioned={commissioned} view={view} savedPolicy={savedPolicy} stale={comparisonStale} change={groups=>{setMessage('');setView(v=>({...v,policy:{...v.policy,groups}}));}}/>
-      {scenario&&<Scenario {...scenario} base={savedPolicy} draft={view.policy}/>}
+      {scenario&&<Scenario {...scenario} review={readPolicy?compare:null} checking={checking} base={savedPolicy} draft={view.policy}/>}
       {retained.length>0&&<section><h3>Selected assignments still in this draft</h3>
         {retained.map(a=><p key={a.group+a.pool}>{a.origin.owner}/{a.origin.name} · {a.pool} → {a.group} · {staleLinks.includes(a)?"Selection changed. Uncheck this pool, verify the link again and explicitly reassign it.":"Matched to current checklist"}</p>)}
         <p>Other membership edits are preserved. Check current commissioning and access before confirming.</p></section>}
-      <BrokerPolicyReview saved={savedPolicy} draft={view.policy} stale={comparisonStale}/>
+      <div ref={reviewPanel}><BrokerPolicyReview saved={savedPolicy} draft={view.policy} stale={comparisonStale}/></div>
       {view.writes_enabled&&<><label>Separate management token<input type="password" autoComplete="off" ref={token}/></label>
       <button type="submit" disabled={checking||!!staleLinks.length}>Save capacity policy</button></>}
     </fieldset></form>}

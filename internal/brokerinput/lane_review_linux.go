@@ -51,11 +51,19 @@ func (r LaneReview) Events(view tier1writer.PlanningStateResponse, obs garmapi.D
 	}
 	for _, job := range obs.Jobs {
 		key := queuedKey(job)
-		if numeric[job.RepositoryID] <= 0 || defs[key] <= 0 {
+		if numeric[job.RepositoryID] <= 0 || job.WorkflowJobID <= 0 {
 			continue
 		}
 		d := &observations.Decision{Candidates: []observations.Candidate{}, SnapshotAt: &plan.ObservedAt, PolicyRevision: strconv.FormatInt(view.State.Policy.Revision, 10), Fairness: "First-round pool order · weighted share and priority with 30-minute aging when enabled"}
 		e := observations.Event{Source: "stock-lane-planner", Kind: "decision", Confidence: "controller", OccurredAt: now, ObservedAt: now, JobID: strconv.FormatInt(job.WorkflowJobID, 10), Repository: strconv.FormatInt(numeric[job.RepositoryID], 10), Workflow: strconv.FormatInt(defs[key], 10), Labels: job.Labels, Decision: d}
+		if defs[key] <= 0 {
+			e.Workflow = ""
+			d.Refusal = "Workflow identity unavailable. No commissioned eligibility can be confirmed"
+		}
+		if age := min(time.Minute, view.State.Config.MaxObservationAge); age > 0 {
+			until := plan.ObservedAt.Add(age)
+			d.SnapshotValidUntil = &until
+		}
 		e.EventID = fmt.Sprintf("%x", sha256.Sum256([]byte(plan.Revision+"|"+key+"|"+now.UTC().Format(time.RFC3339Nano))))
 		for _, repo := range view.State.Policy.Repositories {
 			if repo.ID == job.RepositoryID {
@@ -82,7 +90,7 @@ func (r LaneReview) Events(view tier1writer.PlanningStateResponse, obs garmapi.D
 				group = "?"
 			}
 			p := r.Snapshot.Pools[pool]
-			c := observations.Candidate{Server: route.Host, Pool: pool, Profile: p.SizeProfile, Capacity: recordedSize(r.Snapshot.Hosts[route.Host].Budget), Reserved: recordedSize(used[route.Host]), Assignments: assignments[route.Host]}
+			c := observations.Candidate{Group: route.Group, Requested: recordedSize(p.Size), Server: route.Host, Pool: pool, Profile: p.SizeProfile, Capacity: recordedSize(r.Snapshot.Hosts[route.Host].Budget), Reserved: recordedSize(used[route.Host]), Assignments: assignments[route.Host]}
 			if view.PreparationPools[pool] == route.Host {
 				n := prepared[pool]
 				c.Prepared = &n
@@ -94,10 +102,13 @@ func (r LaneReview) Events(view tier1writer.PlanningStateResponse, obs garmapi.D
 					c.Rank = &cr.Rank
 				}
 			}
+			if route.SuccessorHeld {
+				c.Reasons = append(c.Reasons, "Original successor evidence pending")
+			}
 			if job.Locked {
 				c.Reasons = append(c.Reasons, "Stock placement already attempted")
 			}
-			if !slices.Contains(route.Workflows, defs[key]) {
+			if defs[key] <= 0 || !slices.Contains(route.Workflows, defs[key]) {
 				c.Reasons = append(c.Reasons, "Workflow outside commissioned route")
 			}
 			for _, hold := range view.LaneWork {
@@ -110,6 +121,12 @@ func (r LaneReview) Events(view tier1writer.PlanningStateResponse, obs garmapi.D
 				c.Eligible = &eligible
 			}
 			for _, a := range plan.Assignments {
+				if a.JobID != key && a.Host == route.Host && d.Priority != nil {
+					other := r.Snapshot.Pools[a.Pool].Repository
+					if winner, found := r.Snapshot.Repositories[other]; found && int64(winner.Priority) > *d.Priority {
+						c.HigherPriority = true
+					}
+				}
 				if a.JobID == key && a.Pool == pool {
 					c.Selected = true
 					eligible = true
@@ -134,7 +151,7 @@ func (r LaneReview) Events(view tier1writer.PlanningStateResponse, obs garmapi.D
 			}
 			d.Candidates = append(d.Candidates, c)
 		}
-		if len(d.Candidates) == 0 {
+		if len(d.Candidates) == 0 && d.Refusal == "" {
 			d.Refusal = "No commissioned destination for the matching stock pools"
 		}
 		if e.Group == "" && group != "?" {

@@ -71,33 +71,37 @@ type Sample struct {
 }
 
 type Decision struct {
-	Refusal        string      `json:"refusal,omitempty"`
-	SnapshotAt     *time.Time  `json:"snapshot_at,omitempty"`
-	PolicyRevision string      `json:"policy_revision"`
-	Priority       *int64      `json:"priority,omitempty"`
-	Weight         *int64      `json:"weight,omitempty"`
-	MinimumIdle    *int64      `json:"minimum_idle,omitempty"`
-	MaximumRunners *int64      `json:"maximum_runners,omitempty"`
-	GroupLimit     *int64      `json:"group_limit,omitempty"`
-	WaitSeconds    *int64      `json:"wait_seconds,omitempty"`
-	Fairness       string      `json:"fairness,omitempty"`
-	Candidates     []Candidate `json:"candidates"`
-	Competitors    []string    `json:"competitors,omitempty"`
+	SnapshotValidUntil *time.Time  `json:"snapshot_valid_until,omitempty"`
+	Refusal            string      `json:"refusal,omitempty"`
+	SnapshotAt         *time.Time  `json:"snapshot_at,omitempty"`
+	PolicyRevision     string      `json:"policy_revision"`
+	Priority           *int64      `json:"priority,omitempty"`
+	Weight             *int64      `json:"weight,omitempty"`
+	MinimumIdle        *int64      `json:"minimum_idle,omitempty"`
+	MaximumRunners     *int64      `json:"maximum_runners,omitempty"`
+	GroupLimit         *int64      `json:"group_limit,omitempty"`
+	WaitSeconds        *int64      `json:"wait_seconds,omitempty"`
+	Fairness           string      `json:"fairness,omitempty"`
+	Candidates         []Candidate `json:"candidates"`
+	Competitors        []string    `json:"competitors,omitempty"`
 }
 
 type Candidate struct {
-	Server      string     `json:"server"`
-	Pool        string     `json:"pool"`
-	Profile     string     `json:"profile,omitempty"`
-	Eligible    *bool      `json:"eligible,omitempty"`
-	Selected    bool       `json:"selected"`
-	Rank        *int64     `json:"rank,omitempty"`
-	Reasons     []string   `json:"reasons,omitempty"`
-	Capacity    *Resources `json:"capacity,omitempty"`
-	Reserved    *Resources `json:"reserved,omitempty"`
-	Prepared    *int64     `json:"prepared,omitempty"`
-	Idle        *int64     `json:"idle,omitempty"`
-	Assignments []string   `json:"assignments,omitempty"`
+	Group          string     `json:"group,omitempty"`
+	Requested      *Resources `json:"requested,omitempty"`
+	HigherPriority bool       `json:"higher_priority_competitor,omitempty"`
+	Server         string     `json:"server"`
+	Pool           string     `json:"pool"`
+	Profile        string     `json:"profile,omitempty"`
+	Eligible       *bool      `json:"eligible,omitempty"`
+	Selected       bool       `json:"selected"`
+	Rank           *int64     `json:"rank,omitempty"`
+	Reasons        []string   `json:"reasons,omitempty"`
+	Capacity       *Resources `json:"capacity,omitempty"`
+	Reserved       *Resources `json:"reserved,omitempty"`
+	Prepared       *int64     `json:"prepared,omitempty"`
+	Idle           *int64     `json:"idle,omitempty"`
+	Assignments    []string   `json:"assignments,omitempty"`
 }
 
 func validText(text string) bool {
@@ -140,7 +144,7 @@ func (d *Decision) valid() bool {
 	seen := map[[3]string]bool{}
 	for _, c := range d.Candidates {
 		key := [3]string{c.Server, c.Pool, c.Profile}
-		if seen[key] || c.Server == "" || c.Pool == "" || !validText(c.Server) || !validText(c.Pool) || !validText(c.Profile) || !validList(c.Reasons) || !validList(c.Assignments) || !c.Capacity.valid() || !c.Reserved.valid() || !validCounts(c.Prepared, c.Idle, c.Rank) || c.Rank != nil && *c.Rank == 0 {
+		if !validText(c.Group) || !c.Requested.valid() || seen[key] || c.Server == "" || c.Pool == "" || !validText(c.Server) || !validText(c.Pool) || !validText(c.Profile) || !validList(c.Reasons) || !validList(c.Assignments) || !c.Capacity.valid() || !c.Reserved.valid() || !validCounts(c.Prepared, c.Idle, c.Rank) || c.Rank != nil && *c.Rank == 0 {
 			return false
 		}
 		seen[key] = true
@@ -181,6 +185,9 @@ func (e Event) validate(now time.Time) error {
 		}
 	}
 	if !validList(e.Labels) || !e.Resources.valid() || !e.Decision.valid() || (e.Kind == "decision") != (e.Decision != nil) || (e.Kind == "sample") != (e.Sample != nil) {
+		return ErrInvalid
+	}
+	if d := e.Decision; d != nil && d.SnapshotValidUntil != nil && (d.SnapshotAt == nil || !d.SnapshotValidUntil.After(*d.SnapshotAt) || d.SnapshotValidUntil.Year() > 2200) {
 		return ErrInvalid
 	}
 	if d := e.Decision; d != nil && d.SnapshotAt != nil && (d.SnapshotAt.Year() < 2000 || d.SnapshotAt.After(e.OccurredAt)) {

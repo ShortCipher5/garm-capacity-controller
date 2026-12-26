@@ -1,3 +1,4 @@
+import {DecisionComparison} from "./decision-comparison.jsx";
 import {DemandCoverage} from "./demand-coverage.jsx";
 import { OccupancyReview } from "./occupancy.jsx";
 import { RecordedReplay } from "./recorded-replay.jsx";
@@ -156,7 +157,7 @@ function Decision({ event }) {
             : c.eligible === false
               ? "Blocked"
               : c.eligible
-                ? "Eligible"
+                ? "Recorded eligible · verify freshness"
                 : "Unknown",
           size(c.capacity),
           size(c.reserved),
@@ -170,7 +171,7 @@ function Decision({ event }) {
         eligibility and existing charges before changing a limit. Pool rank can
         precede reassignment of a job. A proposal cannot confirm an assignment.
       </p>
-      {d.candidates.some((c) => c.assignments?.length) && (
+      {d.candidates?.some((c) => c.assignments?.length) && (
         <details>
           <summary>Existing charges by server · bounded sample</summary>
           {d.candidates.map((c, i) => (
@@ -360,7 +361,10 @@ function Analysis({ events, asOf, partial, coverage }) {
               Timings withheld.
             </p>
           )}
-          {selected.length > 0 && <Decision event={selected[0]} />}
+          {selected.length > 0 && <>
+            <DecisionComparison selected={selected} job={job} Grid={Grid}/>
+            <div id="original-decision" tabIndex={-1}><Decision event={selected[0]} /></div>
+          </>}
           <details>
             <summary>Lifecycle timeline · {job.rows.length} events</summary>
             <Grid
