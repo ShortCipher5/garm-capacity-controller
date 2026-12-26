@@ -68,6 +68,46 @@ missing row outside the 20-entry window is inconclusive. The provisioner
 also reports the host, lane, epoch, phase, attempt count and last classified
 failure on exhaustion. Preserve the journal and all held charges.
 
+## Operator readback of interrupted work
+
+Source review of `4078258b` found a display inconsistency. Two nonempty
+receipt fields could produce a verified message even with conflicting
+assignment evidence. Maintenance and shift comparison also relied on a
+release ID alone. In `f0ecf413`, the console correlates the writer state,
+reservation operation, epoch, staged allocation, stock request, original
+digest and terminal receipt. Conflict, missing evidence or a mismatch
+leaves the result unresolved. A physical retirement can precede any
+observed job assignment. It does not establish the job outcome.
+
+I inspected the actual Overview component in an isolated browser during
+this change, using synthetic inputs corresponding to the matrix above.
+Each reservation used one CPU, 2,048 MiB RAM, 4,096 MiB disk and one slot.
+Job 93 on a separate host remained visible with runner 126 and run 82,
+attempt 1. The inputs supplied the queue decisions and resource totals.
+
+| Input and expected boundary | Observed operator view |
+| --- | --- |
+| Withdraw 91 before a reservation | No 91 receipt. Job 92 reserved alongside 93. |
+| Reserve 91, with attachment uncertain | One reservation at epoch 2. Job 92 refused on shared capacity. Provisioner directed to the journal and attachment. This row alone cannot distinguish the two lost acknowledgements. |
+| Link grant, then record stock request | The count changed from one reserved to one consumed. Allocator directed to the grant, then provider directed to CREATE and START readback. No launch inferred from a lost reply. |
+| Record start, then assignment | Start left assignment unconfirmed. The next input displayed runner 123, run 81 and attempt 2. |
+| Observe cancellation and withhold retirement | Job 91 remained consumed. Custodian directed to deletion and storage evidence. Job 92 still waiting. |
+| Supply a conflicting stage, then a different original in the receipt | Both read as unresolved despite the writer state reading released. The writer operator owns reconciliation. |
+| Supply a matching retirement and the next reservation | Job 91 showed a matching receipt and seal guidance. Job 92 showed one reservation. Job 93 remained assigned. |
+
+The final copy edit removed duplicate conflict guidance. The ledger, writer
+and web bundle compiled. In the private shift report, labels come from the
+current view only. Changed version hashes across the upgrade require
+review even if the underlying runner did not change. A missing request
+from either window remains unresolved.
+
+**Still open under #950 and #994.** These display observations are separate
+from the historical writer exercise. Pair the writer journal, charged totals,
+queue and console on the same build immediately before and after each actual
+restart. Record the host allocation count, physical starts, seal, single
+release and first permitted reuse. The automated writer fixture was skipped.
+No installed run or new writer replay is claimed.
+
 ## Quiet periods and retries
 
 The [recorded endurance model](https://github.com/ShortCipher5/garm-capacity-controller/blob/06421e038f8ffa714085434b52f12110051ea95f/internal/tier1writer/turnover_endurance_linux_test.go)
