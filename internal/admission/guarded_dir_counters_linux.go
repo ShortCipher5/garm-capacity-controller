@@ -129,7 +129,7 @@ func dirCounterDecreased(previous, latest cihealth.ResourceValue) bool {
 	return previous.Known && latest.Known && latest.Value < previous.Value
 }
 
-func dirAllocationUsage(ctx context.Context, tx *sql.Tx, key string, original nativeidentity.DirIncarnation, fact guardedDirJobFact) (*cihealth.ObservedAllocationUsage, error) {
+func dirAllocationUsage(ctx context.Context, tx *sql.Tx, key string, original nativeidentity.DirIncarnation, fact guardedDirJobFact, captured *[]cihealth.AllocationCounterPoint) (*cihealth.ObservedAllocationUsage, error) {
 	if fact.CompletedAt.IsZero() {
 		return nil, nil
 	}
@@ -162,6 +162,9 @@ func dirAllocationUsage(ctx context.Context, tx *sql.Tx, key string, original na
 	measured, err := cihealth.SummarizeObservedAllocationWindow(scope, points)
 	if err != nil {
 		return nil, nil
+	}
+	if captured != nil {
+		*captured = points.Points
 	}
 	return &measured, nil
 }

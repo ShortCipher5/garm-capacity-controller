@@ -70,7 +70,7 @@ function HostEvidence({host,data,percent,children}){
     {children}
   </details>;
 }
-function ServerMetrics({data,hosts,read,percent,interrupted,cycle}){
+function ServerMetrics({data,hosts,options,read,percent,interrupted,cycle}){
   const [view,setView]=useState(null);
   const [busy,setBusy]=useState(false);
   const active=useRef(null);
@@ -133,6 +133,11 @@ function ServerMetrics({data,hosts,read,percent,interrupted,cycle}){
         <p>Detected / budget / charged · CPU mCPU, RAM and disk MiB</p>
         {["cpu_millis","ram_mib","disk_mib"].map(k=><p key={k}>{k.replace("_"," ")} · {h.detected?.[k]??"—"} / {k==="disk_mib"&&!h.budget[k]?"uncapped":h.budget[k]} / {h.allocated[k]??"—"}
           {h.detected?.[k]>=h.budget[k]&&h.budget[k]>0&&" · "+(h.detected[k]-h.budget[k])+" outside budget"}</p>)}
+        <p>Writer warning floor · {data.incidents?.free_percent?data.incidents.free_percent+"% free":"unknown"} · local display threshold {100-percent}% free.
+          Host totals include held and prepared allocations. Capacity on different paths can refer to one device.</p>
+        <p>Routes requiring review · {options.filter(o=>o.id===h.id).map(o=>[o.repo.repository_id,o.p.pool_id,o.p.size_profile].join(" / ")).join(", ")||"No confirmed mapping"}</p>
+        <p>Prepared stock by pool · {data.fleet_summary?.preparations?.filter(x=>x.host===h.id).map(x=>x.pool+" × "+x.confirmed).join(", ")||"Unknown"}. Image bytes require separate evidence.</p>
+        <p>Root free KiB · {readings(samples?.at(-1)?.os,Date.now()).length?samples.at(-1).os.available_root_kib??"Unknown":"Unknown"}. Unexplained filesystem growth has no verified owner.</p>
         {!rows.length&&<p>Verify runner filesystem monitoring before relying on free space.</p>}
         {rows.map(d=><p key={d.pool}>{d.pool} · {d.state==="current"?String(d.availableBytes)+" bytes and "+d.availableInodes+" inodes free at "+clock(d.observed)+". Review below "+(100-percent)+"% free. Check prepared and held originals before investigating other growth.":"Stale reading. Inspect the monitor."}</p>)}
         {rows.map(d=><Pressure key={d.pool} host={h} reading={d} report={data.incidents}/>)}
@@ -256,7 +261,7 @@ export function Daily({scopes,onHandoff,readRepositoryLifecycle,readHostLifecycl
         <div className="job-list">{shown.map(j=>{
           const decisions=matchWait(j,waits,jobs);
           return <div key={JSON.stringify(jobKey(j))}><strong>Job {j.job} · {elapsed(j.span)}</strong><small>{j.source} · repo {j.repo} / workflow {j.workflow} · run {j.run} #{j.attempt}</small>
-            {phase==="queued"&&data.observations_available&&<a href="#observation-review" onClick={()=>window.dispatchEvent(new CustomEvent("review-observations",{detail:{repository:j.repo,job_id:j.job,workflow:j.workflow}}))}>Review scheduling evidence for job {j.job}</a>}
+            {phase==="queued"&&data.observations_available&&<a href="#observation-review" onClick={()=>window.dispatchEvent(new CustomEvent("review-observations",{detail:{repository:j.repo,job_id:j.job,workflow:j.workflow,run_id:j.run,attempt:j.attempt}}))}>Review scheduling evidence for job {j.job}</a>}
             {phase==="queued"&&(!decisions.length?<p>Cause unverified. <a href="#scaling-limits">Check workflow authorization, pool availability and priority.</a></p>:
               decisions.map(w=>{
                 const route=options.find(o=>o.id===w.host&&o.p.pool_id===w.pool)
@@ -269,7 +274,7 @@ export function Daily({scopes,onHandoff,readRepositoryLifecycle,readHostLifecycl
         })}</div>
         <a href="#daily">Back to fleet counts</a><p>Selected jobs only. ≥ indicates a minimum wait. Writer decisions may predate this snapshot.</p>
       </article>
-      <ServerMetrics cycle={cycle} data={data} hosts={hosts} read={read} interrupted={interrupted} percent={settings.percent}/>
+      <ServerMetrics options={options} cycle={cycle} data={data} hosts={hosts} read={read} interrupted={interrupted} percent={settings.percent}/>
       <article className="daily-card" id="daily-routes" tabIndex={-1}><div className="daily-title"><h2>Repository capacity</h2><a href="#scaling-limits">{scaling?"Check limits":"Load limits"}</a></div>
         {!scaling&&<p>Load the scaling summary to compare charges and profile limits.</p>}
         {scaling&&<FleetViews options={options} value={view} onChange={choose}/>}
