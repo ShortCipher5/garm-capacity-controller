@@ -1,8 +1,8 @@
 import {IncidentReport} from "./incident-report.jsx";
 import {PoolHandoff} from "./handoff.jsx";
-import {PrivatePlan} from "./private-plan.jsx";
+import {RolloutReview} from "./rollout-review.jsx";
 import React,{useState} from "react";
-import {checks,changes,redactedReadiness,compareInventory,rolloutStatus} from "./continuity.js";
+import {checks,changes,redactedReadiness,compareInventory} from "./continuity.js";
 import {downloadHistory} from "./comparisons.js";
 import {digest} from "./operator-preferences.js";
 
@@ -10,10 +10,6 @@ export function Continuity({interrupted,handoff,readSummary,data,hosts,summary,s
   const [baseline,setBaseline]=useState([]);
   const [copy,setCopy]=useState(null);
   const [issue,setIssue]=useState("");
-  const [board,setBoard]=useState([]);
-  function mergeBoard(value){
-        setBoard(old=>[...new Map([...old,...value].map(v=>[JSON.stringify(Object.keys(v).sort().map(k=>v[k])),v])).values()]);
-  }
   const aliases=React.useRef(new Map());
   const [previous,setPrevious]=useState([]);
   const lastRead=React.useRef(null);
@@ -42,13 +38,7 @@ export function Continuity({interrupted,handoff,readSummary,data,hosts,summary,s
     try{
       if(!file||file.size>2000000)throw Error();
       const value=JSON.parse(await file.text());
-      if(kind==="rollout"){
-        if(!Array.isArray(value)||value.length>200||value.some(r=>!r||Object.keys(r).length!==7||
-          !["Site alias","Release","Topology","Reviewer"].every(k=>typeof r[k]==="string"&&r[k].trim()&&r[k].length<=60)||
-          !["DIR","ZFS"].includes(r.backend)||!["Fixed","On demand","Concurrent"].includes(r.mode)||
-          !/^\d{4}-\d{2}-\d{2}$/.test(r.date)||new Date(r.date).toISOString().slice(0,10)!==r.date))throw Error();
-        mergeBoard(value);
-      }else if(kind==="monitor"){
+      if(kind==="monitor"){
         if(!Number.isSafeInteger(value.generated)||!Array.isArray(value.incidents)||value.incidents.length>5000||
           value.incidents.some(r=>!Number.isSafeInteger(r?.id)||!Number.isSafeInteger(r.opened)||!Number.isSafeInteger(r.seen)||
             !["scope","rule","severity","action"].every(k=>typeof r[k]==="string")))throw Error();
@@ -82,24 +72,7 @@ export function Continuity({interrupted,handoff,readSummary,data,hosts,summary,s
         {copy.revision!==data.policy_revision&&" Policy changed or site differs."} {data.fleet_console?"Verify current writer identity.":"Current writer status unknown."}</p>
         <CopyReview key={copy.at+data.observed_at} lanes={data.fleet_console?lanes:null} copy={copy}/></>}
     </details>
-    <details><summary>Site rollout record · DIR and ZFS</summary>
-      <p>DIR awaits #948. ZFS awaits #892. A different release or topology requires separate review. Owner approval remains under #53. Keep aliases non-sensitive.</p>
-      <form onSubmit={e=>{
-        e.preventDefault();
-        const entry=Object.fromEntries(new FormData(e.currentTarget));
-        mergeBoard([entry]);
-      }}>
-        {["Site alias","Release","Topology","Reviewer"].map(n=><label key={n}>{n}<input name={n} required maxLength={60}/></label>)}
-        <label>Backend <select name="backend"><option>DIR</option><option>ZFS</option></select></label>
-        <label>Mode <select name="mode"><option>Fixed</option><option>On demand</option><option>Concurrent</option></select></label>
-        <label>Evidence date <input type="date" required name="date"/></label>
-        <button className="quiet">Add historical record</button>
-      </form>
-      <PrivatePlan kind="rollout" selection={board} onResume={items=>{mergeBoard(items);return "Prior candidates loaded for review only."}}/>
-      {board.map((b,i)=><p key={i}>{Object.values(b).join(" · ")} · {rolloutStatus(board,b)}</p>)}
-      <label>Merge private rollout notes <input type="file" accept=".json" onChange={e=>load(e.target.files[0],"rollout")}/></label>
-      <button className="quiet" disabled={!board.length} onClick={()=>downloadHistory("rollout-review.json",board)}>Export rollout notes</button>
-    </details>
+    <RolloutReview/>
     <details id="incident-history"><summary>Local incident journal</summary>
       <p>Load the private monitor report for this site. The report is historical. Acknowledgement and temporary mute use the local monitor CLI. No external delivery.</p>
       <label>Monitor report <input type="file" accept=".json" onChange={e=>load(e.target.files[0],"monitor")}/></label>
