@@ -305,6 +305,10 @@ func (p DIRRenewalPlan) verifyEmpty(lanes []DormantBirthLaneEvidence, stock stoc
 	if len(lanes) != 2 || len(p.Next.BirthScopes) != 2 || stock.ExecutableSHA256() != p.StockBinary {
 		return ErrRenewal
 	}
+	clients := map[string]string{}
+	for _, pin := range p.Pins {
+		clients[pin.Role] = pin.Installed
+	}
 	var exact managedsource.DormantScope
 	first := p.Next.BirthScopes[0]
 	pins := map[string]bool{first.CommissionerSPKI: true, p.Next.BirthScopes[1].CommissionerSPKI: true}
@@ -319,7 +323,8 @@ func (p DIRRenewalPlan) verifyEmpty(lanes []DormantBirthLaneEvidence, stock stoc
 		physical, ok := l.Physical.BoundTo(l.PhysicalEndpoint, l.PhysicalServerSPKI)
 		pool := stock.Pool(sc.PoolID).Pool()
 		reader := p.Readers[sc.PoolID]
-		if !ok || reader.EndpointSHA != evidenceDigest([]byte(l.PhysicalEndpoint)) || reader.ServerSPKI != l.PhysicalServerSPKI || pins[l.PhysicalServerSPKI] || endpoints[l.PhysicalEndpoint] || !dormantPhysicalMatches(physical, b, now) ||
+		if !ok || l.Commission.ObserverLeaf() != clients["observer/"+sc.PoolID] || l.Physical.ReaderLeaf() != clients["reader/"+sc.PoolID] ||
+			reader.EndpointSHA != evidenceDigest([]byte(l.PhysicalEndpoint)) || reader.ServerSPKI != l.PhysicalServerSPKI || pins[l.PhysicalServerSPKI] || endpoints[l.PhysicalEndpoint] || !dormantPhysicalMatches(physical, b, now) ||
 			!l.Commission.Valid() || l.Commission.BootID() != b.BootID || l.Commission.ServerSPKI() != b.CommissionerSPKI || !freshBirth(now, l.Commission.ObservedAt()) ||
 			!b.matchesStock(pool) || !freshBirth(now, pool.ObservedAt()) || b.SourceIdentity != first.SourceIdentity {
 			return ErrRenewal

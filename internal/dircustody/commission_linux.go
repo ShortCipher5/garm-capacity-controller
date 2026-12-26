@@ -3,7 +3,6 @@
 package dircustody
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -84,7 +83,7 @@ func VerifyWithdrawalCommission(ctx context.Context, root string, cfg Onboarding
 	return verifyCommission(ctx, root, cfg, claim, true)
 }
 
-func verifyCommission(ctx context.Context, root string, cfg OnboardingConfig, claim InitialHostCommission, withdrawal bool) error {
+func currentCommissionHost(ctx context.Context, root string, cfg OnboardingConfig, claim InitialHostCommission, withdrawal bool) error {
 	if os.Geteuid() != 0 || !claim.Scope.Valid() || !validHash(claim.ObserverLeaf) || !validHash(claim.ServerSPKI) || claim.Scope.Host != cfg.Host || claim.Scope.OnboardingSHA256 != cfg.Digest() {
 		return ErrHeld
 	}
@@ -105,6 +104,13 @@ func verifyCommission(ctx context.Context, root string, cfg OnboardingConfig, cl
 	if commissionedHostReady(ctx, cfg, probe, withdrawal) != nil || claim.BootID != probe.CheckHostBootID() {
 		return ErrHeld
 	}
+	return nil
+}
+
+func verifyCommission(ctx context.Context, root string, cfg OnboardingConfig, claim InitialHostCommission, withdrawal bool) error {
+	if currentCommissionHost(ctx, root, cfg, claim, withdrawal) != nil {
+		return ErrHeld
+	}
 	dir, err := lockDirectory(root)
 	if err != nil {
 		return err
@@ -114,16 +120,15 @@ func verifyCommission(ctx context.Context, root string, cfg OnboardingConfig, cl
 }
 
 func checkHostCommissionSeal(dir *os.File, claim InitialHostCommission, initialize bool) error {
-	const name = "prospective-host.json"
-	want := canonical(claim)
-	raw, err := readRecord(dir, name)
+	raw, err := readRecord(dir, originalSeal)
 	if err == nil {
-		if !bytes.Equal(raw, want) {
-			return ErrHeld
-		}
-		return nil
+		_, err = verifyCommissionRecord(dir, claim, raw)
+		return err
 	}
 	if !initialize || !errors.Is(err, errRecordAbsent) {
+		return ErrHeld
+	}
+	if floor, e := hostApproval(claim); e != nil || floor != "" {
 		return ErrHeld
 	}
 	// A missing seal can only initialize a pristine host generation journal.
@@ -131,7 +136,7 @@ func checkHostCommissionSeal(dir *os.File, claim InitialHostCommission, initiali
 	if err != nil || len(entries) != 0 {
 		return ErrHeld
 	}
-	return writeRecord(dir, name, want)
+	return writeRecord(dir, originalSeal, canonical(claim))
 }
 
 // VerifyInventoryCommission rereads the enrolled boot and the operator's

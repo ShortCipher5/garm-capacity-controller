@@ -1,6 +1,6 @@
 # Fleet integration and outstanding decisions
 
-The source review starts at `1fb86b1e` and ends at `cdcf3f47`. The changes were reviewed against the issue descriptions and discussion. Linux command builds and a web bundle build provide compilation evidence. Automated tests and CI were deliberately skipped. Prior results below belong to the linked revisions. Nothing in this review changes an installed candidate, dispatches a job, communicates an alert, or authorizes rollout.
+The initial source review spans `1fb86b1e` through `cdcf3f47`. The changes were reviewed against the issue descriptions and discussion. Linux command builds and a web bundle build provide compilation evidence. Automated tests and CI were deliberately skipped. Prior results below belong to the linked revisions. Nothing in this review changes an installed candidate, dispatches a job, communicates an alert, or authorizes rollout.
 
 ## What an operator can conclude
 
@@ -31,7 +31,7 @@ The final #982 head `09fd555b` includes the #1029 dashboard change `d1fec642`. T
 | 6291e8cf | #946 #972–974 #991 #1008 #1018–1020 | [Desktop and narrow views, selection and shift comparison](console-review/README.md) |
 | e69c2269, 03c736cb | #942 #943 #956–963 #986 #987 #1001–1007 | [Producers](producers-983.md), [observed workloads](workload-review.md) and [timestamped incident replay](incident-replay/README.md) |
 
-The subsequent [queue study for #941 and #954](queue-study/README.md) covers priority aging, sibling limits, fragmentation and policy readback across a SQLite restart.
+Follow-up work adds [private draft generation and host commissioning renewal](dormant-dir-renewal.md#authorize-and-commit) to #1033. Both hosts require independent approval before writer recovery. The [queue study for #941 and #954](queue-study/README.md) in `4b1d04fc` covers priority aging, sibling limits, fragmentation and policy readback across a SQLite restart.
 
 ## Open work by responsible role
 

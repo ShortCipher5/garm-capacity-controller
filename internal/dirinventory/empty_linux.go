@@ -4,6 +4,8 @@ package dirinventory
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"net"
 	"net/url"
 	"strings"
@@ -14,16 +16,23 @@ import (
 // retains the authenticated reader's configured transport identity; it is
 // not a ledger enrollment and cannot open readiness or authorize mutation.
 type EmptyObservation struct {
-	result               Observation
-	endpoint, serverSPKI string
+	result                           Observation
+	endpoint, serverSPKI, readerLeaf string
 }
+
+func (o EmptyObservation) ReaderLeaf() string { return o.readerLeaf }
 
 func (c *Client) ObserveEmpty(ctx context.Context) (EmptyObservation, error) {
 	o, err := c.Inventory(ctx)
 	if err != nil || !o.Complete() || len(o.Generations) != 0 || !canonicalEmptyOrigin(c.cfg.Endpoint) {
 		return EmptyObservation{}, ErrIncomplete
 	}
-	return EmptyObservation{o, c.cfg.Endpoint, c.cfg.ServerSPKI}, nil
+	trust := c.transport.TLSClientConfig
+	if trust == nil || trust.GetClientCertificate != nil || len(trust.Certificates) != 1 || len(trust.Certificates[0].Certificate) == 0 {
+		return EmptyObservation{}, ErrIncomplete
+	}
+	leaf := sha256.Sum256(trust.Certificates[0].Certificate[0])
+	return EmptyObservation{o, c.cfg.Endpoint, c.cfg.ServerSPKI, fmt.Sprintf("%x", leaf)}, nil
 }
 
 // BoundTo requires the exact separately reviewed private recipe values.

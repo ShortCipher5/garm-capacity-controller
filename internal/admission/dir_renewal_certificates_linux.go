@@ -130,7 +130,7 @@ func renewalRoles(spec *Tier1ActivationSpec) map[string]*string {
 		roles["provider"+suffix] = &b.Authority.ClientFingerprint
 		// These roles live outside the writer ledger. Require independent review
 		// of their exact pin pairs without granting them any new writer role.
-		for _, name := range []string{"guardian", "custody", "reader"} {
+		for _, name := range []string{"guardian", "custody", "reader", "observer"} {
 			roles[name+suffix] = nil
 		}
 	}
@@ -143,6 +143,8 @@ func renewSpec(spec Tier1ActivationSpec, pins []RenewalPin) (Tier1ActivationSpec
 	if len(pins) < len(roles) || len(pins) > 256 {
 		return Tier1ActivationSpec{}, ErrRenewal
 	}
+	// Preserve trust domain boundaries when an original signing key is lost.
+	issuers, origins := map[string]string{}, map[string]string{}
 	names := map[string]bool{}
 	seen := map[string]string{}
 	for _, p := range pins {
@@ -150,6 +152,12 @@ func renewSpec(spec Tier1ActivationSpec, pins []RenewalPin) (Tier1ActivationSpec
 			return Tier1ActivationSpec{}, ErrRenewal
 		}
 		names[p.Role] = true
+		if !nonZeroDigest(p.PreviousCA) || !nonZeroDigest(p.InstalledCA) ||
+			issuers[p.PreviousCA] != "" && issuers[p.PreviousCA] != p.InstalledCA ||
+			origins[p.InstalledCA] != "" && origins[p.InstalledCA] != p.PreviousCA {
+			return Tier1ActivationSpec{}, ErrRenewal
+		}
+		issuers[p.PreviousCA], origins[p.InstalledCA] = p.InstalledCA, p.PreviousCA
 		field, ok := roles[p.Role]
 		// Extra transport-only identities cannot become writer principals.
 		external := strings.HasPrefix(p.Role, "external-server/") || strings.HasPrefix(p.Role, "external-client/")
