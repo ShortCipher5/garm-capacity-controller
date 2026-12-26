@@ -193,8 +193,7 @@ These tests are local evidence, not live deployment or infrastructure qualificat
 ## Scheduling across groups
 
 In **Scaling groups**, set the outer group priority and fairness weight.
-A higher priority wins among jobs that fit. A job waiting 30 minutes takes
-precedence in queue order. Queued jobs precede spare capacity. Hard limits
+Among jobs that fit, the planner compares group priority, weighted group share when enabled, then repository priority and share. If any repository or group has a positive priority, a job waiting 30 minutes takes precedence in queue order. See the [queue study](queue-study/README.md) for examples across a ledger restart. Queued jobs precede spare capacity. Hard limits
 and placement checks apply at every priority.
 
 With all group weights at zero, equal-priority groups use the repository

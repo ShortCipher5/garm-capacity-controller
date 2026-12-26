@@ -31,6 +31,8 @@ The final #982 head `09fd555b` includes the #1029 dashboard change `d1fec642`. T
 | 6291e8cf | #946 #972–974 #991 #1008 #1018–1020 | [Desktop and narrow views, selection and shift comparison](console-review/README.md) |
 | e69c2269, 03c736cb | #942 #943 #956–963 #986 #987 #1001–1007 | [Producers](producers-983.md), [observed workloads](workload-review.md) and [timestamped incident replay](incident-replay/README.md) |
 
+The subsequent [queue study for #941 and #954](queue-study/README.md) covers priority aging, sibling limits, fragmentation and policy readback across a SQLite restart.
+
 ## Open work by responsible role
 
 The [seven installed rows](roadmap-938.md#seven-installed-checks-from-907) remain under [#948](https://github.com/ShortCipher5/garm-capacity-controller/issues/948). Preserve the earlier failed evidence there. Record exact deployed revision, site reference, time and independent reviewer for each row. Use only redacted references outside approved private storage.
@@ -40,7 +42,7 @@ The [seven installed rows](roadmap-938.md#seven-installed-checks-from-907) remai
 | #904 #1033 | Site custodians need independent identity and signing custody, approved source and image provenance, repository and workflow scopes, immutable native slot mappings and current observations. Qualify expiry, replacement, refusal, interrupted renewal, negative cases and paired restart before using the narrow renewal path. Other ledger shapes remain held. |
 | #940 #948 #950 #985 #994 | Writer, workflow and UI reviewers need A1/B1/A2 with original queue, attempt, runner, host, release and next placement. Compare each interruption before and after reconnect, including the healthy sibling, duplicate suppression, withheld storage proof and first permitted reuse. |
 | #951 #995 | After cap-one evidence, capacity operators can compare serial and simultaneous independent slots. Use the same arrivals for cold, unregistered preparation and separately eligible registered idle. Capture the missing mixed-size and host-loss series below. |
-| #941 #954 #1031 | Scheduling reviewers need combined aging, fragmentation, inherited cap and sibling restart evidence. Host custodians need disposable kernel, cgroup, isolation, restart and rolling-budget qualification. |
+| #1031 | Host custodians need disposable kernel, cgroup, isolation, restart and rolling-budget qualification. |
 | #945 #964 | Repository reviewers need the deferred interrupted four-repository and changed-access browser coverage. Discovery and restoration of a draft carry no approval. |
 | #987 #991 #1008 #1018–1020 | UI reviewers need timed desktop and narrow journeys, digest versus individual warnings, private handoff versus notes, keyboard and 200% zoom with changing rows, and observed assistive technology coverage. Static screenshots cannot measure operator time. |
 | #990 #1023 | An independent second operator must perform the disabled recovery rehearsal and record timings, discrepancies and unresolved steps. |

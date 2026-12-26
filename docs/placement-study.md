@@ -65,8 +65,8 @@ Review combined repository occupancy before changing group limits.
 At H0 release times 1799, 1800 and 1801 the waiting H starts at 1819,
 1800 and 1801 respectively. In the first case high-priority S jobs fit
 first. The next H opportunity comes only after they leave. Aged work
-never raises physical ceilings. This simulation does not verify installed
-restart persistence or substitute for the #954 planner regression.
+never raises physical ceilings. The [combined queue study](queue-study/README.md) separately compares
+planner decisions across a disposable SQLite restart for #954.
 
 ## Repeated bounded windows (#999)
 
