@@ -50,6 +50,7 @@ type Host struct {
 	FairUseOverride           bool                  `json:"fair_use_override,omitempty"`
 	FairUse                   *admission.FairUse    `json:"fair_use,omitempty"`
 	FairStatus                *admission.FairStatus `json:"fair_status,omitempty"`
+	WriterRollout             string                `json:"writer_rollout,omitempty"`
 	BackendBindingStatus      string                `json:"backend_binding_status"`
 	MonitoringBindingSequence int64                 `json:"monitoring_binding_sequence,omitempty"`
 	Drain                     retirement.Assessment `json:"drain_assessment"`
@@ -120,6 +121,7 @@ type Handler struct {
 	incidents                   *IncidentMonitor
 	fleetPolicyGeneration       uint64
 	fleetConsole                *FleetConsoleCapability
+	writerRollout               func(context.Context) map[string]string
 	repositoryIdentityReader    repositoryIdentityReader
 	repositoryRemoval           RepositoryRemovalBackend
 	incusSetup                  *setupHandler
@@ -481,6 +483,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		view.FleetSummary = snapshot.FleetSummary
 		view.FleetPolicyGeneration = h.fleetPolicyGeneration
 		view.FleetConsole = h.fleetConsole
+		if h.writerRollout != nil {
+			modes := h.writerRollout(r.Context())
+			for i, host := range view.Hosts {
+				view.Hosts[i].WriterRollout = modes[host.ID]
+			}
+		}
 		view.ManagementEnabled = h.management
 		view.GarmManagementAvailable = h.garm != nil
 		view.StockRepositoryHandoffIDs = h.commissionedRepositoryIDs("")
@@ -649,4 +657,10 @@ func backendBindingStatus(state admission.SQLiteSnapshot, host string) string {
 		return "bound_observation"
 	}
 	return "unbound"
+}
+
+// SetWriterRollout installs a read-only source before the listener starts.
+// Only hosts already in the authorized overview receive a status.
+func (h *Handler) SetWriterRollout(read func(context.Context) map[string]string) {
+	h.writerRollout = read
 }

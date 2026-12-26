@@ -130,6 +130,9 @@ export function SetupGuide({ data }) {
 
 const waitReason = {
   lane_occupied: "This allocation lane is occupied. Check its current job and retirement status.",
+  dir_cpu_boundary_unverified: "The commissioned DIR CPU boundary is unverified. Ask the host owner to check signed quota readback.",
+  host_heavy_limit: "The server has reached its heavy runner limit across all groups. Check retained runners and other approved servers before changing the ceiling.",
+  host_resource_policy: "New work is paused by the server resource policy. Inspect signed CPU history, remaining allowance and free space, or review another approved route.",
   profile_disk_below_backing: "The runner profile reserves less disk than the storage requires. Review the profile disk size.",
   host_eligibility: "The selected server is ineligible for this pool. Review its enrollment and runner profile mapping.",
   placement_budget: "The runner did not fit the current placement limits. Review host mode, health, reserved headroom and available capacity.",
@@ -252,7 +255,7 @@ export function FleetSummary({ data, historyAvailable, activity }) {
     </section>}
     {Array.isArray(summary?.recent_lanes) && <details><summary>Recent allocation receipts</summary>
       <p>Latest 20 reservations in this snapshot. Earlier requests can still hold capacity. Compare live totals and the original journal after reconnecting.</p>
-      {summary.recent_lanes.length === 0 ? <p>No unattended allocations recorded.</p> : <ul>
+      {summary.recent_lanes.length === 0 ? <p>No receipts in this snapshot. Unattended operation is unverified.</p> : <ul>
         {summary.recent_lanes.map(lane => <li key={lane.request_key}><strong>Job {lane.job_id} · {lane.host}</strong>
           <LaneProgress lane={lane}/>
           <p>{originalSize(lane.size)}</p>

@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { digest } from "./operator-preferences.js";
 const storage = "garm.route.views.v1";
-const empty = { group: "", server: "", profile: "", repository: "" };
+const empty = { group: "", server: "", profile: "", repository: "", window: "" };
 function load() {
   try {
     const rows = JSON.parse(localStorage.getItem(storage) || "[]");
@@ -17,6 +17,7 @@ function load() {
   return [];
 }
 export const matchesRoute = (r, f) =>
+  (!f.window || r.waitAgeMinutes<=Number(f.window)) &&
   (!f.group || r.groups.some((g) => g.id === f.group)) &&
   (!f.server || f.server === r.id) &&
   (!f.profile || r.p.size_profile === f.profile) &&
@@ -25,7 +26,10 @@ export function FleetViews({ options, value, onChange }) {
   const [saved, update] = useState(load),
     [name, type] = useState(""),
     [message, tell] = useState("");
+  const current = React.useRef();
+  current.current = options;
   const choices = {
+    window: new Map([["15","Wait in last 15 minutes"],["60","Wait in last hour"],["1440","Wait in last day"]]),
     group: new Map(
       options.flatMap((r) => r.groups.map((g) => [g.id, g.name || g.id])),
     ),
@@ -47,7 +51,7 @@ export function FleetViews({ options, value, onChange }) {
     try {
       if (!results.length || !/^[a-zA-Z0-9 _-]{1,32}$/.test(name.trim()))
         throw Error();
-      const row = { name: name.trim() };
+      const row = { name: name.trim(), site:await digest([location.origin]) };
       for (const k in empty) if (value[k]) row[k] = await digest([k, value[k]]);
       const next = [row, ...saved.filter((s) => s.name !== row.name)];
       if (next.length > 12) throw Error();
@@ -60,6 +64,7 @@ export function FleetViews({ options, value, onChange }) {
   }
   async function restore(row) {
     try {
+      if(row.site!==await digest([location.origin])) throw Error();
       const f = { ...empty };
       for (const k in empty)
         if (row[k]) {
@@ -70,7 +75,7 @@ export function FleetViews({ options, value, onChange }) {
             }
           if (!f[k]) throw Error();
         }
-      if (!options.some((o) => matchesRoute(o, f))) throw Error();
+      if (options!==current.current || !options.some((o) => matchesRoute(o, f))) throw Error();
       onChange(f);
       tell("Applied to current routes only.");
     } catch {
@@ -83,7 +88,7 @@ export function FleetViews({ options, value, onChange }) {
       <details>
         <summary>Filter and save current routes</summary>
         <p>
-          Current mapping only. History and impact calculations keep their own
+          Current mapping only. Window uses the latest writer wait per route at snapshot time. History and impact calculations keep their own
           scope. Only aliases and filter fingerprints are saved in this browser.
         </p>
         {Object.keys(empty).map((k) => (
@@ -139,7 +144,7 @@ export function FleetViews({ options, value, onChange }) {
         <p>
           {results.length
             ? results.length + " matching routes"
-            : "No matching route. Check current membership."}{" "}
+            : "No matching route. Check current membership or the selected wait window."}{" "}
           <button type="button" onClick={() => onChange(empty)}>
             Show all repositories
           </button>
