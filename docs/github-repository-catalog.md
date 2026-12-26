@@ -82,7 +82,13 @@ the catalog is unavailable; it is not reported as an empty healthy list.
    targets for seven days with a separate passphrase. Use a private browser
    profile. Resuming reads current App access for each identity. Enter a
    management token only for fresh handoff status reads. Without it, every
-   former link is historical. Renamed or transferred rows need fresh review.
+   former link is historical. Saving again retains the prior handoff target
+   and UUID as private lookup hints for unchanged identities. A status read
+   must match the original registration and the current App identity. The
+   console allows 30 seconds of clock difference around the request and a
+   maximum observation age of two minutes, including time spent reading the
+   other rows. Recheck older links in Servers. Renamed or transferred rows
+   need fresh review.
    No approval is restored. Re-saving retains unavailable identities unless
    explicitly excluded. Use discard to remove this console's saved copy.
    Older fingerprint-only exports can still be matched for review.

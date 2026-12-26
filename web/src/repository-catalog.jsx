@@ -1,6 +1,6 @@
 import {PrivatePlan} from "./private-plan.jsx";
 import {RepositoryJourney} from "./repository-journey.jsx";
-import {resumeFields,reviewChecklist} from "./repository-journey.js";
+import {checklistFields,reviewChecklist} from "./repository-journey.js";
 import {repositoryTransitions} from "./broker-policy-assistance.js";
 import {downloadHistory} from "./comparisons.js";
 import {validatePlan,savedPlan,discardPlan,resumePlan} from "./operator-preferences.js";
@@ -47,10 +47,10 @@ export function RepositoryCatalog({ read, scenario = undefined }) {
     try{
       const listing=await read({signal:op.signal});
       const {accepted,progress}=await reviewChecklist(savedRows,listing.repositories,read,token,op.signal);
-      if(op.signal.aborted)return "Cancelled. No approvals restored.";
+      if(op.signal.aborted || running.current!==op)return "Cancelled. No approvals restored.";
       setRows(listing.repositories);
       setPlan(accepted);track(progress);
-      return accepted.length+" accessible rows restored for review. Recheck unverified handoffs in Servers.";
+      return accepted.length+" accessible "+(accepted.length===1?"row":"rows")+" restored for review. Recheck unverified handoffs in Servers.";
     }catch{
       if(!op.signal.aborted)setFailed(true);
       return "Unable to verify access. Saved progress remains private.";
@@ -154,10 +154,11 @@ export function RepositoryCatalog({ read, scenario = undefined }) {
       {rows === null ? "Load repository catalog" : "Refresh repository catalog"}
     </button>
     <p>Keep an encrypted seven-day checklist on a private browser. Resume replaces this selection and checks App access separately for each row.</p>
+    <p>Saving again keeps previous handoff references for unchanged identities, including links that still need verification. Only a fresh status read can verify a link.</p>
     <label>Optional handoff management token for fresh status checks on resume
       <input type="password" autoComplete="off" ref={credential} disabled={busy}/>
     </label>
-    <PrivatePlan kind="onboarding" disabled={busy} selection={[...plan,...transitions.filter(r=>!plan.some(p=>p.id===r.id)).map(r=>r.origin)].map(resumeFields)} onResume={reopen}/>
+    <PrivatePlan kind="onboarding" disabled={busy} selection={checklistFields(plan,transitions)} onResume={reopen}/>
     <details><summary>Older checklist fingerprints</summary>
       <p>Legacy files recover possible matches only. Review each row again and discard older browser copies.</p>
       <label>Review a private checklist file <input type="file" accept=".json" disabled={busy} onChange={e=>{
