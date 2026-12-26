@@ -145,7 +145,9 @@ function WindowReview({jobs,observed,allowed}){
   const start=Date.parse(date+"T00:00:00Z")+Number(hour)*3600000;
   const windows=date&&slots!==""&&hour!==""&&Number.isInteger(+hour)&&+hour>=0&&+hour<=23?recurring(jobs,start,+slots,Date.parse(observed)):[];
   const reduced=extra!==""&&Number.isSafeInteger(+extra)&&+extra>=0&&+extra<=+slots?recurring(jobs,start,+slots-+extra,Date.parse(observed)):[];
-  const combined=windows.map((w,i)=>({...w,overlap:reduced[i]&&i>=+offset&&i<+offset+(+length)?reduced[i].history.map(h=>h.overSeconds):null}))
+  const local=t=>({time:new Date(t).toString(),utcOffsetMinutes:-new Date(t).getTimezoneOffset()});
+  const combined=windows.map((w,i)=>({...w,local:local(w.utc),history:w.history.map(h=>({...h,local:local(h.at)})),
+    clockChange:w.history.some(h=>local(h.at).utcOffsetMinutes!==local(w.utc).utcOffsetMinutes),overlap:reduced[i]&&i>=+offset&&i<+offset+(+length)?reduced[i].history.map(h=>h.overSeconds):null}))
   return <details><summary>Compare recurring maintenance windows</summary>
     <p>Enter the first UTC hour of three candidates within seven days of the observation. Enter remaining interchangeable slots after the first withdrawal. Filter the job history to comparable work. Local offsets can change between weeks.</p>
     <label>UTC date <input type="date" value={date} onChange={e=>setDate(e.target.value)}/></label>
@@ -156,6 +158,7 @@ function WindowReview({jobs,observed,allowed}){
     <label>Overlap hours <select value={length} onChange={e=>hours(e.target.value)}>{[1,2,3].map(i=><option key={i}>{i}</option>)}</select></label>
     {extra!==""&&!reduced.length&&<p>Check additional slots against remaining capacity.</p>}
     {combined.map(w=><details key={w.utc}><summary>{w.utc} · {new Date(w.utc).toString()}</summary>
+      {w.clockChange&&<p>Local offset changed across comparable weeks. Review UTC and local arrivals separately.</p>}
       {w.overlap&&<p>{+slots-+extra} slots after both withdrawals · weekly seconds above that ceiling {w.overlap.map(n=>n??"unknown").join(" / ")}</p>}
       {w.history.map(h=><p key={h.at}>{h.at} · {new Date(h.at).toLocaleString()} · {h.peak===null?"No coverage":
         h.peak+" observed peak · "+h.overSeconds+" seconds over · "+h.repositories.join(", ")+" · "+h.profiles.join(", ")+" · longest wait (s) "+(h.worstWait??"unknown")+" from "+h.waitSamples+" starts"}</p>)}

@@ -101,11 +101,36 @@ func (s *SQLiteStore) LatestIncusSetup(ctx context.Context, id string) (IncusSet
 // IncusSetupStatus reads the latest attempt and the same target's durable hold
 // from one SQLite snapshot. A false hold is an observation, not permission to apply.
 func (s *SQLiteStore) IncusSetupStatus(ctx context.Context, id string) (latest IncusSetupAttempt, pending bool, err error) {
+	attempts, pending, err := s.incusSetupJournal(ctx, id, 1)
+	if len(attempts) != 0 {
+		latest = attempts[0]
+	}
+	return latest, pending, err
+}
+
+// IncusSetupJournal returns up to eight recent attempts, newest first. Check
+// holds across the entire journal even when the visible history is truncated.
+func (s *SQLiteStore) IncusSetupJournal(ctx context.Context, id string) ([]IncusSetupAttempt, bool, error) {
+	return s.incusSetupJournal(ctx, id, 8)
+}
+
+func (s *SQLiteStore) incusSetupJournal(ctx context.Context, id string, limit int) (attempts []IncusSetupAttempt, pending bool, err error) {
+	attempts = []IncusSetupAttempt{}
 	err = s.readTransaction(ctx, func(tx *sql.Tx) error {
-		var readErr error
-		latest, readErr = incusSetupLatest(ctx, tx, id)
+		rows, readErr := tx.QueryContext(ctx, "SELECT target,digest,status FROM incus_setup_v1 WHERE target=? ORDER BY rowid DESC LIMIT ?", id, limit)
 		if readErr != nil {
 			return readErr
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var a IncusSetupAttempt
+			if err := rows.Scan(&a.Target, &a.Digest, &a.Status); err != nil {
+				return err
+			}
+			attempts = append(attempts, a)
+		}
+		if err := rows.Err(); err != nil {
+			return err
 		}
 		pending, readErr = incusSetupHasPending(ctx, tx, id)
 		if readErr != nil || pending {
@@ -119,7 +144,7 @@ func (s *SQLiteStore) IncusSetupStatus(ctx context.Context, id string) (latest I
 		return readErr
 	})
 	if err != nil {
-		return IncusSetupAttempt{}, false, err
+		return nil, false, err
 	}
-	return latest, pending, nil
+	return attempts, pending, nil
 }

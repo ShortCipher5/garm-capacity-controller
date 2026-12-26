@@ -9,7 +9,7 @@ import {Firstboot} from './firstboot.jsx';
 import {PreparedBootstrap} from './bootstrap.jsx';
 import {sshTargetsRequest} from './ssh-targets-client.js';
 const empty={id:'',address:'',port:22,user:'',host_key:'',credential_ref:''};
-export function SSHTargetRegistration({onDiscoveryHint}){
+export function SSHTargetRegistration({onDiscoveryHint,onInventoryHint,sshObservation}){
  const panel=useRef(null);
  useEffect(()=>{
    if(window.location.hash==="#ssh-target-registration" && panel.current) {
@@ -34,15 +34,22 @@ export function SSHTargetRegistration({onDiscoveryHint}){
   const version=++generation.current,controller=new AbortController();active.current=controller;pending.current=action;setBusy(true);setMessage('');setVerified(false);setConfirmRevoke(false);const timeout=setTimeout(()=>controller.abort(),20000);
   try{const value=await sshTargetsRequest(credential,body,{signal:controller.signal});if(!mounted.current||version!==generation.current)return;
    if(action==='scopes'){setScopes(value.scopes);setTargets(value.targets);setReplaceID('');setRevokeID('');setReview(null);setMessage('Choose an approved credential scope, then enter the server and its independently obtained public host key.');}
-   else if(action==='revoke'){setReplaceID('');setReview(null);setVerified(false);setTargets(old=>old.filter(t=>t.id!==value.target_id));setRevokeID('');setMessage('Local inventory permission revoked. Already in-flight probes may finish within their timeout. No remote key, running workload or capacity was changed.');}
+   else if(action==='revoke'){onInventoryHint?.(null);setReplaceID('');setReview(null);setVerified(false);setTargets(old=>old.filter(t=>t.id!==value.target_id));setRevokeID('');setMessage('Local inventory permission revoked. Already in-flight probes may finish within their timeout. No remote key, running workload or capacity was changed.');}
    else if(action==='review'){setReview(value.target);setMessage('Compare the fingerprint independently, then re-enter the target-management token to save. No connection has been made.');}
-   else{setRevokeID('');setConfirmRevoke(false);setTargets(old=>[...old.filter(t=>t.id!==value.target.id&&(action!=='replace'||t.id!==replaceID)),value.target]);setReplaceID('');setReview(null);setMessage(action==='replace'?'Local SSH target replaced atomically. The old ID cannot be reused. Remote keys were not changed; already in-flight probes may finish. No capacity changed.':'SSH target saved. Use Inspect a new server over SSH below to load it and separately authorize a read-only probe. No server was contacted or activated.');}
+   else{onInventoryHint?.(value.target);setRevokeID('');setConfirmRevoke(false);setTargets(old=>[...old.filter(t=>t.id!==value.target.id&&(action!=='replace'||t.id!==replaceID)),value.target]);setReplaceID('');setReview(null);setMessage(action==='replace'?'Local SSH target replaced atomically. The old ID cannot be reused. Remote keys were not changed; already in-flight probes may finish. No capacity changed.':'SSH target saved. Use Inspect a new server over SSH below to load it and separately authorize a read-only probe. No server was contacted or activated.');}
   }catch(e){if(mounted.current&&version===generation.current){setMessage(e.message);setReview(null)}}
   finally{clearTimeout(timeout);if(mounted.current&&version===generation.current){active.current=null;pending.current=null;setBusy(false)}}
  }
  const scope=scopes?.[form.credential_ref];
  return <details ref={panel} className="card management" id="ssh-target-registration" onToggle={e=>{if(!e.currentTarget.open)reset()}}><summary>Add an SSH server configuration</summary>
- <IncusHostSetup key={"incus-setup-"+bootstrapEpoch} onDiscoveryHint={onDiscoveryHint}/><PreparedBootstrap key={bootstrapEpoch}/><Firstboot key={"firstboot-"+bootstrapEpoch}/><InventoryRotation key={"rotation-"+bootstrapEpoch}/><NativeAssets key={"native-assets-"+bootstrapEpoch}/><NativePreparation key={"native-preparation-"+bootstrapEpoch}/><NativeRegistration key={"native-registration-"+bootstrapEpoch}/><NativePlanning key={"native-planning-"+bootstrapEpoch}/>
+ <nav aria-label="Server setup steps">
+   <a href="#ssh-authorized-connection">1. Save connection</a> ·{" "}
+   <a href="#ssh-inventory" onClick={()=>{const panel=document.getElementById("ssh-inventory");if(panel instanceof HTMLDetailsElement)panel.open=true;}}>2. Inspect hardware</a> ·{" "}
+   <a href="#incus-preparation">3. Prepare dependencies</a> ·{" "}
+   <a href="#server-discovery">4. Discover and enroll</a> · <a href="#server-progress">5. Verify readiness</a>
+ </nav>
+ <h4 id="ssh-authorized-connection">Authorized inventory connection</h4>
+ <p>Already registered? Continue to hardware inspection or the approved setup target. A separate setup role is required for installation.</p>
  <p>Save a new server within administrator-approved credential and network scopes. This does not install software, contact the server, enroll capacity or upload private keys. Existing target IDs cannot be overwritten.</p>
  <label>SSH target-management token<input aria-label="SSH target-management token" type="password" autoComplete="off" ref={token} disabled={busy}/></label>
  <button type="button" disabled={busy} onClick={()=>run('scopes')}>Load permitted server scopes</button>
@@ -67,5 +74,6 @@ export function SSHTargetRegistration({onDiscoveryHint}){
  </section>}
  <button type="button" onClick={reset}>{busy?'Cancel server configuration':'Clear server configuration'}</button>
  {message&&<p role="status">{message}</p>}
+ <IncusHostSetup key={"incus-setup-"+bootstrapEpoch} onDiscoveryHint={onDiscoveryHint} sshObservation={sshObservation}/><PreparedBootstrap key={bootstrapEpoch}/><Firstboot key={"firstboot-"+bootstrapEpoch}/><InventoryRotation key={"rotation-"+bootstrapEpoch}/><NativeAssets key={"native-assets-"+bootstrapEpoch}/><NativePreparation key={"native-preparation-"+bootstrapEpoch}/><NativeRegistration key={"native-registration-"+bootstrapEpoch}/><NativePlanning key={"native-planning-"+bootstrapEpoch}/>
  </details>;
 }
