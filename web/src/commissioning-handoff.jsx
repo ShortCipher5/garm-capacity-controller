@@ -8,7 +8,7 @@ export function CommissioningHandoff({ fleet, repository = false }) {
       const url = new URL(fleet.commissioning_origin);
       if (url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash &&
           url.pathname === "/" && url.origin !== window.location.origin) {
-        url.hash = "ssh-target-registration";
+        url.hash = repository ? "github-repository-catalog" : "ssh-target-registration";
         destination = url.href;
       }
     } catch { /* The text below also works without a configured address. */ }

@@ -1,3 +1,4 @@
+import {Triage} from "./shift.jsx";
 import {FairStatus} from "./fair-use.jsx";
 import {ObservationReview} from "./observation-review.jsx";
 import {ReplayHosts} from "./history-replay.jsx";
@@ -141,6 +142,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
           {readScalingSummary&&<button className="quiet" onClick={()=>summaryReader.current?.load()}>Read capacity</button>}
           <a href="#commissioning">Commissioning →</a>
         </div>
+        <Triage interrupted={monitor.interrupted} data={data} hosts={monitor.hosts} activity={currentActivity} summary={currentScaling}/>
         <Daily scopes={!monitor.interrupted&&scopeObservation?.overview===data?scopeObservation.view:null} onHandoff={setHandoff} readRepositoryLifecycle={readRepositoryLifecycle} readHostLifecycle={readHostLifecycle} refresh={refresh} cycle={cycle} hosts={monitor.hosts} data={data} activity={currentActivity} history={showCIHealth} settings={settings}
           read={readFleetHistory} scaling={currentScaling} interrupted={monitor.interrupted}/>
         <div className="overview-monitor">
@@ -163,7 +165,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         <Commissioning status={summaryStatus} requestSummary={() => summaryReader.current?.load()} scopes={!monitor.interrupted && scopeObservation?.overview===data ? scopeObservation.view : null}
           writer={data.fleet_console && typeof readFleetScopes==="function"} data={data} hosts={monitor.hosts} catalog={showRepositoryCatalog} interrupted={monitor.interrupted}
           canRead={typeof readScalingSummary === "function"} scaling={!monitor.interrupted && groupObservation?.overview === data ? groupObservation.summary : null} />
-        <Continuity interrupted={monitor.interrupted} handoff={handoff} readSummary={readScalingSummary} data={data} hosts={monitor.hosts} summary={currentScaling} scopes={!monitor.interrupted && scopeObservation?.overview===data ? scopeObservation.view : null}/>
+        <Continuity activity={currentActivity} interrupted={monitor.interrupted} handoff={handoff} readSummary={readScalingSummary} data={data} hosts={monitor.hosts} summary={currentScaling} scopes={!monitor.interrupted && scopeObservation?.overview===data ? scopeObservation.view : null}/>
         <SetupGuide data={data} />
         <FleetAttention hosts={monitor.hosts} groupReaderAvailable={typeof readScalingSummary === "function"} data={data} settings={settings} setSettings={setSettings} scaling={!monitor.interrupted && groupObservation?.overview === data ? groupObservation.summary : null} />
         {data.guarded_inventory_hold && <div className="notice" role="status"><strong>Admission paused for inventory</strong><span>{({

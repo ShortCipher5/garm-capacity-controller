@@ -2,6 +2,12 @@ import React, { useState } from "react";
 import { incidentGroups, rateTrend } from "./daily.js";
 
 const at = (x) => (Date.parse(x) > 0 ? new Date(x).toLocaleString() : "Unknown");
+export function JobEvidenceLink({row}){
+  const job=row?.workload;
+  if(!job?.repository||!job.job_id||job.synthetic!==false)return null;
+  return <a href="#observation-review" onClick={()=>window.dispatchEvent(new CustomEvent("review-observations",{detail:job}))}>
+    Inspect {job.repository} · job {job.job_id} · attempt {job.attempt}</a>;
+}
 function Response({ row, report, generation, refresh }) {
   const [message, set] = useState("");
   async function submit(e) {
@@ -126,7 +132,7 @@ export function Incidents({ data, refresh }) {
                       ? "Acknowledged"
                       : "Open"}
                 <small>
-                  {r.evidence && <span>{r.evidence} · </span>}
+                  {data.observations_available && <JobEvidenceLink row={r}/>} {r.evidence && <span>{r.evidence} · </span>}
                   {!r.recovered && r.action && <span>{r.action} </span>}
                   {Date.parse(r.maintenance_until) > Date.now() && !r.recovered && <span>Maintenance through {at(r.maintenance_until)} · </span>}
                   Opened {at(r.opened)} · last evidence {at(r.last)} ·{" "}

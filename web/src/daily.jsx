@@ -1,10 +1,12 @@
+import {jobKey,fresh} from "./shift.js";
 import {retainRoutes,compareOriginals,drainImpact} from "./withdrawal.js";
 import {WithdrawalReadback,DrainTimeline} from "./withdrawal.jsx";
 import {FleetViews,matchesRoute} from "./fleet-views.jsx";
 import {PrivatePlan} from "./private-plan.jsx";
-import {Incidents,Pressure} from "./operations.jsx";
+import {Incidents,Pressure,JobEvidenceLink} from "./operations.jsx";
 import React,{useEffect,useRef,useState} from "react";
 import {elapsed,forecast,matchWait,readings,routes} from "./operations.js";
+import {hostPauseReasons} from "./lifecycle.js";
 import {describeWait} from "./operator-overview.jsx";
 import {completeRunnerStates} from "./server-runner-states.jsx";
 import {downloadHistory} from "./comparisons.js";
@@ -12,7 +14,61 @@ import {downloadHistory} from "./comparisons.js";
 const clock=t=>new Date(t).toLocaleTimeString();
 function Meter({value,percent}){
   if(!Number.isFinite(value))return <>—</>;
-  return <div className={value>=percent?"meter pressure":"meter"}><progress max="100" value={value}/>{value.toFixed(1)}%</div>;
+  return <div className={value>=percent?"meter pressure":"meter"}><progress max="100" value={value}/>{value.toFixed(1)}%{value>=percent?" · pressure":""}</div>;
+}
+function rolloutLabel(stage){
+  switch(stage){
+    case "initial_only":return "First launch only";
+    case "successor_approval":return "Successor approval required";
+    case "full_policy":return "Full host policy configured";
+    case "mixed":return "Review each pool’s approval";
+    case "held":return "Host policy held";
+    default:return "Writer policy unknown";
+  }
+}
+function Commissioning({stage}){
+  switch(stage){
+    case "initial_only":return <><strong>Host operator</strong> · Verify signed commissioning, custody and generation fence for the first original only.</>;
+    case "successor_approval":return <>
+      <strong>Host operator</strong> · Preserve the original journal. Verify setup, custody, storage exclusion and generation fence. Match the onboarding check to the writer pin.<br/>
+      <strong>Writer operator</strong> · Review this host’s policy change offline and obtain separate writer approval. Restart alone cannot enable successors.
+    </>;
+    case "full_policy":return <><strong>Capacity operator</strong> · Verify fresh inventory, route eligibility and custody for each request. Policy alone cannot establish turnover.</>;
+    case "mixed":return <><strong>Writer operator</strong> · Check each pool’s original scope and approval separately. Policies differ on this host.</>;
+    case "held":return <><strong>Writer operator</strong> · Review host eligibility and workflow allowlists. Preserve outstanding charges.</>;
+    default:return <><strong>Writer operator</strong> · Request a current policy observation for this host and pool before assessing successor eligibility.</>;
+  }
+}
+function observationAge(host,data){
+  const observed=Date.parse(host.observed_at),snapshot=Date.parse(data.observed_at);
+  if(!(observed>0&&snapshot>=observed))return "Backend age unknown";
+  return "Backend age at snapshot · "+elapsed({nanoseconds:(snapshot-observed)*1e6});
+}
+function HostEvidence({host,data,percent,children}){
+  const rows=host.diskRows||[];
+  const checks=hostPauseReasons(host,data);
+  if(data.guarded_inventory_hold)checks.push("Inventory paused. Review the writer hold.");
+  if(!rows.length||rows.some(d=>d.state!=="current"))checks.push("Runner storage unknown. Check the filesystem monitor.");
+  for(const d of rows.filter(d=>d.state==="current")){
+    for(const metric of ["Bytes","Inodes"]){
+      const free=d["available"+metric],total=d["total"+metric];
+      if(free*100n<=total*BigInt(100-percent))
+        checks.push(d.pool+" · "+String(free)+" of "+String(total)+" "+metric.toLowerCase()+" free. Inspect runner storage.");
+    }
+  }
+  if(!completeRunnerStates(host))checks.push("Runner states unknown. Reconcile the charged slots.");
+  else if(host.runner_states.held)checks.push(host.runner_states.held+" held. Verify the original outcome before reuse.");
+  return <details>
+    <summary>{host.id} · {checks.length?checks.length+" to review":"Review evidence"} · Storage and reserves</summary>
+    <div className="commission-review">
+      <strong>{rolloutLabel(host.writer_rollout)}</strong> · {observationAge(host,data)}
+      <p><Commissioning stage={host.writer_rollout}/></p>
+    </div>
+    {checks.length>0&&<ul>{checks.map(reason=><li key={reason}>{reason}</li>)}</ul>}
+    <p>Backend observation · {Date.parse(host.observed_at)>0?new Date(host.observed_at).toLocaleString():"unknown"}</p>
+    <a href={"#server-"+encodeURIComponent(host.id)}>Inspect {host.id}</a> · <a href="#lifecycle">Check claims and retirement</a>
+    {children}
+  </details>;
 }
 function ServerMetrics({data,hosts,read,percent,interrupted,cycle}){
   const [view,setView]=useState(null);
@@ -44,24 +100,36 @@ function ServerMetrics({data,hosts,read,percent,interrupted,cycle}){
   }
   return <article className="daily-card" id="daily-servers">
     <div className="daily-title"><h2>Server utilization</h2><button type="button" className="quiet" onClick={load} disabled={busy||!read||!hosts.length||interrupted}>{busy?"Reading…":"Read server metrics"}</button></div>
-    <div className="table-wrap"><table><thead><tr>{["Server","CPU","RAM","Root disk","Charged"].map(t=><th key={t}>{t}</th>)}</tr></thead>
+    <div className="table-wrap"><table><thead><tr>{["Server","CPU","RAM","Root disk","Charged"].map(t=><th style={{whiteSpace:"nowrap"}} key={t}>{t}</th>)}</tr></thead>
     <tbody>{hosts.map(h=>{
       const samples=!interrupted&&view?.data===data?view.samples.get(h.id):null;
       const os=samples?.at(-1)?.os;
       const usage=readings(os,Date.now());
       return <tr key={h.id}><td><a href={"#server-"+encodeURIComponent(h.id)}>{h.id}</a>
-        <small>{!h.observation_fresh||h.backend_binding_status!=="bound_observation"?"Unverified":!h.last_observed_healthy?"Unhealthy":h.new_claims_paused?"Paused":usage.some(n=>n>=percent)?"Pressure":"Connected"}
-        {samples&&(usage.length?" · "+clock(os.observed_unix_ms):" · No fresh metrics")}</small></td>
+        <small>{!h.observation_fresh||h.backend_binding_status!=="bound_observation"?"Health unknown":!h.last_observed_healthy?"Unhealthy":"Healthy"}
+        {h.new_claims_paused&&" · Claims paused"}</small>
+        <small>{rolloutLabel(h.writer_rollout)}</small>
+        {h.fair_status?.runtime&&<small>{h.fair_status.runtime.shares_millis?.length ? "Adaptive DIR quota" : h.fair_status.runtime.dir_slices?.length ? "DIR aggregate" : "Service only"} · {h.fair_status.runtime.applied_millis} / {h.fair_status.runtime.ceiling_millis} mCPU</small>}
+        {h.fair_use&&<small>{h.fair_status?.reason||"CPU allowance unavailable"}{h.fair_status?.windows?.map(w=><span key={w.minutes}> · {w.minutes}m {Math.round(w.average_bp/100)}% / {w.limit_bp/100}% · {Math.max(0,w.remaining_seconds/60).toFixed(1)} host-min left{w.recovery_seconds!=null&&" · estimated crossing in "+Math.ceil(w.recovery_seconds/60)+" min"}</span>)}</small>}
+        {samples&&<small>{usage.some(Number.isFinite)?(usage.some(n=>n>=percent)?"Pressure":"Metrics")+" · "+clock(os.observed_unix_ms):"No fresh metrics"}</small>}</td>
         {[0,1,2].map(i=><td key={i} data-field={["CPU","RAM","Root disk"][i]}><Meter percent={percent} value={usage[i]}/></td>)}
         <td data-field="Charged">{h.allocated.runners} / {h.budget.runners}</td></tr>;
     })}</tbody></table></div>
     {!hosts.length&&<a href="#servers">Inspect your first server</a>}
+    <div id="daily-held"><strong>Held allocations</strong>
+      {hosts.map(h=><p key={h.id}>{h.id} · {completeRunnerStates(h)?h.runner_states.held:"Unknown"} held</p>)}
+      <a href="#lifecycle">Inspect original claims</a> · <a href="#daily">Back to fleet counts</a>
+    </div>
     <p>Measured Linux usage · — means unavailable. Charged slots include holds.</p>
+    {hosts.length>0&&<>
+      <h3>Host readiness</h3>
+      <p>Unattended operation is unverified. Expand a host for commissioning steps. Health and usage do not authorize placement.</p>
+    </>}
     {hosts.map(h=>{
       const rows=h.diskRows||[];
       const samples=!interrupted&&view?.data===data?view.samples.get(h.id):null;
       const trend=readings(samples?.at(-1)?.os,Date.now()).length&&forecast((samples||[]).map(s=>[s.os?.observed_unix_ms,s.os?.root_kib-s.os?.available_root_kib]),samples?.at(-1)?.os?.root_kib,180000);
-      return <details key={h.id}><summary>{h.id} · Storage and reserves</summary>
+      return <HostEvidence key={h.id} host={h} data={data} percent={percent}>
         <p>Detected / budget / charged · CPU mCPU, RAM and disk MiB</p>
         {["cpu_millis","ram_mib","disk_mib"].map(k=><p key={k}>{k.replace("_"," ")} · {h.detected?.[k]??"—"} / {k==="disk_mib"&&!h.budget[k]?"uncapped":h.budget[k]} / {h.allocated[k]??"—"}
           {h.detected?.[k]>=h.budget[k]&&h.budget[k]>0&&" · "+(h.detected[k]-h.budget[k])+" outside budget"}</p>)}
@@ -69,7 +137,7 @@ function ServerMetrics({data,hosts,read,percent,interrupted,cycle}){
         {rows.map(d=><p key={d.pool}>{d.pool} · {d.state==="current"?String(d.availableBytes)+" bytes and "+d.availableInodes+" inodes free at "+clock(d.observed)+". Review below "+(100-percent)+"% free. Check prepared and held originals before investigating other growth.":"Stale reading. Inspect the monitor."}</p>)}
         {rows.map(d=><Pressure key={d.pool} host={h} reading={d} report={data.incidents}/>)}
         <p>{trend?"Root growth at recent pace · "+Math.round(trend.remaining/60000)+" minutes to saturation. Last prediction error "+Math.round(trend.error)+" KiB.":"No reliable root growth estimate. Collect consecutive increasing readings."}</p>
-      </details>;
+      </HostEvidence>;
     })}
   </article>;
 }
@@ -151,18 +219,32 @@ export function Daily({scopes,onHandoff,readRepositoryLifecycle,readHostLifecycl
   const alerts=hosts.flatMap(h=>(h.diskRows||[]).flatMap(d=>d.state==="current"?["Bytes","Inodes"].filter(k=>d["available"+k]*100n<=d["total"+k]*BigInt(100-settings.percent)).map(k=>h.id+" · "+d.pool+" · "+(k==="Inodes"?"Inode":"Byte")+" pressure"):[]));
   const options=routes(data,scaling,hosts,Date.now());
   const [view,choose]=useState({});
-  const visible=options.filter(o=>matchesRoute(o,view))
+  for(const o of options){
+    const ages=(data.fleet_summary?.recent_waits||[]).filter(w=>w.host===o.id&&w.pool===o.p.pool_id&&w.repository_id===o.repo.repository_id)
+      .map(w=>(Date.parse(data.observed_at)-Date.parse(w.observed_at))/60000).filter(n=>n>=0);
+    o.waitAgeMinutes=Math.min(...ages);
+  }
+  const visible=options.filter(o=>matchesRoute(o,view));
   const shown=jobs.filter(j=>j.state===phase);
   const waits=data.fleet_summary?.recent_waits;
-  const status=activity?"Observed subset · "+clock(activity.observed_at):history?"Load workflow observations":"Timing source unavailable";
-  const counts=[["Queued",activity?.queued,"daily-jobs",()=>setPhase("queued")],["Running",activity?.running,"daily-jobs",()=>setPhase("running")],
+  const status=activity?(fresh(activity.observed_at)?"Observed subset · ":"Old or unverified subset · ")+clock(activity.observed_at):history?"Load workflow observations":"Timing source unavailable";
+  const unusual=(data.incidents?.rows||[]).filter(r=>r.workload&&!r.recovered);
+  const counts=[["Queued in sample",activity?.queued||null,"daily-jobs",()=>setPhase("queued")],["Running in sample",activity?.running||null,"daily-jobs",()=>setPhase("running")],
     ["Longest reported wait",oldest?.span?elapsed(oldest.span):null,"daily-jobs",()=>setPhase("queued")],
-    ["Health checks",healthy+" / "+hosts.length,"daily-servers"],["Slots charged",data.global.allocated.runners+" / "+data.global.budget.runners,"scaling-limits"],
-    ["Held",held,"lifecycle"]];
+    ["Health checks",healthy+" / "+hosts.length,"daily-servers"],["Charged / configured",data.global.allocated.runners+" / "+data.global.budget.runners,"daily-servers"],
+    ["Held",held,"daily-held"]];
   return <section id="daily" aria-label="Daily operations">
     <div className="daily-title"><span>{data.fleet_console?"Active fleet console":"Management console"} · {typeof window==="undefined"||["localhost","127.0.0.1","[::1]"].includes(window.location.hostname)?"local":window.location.host} · revision {data.policy_revision?.slice(0,8)??"unknown"}</span>
       <a href={history?"#ci-health":"#jobs"}>{status}</a></div>
     <div className="daily-counts">{counts.map(([label,n,id,fn])=><a key={String(label)} href={"#"+id} onClick={typeof fn==="function"?fn:undefined}>{label}<b>{n??"—"}</b></a>)}</div>
+    <p>Ledger at {clock(data.observed_at)} · — indicates no positive job observation or missing data. <a href="#daily-routes">Usable routes by profile</a></p>
+    <p>Uncharged global budget · {["cpu_millis","ram_mib","disk_mib"].map((k,i)=>{
+      const limit=data.global.budget[k], charged=data.global.allocated[k];
+      return [i?" · ":"",["CPU ","RAM ","Disk "][i],limit>0&&Number.isFinite(charged)?Math.max(0,limit-charged).toLocaleString()+(i?" MiB":" mCPU"):"—"].join("");
+    }).join("")}. Check host and profile fit before starting work. {data.observations_available&&<a href="#observation-review" onClick={()=>document.getElementById("observation-review")?.setAttribute("open","")}>Compare measured usage</a>}</p>
+    {unusual.length>0&&<section className="daily-card"><strong>Workflow changes · {unusual.length} unresolved</strong>
+      {unusual.slice(0,3).map(row=><p key={row.id}>{row.evidence||row.rule} {data.observations_available&&<JobEvidenceLink row={row}/>}</p>)}
+      <a href="#incidents">Check incident history and freshness</a></section>}
     {(alerts.length>0||held||healthy<hosts.length||data.guarded_inventory_hold)?<a className="attention-strip" href="#fleet-attention">
       Review · {[...alerts,held?held+" held":null,healthy<hosts.length?"Check host observations":null,data.guarded_inventory_hold?"Inventory paused":null].filter(Boolean).join(" · ")} →</a>:null}
     <Incidents data={data} refresh={refresh}/>
@@ -171,9 +253,9 @@ export function Daily({scopes,onHandoff,readRepositoryLifecycle,readHostLifecycl
         <div className="daily-title"><h2>{phase==="queued"?"Waiting for runners":"Running jobs"}</h2>
           <select aria-label="Job phase" value={phase} onChange={e=>setPhase(e.target.value)}><option value="queued">Queued</option><option value="running">Running</option></select></div>
         {!shown.length&&<p>{activity?"None reported in this observation. Other jobs may exist.":"No current job observation."} <a href="#jobs">Inspect job timing</a></p>}
-        <div className="job-list">{shown.map((j,i)=>{
+        <div className="job-list">{shown.map(j=>{
           const decisions=matchWait(j,waits,jobs);
-          return <div key={i}><strong>Job {j.job} · {elapsed(j.span)}</strong><small>{j.source} · repo {j.repo} / workflow {j.workflow} · run {j.run} #{j.attempt}</small>
+          return <div key={JSON.stringify(jobKey(j))}><strong>Job {j.job} · {elapsed(j.span)}</strong><small>{j.source} · repo {j.repo} / workflow {j.workflow} · run {j.run} #{j.attempt}</small>
             {phase==="queued"&&data.observations_available&&<a href="#observation-review" onClick={()=>window.dispatchEvent(new CustomEvent("review-observations",{detail:{repository:j.repo,job_id:j.job,workflow:j.workflow}}))}>Review scheduling evidence for job {j.job}</a>}
             {phase==="queued"&&(!decisions.length?<p>Cause unverified. <a href="#scaling-limits">Check workflow authorization, pool availability and priority.</a></p>:
               decisions.map(w=>{
@@ -194,6 +276,7 @@ export function Daily({scopes,onHandoff,readRepositoryLifecycle,readHostLifecycl
         {scaling?.repositories?.filter(r=>!Object.values(view).some(Boolean)||visible.some(o=>o.repo===r)).map(r=><div key={r.repository_id} className="route-row"><strong>{r.owner?r.owner+"/"+r.name:r.repository_id}</strong> · {r.live_allocated_runners} / {r.controller_max_runners} charged
           {!r.pools?.length&&<small>No mapped pools. Verify enrollment.</small>}
           {visible.filter(o=>o.repo===r).map((o,i)=><small key={i}>{o.p.size_profile||"Size unknown"} · {o.id||"No server"} · {o.fit===null?o.reasons.join(" · "):"up to "+o.fit+" additional by budget"} {onHandoff&&o.p.size_profile_sequence!=null&&<button className="route-link" type="button" onClick={e=>onHandoff({pool:o.p.pool_id,repository:r.repository_id,element:e.currentTarget,profile:o.p.size_profile,revision:o.p.size_profile_sequence})}>Check pool across consoles</button>}</small>)}</div>)}
+        <a href="#daily">Back to fleet counts</a>
         <details><summary>How much can start?</summary><p>Each estimate fits one runner size against the remaining budget for that route. Routes share resources, so adding the estimates overstates capacity. Only a fresh writer decision confirms admission.</p></details>
       </article>
       <article className="daily-card"><h2>Recent changes</h2>
