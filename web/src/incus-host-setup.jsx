@@ -1,3 +1,4 @@
+import {linkUUID, linkUTC, positiveInt, safeGitHubSegment, stockStageLabel, readStockHandoff} from "./stock-handoff.js";
 import {matchingSetup, setupProgress} from "./ssh-journey.js";
 import {dependencyChanges} from "./server-rehearsal.js";
 import {matchesHandoff, useRepositorySelection} from "./repository-selection.jsx";
@@ -378,10 +379,6 @@ function bridgePreviewFrom(data, startedAt) {
   return bridgePreviewRemaining(preview,receivedAt,startedAt)>0?preview:null;
 }
 
-const linkUUID = value => typeof value === "string" &&
-  /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value) && value !== "00000000-0000-0000-0000-000000000000";
-const linkUTC = value => typeof value === "string" &&
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(value) ? Date.parse(value) : NaN;
 const safeHostID = value => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(value);
 function safeLinkEndpoint(value) {
   if (typeof value !== "string" || value.length>300 ||
@@ -634,8 +631,6 @@ export function BridgePackage({target, plan, refusalCode, busy, blocked, status,
 
 const hasRepoOrigin = target => typeof target?.target_id==="string" && /^[A-Za-z0-9_-]{1,64}$/.test(target.target_id) &&
   target.repository_origin_target===target.target_id;
-const positiveInt = v => Number.isSafeInteger(v) && v > 0;
-const safeGitHubSegment = v => typeof v==="string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(v);
 
 function readRepoOriginReview(value, target, startedAt) {
   if (!startedAt || value?.target!==target.target_id || value.status!=="reviewed_dormant_origin" ||
@@ -769,16 +764,6 @@ const stockRequestTarget = target => target.commissionedRepository ? {target:tar
 
 const hasStockHandoff = target => typeof target?.target_id==="string" && target.repository_handoff_target===target.target_id;
 
-function readStockHandoff(value, target, status) {
-  const numericGitHubID=id=>typeof id==="string" && /^[1-9][0-9]{0,18}$/.test(id);
-  if (value?.target!==target.target_id || value.status!==status || (target.commissionedRepository && value.repository_id!==target.commissionedRepository) || !linkUUID(value.link_id) || !linkUUID(value.repository_id) ||
-      !numericGitHubID(value.github_id) || !numericGitHubID(value.github_owner_id) || !safeGitHubSegment(value.owner) ||
-      !safeGitHubSegment(value.name) || !positiveInt(value.credential_id) || !stockStageLabel(value.credential_name) ||
-      !stockStageLabel(value.forge_endpoint) || !Number.isFinite(linkUTC(value.credential_updated_at)) ||
-      !Number.isFinite(linkUTC(value.observed_at))) return null;
-  return value;
-}
-
 function StockRepositoryHandoff({target, blocked}) {
   const {plan, setPlan} = useRepositorySelection();
   const token=useRef(null), active=useRef(null), epoch=useRef(0);
@@ -868,7 +853,6 @@ function StockRepositoryHandoff({target, blocked}) {
 
 const hasStockStage = target => typeof target?.target_id==="string" && /^[A-Za-z0-9_-]{1,64}$/.test(target.target_id) &&
   target.stock_stage_target===target.target_id;
-const stockStageLabel = value => typeof value==="string" && value.length<=128 && value.trim()===value && /^[ -~]+$/.test(value);
 
 function readStockStageReview(value,target,startedAt) {
   if (!startedAt || value?.target!==target.target_id || value.status!=="reviewed_disabled_only" || (target.commissionedRepository && target.commissionedRepository!==value.repository) ||

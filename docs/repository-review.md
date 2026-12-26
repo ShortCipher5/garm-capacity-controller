@@ -21,6 +21,30 @@ A second identity comparison returned ownership changed for 101 moving to owner 
 
 Check the [before and after assignment captures](assignment-review.md). Removing Blue from the active checklist keeps the draft visible, blocks confirmation and leaves unrelated edits intact. Remove the unexpected pool, or verify the original link and explicitly reassign. A fresh read of the App row, native status and current recorded pool mapping precedes submission. Structural changes from a saved draft require fresh membership review. Never copy assignments by name.
 
+### Browser interruption review
+
+On top of `47e46d30` the reviewer used the catalog and encrypted plan UI on
+one isolated local origin. The listing and two prior handoff records were
+fictional. The reviewer selected and checked all four entries, attached the
+two prior records and explicitly saved. A fresh page had no active selection.
+
+1. After reload, the renamed 102 and absent 104 stayed outside the checklist,
+   exactly as in the table. The reviewer supplied only the plan passphrase.
+   Red and Green returned as discovery rows. Neither had a current registration.
+2. The reviewer saved again. The previous implementation lost the lookup
+   reference for accessible Red at this point. The updated copy preserved
+   the reference separately from the current selection. A further read
+   marked Green archived. The local status source returned a fresh matching
+   receipt only for Red. The console displayed one active row with a verified
+   registration, retained Blue for rename review and Gray as unavailable,
+   and excluded Green. No pool, group or writer approval was inferred.
+3. A further reload started with no active selection. The reviewer discarded
+   the local encrypted copy and observed the removal message.
+
+The simulation supplied a fictional value to the local status reader. No
+real service or authorization was used. This covers the browser interaction
+only. The requested automated cases in #964 remain outstanding.
+
 ## Defaults and governance · #1011 #1012
 
 Review group defaults in Scaling groups. Keep a field blank to preserve it. Restrict pool edits to the recorded size if needed. Compare queue impact with the saved scenario before a separate save. Profile binding and workflow eligibility remain independent approvals. In the synthetic revision 7, both repositories started at weight 1 and stock idle zero. Selecting Red alone changed one repository to weight 2 and idle one. Blue retained weight 1 and idle zero. Selecting both changed two weights but only one idle target because Blue was guarded. Both prepared minima stayed zero. No unintended field changes were observed. An invalid combination fails the entire preview before copying.
