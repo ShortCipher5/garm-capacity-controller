@@ -497,7 +497,7 @@ function Analysis({ events, asOf, partial, coverage }) {
         number={number}
         partial={partial}
       />
-      <RecordedReplay jobs={jobs} />
+      <RecordedReplay jobs={jobs} Grid={Grid} partial={partial || coverage.filtered || coverage.removed>0} />
       <Occupancy events={events} asOf={asOf} coverage={coverage} partial={partial} />
       <details>
         <summary>
