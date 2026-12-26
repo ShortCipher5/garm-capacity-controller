@@ -55,93 +55,60 @@ function Grid({ head, rows }) {
   );
 }
 const money = (c) => (c / 100).toFixed(2);
-function Occupancy({ events, asOf }) {
-  const [currency, code] = useState("USD"),
-    [host, pick] = useState(""),
-    [amount, price] = useState(""),
-    [days, period] = useState("30"),
-    [slots, supply] = useState("");
-  const hosts = [...new Set(events.map((e) => e.server).filter(Boolean))];
-  const cost =
-    currency.length === 3 &&
-    hosts.includes(host) &&
-    residency(events, host, +days, +slots, amount, asOf);
-  return (
-    <details>
-      <summary>Residency and ownership cost</summary>
-      <p>
-        Enter one host’s cost in local currency over the period ending at this
-        read. Each closed original consumes one slot unless its receipt
-        specifies more. Unobserved time stays unattributed.
-      </p>
-      <label>
-        Currency code
-        <input
-          maxLength={3}
-          value={currency}
-          onChange={(e) =>
-            code(e.target.value.toUpperCase().replace(/[^A-Z]/g, ""))
-          }
-        />
-      </label>
-      <label>
-        Cost server
-        <select
-          value={host}
-          onChange={(e) => {
-            pick(e.target.value);
-            price("");
-            supply("");
-          }}
-        >
-          <option value="">Select server</option>
-          {hosts.map((h) => (
-            <option key={h}>{h}</option>
-          ))}
-        </select>
-      </label>
-      {[
-        [days, period, "Billing days"],
-        [amount, price, "Ownership cost"],
-        [slots, supply, "Supplied slots"],
-      ].map(([v, set, label]) => (
-        <label key={String(label)}>
-          {String(label)}
-          <input
-            type="number"
-            min="0"
-            value={String(v)}
-            onChange={(e) => typeof set === "function" && set(e.target.value)}
-          />
-        </label>
-      ))}
-      {cost?.conflict ? (
-        <p role="alert">
-          Overlapping receipts or excess occupancy. Reconcile the originals
-          before pricing.
-        </p>
-      ) : (
-        cost && (
-          <>
-            <Grid
-              head={["Repository / workflow / state", "Slot hours", "Cost"]}
-              rows={cost.ledger.map((x) => [
-                x.key,
-                number(x.hours),
-                money(x.cents),
-              ])}
-            />
-            <p>
-              Unattributed {currency} {money(cost.residual)} of{" "}
-              {money(cost.price)} · {number(cost.hours)} slot hours supplied ·
-              total spend per successful execution hour{" "}
-              {cost.useful ? money(cost.price / cost.useful) : "unknown"}
-            </p>
-          </>
-        )
-      )}
-    </details>
-  );
+function Occupancy({events,asOf,partial,coverage}) {
+  const [currency,code]=useState("USD"), [host,pick]=useState(""), [amount,price]=useState(""),
+    [days,period]=useState("30"), [slots,supply]=useState(""), [cpu,millis]=useState(""),
+    [overhead,reserve]=useState("0"), [verified,confirm]=useState(false);
+  const hosts=[...new Set(events.map(e=>e.server).filter(Boolean))];
+  const incomplete=partial || coverage.filtered || coverage.removed>0 || !(coverage.retention>=+days) ||
+    events.some(e=>e.kind==="outage" && (!e.server || e.server===host) &&
+      (!e.until || Date.parse(e.until)>asOf-days*86400000));
+  function change(fn,v){confirm(false);fn(v);}
+  return <details>
+    <summary>Residency and ownership cost</summary>
+    <p>Estimate one self-hosted server at a time. Never combine currencies or add the two alternative allocations.
+      Supply the full period cost and usable capacity after system reserve. Each witnessed interval consumes one slot
+      unless specified. Missing CPU sizes stay unattributed. No billing or invoice.</p>
+    <label>Cost server <select value={host} onChange={e=>{
+      change(pick,e.target.value);price("");supply("");millis("");reserve("0");
+    }}><option value="">Select server</option>{hosts.map(h=><option key={h}>{h}</option>)}</select></label>
+    <label>Currency code <input maxLength={3} value={currency} onChange={e=>{
+      change(code,e.target.value.toUpperCase().replace(/[^A-Z]/g,""));price("");
+    }}/></label>
+    {[[days,period,"Billing days"],[amount,price,"Ownership cost"],[slots,supply,"Supplied slots"],
+      [cpu,millis,"Available mCPU"],[overhead,reserve,"System reserve (% of cost)"]].map(([v,set,label])=>
+      <label key={label}>{label}<input type="number" min="0" step={set===price?"0.01":"1"}
+        value={v} onChange={e=>change(set,e.target.value)}/></label>)}
+    {incomplete?<p>Partial history. Residual spend remains unexplained.</p>:
+      <label><input type="checkbox" checked={verified} onChange={e=>confirm(e.target.checked)}/>
+        I independently verified complete interval coverage for this host and period</label>}
+    {["Slot time","Reserved CPU time"].map((basis,i)=>{
+      const report=currency.length===3 && hosts.includes(host) && overhead!=="" &&
+        residency(events,host,+days,Number(i?cpu:slots),amount,asOf,
+          {cpu:!!i,overhead:Number(overhead),complete:verified&&!incomplete});
+      return <section key={basis}>
+        <h4>{basis}</h4>
+        {!report?<p>Enter a price, currency, valid period, whole reserve percentage and capacity for this basis.</p>:
+          report.conflict?<p role="alert">Conflicting receipts or capacity exceeded. Review originals before estimating.</p>:<>
+            <p>{stamp(asOf-days*86400000)} to {stamp(asOf)} UTC · {currency} {money(report.price)} spent ·
+              system reserve {money(report.system)} · unobserved {money(report.unobserved?report.residual:0)} ·
+              unallocated {report.unobserved?"unknown":money(report.residual)} (residual includes rounding) ·
+              {report.gaps} missing, conflicting or open records. Closed receipts only.</p>
+            <Grid head={["Repository / workflow / state",i?"Reserved core hours":"Slot hours",currency]}
+              rows={report.ledger.map(x=>[x.key,number(x.hours),money(x.cents)])}/>
+            <p>Compare system reserve kept separate with reserve distributed in proportion to attributed spend.
+              The last row includes anonymous charges, residual capacity and any undistributed reserve.</p>
+            <Grid head={["Repository","Direct","Including shared reserve"]}
+              rows={[...report.shared.map(x=>[x.repo,money(x.cents),money(x.loaded)]),
+                ["Unassigned",money(report.unassigned),money(report.loadedResidual)],
+                ["Total",money(report.price),money(report.price)]]}/>
+            <p>Total spend per observed successful execution hour {report.useful?money(report.price/report.useful):"unavailable"} ·
+              per observed success {report.successes?money(report.price/report.successes):"unavailable"}.
+              Missing successful records may overstate rates.</p>
+          </>}
+      </section>;
+    })}
+  </details>;
 }
 
 function Decision({ event }) {
@@ -531,7 +498,7 @@ function Analysis({ events, asOf, partial, coverage }) {
         partial={partial}
       />
       <RecordedReplay jobs={jobs} />
-      <Occupancy events={events} asOf={asOf} />
+      <Occupancy events={events} asOf={asOf} coverage={coverage} partial={partial} />
       <details>
         <summary>
           All event details · including unassigned resources and withdrawals

@@ -235,85 +235,98 @@ export function fitReview(jobs, limits) {
 
 // Charge only explicitly closed residency intervals or an exact execution.
 // Reject overlap per original and concurrent usage above operator supply.
-export function residency(events, host, days, slots, amount, asOf) {
-  if (
-    !host ||
-    !Number.isInteger(days) ||
-    days < 1 ||
-    days > 365 ||
-    !Number.isSafeInteger(slots) ||
-    slots < 1 ||
-    slots > 100000 ||
-    !/^\d{1,8}(\.\d{1,2})?$/.test(amount)
-  )
-    return null;
-  const start = asOf - days * 86400000,
-    price = Math.round(Number(amount) * 100),
-    capacity = slots * (asOf - start);
-  const intervals = [];
-  for (const e of events)
-    if (
-      e.server === host &&
-      e.request_id &&
-      e.until &&
-      e.confidence !== "inferred" &&
-      ["held", "idle", "unavailable", "prepared", "cleanup"].includes(e.kind)
-    ) {
-      intervals.push({
-        id: e.request_id,
-        kind: e.kind,
-        repo: e.repository,
-        workflow: e.workflow,
-        a: time(e),
-        b: Date.parse(e.until),
-        n: e.resources?.runners ?? 1,
-      });
-    }
-  for (const job of jobEvidence(events))
-    if (job.server === host && job.request_id && job.duration) {
-      intervals.push({
-        id: job.request_id,
-        kind: job.result || "Unknown outcome",
-        repo: job.repository,
-        workflow: job.workflow,
-        a: job.at,
-        b: job.at + job.duration * 1000,
-        n: job.resources?.runners ?? 1,
-      });
-    }
-  const stops = new Map(),
-    deltas = [],
-    rows = new Map();
-  for (const x of intervals.sort((a, b) => a.a - b.a)) {
-    const a = Math.max(start, x.a),
-      b = Math.min(asOf, x.b);
-    if (b <= a) continue;
-    if (!x.n || stops.get(x.id) > a) return { conflict: true };
-    stops.set(x.id, b);
-    deltas.push([a, x.n], [b, -x.n]);
-    const key = [x.repo || "Unattributed", x.workflow || "—", x.kind].join(
-      " / ",
-    );
-    rows.set(key, (rows.get(key) || 0) + (b - a) * x.n);
+export function residency(events, host, days, slots, amount, asOf, options={}) {
+  const {cpu=false, overhead=0, complete=false}=options;
+  if (!host || !Number.isInteger(days) || days<1 || days>365 ||
+      !Number.isSafeInteger(slots) || slots<1 || slots>100000000 ||
+      !Number.isInteger(overhead) || overhead<0 || overhead>100 ||
+      !/^\d{1,8}(\.\d{1,2})?$/.test(amount)) return null;
+  const start=asOf-days*86400000, price=Math.round(Number(amount)*100);
+  const system=Math.floor(price*overhead/100), chargeable=price-system;
+  const capacity=BigInt(slots)*BigInt(days*86400000);
+  const facts=events.filter(e=>e.server===host && e.request_id && e.confidence!=="inferred");
+  const byRequest=new Map(grouped(facts,e=>e.request_id));
+  const intervals=[];
+  let gaps=events.filter(e=>e.server===host && !e.request_id && e.confidence!=="inferred" &&
+    ["reserved","execution_started","prepared","held","idle","unavailable"].includes(e.kind)).length;
+  for(const e of facts) {
+    if(!["held","idle","unavailable","prepared","cleanup"].includes(e.kind))continue;
+    if(!e.until){gaps++;continue;}
+    intervals.push({id:e.request_id,repo:e.repository,workflow:e.workflow,kind:e.kind,
+      a:time(e),b:Date.parse(e.until),size:e.resources});
   }
-  let occupied = 0;
-  for (const [, n] of deltas.sort(([a, x], [b, y]) => a - b || x - y))
-    if ((occupied += n) > slots) return { conflict: true };
-  const ledger = [...rows].map(([key, ms]) => ({
-    key,
-    hours: ms / 36e5,
-    cents: Number((BigInt(ms) * BigInt(price)) / BigInt(capacity)),
-  }));
-  const useful = sum(
-    ledger.filter((x) => x.key.endsWith(" / success")).map((x) => x.hours),
-  );
-  return {
-    ledger,
-    price,
-    useful,
-    residual: price - sum(ledger.map((x) => x.cents)),
-    hours: capacity / 36e5,
-  };
+  for(const j of jobEvidence(events)){
+    if(j.conflicts.length && j.rows.some(e=>e.server===host)){gaps++;continue;}
+    if(j.server!==host || !j.request_id || !j.duration)continue;
+    const result=j.result==="success"?"success":j.result==="failure"?"failure":
+      j.result==="cancelled"?"cancelled":"unknown outcome";
+    const kind=j.attempt>1?"retry · "+result:result;
+    intervals.push({id:j.request_id,repo:j.repository,workflow:j.workflow,kind,
+      a:j.at,b:Math.round(j.at+j.duration*1000),size:j.resources,success:result==="success"});
+  }
+  // Partition each closed charge around witnessed execution and residency.
+  // An open hold never supplies a guessed end time.
+  const sizes=new Map();
+  for(const [id,rows] of byRequest){
+    const reserves=rows.filter(e=>e.kind==="reserved"), releases=rows.filter(e=>e.kind==="released");
+    if(reserves.length>1 || releases.length>1)return {conflict:true};
+    const r=reserves[0], end=releases[0];
+    if(!r && !end)continue;
+    if(r)sizes.set(id,r);
+    if(!r || !end){gaps++;continue;}
+    const a=time(r), b=time(end);
+    if(b<=a || (r.repository && end.repository && r.repository!==end.repository))return {conflict:true};
+    const fill=(left,right)=>{
+      if(right>left)intervals.push({id,repo:r.repository,workflow:r.workflow,
+        a:left,b:right,kind:"Reserved · phase unknown",size:r.resources});
+    };
+    let cursor=a;
+    for(const x of intervals.filter(x=>x.id===id && x.a<b && x.b>a).sort((x,y)=>x.a-y.a)){
+      if(x.repo && r.repository && x.repo!==r.repository)return {conflict:true};
+      fill(cursor,x.a);
+      cursor=Math.max(cursor,x.b);
+    }
+    fill(cursor,b);
+  }
+  const stops=new Map(), deltas=[], rows=new Map();
+  let useful=0,successes=0;
+  for(const x of intervals.sort((a,b)=>a.a-b.a)){
+    const a=Math.max(start,x.a), b=Math.min(asOf,x.b);
+    if(b<=a)continue;
+    if(stops.get(x.id)>a)return {conflict:true};
+    stops.set(x.id,b);
+    if(x.success){useful+=(b-a)/36e5;if(x.b<=asOf)successes++;}
+    const field=cpu?"cpu_millis":"runners";
+    const receipt=sizes.get(x.id);
+    const bound=receipt && time(receipt)<=x.a && (!x.repo || x.repo===receipt.repository);
+    const n=x.size?.[field]??(bound?receipt.resources?.[field]:null)??(cpu?null:1);
+    if(!Number.isSafeInteger(n) || n<1){gaps++;continue;}
+    if(n>slots)return {conflict:true};
+    deltas.push([a,n],[b,-n]);
+    const key=JSON.stringify([x.repo||null,x.workflow||null,x.kind]);
+    rows.set(key,(rows.get(key)||0n)+BigInt(b-a)*BigInt(n));
+  }
+  let occupied=0;
+  for(const [,n] of deltas.sort(([a,x],[b,y])=>a-b||x-y))
+    if((occupied+=n)>slots)return {conflict:true};
+  let allocated=0;
+  const ledger=[...rows].map(([id,units])=>{
+    const [repo,workflow,kind]=JSON.parse(id);
+    const cents=Number(units*BigInt(chargeable)/capacity);
+    allocated+=cents;
+    return {repo,key:[repo||"Unattributed",workflow||"—",kind].join(" / "),
+      hours:Number(units)/36e5/(cpu?1000:1),cents};
+  });
+  const residual=chargeable-allocated;
+  const unobserved=!complete || gaps>0;
+  const totals=new Map();
+  for(const x of ledger)if(x.repo)totals.set(x.repo,(totals.get(x.repo)||0)+x.cents);
+  const attributed=sum([...totals.values()]);
+  const shared=[...totals].map(([repo,cents])=>({repo,cents,
+    loaded:cents+(attributed?Number(BigInt(cents)*BigInt(system)/BigInt(attributed)):0)}));
+  return {ledger,price,useful,successes,system,shared,residual,gaps,unobserved,
+    unassigned:price-attributed,loadedResidual:price-sum(shared.map(x=>x.loaded)),
+    hours:slots*days*24/(cpu?1000:1)};
 }
 
 // The trace uses complete job durations and contemporaneous candidate
