@@ -1,3 +1,4 @@
+import {WorkflowReview} from "./workflow-review.jsx";
 import {Triage} from "./shift.jsx";
 import {FairStatus} from "./fair-use.jsx";
 import {ObservationReview} from "./observation-review.jsx";
@@ -114,6 +115,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
           </p>
         </div>
       </aside>
+      <WorkflowReview revision={data.policy_revision}>
       <main id="overview">
         <div className="topline">
           <span>
@@ -328,6 +330,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
           Inspect the original receipt in lifecycle and audit history when a change has an uncertain outcome.
         </footer>
       </main>
+      </WorkflowReview>
       </RepositorySelection>
     </MixPrefillProvider>
   );

@@ -1057,16 +1057,22 @@ main#overview h1 { font-size: 26px; margin: 0; }
   background: #1b2331;
   border-left: 3px solid #efbd67;
 }
-.triage .review-return {
-  position: fixed;
-  right: 1rem;
-  bottom: 1rem;
-  z-index: 4;
-  border-radius: 0.55rem;
-  padding: 0.6rem 1rem;
-  color: #101620;
-  background: #ffcf80;
-  box-shadow: 0 2px 10px #0004;
+#workflow-review { scroll-margin-top: 1rem; min-width: 0; }
+#workflow-review p { margin-block: .65rem; }
+#workflow-review a { color: #9edbf9; text-decoration: underline; text-underline-offset: 3px; }
+#workflow-review button { margin-block: .25rem; }
+#workflow-review summary { font-weight: 600; scroll-margin-top: 1rem; }
+#workflow-review p:first-of-type { color: #c3d8ed; }
+.review-return {
+  display: inline-block;
+  margin: 0 0 1rem;
+  color: #ffcf80;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+#daily-jobs .job-list button { margin-block: .5rem; }
+#daily .table-wrap:focus-visible, #broker-policy .table-wrap:focus-visible {
+  outline-offset: -2px;
 }
 #shift-report label {
   display: inline-flex;

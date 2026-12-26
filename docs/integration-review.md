@@ -31,7 +31,9 @@ The final #982 head `09fd555b` includes the #1029 dashboard change `d1fec642`. T
 | 6291e8cf | #946 #972–974 #991 #1008 #1018–1020 | [Desktop and narrow views, selection and shift comparison](console-review/README.md) |
 | e69c2269, 03c736cb | #942 #943 #956–963 #986 #987 #1001–1007 | [Producers](producers-983.md), [observed workloads](workload-review.md) and [timestamped incident replay](incident-replay/README.md) |
 
-Follow-up work adds [private draft generation and host commissioning renewal](dormant-dir-renewal.md#authorize-and-commit) to #1033. Both hosts require independent approval before writer recovery. The [queue study for #941 and #954](queue-study/README.md) in `4b1d04fc` covers priority aging, sibling limits, fragmentation and policy readback across a SQLite restart.
+Follow-up work in `43fd5b02` adds [private draft generation and host commissioning renewal](dormant-dir-renewal.md#authorize-and-commit) to #1033. Both hosts require independent approval before writer recovery. The [queue study for #941 and #954](queue-study/README.md) in `4b1d04fc` covers priority aging, sibling limits, fragmentation and policy readback across a SQLite restart.
+
+The [timed operator review](console-review/interactive.md) covers #987, #991, #1008 and #1018–1020. It uses isolated components, including 200% CSS page magnification, and records the limits of accessibility and timing observations.
 
 ## Open work by responsible role
 
@@ -44,7 +46,6 @@ The [seven installed rows](roadmap-938.md#seven-installed-checks-from-907) remai
 | #951 #995 | After cap-one evidence, capacity operators can compare serial and simultaneous independent slots. Use the same arrivals for cold, unregistered preparation and separately eligible registered idle. Capture the missing mixed-size and host-loss series below. |
 | #1031 | Host custodians need disposable kernel, cgroup, isolation, restart and rolling-budget qualification. |
 | #945 #964 | Repository reviewers need the deferred interrupted four-repository and changed-access browser coverage. Discovery and restoration of a draft carry no approval. |
-| #987 #991 #1008 #1018–1020 | UI reviewers need timed desktop and narrow journeys, digest versus individual warnings, private handoff versus notes, keyboard and 200% zoom with changing rows, and observed assistive technology coverage. Static screenshots cannot measure operator time. |
 | #990 #1023 | An independent second operator must perform the disabled recovery rehearsal and record timings, discrepancies and unresolved steps. |
 | #892 | The storage authority must approve an exact supported ZFS identity source. On separately authorized isolated hardware, record custody, durable first write, monotonic generations, replay and conflict behavior, real capped creation, reconnect, drain, deletion, physical absence, next admission and rollback. Keep the backend disabled. Never import a pool to discover identity. |
 | #268 | Analytics owners must first authorize the deferred advanced analytics and authenticated JUnit evidence scope. Retain the measured workload reports separately. |

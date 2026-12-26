@@ -1,3 +1,4 @@
+import {useWorkflowReview} from "./workflow-review.jsx";
 import React, { useState, useRef } from "react";
 import {
   incidentKey, jobKey, monitorCurrent, fresh,
@@ -41,7 +42,7 @@ export function Shift({ data, summary, activity, interrupted }) {
       if (file.size > 1500000) throw Error();
       const old = JSON.parse(await file.text()),
         rows = difference(old, current);
-      if (latest.current.data !== data) throw Error();
+      if (latest.current.interrupted || latest.current.data!==data || latest.current.activity!==activity || latest.current.summary!==summary) throw Error();
       show({ old, current, rows, data, summary, activity });
     } catch {
       note(
@@ -51,7 +52,7 @@ export function Shift({ data, summary, activity, interrupted }) {
       setBusy(false);
     }
   }
-  const jobs = fresh(activity?.observed_at) ? activity.rows : [];
+  const jobs = !interrupted && fresh(activity?.observed_at) && fresh(data.observed_at) ? activity.rows : [];
   const groups = !interrupted && fresh(summary?.observed_at) && summary.policy_revision===data.policy_revision ? summary.groups||[] : [];
   const digest = digestGroups((data.incidents?.rows || []).map(r=>{
     const ids=groups.filter(g=>g.hosts?.includes(r.scope)).map(g=>g.id).sort();
@@ -97,8 +98,11 @@ export function Shift({ data, summary, activity, interrupted }) {
         </p>
         {digest.map((list) => {
           const first=list[0], g=groups.find(x=>x.id===first.group_id);
-          const waiting=jobs.find(j=>j.state==="queued" && matchWait(j,data.fleet_summary?.recent_waits,jobs)
-            .some(w=>w.host===first.scope && (!g||g.pools?.includes(w.pool))));
+          const waiting=jobs.find(j=>{
+            if (j.state!=="queued" || !g) return false;
+            const decision=matchWait(j,data.fleet_summary?.recent_waits,jobs)[0];
+            return decision?.host===first.scope && g.hosts?.includes(first.scope) && g.pools?.includes(decision.pool);
+          });
           return <article key={first.id}>
             <strong>
               {list[0].scope} · {first.group_id || "Group unverified"} · {list.length} events
@@ -122,7 +126,7 @@ export function Shift({ data, summary, activity, interrupted }) {
             ))}
           </article>
         })}
-        <a href="#incidents">Inspect individual incidents</a>
+        {data.incidents && <a href="#incidents" onClick={()=>document.getElementById("incidents")?.setAttribute("open","")}>Inspect individual incidents</a>}
       </details>
       <label>
         Private site reference
@@ -206,7 +210,7 @@ export function Shift({ data, summary, activity, interrupted }) {
               ].join(", ") || "none reported"}
               . No missing row proves cleanup.
             </p>
-            <div className="table-wrap">
+            <div className="table-wrap" role="region" aria-label="Shift comparison" tabIndex={0}>
               <table>
                 <thead>
                   <tr>
@@ -219,7 +223,7 @@ export function Shift({ data, summary, activity, interrupted }) {
                   {report.rows.map((r) => (
                     <tr key={r.id}>
                       <td>{r.category}</td>
-                      <td>{r.label} · {r.id.slice(0, 14)}</td>
+                      <td>{r.label || "Reference"} · {r.id.slice(0, 14)}</td>
                       <td>{(r.category==="Incident"&&!monitorCurrent(data.incidents))||(r.category==="Workflow"&&!fresh(activity?.observed_at))?"Unverified · refresh feed":r.state}</td>
                     </tr>
                   ))}
@@ -261,9 +265,17 @@ export function Shift({ data, summary, activity, interrupted }) {
 export function Triage({ data, hosts, activity, summary, interrupted }) {
   const rows = activity?.rows || [],
     j = rows.find((r) => r.state === "queued");
-  const [revision, remember]=useState(null);
-  const [key, set] = useState(""),
-    origin = useRef(null);
+  const review=useWorkflowReview();
+  const {key,revision,origin}=review?.selected || {};
+  const oldest=useRef(null);
+  React.useLayoutEffect(()=>{
+    if(review?.selected) {
+      const panel=document.getElementById("workflow-review");
+      panel.open=true;
+      panel.querySelector("summary").focus({preventScroll:true});
+      panel.scrollIntoView({block:"start"});
+    }
+  },[review?.selected]);
   const options = routes(data, summary, hosts, Date.now());
   const id = (x) => JSON.stringify(jobKey(x));
   const chosen = key ? rows.find((x) => id(x) === key) : j;
@@ -273,9 +285,10 @@ export function Triage({ data, hosts, activity, summary, interrupted }) {
     ...new Set(options.filter((r) => r.fit > 0).map((r) => r.p.size_profile+" on "+r.id+" × "+r.fit)),
   ];
   const next =
-    w?.reason === "lane_occupied"
+    !w ? ["Workflow operator", "Refresh job and decision evidence", "daily-jobs"]
+    : w.reason === "lane_occupied"
       ? ["Writer operator", "Check original retirement", "lifecycle"]
-      : !w || w.reason === "host_eligibility"
+      : w.reason === "host_eligibility"
         ? [
             "Repository operator",
             "Verify workflow and pool membership",
@@ -286,7 +299,7 @@ export function Triage({ data, hosts, activity, summary, interrupted }) {
   React.useEffect(()=>{
     let focused;
     function track(e) {
-      focused=e.target.closest("#daily-jobs,#daily-servers,#incidents,#broker-policy,#triage") ? e.target : null;
+      focused=e.target.closest("#daily-jobs,#daily-servers,#incidents,#broker-policy,#triage,#commissioning,#lifecycle,#shift-report") ? e.target : null;
     }
     const observer=new MutationObserver(()=>{
       if(focused && !focused.isConnected && document.activeElement===document.body){
@@ -299,12 +312,15 @@ export function Triage({ data, hosts, activity, summary, interrupted }) {
     observer.observe(document.body,{childList:true,subtree:true});
     return ()=>{document.removeEventListener("focusin",track);observer.disconnect();};
   },[]);
-  function back() {
-    const target = origin.current;
+  function back(queue) {
+    const target = queue && origin===oldest.current ? document.getElementById("daily-jobs") : origin;
     if (target?.isConnected) {
       target.focus({ preventScroll: true });
       target.scrollIntoView({ block: "center" });
-    } else document.getElementById("triage")?.focus();
+    } else {
+      explain("The original control is no longer available. Check the updated job list.");
+      document.getElementById("daily-jobs")?.focus();
+    }
   }
   return (
     <section className="triage" id="triage" tabIndex={-1}>
@@ -324,21 +340,23 @@ export function Triage({ data, hosts, activity, summary, interrupted }) {
           (options.length ? "No confirmed fits" : "Read capacity")}{" "}
         · independent routes
       </a>
-      {j && (
-        <button ref={origin} className="quiet" onClick={() => {remember(data.policy_revision);set(id(j));}}>
+      {j && review && (
+        <button ref={oldest} className="quiet" onClick={e=>review.investigate(j,e.currentTarget)}>
           Investigate oldest · #{j.job} · {elapsed(j.span)}
         </button>
       )}
       {key && (
-        <details open>
-          <summary>Delayed workflow review</summary>
+        <details open id="workflow-review">
+          <summary id="workflow-review-heading">Delayed workflow review</summary>
           {revision!==data.policy_revision && <p role="status">Writer revision changed. Recheck this job and its current route before editing.</p>}
           {chosen ? (
             <>
               <p>
-                Repository {chosen.repo} · workflow {chosen.workflow} · job{" "}
+                {chosen.source} · repository {chosen.repo} · workflow {chosen.workflow} · run {chosen.run} · job{" "}
                 {chosen.job} · attempt {chosen.attempt} · {chosen.state} · read only
               </p>
+              <p>Workflow read {activity.observed_at || "unavailable"} · ledger read {data.observed_at || "unavailable"}.
+                {(!fresh(activity.observed_at) || !fresh(data.observed_at)) && " Refresh stale or missing observations before acting."}</p>
               {chosen.state === "queued" ? (
                 <>
                   <p>
@@ -347,18 +365,18 @@ export function Triage({ data, hosts, activity, summary, interrupted }) {
                       : "No exact decision. Refresh the workflow and capacity feeds."}
                   </p>
                   {options
-                    .filter((r) => w && r.p.pool_id === w.pool && r.repo.repository_id===chosen.repo)
+                    .filter((r) => w && r.id === w.host && r.p.pool_id === w.pool && r.repo.repository_id===chosen.repo)
                     .map((r) => (
                       <p key={r.id}>
-                        {r.id} · {r.p.size_profile} · {r.groups.map(g=>g.id).join(", ")} ·{" "}
+                        {r.id} · {r.p.size_profile} · {r.groups.map(g=>g.id).join(", ") || "No confirmed group"} ·{" "}
                         {r.fit > 0
                           ? r.fit + " budget fits"
                           : r.reasons.join(", ") || "At limit"}
                       </p>
                     ))}
                   <p>
-                    {next[0]} · <a href={"#" + next[2]}>{next[1]}</a> ·{" "}
-                    <a href="#daily-jobs">Return to filtered queue</a>
+                    {w && <>Recorded route {w.host} / {w.pool} · </>}
+                    {next[0]} · <a href={"#" + next[2]}>{next[1]}</a>
                   </p>
                 </>
               ) : (
@@ -371,18 +389,11 @@ export function Triage({ data, hosts, activity, summary, interrupted }) {
               unresolved.
             </p>
           )}
-          <button
-            className="quiet"
-            onClick={() => {
-              set("");
-              back();
-            }}
-          >
-            Return to original overview
-          </button>
-          <a className="review-return" href="#triage">
-            Return to workflow review
-          </a>
+          <button type="button" className="quiet" onClick={()=>back(true)}>Return to filtered queue</button>{" "}
+          <button type="button" className="quiet" onClick={()=>{
+            review.clear();
+            back(false);
+          }}>Close review and return</button>
         </details>
       )}
     </section>

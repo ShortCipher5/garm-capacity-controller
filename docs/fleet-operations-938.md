@@ -6,6 +6,17 @@ Follow-up review of the writer journal, queue matching, history intervals and re
 
 Use a private browser. The gateway manages setup. The active writer owns placements. Confirm the console role and revision before acting. See the [operator handbook](operator-handbook.md) for GitHub App setup, Incus enrollment, limits and activation.
 
+## Follow a delayed job
+
+Choose **Investigate oldest** or **Investigate job** on a queued row. Check
+the attempt, decision time and recorded route before following the role
+link. Use **Return to workflow review** and **Return to filtered queue**
+to keep the current phase. If the original disappears, refresh the feeds
+and reconcile the original separately. In Continuity, export selected items
+for a private comparison on an independently authenticated console. Read the
+[synthetic timing and keyboard review](console-review/interactive.md) for
+the scope of this workflow.
+
 ## Start a shift
 
 1. On **Overview** choose **Refresh fleet** to read the overview, job snapshot, capacity and server metrics together. Individual reads remain available. Choose one, two or five minutes for automatic overview updates and opt in separately to include job and server reads. Job refresh resets in-memory history controls. Save useful filters first. The sources refresh independently. Check observation times and coverage. A missing feed cannot establish an empty queue. The longest reported wait can be a lower bound.
