@@ -1,3 +1,4 @@
+import {laneVersion, matchedRelease} from "./lane-evidence.js";
 import { digest } from "./operator-preferences.js";
 const fields = [
   "Reservation",
@@ -50,8 +51,8 @@ export async function snapshot(data, summary, activity, alias, tasks = [], selec
   if (!monitorCurrent(data.incidents)) missing.push("Incident");
   if (!fresh(activity?.observed_at)) missing.push("Workflow");
   if (!fresh(summary?.observed_at)) missing.push("Repository","Group");
-  function record(category, key, values, state = "review", label) {
-    if (label && selected && !selected.delete(JSON.stringify(key))) return;
+  function record(category, key, values, state = "review", label, selectable = false) {
+    if (selectable && selected && !selected.delete(JSON.stringify(key))) return;
     if (key == null || values == null) {
       missing.push(category);
       return;
@@ -70,24 +71,22 @@ export async function snapshot(data, summary, activity, alias, tasks = [], selec
     else arr.forEach(read);
   };
   record("Policy", "current", data.policy_revision);
+  if (!Array.isArray(data.fleet_summary?.recent_lanes)) missing.push("Assignment", "Release");
   list("Reservation", data.fleet_summary?.recent_lanes, (l) => {
-    record(
-      "Reservation",
-      l.request_key,
-      [l.pool, l.host, l.state, l.job_id, l.workflow_id, l.release?.release_id],
-      l.state === "released" && l.release?.release_id ? "receipt" : "held",
-    );
+    const matched = matchedRelease(l);
+    const stage = l.observed_stage || "unavailable";
+    const label = "Job " + l.job_id + " · " + l.host + " · " + stage +
+      (l.attempt ? " · run " + l.run_id + " attempt " + l.attempt : "") +
+      (stage === "completed" && l.cancelled ? " · cancellation observed" : "") +
+      (l.state === "released" ? matched ? " · receipt matched" : " · release unresolved" : " · " + l.state);
+    record("Reservation", l.request_key, laneVersion(l), matched ? "receipt" : "held", label);
     if (l.job_id)
       record("Assignment", l.request_key, [
-        l.job_id,
-        l.workflow_id,
-        l.runner_id,
-        l.host,
-        l.pool,
-        l.state,
-      ]);
-    if (l.release?.release_id)
-      record("Release", l.request_key, l.release.release_id, "receipt");
+        l.repository_id, l.job_id, l.workflow_id, l.original_sha256, l.runner_id,
+        l.run_id, l.attempt, l.cancelled, stage, l.host, l.pool, l.state,
+      ], "review", label);
+    if (l.release || l.state === "released")
+      record("Release", l.request_key, [l.release, matched], matched ? "receipt" : "held", label);
   });
   list("Server", data.hosts, (h) =>
     record("Server", h.id, [
@@ -131,14 +130,14 @@ export async function snapshot(data, summary, activity, alias, tasks = [], selec
       r.recovered && Date.parse(r.recovered)<=Date.parse(data.incidents.checked) && !r.unknown && monitorCurrent(data.incidents)
         ? "recovered"
         : "review",
-      "#"+r.id+" · "+r.scope+" · "+r.rule,
+      "#"+r.id+" · "+r.scope+" · "+r.rule, true,
     ),
   );
   list("Workflow", activity?.rows, (j) =>
     record(
       "Workflow",
       jobKey(j),
-      j.state, "review", "Job "+j.job+" · attempt "+j.attempt+" · "+j.state,
+      j.state, "review", "Job "+j.job+" · attempt "+j.attempt+" · "+j.state, true,
     ),
   );
   list("Change", data.events, (c) =>
@@ -213,8 +212,8 @@ export function difference(old, current) {
       state = "Recovery reported";
     if (a && b && a.state === "receipt" && b.state === "held")
       state = "Contradiction · retain charge";
-    if (a && b && b.state === "held" && a.state !== "receipt")
-      state = "Unresolved · retain charge";
+    if (b?.state === "held" && a?.state !== "receipt")
+      state = (a && a.version !== b.version ? "Changed · " : !a ? "New to window · " : "") + "Unresolved · retain charge";
     if (current.missing.includes(category) || old.missing.includes(category))
       state = "Unverified · incomplete feed";
     return { category, id, state, label:current.names?.get(id) };

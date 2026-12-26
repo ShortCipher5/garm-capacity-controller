@@ -1,3 +1,4 @@
+import {laneVersion} from "./lane-evidence.js";
 import {InvestmentStudy} from "./investment-study.jsx";
 import {SchedulingStudy} from "./scheduling-study.jsx";
 import {SiteLoss} from "./site-loss.jsx";
@@ -97,8 +98,7 @@ export function Continuity({activity,interrupted,handoff,readSummary,data,hosts,
 
 async function laneEvidence(lanes){
   const keys=await Promise.all(lanes.map(l=>digest([l.request_key])));
-  const versions=await Promise.all(lanes.map(l=>digest([l.host,l.pool,l.job_id,l.workflow_id,
-    l.reservation_operation,l.observed_stage,l.original_sha256,l.runner_id,l.stock_request_key,l.size,l.state,l.release])));
+  const versions=await Promise.all(lanes.map(l=>digest(laneVersion(l))));
   return {keys,versions};
 }
 
