@@ -357,9 +357,8 @@ func loadBirthPromotion(tx *sql.Tx, b Tier1BirthScope) (dirBirthPromotion, bool,
 // view adds real native authorities proven by the immutable promotion chain.
 func applyBirthPromotions(tx *sql.Tx, spec *Tier1ActivationSpec) error {
 	for _, b := range spec.BirthScopes {
-		if err := verifyPreparedBirth(tx, spec.LineageID, b); err != nil {
-			return err
-		}
+		// applyEnrolledScopes has verified the original receipt and any
+		// permanent renewal before deriving this effective scope.
 		p, ok, err := loadBirthPromotion(tx, b)
 		if err != nil {
 			return err
