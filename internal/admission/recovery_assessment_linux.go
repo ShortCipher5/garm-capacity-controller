@@ -49,35 +49,9 @@ func AssessRecoverySQLiteFile(ctx context.Context, source, after string, limit i
 	if limit < 1 || limit > 100 || (after != "" && !bindingName(after)) {
 		return RecoveryAssessment{}, ErrDenied
 	}
-	path, err := sqliteRuntimePrivatePath(source, true)
+	store, err := recoveryReader(source, false)
 	if err != nil {
 		return RecoveryAssessment{}, err
-	}
-	store := &SQLiteStore{path: path}
-	// Only a finalized standalone v33 export is eligible. Route by the
-	// header without opening an active WAL ledger or creating sidecars.
-	// readTransaction independently checks the actual SQLite snapshot's
-	// application ID and version, including committed WAL for ordinary v32.
-	file, err := os.Open(path)
-	if err != nil {
-		return RecoveryAssessment{}, err
-	}
-	var header [64]byte
-	_, err = file.ReadAt(header[:], 0)
-	file.Close()
-	if err != nil {
-		return RecoveryAssessment{}, err
-	}
-	if binary.BigEndian.Uint32(header[60:]) == sqliteTier1ActiveVersion {
-		if header[18] != 1 || header[19] != 1 {
-			return RecoveryAssessment{}, ErrRuntimeLineage
-		}
-		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-			if _, err := os.Lstat(path + suffix); !errors.Is(err, os.ErrNotExist) {
-				return RecoveryAssessment{}, ErrRuntimeLineage
-			}
-		}
-		store.expectedVersion = sqliteTier1ActiveVersion
 	}
 	result := RecoveryAssessment{Entries: []RecoveryEntry{}, Blockers: []string{
 		"external_writer_fence_unverified", "fresh_complete_physical_inventory_required",
@@ -86,7 +60,7 @@ func AssessRecoverySQLiteFile(ctx context.Context, source, after string, limit i
 	}}
 	err = store.readTransaction(ctx, func(tx *sql.Tx) error {
 		if store.expectedSchemaVersion() == sqliteTier1ActiveVersion {
-			kind, allocated, err := assessTier1Artifact(ctx, tx)
+			kind, allocated, err := assessDisabledArtifact(ctx, tx, sqliteTier1ActiveVersion)
 			if err != nil {
 				return err
 			}
@@ -137,9 +111,9 @@ func AssessRecoverySQLiteFile(ctx context.Context, source, after string, limit i
 	return result, nil
 }
 
-// assessTier1Artifact verifies historical evidence only. Neither a writer
+// assessDisabledArtifact verifies historical evidence only. Neither a writer
 // identity nor a runtime-bound store is required or constructed.
-func assessTier1Artifact(ctx context.Context, tx *sql.Tx) (string, Resources, error) {
+func assessDisabledArtifact(ctx context.Context, tx *sql.Tx, version int) (string, Resources, error) {
 	var kind, lineage string
 	if err := tx.QueryRowContext(ctx, `SELECT runtime_kind,lineage_id FROM ledger_lineage JOIN metadata USING(id)
 		WHERE id=1 AND ready=0 AND nonce='' AND began_at=''`).Scan(&kind, &lineage); err != nil || !nonZeroDigest(lineage) {
@@ -160,10 +134,12 @@ func assessTier1Artifact(ctx context.Context, tx *sql.Tx) (string, Resources, er
 		(?=0 OR (SELECT kind='backup_restored' AND request_key='' FROM audit ORDER BY sequence DESC LIMIT 1))`, offset, offset).Scan(&valid) != nil || !valid {
 		return "", Resources{}, ErrRuntimeLineage
 	}
-	if err := sqliteCheckTier1Contents(tx, lineage); err != nil {
-		return "", Resources{}, err
+	if version == sqliteTier1ActiveVersion {
+		if err := sqliteCheckTier1Contents(tx, lineage); err != nil {
+			return "", Resources{}, err
+		}
 	}
-	if err := sqliteReleaseCheck(ctx, sqliteTier1ActiveVersion)(tx); err != nil {
+	if err := sqliteReleaseCheck(ctx, version)(tx); err != nil {
 		return "", Resources{}, err
 	}
 	config, _, _, _, err := sqliteMetadata(tx)
@@ -187,4 +163,41 @@ func assessTier1Artifact(ctx context.Context, tx *sql.Tx) (string, Resources, er
 		return "", Resources{}, err
 	}
 	return kind, allocated.Global, nil
+}
+
+func recoveryReader(source string, standalone bool) (*SQLiteStore, error) {
+	path, err := sqliteRuntimePrivatePath(source, true)
+	if err != nil {
+		return nil, err
+	}
+	store := &SQLiteStore{path: path}
+	// Only a finalized standalone v33 export is eligible. Route by the
+	// header without opening an active WAL ledger or creating sidecars.
+	// readTransaction independently checks the actual SQLite snapshot's
+	// application ID and version, including committed WAL for ordinary v32.
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	var header [64]byte
+	_, err = file.ReadAt(header[:], 0)
+	file.Close()
+	if err != nil {
+		return nil, err
+	}
+	version := binary.BigEndian.Uint32(header[60:])
+	if version == sqliteTier1ActiveVersion || standalone {
+		if header[18] != 1 || header[19] != 1 {
+			return nil, ErrRuntimeLineage
+		}
+		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+			if _, err := os.Lstat(path + suffix); !errors.Is(err, os.ErrNotExist) {
+				return nil, ErrRuntimeLineage
+			}
+		}
+		if version == sqliteTier1ActiveVersion {
+			store.expectedVersion = sqliteTier1ActiveVersion
+		}
+	}
+	return store, nil
 }

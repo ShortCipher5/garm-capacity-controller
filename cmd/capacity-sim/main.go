@@ -12,11 +12,20 @@ import (
 )
 
 func main() {
+	example := flag.String("recovery-example", "", "create synthetic SQLite recovery records in a new directory")
 	path := flag.String("ledger", "demo.ledger.json", "disposable local simulation ledger")
 	key := flag.String("key", "", "stable simulation request identity (required)")
 	pool := flag.String("pool", "example/app", "synthetic pool")
 	host := flag.String("host", "host-a", "synthetic host")
 	flag.Parse()
+	if *example != "" {
+		if err := recoveryExample(*example); err != nil {
+			fmt.Fprintln(os.Stderr, "Synthetic recovery example unavailable:", err)
+			os.Exit(1)
+		}
+		fmt.Println("Offline example created. Compare disabled.db with later.db. Keep both disabled.")
+		return
+	}
 	budget := admission.Resources{CPU: 6000, RAM: 12288, Runners: 6}
 	config := admission.Config{
 		Global:            budget,

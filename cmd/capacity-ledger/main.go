@@ -21,6 +21,7 @@ import (
 const usage = `Usage:
   capacity-ledger initialize --destination NEW_LEDGER --identity-file NEW_IDENTITY --policy PRIVATE_POLICY_JSON
   capacity-ledger assess-dir-headroom --source EXISTING_OFFLINE_LEDGER --config PRIVATE_DIR_JSON [--witness SIGNED_HEADROOM]
+  capacity-ledger compare-recovery --source DISABLED_RESTORE [--later DISABLED_NEWER_ARCHIVE]
   capacity-ledger assess-recovery --source EXISTING_LEDGER [--after REQUEST_KEY] [--limit 100]
   capacity-ledger refresh-overhead --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY --config PRIVATE_OWNERS_JSON
   capacity-ledger prepare-dir-birth-scope --check-config --config PRIVATE_BIRTH_REGISTRATION_JSON
@@ -86,6 +87,25 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if len(args) > 0 && args[0] == "assess-dir-headroom" {
 		return assessDirHeadroom(ctx, args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "compare-recovery" {
+		flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
+		flags.SetOutput(io.Discard)
+		source := flags.String("source", "", "disabled restore")
+		later := flags.String("later", "", "separate newer archive")
+		if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || *source == "" {
+			fmt.Fprint(stderr, usage)
+			return 2
+		}
+		report, err := admission.CompareRecoverySQLiteFiles(ctx, *source, *later)
+		if err != nil {
+			fmt.Fprintln(stderr, "Recovery evidence unavailable or incompatible. Keep disabled and verify private artifacts, audit sequence and lineage.")
+			return 1
+		}
+		if json.NewEncoder(stdout).Encode(report) != nil {
+			return 1
+		}
+		return 0
 	}
 	if len(args) > 0 && args[0] == "assess-recovery" {
 		return assessRecovery(ctx, args[1:], stdout, stderr)

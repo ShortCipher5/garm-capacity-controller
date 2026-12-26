@@ -8,6 +8,9 @@ writers, schedule backups, manage encryption keys, or resume a gateway. No live
 infrastructure was accessed to qualify it. The `capacity-ledger` CLI wraps these
 local primitives; it does not automate the live recovery procedure.
 
+For the disabled rollback rehearsal, use the [read-only comparison and
+second reviewer procedure](disabled-recovery.md).
+
 ## Local operator CLI
 
 Build on Linux with CGO and the pinned SQLite dependencies:

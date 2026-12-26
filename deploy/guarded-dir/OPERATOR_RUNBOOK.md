@@ -698,6 +698,12 @@ pins. A historical receipt check cannot authorize a new release.
    capacity-ledger assess-recovery --source "$REVIEW_ROOT/restored.db"
    ```
 
+   Run the [disabled comparison](../../docs/disabled-recovery.md) before
+   making a rollback decision. Include a separately preserved later archive
+   from the original ledger if available. Never reopen a writer to obtain
+   one. Missing evidence, divergent histories or an unknown owner require
+   a hold and escalation to the independent recovery reviewer.
+
    Compare global charges and every page of reservations against the backup,
    signed original receipts and later host journals. Use `--after` with
    `next_after` until the last page. Preserve both artifacts offline.
