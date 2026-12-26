@@ -20,6 +20,7 @@ import (
 // Incident history is an optional local notification sink. It never mutates
 // admission state. Keep this file in a dedicated private site directory.
 type IncidentConfig struct {
+	AnomalyPercent  int                 `json:"anomaly_percent,omitempty"`
 	IntervalSeconds int64               `json:"interval_seconds,omitempty"`
 	StageSeconds    int64               `json:"stage_seconds,omitempty"`
 	TempGrowthMiB   int64               `json:"temp_growth_mib,omitempty"`
@@ -28,23 +29,35 @@ type IncidentConfig struct {
 	QueueSeconds    int64               `json:"queue_seconds"`
 	FreePercent     int64               `json:"free_percent"`
 }
+
+// WorkloadReference is captured with the same anomaly measurement that
+// opened or updated the incident. It never resolves via current pool membership.
+type WorkloadReference struct {
+	Repository string `json:"repository"`
+	JobID      string `json:"job_id"`
+	RunID      string `json:"run_id"`
+	Attempt    int64  `json:"attempt"`
+	Synthetic  bool   `json:"synthetic"`
+}
 type Incident struct {
-	Severity         string     `json:"severity,omitempty"`
-	Action           string     `json:"action,omitempty"`
-	Evidence         string     `json:"evidence,omitempty"`
-	MaintenanceUntil *time.Time `json:"maintenance_until,omitempty"`
-	ID               uint64     `json:"id"`
-	Scope            string     `json:"scope"`
-	Rule             string     `json:"rule"`
-	Version          string     `json:"version"`
-	Opened           time.Time  `json:"opened"`
-	Last             time.Time  `json:"last"`
-	Unknown          bool       `json:"unknown"`
-	Recovered        *time.Time `json:"recovered,omitempty"`
-	Prior            uint64     `json:"prior,omitempty"`
-	Ack              string     `json:"ack,omitempty"`
-	Muted            *time.Time `json:"muted,omitempty"`
-	Operator         string     `json:"operator,omitempty"`
+	Workload         *WorkloadReference `json:"workload,omitempty"`
+	Measured         *time.Time         `json:"measured,omitempty"`
+	Severity         string             `json:"severity,omitempty"`
+	Action           string             `json:"action,omitempty"`
+	Evidence         string             `json:"evidence,omitempty"`
+	MaintenanceUntil *time.Time         `json:"maintenance_until,omitempty"`
+	ID               uint64             `json:"id"`
+	Scope            string             `json:"scope"`
+	Rule             string             `json:"rule"`
+	Version          string             `json:"version"`
+	Opened           time.Time          `json:"opened"`
+	Last             time.Time          `json:"last"`
+	Unknown          bool               `json:"unknown"`
+	Recovered        *time.Time         `json:"recovered,omitempty"`
+	Prior            uint64             `json:"prior,omitempty"`
+	Ack              string             `json:"ack,omitempty"`
+	Muted            *time.Time         `json:"muted,omitempty"`
+	Operator         string             `json:"operator,omitempty"`
 }
 type DiskSample struct {
 	Host     string    `json:"host"`
@@ -53,16 +66,30 @@ type DiskSample struct {
 	Bytes    string    `json:"bytes"`
 	Inodes   string    `json:"inodes"`
 }
+
+// Local transitions share the journal commit with their incident. A failed
+// save publishes neither change, so replay needs no external delivery cursor.
+type IncidentTransition struct {
+	ID    uint64    `json:"id"`
+	At    time.Time `json:"at"`
+	State string    `json:"state"`
+}
 type IncidentReport struct {
-	LocalPreview    []uint64             `json:"local_preview,omitempty"`
-	IntervalSeconds int64                `json:"interval_seconds"`
-	LastSuccess     *time.Time           `json:"last_success,omitempty"`
-	LastGap         *time.Time           `json:"last_gap,omitempty"`
-	LastFailure     *time.Time           `json:"last_failure,omitempty"`
-	LastSequence    int64                `json:"last_sequence,omitempty"`
-	AuditGap        *time.Time           `json:"audit_gap,omitempty"`
-	Outcomes        map[string]time.Time `json:"native_failures,omitempty"`
-	Failures        map[string]time.Time `json:"failure_observations,omitempty"`
+	Transitions          []IncidentTransition `json:"transitions,omitempty"`
+	FreePercent          int64                `json:"free_percent,omitempty"`
+	PendingProvision     map[string]time.Time `json:"pending_provision,omitempty"`
+	ProvisionOverflow    bool                 `json:"provision_overflow,omitempty"`
+	LocalPreview         []uint64             `json:"local_preview,omitempty"`
+	IntervalSeconds      int64                `json:"interval_seconds"`
+	LastSuccess          *time.Time           `json:"last_success,omitempty"`
+	LastGap              *time.Time           `json:"last_gap,omitempty"`
+	LastFailure          *time.Time           `json:"last_failure,omitempty"`
+	LastSequence         int64                `json:"last_sequence,omitempty"`
+	LastProvisionFailure *time.Time           `json:"last_provision_failure,omitempty"`
+	LastProvisionSuccess *time.Time           `json:"last_provision_success,omitempty"`
+	AuditGap             *time.Time           `json:"audit_gap,omitempty"`
+	Outcomes             map[string]time.Time `json:"native_failures,omitempty"`
+	Failures             map[string]time.Time `json:"failure_observations,omitempty"`
 
 	Omitted int          `json:"omitted,omitempty"`
 	Samples []DiskSample `json:"samples,omitempty"`
@@ -117,8 +144,11 @@ func (m *IncidentMonitor) Report() IncidentReport {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := m.report
+	out.FreePercent = m.config.FreePercent
+	out.Transitions = append([]IncidentTransition{}, out.Transitions...)
 	out.Failures = nil
 	out.Outcomes = nil
+	out.PendingProvision = nil
 	if len(out.Rows) > 256 {
 		out.Omitted = len(out.Rows) - 256
 		out.Rows = out.Rows[out.Omitted:]
@@ -195,6 +225,8 @@ func (m *IncidentMonitor) evaluate(at time.Time, signals map[signal]bool, failur
 }
 
 type evaluation struct {
+	workload map[signal]*WorkloadReference
+	measured map[signal]time.Time
 	events   []Event
 	evidence map[signal]string
 	failed   bool
@@ -212,6 +244,10 @@ func (m *IncidentMonitor) evaluateInput(at time.Time, signals map[signal]bool, f
 		signals[signal{"Fleet", "Collection gap"}] = true
 	} else if r.LastGap != nil && !input.failed {
 		signals[signal{"Fleet", "Collection gap"}] = false
+	}
+	r.Transitions = append([]IncidentTransition{}, r.Transitions...)
+	record := func(id uint64, state string) {
+		r.Transitions = append(r.Transitions, IncidentTransition{id, at, state})
 	}
 	r.Checked = at
 	signals[signal{"Fleet", "Evaluation failed"}] = input.failed
@@ -252,7 +288,7 @@ func (m *IncidentMonitor) evaluateInput(at time.Time, signals map[signal]bool, f
 	r.Unavailable = input.failed
 	r.Rows = append([]Incident{}, r.Rows...)
 	previous := map[signal]uint64{}
-	version := fmt.Sprintf("v2-q%d-f%d-s%d-t%d", m.config.QueueSeconds, m.config.FreePercent, m.config.StageSeconds, m.config.TempGrowthMiB)
+	version := fmt.Sprintf("v3-q%d-f%d-s%d-t%d-a%d", m.config.QueueSeconds, m.config.FreePercent, m.config.StageSeconds, m.config.TempGrowthMiB, m.config.AnomalyPercent)
 	var id uint64
 	for i := range r.Rows {
 		row := &r.Rows[i]
@@ -262,14 +298,30 @@ func (m *IncidentMonitor) evaluateInput(at time.Time, signals map[signal]bool, f
 			id = row.ID
 		}
 		if row.Recovered != nil {
+			// Late edits or disappearing pages must not reopen the same
+			// measurement after an incident has recovered.
+			if when, ok := input.measured[k]; ok && row.Measured != nil && !when.After(*row.Measured) {
+				delete(signals, k)
+			}
 			continue
 		}
 		active, ok := signals[k]
+		if row.Measured != nil && ok {
+			when := input.measured[k]
+			if when.Before(*row.Measured) || !active && !when.After(*row.Measured) {
+				ok = false
+				delete(input.evidence, k)
+			}
+		}
 		row.Unknown = !ok
 		if ok {
 			row.Last = at
 			if !active {
 				row.Recovered = &at
+				record(row.ID, "recovered")
+				if when, ok := input.measured[k]; ok {
+					row.Measured = &when
+				}
 			}
 		}
 		delete(signals, k)
@@ -285,6 +337,7 @@ func (m *IncidentMonitor) evaluateInput(at time.Time, signals map[signal]bool, f
 	})
 	for _, k := range keys {
 		id++
+		record(id, "opened")
 		r.Rows = append(r.Rows, Incident{ID: id, Scope: k.Scope, Rule: k.Rule, Version: version, Opened: at, Last: at, Prior: previous[k]})
 	}
 	for i := range r.Rows {
@@ -295,6 +348,10 @@ func (m *IncidentMonitor) evaluateInput(at time.Time, signals map[signal]bool, f
 		row.Severity, row.Action = incidentAdvice(row.Rule)
 		if evidence := input.evidence[signal{row.Scope, row.Rule}]; evidence != "" {
 			row.Evidence = evidence
+			row.Workload = input.workload[signal{row.Scope, row.Rule}]
+			if when, ok := input.measured[signal{row.Scope, row.Rule}]; ok {
+				row.Measured = &when
+			}
 		}
 		row.MaintenanceUntil = nil
 		for _, window := range m.config.Maintenance {
@@ -302,6 +359,9 @@ func (m *IncidentMonitor) evaluateInput(at time.Time, signals map[signal]bool, f
 				row.MaintenanceUntil = &window.End
 			}
 		}
+	}
+	if len(r.Transitions) > 512 {
+		r.Transitions = r.Transitions[len(r.Transitions)-512:]
 	}
 	if len(r.Rows) > 128 {
 		keep := []Incident{}
@@ -430,6 +490,8 @@ func (h *Handler) WatchIncidents(ctx context.Context, current func(context.Conte
 			}
 			evidence := map[signal]string{}
 			h.monitorSignals(c, now, view, s, signals, evidence)
+			input := evaluation{events: view.Events, evidence: evidence, measured: map[signal]time.Time{}, workload: map[signal]*WorkloadReference{}}
+			h.workloadSignals(c, now, signals, input)
 			if current(c) && c.Err() == nil {
 				var samples []DiskSample
 				for _, host := range view.Hosts {
@@ -442,7 +504,7 @@ func (h *Handler) WatchIncidents(ctx context.Context, current func(context.Conte
 						}
 					}
 				}
-				failed = m.evaluateInput(now, signals, failedAllocations(s, view), samples, evaluation{events: view.Events, evidence: evidence}) != nil
+				failed = m.evaluateInput(now, signals, failedAllocations(s, view), samples, input) != nil
 			}
 		}()
 		select {

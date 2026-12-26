@@ -112,6 +112,11 @@ export function Incidents({ data, refresh }) {
           <p key={r.id}>#{r.id} {r.scope} · {r.rule} · {r.action}</p>)}
         <p>No messages are sent. Maintenance and temporary mutes suppress reminders. Missing evidence cannot verify recovery.</p>
       </details>
+      <details>
+        <summary>Local opening and recovery log · latest 512</summary>
+        {report.transitions?.length?report.transitions.slice().reverse().map(t=>
+          <p key={t.id+"-"+t.state}>#{t.id} · {t.state} · {at(t.at)}</p>):"No retained transitions"}
+      </details>
       {incidentGroups(report.rows).map(([key, rows]) => (
         <article key={key}>
           <strong>{key}</strong>
@@ -125,7 +130,7 @@ export function Incidents({ data, refresh }) {
                 </b>{" "}
                 ·{" "}
                 {r.recovered
-                  ? "Recovered " + at(r.recovered)
+                  ? (stale?"Earlier recovery · refresh required ":"Recovered ") + at(r.recovered)
                   : r.unknown || stale
                     ? "Evidence missing"
                     : r.ack

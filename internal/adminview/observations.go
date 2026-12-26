@@ -38,7 +38,11 @@ func (h *Handler) serveObservations(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	timeout := 5 * time.Second
+	if f.Accounting {
+		timeout = 15 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 	page, err := h.observations.Query(ctx, f)
 	if errors.Is(err, observations.ErrInvalid) {
@@ -85,6 +89,11 @@ func observationFilter(raw string) (observations.Filter, bool) {
 			f.Profile = v
 		case "request_id":
 			f.RequestID = v
+		case "accounting":
+			if v != "true" {
+				return f, false
+			}
+			f.Accounting = true
 		case "coverage":
 			if v != "true" && v != "false" {
 				return f, false

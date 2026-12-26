@@ -27,9 +27,10 @@ const dimensions = [
   "server",
   "group",
   "request_id",
+  "runner_id",
 ];
 export function jobEvidence(events) {
-  return grouped(
+  const jobs = grouped(
     events.filter((e) => e.repository && e.job_id),
     (e) => JSON.stringify([e.synthetic, e.repository, e.job_id]),
   )
@@ -48,6 +49,7 @@ export function jobEvidence(events) {
           server: undefined,
           group: undefined,
           request_id: undefined,
+          runner_id: undefined,
         },
         conflicts = [];
       for (const d of dimensions) {
@@ -89,15 +91,28 @@ export function jobEvidence(events) {
         "disk_bytes",
         "temp_bytes",
         "inodes",
+        "disk_read_bytes",
+        "disk_write_bytes",
         "rx_bytes",
         "tx_bytes",
         "cpu_seconds",
+        "memory_stall_bp",
+        "io_stall_bp",
+        "oom_kills",
+        "throttled_nanos",
       ]) {
         const values = samples
           .map((e) => e.sample[field])
           .filter(Number.isFinite);
         if (!values.length) continue;
-        const counter = ["cpu_seconds", "rx_bytes", "tx_bytes"].includes(field);
+        const counter = [
+          "cpu_seconds",
+          "disk_read_bytes",
+          "disk_write_bytes",
+          "rx_bytes",
+          "tx_bytes",
+          "throttled_nanos",
+        ].includes(field);
         if (counter) {
           const observations = samples.filter((e) =>
             Number.isFinite(e.sample[field]),
@@ -106,6 +121,8 @@ export function jobEvidence(events) {
             (e, i) =>
               !i ||
               (time(e) > time(observations[i - 1]) &&
+                time(e)-time(observations[i-1]) <= 120000 &&
+                e.source===observations[i-1].source &&
                 values[i] >= values[i - 1]),
           );
           stats[field] = {
@@ -153,6 +170,17 @@ export function jobEvidence(events) {
         rows,
         conflicts,
         stats,
+        growth: Object.fromEntries(
+          ["disk_bytes", "temp_bytes", "inodes"].map((k) => {
+            const points = samples.filter((e) => Number.isFinite(e.sample[k]));
+            return [
+              k,
+              points.length > 1 && time(points[0]) < time(points.at(-1))
+                ? points.at(-1).sample[k] - points[0].sample[k]
+                : undefined,
+            ];
+          }),
+        ),
         adequate,
         strategy,
         at: time(start || rows[0]),
@@ -168,6 +196,23 @@ export function jobEvidence(events) {
       };
     })
     .sort((a, b) => b.at - a.at);
+  // An overlapping original cannot justify two sets of workload readings.
+  for (const key of ["runner_id","request_id"]) {
+    for (const [,list] of grouped(jobs.filter(j=>j[key] && j.rows.some(e=>e.kind==="execution_started"&&e.confidence!=="inferred")),
+      j=>JSON.stringify([j.rows[0].synthetic,j[key]]))) {
+      let last;
+      for(const j of list.reverse()){
+        if(last && (last.duration==null || last.at+last.duration*1000>j.at)){
+          for(const row of [last,j]){
+            if(!row.conflicts.includes("overlapping ownership"))row.conflicts.push("overlapping ownership");
+            row.stats={}; row.growth={};row.adequate=false;
+          }
+        }
+        if(!last || (last.duration!=null && (j.duration==null || j.at+j.duration*1000>last.at+last.duration*1000)))last=j;
+      }
+    }
+  }
+  return jobs;
 }
 
 // Avoid pooling unlike revisions, retries, incomplete jobs or drifting usage.
@@ -217,6 +262,9 @@ export function fitReview(jobs, limits) {
   const hold = ordered.pop();
   if (ordered.some((j) => j.at + j.duration * 1000 >= hold.at))
     return "Need an independent later holdout";
+  const baseline = percentile(ordered.map(j=>j.duration),.5);
+  if (!(baseline>0) || jobs.some(j=>!(j.duration>0) || j.duration>1.5*baseline))
+    return "Long execution tail or missing timing · check runtime first";
   const peak = (j, k) => j.stats[k].peak;
   for (const [i, k] of fields.entries()) {
     const median = percentile(
@@ -498,4 +546,42 @@ export function cleanupEvidence(events) {
         verified: matches.length === 1 ? matches[0] : undefined,
       };
     });
+}
+export function workflowRoutes(events) {
+  const latest = new Map(), groups = new Map();
+  for (const event of events) {
+    if (event?.source !== "stock-lane-planner" || event.kind !== "decision" ||
+        event.confidence !== "controller" || !event.repository || !event.workflow ||
+        !event.job_id || !event.decision || !Number.isFinite(time(event))) continue;
+    const id = JSON.stringify([event.synthetic, event.repository, event.job_id]);
+    const previous = latest.get(id);
+    if (!previous || time(event) > time(previous) ||
+        (time(event) === time(previous) && event.sequence > previous.sequence)) latest.set(id, event);
+  }
+  for (const e of latest.values()) {
+    const labels = Array.isArray(e.labels) && e.labels.every(l => typeof l === "string")
+      ? [...new Set(e.labels.map(l => l.toLowerCase()))].sort() : [];
+    const key = JSON.stringify([e.synthetic, e.repository, e.workflow, e.revision, labels]);
+    if (!groups.has(key)) groups.set(key, {
+      synthetic:e.synthetic === true, repository:e.repository, workflow:e.workflow, revision:e.revision, labels,
+      jobs:0, unrouted:0, routes:new Map(), profiles:new Set(),
+    });
+    const row = groups.get(key);
+    row.jobs++;
+    const choices = (Array.isArray(e.decision.candidates) ? e.decision.candidates : []).filter(c =>
+      c?.eligible === true && c.pool && c.server);
+    if (!choices.length) row.unrouted++;
+    for (const c of choices) {
+      row.routes.set(JSON.stringify([c.pool,c.server,c.profile]), c);
+      row.profiles.add(c.profile || "");
+    }
+  }
+  return [...groups.values()].map(r => ({
+    ...r, routes:[...r.routes.values()],
+    suggestion: !r.labels.length ? "Check requested labels"
+      : !r.routes.size ? "Review workflow approval, labels and blocked routes"
+      : r.unrouted ? "Check jobs without a verified fit"
+      : r.profiles.size === 1 && !r.profiles.has("") ? "Review " + [...r.profiles][0]
+      : "Compare eligible profiles and measured use",
+  })).sort((a,b) => b.unrouted-a.unrouted || b.jobs-a.jobs);
 }
