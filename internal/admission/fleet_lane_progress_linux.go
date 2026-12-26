@@ -32,6 +32,11 @@ func observeLaneProgress(tx *sql.Tx, lane *FleetLaneObservation) {
 	if err != nil || !r.Valid() || r.Host != lane.Host || r.Pool != lane.Pool || r.State != lane.State || strconv.FormatInt(r.WorkflowJobID, 10) != lane.JobID || !nativeAuditMatches(tx, r.Sequence, "guarded_dir_lane_reserved", r.LaneID) {
 		return
 	}
+	if strconv.FormatInt(r.RepositoryNumericID, 10) != lane.RepositoryID || strconv.FormatInt(r.WorkflowDefinitionID, 10) != lane.WorkflowID {
+		lane.Stage = "conflict"
+		return
+	}
+	lane.Epoch = strconv.FormatUint(r.Epoch, 10)
 	lane.Operation = reservationOperation(tx, r)
 	if r.State == "reserved" {
 		lane.Stage = "reserved"
@@ -43,7 +48,7 @@ func observeLaneProgress(tx *sql.Tx, lane *FleetLaneObservation) {
 	if err != nil || !nonZeroDigest(allocation) {
 		return
 	}
-	lane.Stage = "grant"
+	lane.Stage, lane.Allocation = "grant", allocation
 	if !nonZeroDigest(stock) {
 		return
 	}
@@ -59,27 +64,57 @@ func observeLaneProgress(tx *sql.Tx, lane *FleetLaneObservation) {
 	}
 	lane.Stage, lane.Original = "started", original.Digest()
 	var assignment, completed, conflict guardedDirJobFact
+	// The job table is created lazily on the first observation. Distinguish
+	// no observations from an unreadable record in an existing table.
+	var exists bool
+	if tx.QueryRow("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='guarded_dir_job_events')").Scan(&exists) != nil {
+		lane.Stage = "unavailable"
+		return
+	}
+	if !exists {
+		return
+	}
 	if seen, e := readDirJob(tx, stock, "conflict", &conflict); e != nil {
+		lane.Stage = "unavailable"
 		return
 	} else if seen {
 		lane.Stage = "conflict"
 		return
 	}
 	ok, err := readDirJob(tx, stock, "assigned", &assignment)
-	if err != nil || !ok {
+	finished, completionErr := readDirJob(tx, stock, "completed", &completed)
+	if err != nil || completionErr != nil {
+		lane.Stage = "unavailable"
+		return
+	}
+	if !ok {
+		if finished {
+			lane.Stage = "conflict"
+		}
 		return
 	}
 	attempt := assignment.Job.Attempt
-	if assignment.OriginalSHA != lane.Original || assignment.RunnerID <= 0 || assignment.Job.JobID != r.WorkflowJobID || attempt.RepositoryID != r.RepositoryNumericID || attempt.WorkflowID != r.WorkflowDefinitionID || attempt.Attempt <= 0 || attempt.RunID <= 0 {
+	claim, err := guardedDirJobStartClaimAt(tx, stock)
+	if err != nil {
+		lane.Stage = "unavailable"
+		return
+	}
+	if assignment.OriginalSHA != lane.Original || assignment.RunnerID <= 0 || assignment.Job.JobID != r.WorkflowJobID ||
+		attempt.RepositoryID != r.RepositoryNumericID || attempt.WorkflowID != r.WorkflowDefinitionID || attempt.Attempt <= 0 || attempt.RunID <= 0 ||
+		assignment.StartedAt.Before(claim) || assignment.ObservedAt.Before(assignment.StartedAt) {
 		lane.Stage = "conflict"
 		return
 	}
 	lane.Stage, lane.RunnerID = "assigned", strconv.FormatInt(assignment.RunnerID, 10)
-	if ok, e := readDirJob(tx, stock, "completed", &completed); e == nil && ok {
-		if completed.Job != assignment.Job || completed.RunnerID != assignment.RunnerID || completed.OriginalSHA != lane.Original || completed.CompletedAt.IsZero() || !completed.StartedAt.Equal(assignment.StartedAt) {
+	lane.RunID, lane.Attempt = strconv.FormatInt(attempt.RunID, 10), strconv.FormatInt(attempt.Attempt, 10)
+	if finished {
+		if completed.Job != assignment.Job || completed.RunnerID != assignment.RunnerID || completed.OriginalSHA != lane.Original ||
+			completed.CompletedAt.IsZero() || !completed.StartedAt.Equal(assignment.StartedAt) ||
+			completed.CompletedAt.Before(completed.StartedAt) || completed.ObservedAt.Before(completed.CompletedAt) || completed.Conclusion == "" {
 			lane.Stage = "conflict"
 			return
 		}
 		lane.Stage = "completed"
+		lane.Cancelled = completed.Conclusion == "cancelled"
 	}
 }

@@ -1,3 +1,4 @@
+import {matchedRelease} from "./lane-evidence.js";
 import {useWorkflowReview} from "./workflow-review.jsx";
 import {jobKey,fresh} from "./shift.js";
 import {retainRoutes,compareOriginals,drainImpact} from "./withdrawal.js";
@@ -171,11 +172,11 @@ function Impact({scopes,readRepositoryLifecycle,readHostLifecycle,hosts,scaling,
     {(excluded.length>0||removed||prior.length>0)&&<p>Each check reads current controller obligations. A saved receipt applies only to its original. Recheck idle registrations and native cleanup separately.</p>}
     {hosts.filter(h=>excluded.includes(h.id)||selected.some(o=>o.id===h.id)).map(h=>{
       const counts=h.runner_states, preparations=data.fleet_summary?.dir_preparations?.filter(p=>p.host===h.id);
-      const running=data.fleet_summary?.recent_lanes?.filter(l=>l.host===h.id&&l.state!=="released");
+      const running=data.fleet_summary?.recent_lanes?.filter(l=>l.host===h.id&&!matchedRelease(l));
       return <article key={h.id}><h4>{h.id} · {h.new_claims_paused?"New claims held":"Verify claims"} · {h.mode==="draining"?"Drain requested":"No drain request shown"}</h4>
         <p>Active {counts?.active??"unknown"} · registered idle {counts?.idle??"unknown"} · provisioning {counts?.provisioning??"unknown"} · retiring {counts?.retiring??"unknown"} · held {counts?.held??"unknown"} · reserved {counts?.reserved??"unknown"} · other {counts?.other??"unknown"}</p>
         <p>Unregistered preparations · {preparations?.map(p=>p.pool+" "+p.state+" ("+p.confirmed+" confirmed, "+p.held+" held)").join(", ")||(preparations?"none reported":"unknown")}</p>
-        <p>Recent originals · {running?.map(l=>l.workflow_id+" / "+l.job_id+" "+l.state).join(", ")||"verify full inventory"}</p>
+        <p>Recent originals · {running?.map(l=>l.workflow_id+" / "+l.job_id+" "+(l.state==="released"?"release unresolved":l.state)).join(", ")||"verify full inventory"}</p>
         <DrainTimeline host={h} preparations={preparations}/>
         <p>Arrival during pause · {counts?.idle>0?"Registered idle runners can still accept work. Drain them in GARM.":"Check pending registrations and new arrivals."} A late or missing retirement receipt leaves the original unresolved. Check the writer and native inventory before maintenance.</p>
       </article>;

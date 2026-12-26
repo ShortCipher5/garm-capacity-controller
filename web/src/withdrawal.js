@@ -1,14 +1,14 @@
+import {matchedRelease} from "./lane-evidence.js";
+const originalFields = ["request_key", "job_id", "workflow_id", "repository_id", "lane_epoch",
+  "reservation_operation", "allocation_sha256", "stock_request_key", "original_sha256", "run_id", "attempt", "runner_id"];
+
 // Only the writer's matched terminal receipt can resolve a saved original.
 // The last 20 requests are a window, not a full inventory.
 export function originalsFor(route, lanes) {
   if (!Array.isArray(lanes)) return null;
   return lanes
     .filter((l) => l.host === route.host && l.pool === route.pool)
-    .map(({ request_key, job_id, workflow_id }) => ({
-      request_key,
-      job_id,
-      workflow_id,
-    }));
+    .map(l => Object.fromEntries(originalFields.filter(key => l[key] != null).map(key => [key,l[key]])));
 }
 
 export function compareOriginals(route, lanes) {
@@ -30,12 +30,13 @@ export function compareOriginals(route, lanes) {
       lane.host === route.host &&
       lane.pool === route.pool &&
       lane.job_id === row.job_id &&
-      lane.workflow_id === row.workflow_id;
+      lane.workflow_id === row.workflow_id &&
+      originalFields.every(key => row[key] == null || row[key] === lane[key]);
+    const resolved = same && matchedRelease(lane);
     return {
       ...row,
-      state: same ? lane.state : "unresolved",
-      release:
-        (same && lane.state === "released" && lane.release?.release_id) || null,
+      state: same && (lane.state !== "released" || resolved) ? lane.state : "unresolved",
+      release: resolved ? lane.release.release_id : null,
       added: !prior.includes(row),
     };
   });
@@ -125,7 +126,14 @@ export function retainRoutes(prior, routes, lanes) {
     // that have since fallen outside the bounded window.
     const originals = known.length
       ? [
-          ...known,
+          ...known.map(saved => {
+            // Add newly observed identities without replacing any earlier
+            // evidence, including when the current request is ambiguous.
+            const matches = (current || []).filter(r => r.request_key === saved.request_key);
+            if (matches.length !== 1 || !originalFields.every(key =>
+              saved[key] == null || saved[key] === matches[0][key])) return saved;
+            return { ...matches[0], ...saved };
+          }),
           ...(current || []).filter(
             (r) => !known.some((o) => o.request_key === r.request_key),
           ),

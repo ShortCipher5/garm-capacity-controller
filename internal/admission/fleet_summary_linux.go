@@ -30,9 +30,14 @@ type FleetLaneSize struct {
 type FleetLaneObservation struct {
 	RepositoryID string            `json:"repository_id"`
 	Operation    string            `json:"reservation_operation,omitempty"`
+	Epoch        string            `json:"lane_epoch,omitempty"`
+	Allocation   string            `json:"allocation_sha256,omitempty"`
 	Stage        string            `json:"observed_stage,omitempty"`
 	Original     string            `json:"original_sha256,omitempty"`
 	RunnerID     string            `json:"runner_id,omitempty"`
+	RunID        string            `json:"run_id,omitempty"`
+	Attempt      string            `json:"attempt,omitempty"`
+	Cancelled    bool              `json:"cancelled,omitempty"`
 	StockRequest string            `json:"stock_request_key,omitempty"`
 	Size         *Resources        `json:"size,omitempty"`
 	Host         string            `json:"host"`

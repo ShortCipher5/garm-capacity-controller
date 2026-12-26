@@ -1,3 +1,4 @@
+import {matchedRelease} from "./lane-evidence.js";
 import React, { useEffect, useState } from "react";
 
 import {completeRunnerStates} from "./server-runner-states.jsx";
@@ -191,20 +192,24 @@ const laneProgress = {
 
 function LaneProgress({lane}) {
   const released = lane.state === "released";
-  const matched = released && lane.release?.receipt_sha256 && lane.release?.release_id;
-  const stage = lane.observed_stage || (lane.state === "reserved" ? "reserved" : "");
+  const matched = matchedRelease(lane);
+  const stage = lane.observed_stage;
   const [label, action] = Object.hasOwn(laneProgress, stage) ? laneProgress[stage] :
     ["Stage unavailable", "The writer operator should inspect the original request and reconcile the current charge."];
   return <>
     <p><strong>{label}</strong>{lane.runner_id && <> · Runner {lane.runner_id}</>}</p>
-    {lane.reservation_operation && <p>Reservation operation <code>{lane.reservation_operation}</code></p>}
+    <p>Repository {lane.repository_id} · epoch {lane.lane_epoch || "unverified"} · writer state {lane.state}</p>
+    {lane.run_id && <p>Run {lane.run_id} · attempt {lane.attempt}{stage === "completed" && lane.cancelled && " · cancellation observed"}</p>}
+    {lane.reservation_operation ? <p>Reservation operation <code>{lane.reservation_operation}</code></p> :
+      <p>Reservation operation unavailable. The writer operator should check the original audit entry before any retry.</p>}
+    {lane.allocation_sha256 && <p>Allocation <code>{lane.allocation_sha256}</code></p>}
     {lane.stock_request_key && <p>Stock request <code>{lane.stock_request_key}</code></p>}
     {lane.original_sha256 && <p>Original runner <code>{lane.original_sha256}</code></p>}
     {released ? <p>{matched
-      ? "The writer recorded a verified release. The provisioner operator should confirm the journal seal and refresh the eligible queue."
-      : "Release recorded without a matching receipt in this view. The writer operator should verify the retained release before inferring usable capacity."}</p>
+      ? "The writer recorded a matching retirement receipt. The provisioner operator should confirm the journal seal and refresh the eligible queue. Retirement alone cannot confirm job completion."
+      : stage === "conflict" ? "Release unresolved in this view. " + action
+      : "Release unresolved in this view. The writer operator should reconcile the original and retained receipt before inferring usable capacity."}</p>
       : <p>{action} Queue withdrawal or cancellation alone cannot release the original. Keep its charge until verified retirement.</p>}
-    {released && stage === "conflict" && <p>{action}</p>}
   </>;
 }
 
@@ -262,7 +267,7 @@ export function FleetSummary({ data, historyAvailable, activity }) {
           <p>Requested pool {lane.pool} · Workflow {lane.workflow_id}</p>
           <p>Original request <code>{lane.request_key}</code></p>
           {lane.release && <details id={`release-${lane.release.release_id}`}><summary>View retirement receipt</summary>
-            <p>Released <time dateTime={lane.release.released_at}>{new Date(lane.release.released_at).toLocaleString()}</time>.</p>
+            <p>Recorded release time <time dateTime={lane.release.released_at}>{new Date(lane.release.released_at).toLocaleString()}</time>.</p>
             <dl>{[["Stock request",lane.release.stock_request_key],["Original runner",lane.release.original_sha256],
               ["Allocation",lane.release.allocation_sha256],["Release",lane.release.release_id],["Receipt SHA-256",lane.release.receipt_sha256],
               ["Custodian checkpoint",lane.release.checkpoint_sha256]].map(([label,value]) =>

@@ -35,6 +35,8 @@ Follow-up work in `43fd5b02` adds [private draft generation and host commissioni
 
 The [timed operator review](console-review/interactive.md) in `47e46d30` covers #987, #991, #1008 and #1018–1020. It uses isolated components, including 200% CSS page magnification, and records the limits of accessibility and timing observations.
 
+The [repository interruption review](repository-review.md#browser-interruption-review) in `4078258b` covers four changed or retained repositories. The [runner readback](original-runner-review.md#operator-readback-of-interrupted-work) in `f0ecf413` separates observed cancellation, an uncertain charge and matched physical retirement. The latter uses synthetic console inputs. It does not establish the writer's behavior across a new restart.
+
 ## Open work by responsible role
 
 The [seven installed rows](roadmap-938.md#seven-installed-checks-from-907) remain under [#948](https://github.com/ShortCipher5/garm-capacity-controller/issues/948). Preserve the earlier failed evidence there. Record exact deployed revision, site reference, time and independent reviewer for each row. Use only redacted references outside approved private storage.
