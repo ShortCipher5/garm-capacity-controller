@@ -149,6 +149,11 @@ All operator controls authenticate with the pinned `operator` leaf via
 
 ## 5. Rollback, Recovery, and Expected Refusals
 
+For expiry warnings and the one-time generation change for a never-used
+prospective DIR pair, see [dormant role renewal](dormant-dir-renewal.md).
+Keep the original activation and birth receipts. A separately approved
+renewal derives the effective pins before promotions and scope expansion.
+
 - **Never promote an old backup automatically:** If the writer loses durable
   state or cannot prove lineage/generation continuity, it **holds** and fails
   closed. A restored backup with an older generation cannot mint a valid new

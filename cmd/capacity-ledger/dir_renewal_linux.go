@@ -1,0 +1,230 @@
+//go:build linux
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"flag"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
+)
+
+type renewalConfig struct {
+	Certificates []admission.RenewalCertificate `json:"certificates"`
+	Recipe       dormantBirthGroupConfig        `json:"recipe"`
+	// Exact private snapshots returned by each independently managed role.
+	Files map[string]roleFiles `json:"installed_files"`
+}
+
+func privateJSON(path string, target any) bool {
+	b, err := securefiles.Read(path, 1<<20)
+	return err == nil && gatewayrpc.Decode(bytes.NewReader(b), target) == nil
+}
+
+func renewalHash(v any) string {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(raw))
+}
+
+func (c renewalConfig) request() (admission.DIRRenewalRequest, error) {
+	req := admission.DIRRenewalRequest{Certificates: c.Certificates, RecipeSHA: renewalHash(c.Recipe)}
+	req.StockBinary = c.Recipe.StockGarm022SHA256
+	req.Readers = map[string]admission.RenewalInventoryPin{}
+	for _, l := range c.Recipe.Lanes {
+		req.Readers[l.Commission.Scope.PoolID] = admission.RenewalInventoryPin{EndpointSHA: fmt.Sprintf("%x", sha256.Sum256([]byte(l.Inventory.Endpoint))), ServerSPKI: l.Inventory.ServerSPKI}
+	}
+	if len(c.Files) > 256 || len(c.Recipe.Lanes) != 2 {
+		return req, admission.ErrRenewal
+	}
+	for _, role := range c.Certificates {
+		if c.Files[role.Role].Installed == "" {
+			return req, admission.ErrRenewal
+		}
+	}
+	hashes := map[string][2]string{}
+	for name, file := range c.Files {
+		previous, e := securefiles.Read(file.Previous, 1<<20)
+		raw, err := securefiles.Read(file.Installed, 1<<20)
+		if e != nil || err != nil || name == "" || len(raw) == 0 || !json.Valid(raw) {
+			return req, admission.ErrRenewal
+		}
+		hashes[name] = [2]string{fmt.Sprintf("%x", sha256.Sum256(previous)), fmt.Sprintf("%x", sha256.Sum256(raw))}
+	}
+	req.InstallationSHA = renewalHash(hashes)
+	return req, nil
+}
+
+func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) int {
+	f := flag.NewFlagSet("dir-renewal", flag.ContinueOnError)
+	f.SetOutput(io.Discard)
+	source := f.String("source", "", "active ledger")
+	id := f.String("identity-file", "", "independent identity")
+	mode := f.String("mode", "", "plan, apply or readback")
+	config := f.String("config", "", "private role and observation config")
+	witness := f.String("witness", "", "signed current fence and empty queue")
+	if f.Parse(args) != nil || f.NArg() != 0 || *source == "" || *id == "" ||
+		!slices.Contains([]string{"plan", "apply", "readback"}, *mode) || (*mode == "apply") != (*witness != "") || (*mode == "readback") != (*config == "") {
+		fmt.Fprintln(diagnostics, "invalid dir-renewal arguments, see --help")
+		return 2
+	}
+	fail := func(step string) int {
+		fmt.Fprintf(diagnostics, "DIR renewal stopped at %s. Keep intake fenced and inspect readback before retry.\n", step)
+		return 1
+	}
+	store, err := admission.OpenActiveTier1UnactivatedSQLite(ctx, *source, *id)
+	if err != nil {
+		return fail("ledger or lineage")
+	}
+	defer store.Close()
+	if *mode != "readback" {
+		var cfg renewalConfig
+		if !privateJSON(*config, &cfg) {
+			return fail("private configuration")
+		}
+		req, err := cfg.request()
+		if err != nil {
+			return fail("role configuration set")
+		}
+		plan, err := store.PlanDormantRenewal(ctx, req)
+		if err != nil {
+			return fail("dormant state, certificates or generation")
+		}
+		if cfg.checkFiles(plan) != nil {
+			return fail("configuration pin or scope mismatch")
+		}
+		if cfg.Recipe.Controller != plan.Next.ControllerID {
+			return fail("controller")
+		}
+		seen := map[string]bool{}
+		for _, lane := range cfg.Recipe.Lanes {
+			sc := lane.Commission.Scope
+			b, ok := plan.Next.PendingBirthScope(sc.PoolID)
+			if !ok || seen[sc.PoolID] || b.Scope != sc || b.CommissionerSPKI != lane.Commission.ServerSPKI || b.Authority.ProviderName != lane.Provider {
+				return fail("prospective scope")
+			}
+			seen[sc.PoolID] = true
+		}
+		if *mode == "plan" {
+			if json.NewEncoder(out).Encode(struct {
+				Plan   admission.DIRRenewalPlan `json:"plan"`
+				Digest string                   `json:"plan_sha256"`
+			}{plan, plan.Digest()}) != nil {
+				return fail("plan output")
+			}
+			return 0
+		}
+		var proof admission.DIRRenewalWitness
+		if !privateJSON(*witness, &proof) || plan.Authorize(proof) != nil {
+			return fail("independent authorization")
+		}
+		read, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		lanes, stock, step := observeDormantPair(read, cfg.Recipe)
+		if step != "" {
+			return fail(step)
+		}
+		req, err = cfg.request()
+		if err != nil || req.InstallationSHA != plan.InstallationSHA || cfg.checkFiles(plan) != nil {
+			return fail("installation changed")
+		}
+		if err := store.ApplyDormantRenewal(read, req, proof, lanes, stock); err != nil {
+			return fail("atomic generation change")
+		}
+	}
+	receipt, err := store.ReadDormantRenewal(ctx)
+	if err != nil {
+		return fail("authenticated readback")
+	}
+	act, auth, err := store.LookupTier1Activation(ctx)
+	if err != nil {
+		return fail("authority readback")
+	}
+	if json.NewEncoder(out).Encode(struct {
+		Digest    string                              `json:"receipt_sha256"`
+		Receipt   admission.DIRRenewalReceipt         `json:"receipt"`
+		Current   admission.Tier1WriterAuthorityState `json:"current"`
+		Effective admission.Tier1ActivationSpec       `json:"effective"`
+	}{receipt.Digest(), receipt, auth, act.Spec}) != nil {
+		return fail("receipt output")
+	}
+	return 0
+}
+
+// A nonzero exit alerts the timer even when one missing file would otherwise
+// hide the expiry of an unrelated service. Do not log keys, subjects or paths.
+func tlsExpiry(args []string, out, diag io.Writer) int {
+	f := flag.NewFlagSet("tls-expiry", flag.ContinueOnError)
+	f.SetOutput(io.Discard)
+	path := f.String("config", "", "role to public PEM path map")
+	within := f.Duration("warn-before", 30*24*time.Hour, "renewal warning period")
+	var paths map[string]string
+	if f.Parse(args) != nil || f.NArg() != 0 || *within <= 0 || !privateJSON(*path, &paths) || len(paths) == 0 || len(paths) > 1024 {
+		fmt.Fprintln(diag, "invalid private certificate inventory or warning period")
+		return 2
+	}
+	type entry struct {
+		Role   string     `json:"role"`
+		Status string     `json:"status"`
+		Expiry *time.Time `json:"expires_at,omitempty"`
+	}
+	now := time.Now().UTC()
+	code := 0
+	var rows []entry
+	for role, path := range paths {
+		raw, err := securefiles.Read(path, 1<<20)
+		row := entry{Role: role, Status: "unreadable"}
+		raw = bytes.TrimSpace(raw)
+		for err == nil && len(raw) > 0 {
+			block, rest := pem.Decode(raw)
+			if role == "" || !bytes.HasPrefix(raw, []byte("-----BEGIN CERTIFICATE-----")) || block == nil || bytes.Count(raw[:len(raw)-len(rest)], []byte("-----BEGIN ")) != 1 || block.Type != "CERTIFICATE" {
+				row.Status = "invalid"
+				break
+			}
+			cert, e := x509.ParseCertificate(block.Bytes)
+			if e != nil {
+				row.Status = "invalid"
+				break
+			}
+			if row.Expiry == nil || cert.NotAfter.Before(*row.Expiry) {
+				row.Expiry = &cert.NotAfter
+			}
+			if now.Before(cert.NotBefore) {
+				row.Status = "not_yet_valid"
+				break
+			}
+			row.Status = "current"
+			raw = bytes.TrimSpace(rest)
+		}
+		if row.Status == "current" {
+			if !now.Before(*row.Expiry) {
+				row.Status = "expired"
+			} else if !now.Add(*within).Before(*row.Expiry) {
+				row.Status = "renew_soon"
+			}
+		}
+		if row.Status != "current" {
+			code = 1
+		}
+		rows = append(rows, row)
+	}
+	slices.SortFunc(rows, func(a, b entry) int { return strings.Compare(a.Role, b.Role) })
+	if json.NewEncoder(out).Encode(rows) != nil {
+		return 1
+	}
+	return code
+}

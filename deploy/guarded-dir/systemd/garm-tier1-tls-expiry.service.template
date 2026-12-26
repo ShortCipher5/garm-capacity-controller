@@ -1,0 +1,15 @@
+[Unit]
+Description=Check private role certificate expiry
+
+[Service]
+Type=oneshot
+User=garm-tier1-writer
+Group=garm-tier1-writer
+ExecStart=/usr/libexec/garm-capacity/capacity-ledger tls-expiry --config /etc/garm-tier1-writer/certificate-inventory.json --warn-before 720h
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
