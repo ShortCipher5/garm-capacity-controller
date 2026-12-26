@@ -2,11 +2,11 @@ import {IncidentReport} from "./incident-report.jsx";
 import {PoolHandoff} from "./handoff.jsx";
 import {PrivatePlan} from "./private-plan.jsx";
 import React,{useState} from "react";
-import {checks,changes,compareInventory,rolloutStatus} from "./continuity.js";
+import {checks,changes,redactedReadiness,compareInventory,rolloutStatus} from "./continuity.js";
 import {downloadHistory} from "./comparisons.js";
 import {digest} from "./operator-preferences.js";
 
-export function Continuity({handoff,readSummary,data,hosts,summary,scopes}){
+export function Continuity({interrupted,handoff,readSummary,data,hosts,summary,scopes}){
   const [baseline,setBaseline]=useState([]);
   const [copy,setCopy]=useState(null);
   const [issue,setIssue]=useState("");
@@ -14,7 +14,21 @@ export function Continuity({handoff,readSummary,data,hosts,summary,scopes}){
   function mergeBoard(value){
         setBoard(old=>[...new Map([...old,...value].map(v=>[JSON.stringify(Object.keys(v).sort().map(k=>v[k])),v])).values()]);
   }
-  const report=changes(baseline,checks(data,hosts,summary,scopes));
+  const aliases=React.useRef(new Map());
+  const [previous,setPrevious]=useState([]);
+  const lastRead=React.useRef(null);
+  const current=React.useMemo(()=>checks(data,hosts,summary,scopes,interrupted),
+    [data,hosts,summary,scopes,interrupted]);
+  React.useEffect(()=>{
+    const last=lastRead.current;
+    if(last && last.snapshot===data && last.summary===summary && last.scopes===scopes &&
+       last.interrupted===interrupted) return;
+    if(last) setPrevious(last.rows);
+    lastRead.current={snapshot:data,summary,scopes,interrupted,rows:changes(last?.rows||[],current)};
+  },[data,summary,scopes,interrupted,current]);
+  const reference=new Map(baseline.map(r=>[r.key,r]));
+  for(const r of previous) if(!reference.has(r.key)) reference.set(r.key,r);
+  const report=changes([...reference.values()],current);
   const [incidents,setIncidents]=useState(null);
   const lanes=data.fleet_summary?.recent_lanes;
   async function exportCopy(){
@@ -52,10 +66,13 @@ export function Continuity({handoff,readSummary,data,hosts,summary,scopes}){
     <details><summary>Review independent prerequisites</summary>
       <p>Observations describe this console only. External evidence stays with the site reviewer. Capture a baseline here before refreshing the overview and scopes.</p>
       <button className="quiet" onClick={()=>setBaseline(report)}>Remember comparison in this tab</button>
-      <button className="quiet" onClick={()=>downloadHistory("readiness.json",report.map(({key,...fields})=>fields))}>Export redacted checks</button>
-      <div className="table-wrap"><table><thead><tr><th>Scope</th><th>Status</th><th>Change</th><th>Owner and next check</th></tr></thead><tbody>
-        {report.map(r=><tr key={r.key}><td>{r.scope} {["Server","Pool","Group","Repository","Retained capacity"].includes(r.scope)?r.key.slice(r.scope==="Retained capacity"?4:1):r.scope==="Route"?JSON.parse(r.key).join(" / "):""}</td>
-          <td>{r.state}<small>{r.at}</small></td><td>{r.change}</td><td>{r.owner} · {r.next}</td></tr>)}</tbody></table></div>
+      {baseline.length>0&&<button className="quiet" onClick={()=>setBaseline([])}>Compare with previous snapshot</button>}
+      <button className="quiet" onClick={()=>downloadHistory("readiness.json",redactedReadiness(report,aliases.current))}>Export redacted checks</button>
+      <p role="status">{report.filter(r=>r.state==="blocked").length} blocked · {report.filter(r=>["dependent","unconfirmed"].includes(r.state)).length} waiting on evidence. Review external requirements separately. These checks cannot authorize a launch.</p>
+      <div className="table-wrap"><table><thead><tr><th>Scope</th><th>Status and last observation</th><th>Change</th><th>Owner and next check</th></tr></thead><tbody>
+        {report.map(r=><tr key={r.key}><th scope="row">{r.scope}<small>{r.identity}</small></th>
+          <td>{r.state}<small>{r.reason}</small><small>{r.at||"No observation time"}</small></td>
+          <td>{r.change}</td><td>{r.owner} · {r.next}</td></tr>)}</tbody></table></div>
     </details>
     <details><summary>Disabled recovery copy review</summary>
       <p>Export inventory while obtaining a consistent backup. Compare its companion report here after verifying site identity offline. This report is unsigned, covers only recent operations and cannot establish database integrity, fencing or permission to resume.</p>
