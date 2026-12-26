@@ -331,14 +331,31 @@ export function residency(events, host, days, slots, amount, asOf, options={}) {
 
 // The trace uses complete job durations and contemporaneous candidate
 // evidence only. No current host, group, labels or policy are joined here.
-export function archiveTrace(jobs, group, revision) {
+export function archiveTrace(jobs, group, revision, sightings = false) {
   const hosts = new Map(),
     trace = [];
   for (const job of jobs) {
+    // Repeated positive queue reads establish only a lower bound. Never
+    // substitute a sighting when the authoritative pair is contradictory.
+    const observed = job.rows.filter(
+      (e) =>
+        e.kind === "queue_observed" &&
+        e.confidence !== "inferred" &&
+        time(e) <= job.at,
+    );
+    const bound =
+      job.wait == null &&
+      sightings &&
+      observed.length > 0 &&
+      !job.rows.some((e) => e.kind === "queued" && e.confidence !== "inferred");
+    const arrival = bound
+      ? Math.min(...observed.map(time))
+      : job.at - job.wait * 1000;
     if (
       !job.duration ||
-      job.wait == null ||
-      job.group !== group ||
+      (job.wait == null && !bound) ||
+      !job.group ||
+      (group != null && job.group !== group) ||
       !job.profile ||
       !job.resources
     )
@@ -346,11 +363,11 @@ export function archiveTrace(jobs, group, revision) {
     const matches = job.rows.filter(
       (e) =>
         e.decision &&
-        (!e.group || e.group === group) &&
+        (!e.group || e.group === job.group) &&
         e.confidence !== "inferred" &&
         e.decision.policy_revision === revision &&
         time(e) <= job.at &&
-        time(e) >= job.at - job.wait * 1000,
+        time(e) >= arrival,
     );
     if (!matches.length) continue;
     const { decision: d } = matches.at(-1);
@@ -364,7 +381,7 @@ export function archiveTrace(jobs, group, revision) {
     const size = vector(job.resources),
       routes = [];
     if (!valid(size)) continue;
-    for (const c of d.candidates) {
+    for (const c of d.candidates || []) {
       if (
         !c.eligible ||
         c.profile !== job.profile ||
@@ -379,8 +396,12 @@ export function archiveTrace(jobs, group, revision) {
     }
     if (!routes.length) continue;
     trace.push({
-      at: job.at - job.wait * 1000,
+      at: arrival,
+      lowerBound: bound,
       runtime: job.duration * 1000,
+      jobID: job.job,
+      group: job.group,
+      result: job.result,
       repo: job.repository,
       profile: job.profile,
       size,
@@ -391,7 +412,12 @@ export function archiveTrace(jobs, group, revision) {
       ceiling: d.group_limit,
     });
   }
-  if (new Set(trace.map((j) => j.ceiling)).size > 1) return null;
+  if (
+    grouped(trace, (j) => j.group).some(
+      ([, list]) => new Set(list.map((j) => j.ceiling)).size > 1,
+    )
+  )
+    return null;
   const names = [...hosts.keys()];
   for (const j of trace) j.routes = j.routes.map((id) => names.indexOf(id));
   return {
