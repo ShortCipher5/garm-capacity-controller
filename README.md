@@ -25,6 +25,7 @@ The guarded candidate targets stock GARM v0.2.2, Debian 13 / Linux 6.12 and Incu
 
 | Task | Guide |
 | --- | --- |
+| Integrate the console or recover an uncertain write | [Operator and team API guide](docs/operator-api.md) and [OpenAPI 3.1](docs/operator-v1.openapi.json) |
 | Investigate retained capacity or trace a job | [Outstanding allocations and operation history](docs/outstanding-allocations.md) |
 | Check role coverage and renewal readiness | [Signed certificate coverage](docs/dormant-dir-renewal.md#optional-signed-certificate-coverage) |
 | Review start windows, pressure and investment scenarios | [Scheduled reports and operational metrics](docs/operational-reporting.md) |
