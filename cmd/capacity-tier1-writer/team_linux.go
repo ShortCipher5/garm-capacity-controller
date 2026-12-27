@@ -252,3 +252,39 @@ func validCeiling(cert *x509.Certificate, generation uint64, g admission.TeamGra
 	msg, e := json.Marshal([]any{"team-short-window/v1", tier1writer.LeafFingerprint(cert), generation, g.Leaf, g.Repository, g.Expires, g.PriorityCeiling})
 	return e == nil && cert.CheckSignature(algo, msg, sig) == nil
 }
+
+const waitingPath = "/admin/api/v1/team-waiting"
+
+func (a *controlAccess) waiting(h *adminview.Handler) controlAction {
+	return func(w http.ResponseWriter, r *http.Request, leaf string) {
+		ctx := r.Context()
+		store := a.srv.Store()
+		team, e := store.TeamRead(ctx, a.generation, leaf, a.srv.TeamRoutes())
+		if e != nil || team.Role != "developer" && team.Role != "repository_admin" {
+			w.WriteHeader(403)
+			return
+		}
+		var result any
+		if r.Method == http.MethodGet {
+			result, e = h.Waiting(team.Scope)
+		} else {
+			var k adminview.JobSelection
+			if gatewayrpc.Decode(http.MaxBytesReader(w, r.Body, 4096), &k) != nil {
+				w.WriteHeader(400)
+				return
+			}
+			v := h.Diagnose(ctx, k, team.Scope)
+			if v == nil {
+				w.WriteHeader(404)
+				return
+			}
+			result = v
+		}
+		raw, err := json.Marshal(result)
+		if e != nil || err != nil || len(raw) > 1<<20 || !a.current(ctx) || !store.TeamCurrent(ctx, team, leaf) || !time.Now().Before(r.TLS.PeerCertificates[0].NotAfter) {
+			w.WriteHeader(403)
+			return
+		}
+		_, _ = w.Write(raw)
+	}
+}

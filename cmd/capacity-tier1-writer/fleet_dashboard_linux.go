@@ -350,6 +350,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		mux.HandleFunc(controlCapabilitiesPath, access.protect(controlCapabilitiesPath, d.TeamAccess, access.catalogue(handler)))
 		if cfg.FleetDashboard.TeamAccess {
 			mux.HandleFunc(teamPath, access.protect(teamPath, true, access.team))
+			mux.HandleFunc(waitingPath, access.protect(waitingPath, true, access.waiting(handler)))
 		}
 		if c := cfg.FleetDashboard.RightSizing; c != nil {
 			mux.HandleFunc(sizingPath, access.protect(sizingPath, false, access.sizing(jobs, *c)))
@@ -373,7 +374,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				// A delegated connection cannot mix the legacy fleet bearer with
 				// its scoped certificate to select a different report or export.
-				if strings.HasPrefix(r.URL.Path, "/admin/") && r.URL.Path != teamPath && r.URL.Path != controlCapabilitiesPath && r.TLS != nil && len(r.TLS.PeerCertificates) > 0 && tier1writer.LeafFingerprint(r.TLS.PeerCertificates[0]) != access.operator {
+				if strings.HasPrefix(r.URL.Path, "/admin/") && r.URL.Path != teamPath && r.URL.Path != waitingPath && r.URL.Path != controlCapabilitiesPath && r.TLS != nil && len(r.TLS.PeerCertificates) > 0 && tier1writer.LeafFingerprint(r.TLS.PeerCertificates[0]) != access.operator {
 					w.Header().Set("Cache-Control", "no-store")
 					w.WriteHeader(http.StatusForbidden)
 					return

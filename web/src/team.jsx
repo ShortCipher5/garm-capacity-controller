@@ -1,3 +1,4 @@
+import {TeamWaiting} from "./diagnosis.jsx";
 import Requests from "./requests.jsx";
 import React,{useEffect,useRef,useState} from "react";
 import {discover,operationID,control,downloadJSON} from "./control.js";
@@ -109,7 +110,7 @@ export default function Team(){
         <pre>{JSON.stringify(draft,null,2)}</pre>
         <button onClick={()=>run(draft)}>Confirm reviewed change</button>
         <button onClick={()=>stage(null)}>Discard draft</button>
-      </section>:<><Requests v={v} review={review}/><Actions key={v.revision} v={v} review={review}/></>}
+      </section>:<><TeamWaiting role={v.role}/><Requests v={v} review={review}/><Actions key={v.revision} v={v} review={review}/></>}
       <h2>Recent scope history</h2>
       {v.history.map(r=><details key={r.operation}><summary>{r.at} · {r.action?.kind||r.kind} · {r.scope}</summary><pre>{JSON.stringify(r,null,2)}</pre></details>)}
     </fieldset>}
