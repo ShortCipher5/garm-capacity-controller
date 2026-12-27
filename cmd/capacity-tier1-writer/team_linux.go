@@ -423,3 +423,25 @@ func (a *controlAccess) summaries(h *adminview.Handler) controlAction {
 		return h.Periods(r.Context(), team)
 	})
 }
+
+const retentionPath = "/admin/api/v1/retention"
+
+func (a *controlAccess) retention(h *adminview.Handler) controlAction {
+	return func(w http.ResponseWriter, r *http.Request, leaf string) {
+		var edit *admission.RetentionCommand
+		if r.Method == http.MethodPost {
+			edit = new(admission.RetentionCommand)
+			if gatewayrpc.Decode(http.MaxBytesReader(w, r.Body, 8192), edit) != nil {
+				w.WriteHeader(400)
+				return
+			}
+		}
+		v, e := a.srv.Store().Retention(r.Context(), a.generation, leaf, edit)
+		inventory := h.HistoryOwners(r.Context())
+		if e != nil || !a.current(r.Context()) {
+			w.WriteHeader(409)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"view": v, "owners": inventory})
+	}
+}

@@ -50,3 +50,26 @@ install -d -m 0700 "$COPY"
 ```
 
 Backup uses SQLite `VACUUM INTO` and refuses an existing destination. Keep failed snapshots isolated. Verification checks the archive version, lineage, SQLite quick check and query compatibility. Inspect restored history separately with no live authority. Operational ledger recovery remains subject to the guarded runbook. To roll back the optional feature, remove the new settings before returning to an earlier binary and keep the archive private.
+
+## Reviewed retention
+
+Open **Storage and retention** with the management certificate and token. The inventory separates ledger projections from other owners. The UTC pin is a half-open range on managed records. Export or take a consistent snapshot of separately held evidence before an investigation. A dashboard pin cannot extend a remote archive, a recovery rotation or a rolling projection.
+
+|Class|Starting policy|What remains|
+|---|---|---|
+|Host samples|7 days minimum|Hourly sums per host and source with observed N|
+|Hourly|90 days minimum|Daily sums with the original denominator|
+|Job completions and recovered incidents|12 whole months, minimum 4|Pseudonymous terminal summaries from reporting after opt-in, then daily observed counts by result or severity digest|
+|Daily|24 whole months, minimum 12|Cumulative sums and counts per subject and source|
+|Observation events|Existing immutable age and quota|On expiry up to 512 per import or prune become verified monthly counts by kind, confidence and simulation flag. Repeat until expired is zero. Older pre-upgrade removals have no reconstruction.|
+|Report samples, publications and incident journal|Separate configured projection limits|Private rolling snapshots and correction editions stay under their publisher. Active incidents remain in custody.|
+|Downloads and recovery sets|Recipient and backup custody|No stored browser export. Rotate verified consistent recovery sets under the backup policy.|
+|Audit, authorisations, operations, ownership, originals, grants, seals, checkpoints and release proofs|Protected indefinitely|No retention action targets these records.|
+
+Before takeover the collector keeps its seven-day default, rounded down to a UTC day boundary, with verified rollups. Review the estimated payload bytes (excluding indexes and WAL), eligible range, denominator and pins. To forecast space multiply the observed average bytes per row by expected observations per day and retention days, then reserve separate index, journal, copy and growth headroom. No disk space return is implied. Below 64 MiB free the ledger compactor stops. The management action `start` freezes policy and reference date. New settings require a new review. `batch` applies up to 256 candidates from one class. Repeat after checking each readback, ending with an empty batch. A failed rollup rolls back its page. A failed commit needs readback by operation before retry. `cancel` leaves automatic expiry suspended. Start another plan to resume. Once managed, schedule operator reviews to avoid growth.
+
+SQLite transactions isolate readers, downloads and consistent backup snapshots from partial batches. Never copy a running WAL database file alone. A reviewed archive setting change requires a separate archive, approved original replay, count and scope reconciliation, and a separately approved reader cutover. No in-place edit. Late events within the open window can join future rollups. A closed input horizon rejects old sample writes and excludes reobserved terminal summaries from reaggregation. Preserve late corrections separately for review. Empty hours have no row. CPU millicores and RAM and disk MiB are sums of gauges, divided by N for means. No sums are elapsed usage. Losing sample timing reduces confidence in peaks. Forecasts still require their original detailed observations.
+
+### Synthetic reconciliation
+
+Start with 302 old raw rows, 12 pinned, one unresolved original and no hourly rows. A late unsealed observation brings raw to 303 and eligible to 291. If all eligible rows share a host, source and hour, the first page leaves 47 raw and one hourly row with N=256. An interrupted second page leaves exactly those counts. Resume from committed state to reach 12 raw and N=291. A changed pin or policy invalidates the old review. An exact old replay behind the watermark cannot increment N. The original remains charged throughout, including after cancellation.

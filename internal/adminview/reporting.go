@@ -37,19 +37,20 @@ type reportHistory struct {
 	Samples []reportSample `json:"samples"`
 }
 type reportStatus struct {
-	SummaryError  string
-	Schedules     []periodStatus
-	Publications  []periodEdition
-	Playback      *playbackBook
-	Pressure      pressureView
-	Arrivals      []planningArrival
-	Planning      []investmentReport
-	PlanningError string
-	Targets       targetView
-	Forecasts     forecastView
-	Attempt       time.Time     `json:"attempt,omitzero"`
-	Error         string        `json:"error,omitempty"`
-	History       reportHistory `json:"-"`
+	SummaryError   string
+	RetentionError string
+	Schedules      []periodStatus
+	Publications   []periodEdition
+	Playback       *playbackBook
+	Pressure       pressureView
+	Arrivals       []planningArrival
+	Planning       []investmentReport
+	PlanningError  string
+	Targets        targetView
+	Forecasts      forecastView
+	Attempt        time.Time     `json:"attempt,omitzero"`
+	Error          string        `json:"error,omitempty"`
+	History        reportHistory `json:"-"`
 }
 type reportWorker struct {
 	config ReportingConfig
@@ -222,6 +223,10 @@ func (h *Handler) runReport(ctx context.Context, current func(context.Context) b
 	h.runPressure(ctx, feed, current, &next)
 	h.recordPlayback(ctx, feed, current, &next)
 	h.runPeriods(ctx, feed, current, &next)
+	next.RetentionError = ""
+	if !current(ctx) || h.recordRetention(ctx, feed) != nil {
+		next.RetentionError = "summary_archive_failed"
+	}
 }
 
 func (h *Handler) reportingView(now time.Time) reportView {
