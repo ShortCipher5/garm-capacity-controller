@@ -187,6 +187,7 @@ func DiskChargeCoversBacking(diskMiB int64, backingBytes uint64) bool {
 type DirLaneJobCheck func(Tier1BirthScope, DirLaneReservation, time.Time) (time.Time, bool)
 
 type DirLanePlanFence struct {
+	PreparationWorkflows []int64
 	// PendingJob checks the writer-fetched stock queue and GitHub parent run.
 	// It performs no external I/O while the transaction holds the writer lock.
 	PendingJob       DirLaneJobCheck

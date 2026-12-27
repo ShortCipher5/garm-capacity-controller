@@ -432,6 +432,9 @@ func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Prof
 				return e
 			}
 		}
+		if planning && s.ActiveTier1WriterBound() {
+			s.predictionTarget(tx, &v.Policy, nil, false)
+		}
 		if laneWork != nil && s.ActiveTier1WriterBound() && s.sizingLease.Load() != nil {
 			if v.Sizing, e = s.planningSizing(tx, v); e != nil {
 				return e

@@ -75,7 +75,7 @@ func (valid Check) ok(worker bool) bool {
 		return false
 	}
 	if worker {
-		return one("reports incidents sizing host-archive recovery backups requests database delivery", valid.Name) && one("disabled stopped paused running stuck overdue failed idle", valid.State) && one("scheduled previous_failure", valid.Reason)
+		return one("reports incidents sizing host-archive recovery backups requests database delivery prediction", valid.Name) && one("disabled stopped paused running stuck overdue failed idle", valid.State) && one("scheduled previous_failure", valid.Reason)
 	}
 	return NameKnown(valid.Name) && one("ready blocked unsupported stale unknown degraded disabled unconfigured unavailable", valid.State) && one("current incomplete unavailable unqualified independent_review hold expired boot_changed no_fenced_handoff backup_review no_verified_copy outside_loss_goal inventory_expired trust_expired timing_partial timing_missing timing_unavailable inventory_sources_missing inventory_unknown inventory_hold trust_unverified report_missing role_attention publication_missing report_expired feature_off missing_observation binding_missing boot_witness_missing physical_unknown host_unhealthy no_commissioned_route reader_not_confirmed", valid.Reason)
 }

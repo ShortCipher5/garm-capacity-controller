@@ -28,6 +28,7 @@ import (
 )
 
 type writerFleetDashboardConfig struct {
+	Prediction                 *adminview.PredictionConfig    `json:"prediction,omitempty"`
 	Delivery                   *delivery.Config               `json:"delivery,omitempty"`
 	DatabaseHealth             adminview.DatabaseLimits       `json:"database_health,omitempty"`
 	Backups                    *recoveryset.Config            `json:"backups,omitempty"`
@@ -213,7 +214,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			return nil, err
 		}
 		d := cfg.FleetDashboard
-		handler.SetFleetFeatures(adminview.FleetFeatures{Management: writeSecret != "", Team: d.TeamAccess, Maintenance: d.Maintenance, Recovery: d.RunnerRecovery, Documents: d.PolicyDocuments, Sizing: d.RightSizing != nil, Enrollment: d.EnrollmentDir != "", Inventory: reconciler != nil})
+		handler.SetFleetFeatures(adminview.FleetFeatures{Management: writeSecret != "", Prediction: d.Prediction != nil, Team: d.TeamAccess, Maintenance: d.Maintenance, Recovery: d.RunnerRecovery, Documents: d.PolicyDocuments, Sizing: d.RightSizing != nil, Enrollment: d.EnrollmentDir != "", Inventory: reconciler != nil})
 		handler.SetReaderEvidence(reconciler.ReaderEvidence)
 		handler.SetWriterRollout(func(ctx context.Context) map[string]string {
 			if !current(ctx) {
@@ -282,7 +283,11 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		if err != nil {
 			return nil, errConfig
 		}
-		workers = handler.ConfigureWorkers(authority.Generation, current, sender,
+		predictor, valid := handler.PredictionWorker(d.Prediction, authority.Generation, current)
+		if !valid || d.Prediction != nil && writeSecret == "" {
+			return nil, errConfig
+		}
+		workers = handler.ConfigureWorkers(authority.Generation, current, predictor, sender,
 			sampler, handler.BackupWorker(backups, authority.Generation, current),
 			adminview.WorkerSpec{Name: "requests", Owner: "Team request expiry", Enabled: d.TeamAccess, Interval: 10, Timeout: 8, Run: func(c context.Context) adminview.WorkerOutcome {
 				if store.ExpireRequests(c, authority.Generation) != nil {
@@ -366,6 +371,9 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		mux.HandleFunc(diagnosticPath, access.protect(diagnosticPath, false, access.diagnostics(handler)))
 		if box := handler.Delivery(); box != nil {
 			mux.HandleFunc(deliveryPath, access.protect(deliveryPath, false, access.deliveryControl(box)))
+		}
+		if d.Prediction != nil {
+			mux.HandleFunc(predictionPath, access.protect(predictionPath, false, access.prediction(handler, *d.Prediction)))
 		}
 		mux.HandleFunc(workerPath, access.protect(workerPath, false, access.workerControl(workers)))
 		mux.HandleFunc(controlCapabilitiesPath, access.protect(controlCapabilitiesPath, d.TeamAccess, access.catalogue(handler)))

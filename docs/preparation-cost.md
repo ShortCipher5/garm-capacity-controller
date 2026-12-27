@@ -35,3 +35,70 @@ saved per hit. Quiet has no finite threshold because there is no hit.
 For a 25-second saving, keep preparation off when the price is at least
 0.7 or B cannot tolerate the additional wait. No observed saving or site
 qualification follows from these assumptions.
+
+## One-window predictive preparation
+
+No prediction is configured by default. The private fleet dashboard's
+`prediction` object names one commissioned active DIR pool and one
+decimal workflow ID string. Set `mode` to `observe`, `recommend` or
+`automatic`, `zone` to an IANA time zone, `days` to permitted local
+weekdays (Sunday zero) and `standby_seconds` to 60–1800. Optional
+`schedule_minute` is 0–1439. Omission learns the strongest local quarter
+hour. A fixed preparation or warm idle target excludes prediction. Keep
+stock registration and idle policy separate.
+
+Review `#prediction` with the management certificate and token.
+GET `/admin/api/v1/prediction` returns the same scope, decision, time
+bounds, cost and outcome evidence. Automatic mode still needs an explicit
+POST with generation, a new operation digest, action approve and the
+returned review digest as binding. Each vote covers one future occurrence
+within seven days. POST stop with a fresh operation and current generation
+to revoke it. The original owner handles any outstanding preparation.
+The writer evaluates fresh evidence every ten seconds. The in-memory
+request expires within 30 seconds and must be rebuilt after restart.
+
+Count at most one successful first attempt per independent run with exact
+queue and reservation times on the matching host and profile revision.
+Consider at most 28 days and the seven latest completed schedule windows.
+For a declared schedule use a seven-minute tolerance. Use local calendar
+days, skip nonexistent clock times and select one occurrence in a repeated
+hour. Missing intervals count against the forecast. Show a 95% Wilson
+range over observed schedule opportunities. Require three hits, at least
+half the opportunities and a hit in the last two. Missing or limited
+current history, fewer than three cold starts or three measured preparation
+durations, route drift and unavailable pressure evidence withhold automation.
+The lead uses upper preparation time plus 30 seconds, capped by abstention
+above 30 minutes. New preparation stops at the peak. The unused original
+can remain requested for the approved standby interval.
+
+The allocator still checks queued work, matching templates, quota, pressure
+and fresh stock evidence. No real job is created by prediction. The writer
+rechecks the workflow allowlist, profile, generation, approval, time and
+capacity in the admission transaction. The permanent preparation ID
+identifies a single generation, lane, workflow and peak. A signed prepared
+original can transfer once under the existing reservation transaction,
+including to a different approved real workflow on the same lane. Count
+such transfers separately. The original keeps its full charge on failure,
+lost response or restart. A stop or timeout can only lead to a withdrawal
+request. Verified owner release ends an unused interval.
+
+Review the latest 128 preparation records for that pool. The recent
+28-day counters separate exact workflow transfers, other transfers and
+unused verified returns. Unused resource seconds include still-open
+standby through the observation time. Median startup compares charged
+reservation to start on comparable cold and transferred runs. The saving
+is their difference times the number of observed prepared starts. Same-host
+queue overlap is a conservative displacement signal. It can include
+other constraints. Two or more misses matching or exceeding hits,
+nonpositive saving after overlap or displacement with no savings evidence
+suspends further requests.
+
+For example, five first-attempt peaks at 09:00 across seven opportunities
+can support a future window if a recent peak matched. Two consecutive
+skips withhold the next request. A competing job arriving during the lead
+takes priority over a new image. If an image already holds the slot,
+an eligible matching job can consume it once, otherwise the allocator can
+ask for withdrawal. A stale feed removes the planning request. If the
+withdrawal reply is lost, the original remains charged in withdrawing
+state until the exact signed evidence returns. No timer or missing row
+proves absence.

@@ -15,6 +15,7 @@ import (
 // DirPreparation is an independently charged, unregistered original. No
 // workflow, guest or stock identity exists until an exact lane consumes it.
 type DirPreparation struct {
+	Prediction        string    `json:"prediction,omitempty"`
 	ID                string    `json:"id"`
 	Pool              string    `json:"pool"`
 	Host              string    `json:"host"`
@@ -162,7 +163,11 @@ func (s *SQLiteStore) PlanDirPreparation(ctx context.Context, env Tier1WriterEnv
 		return ErrDenied
 	}
 	env.OpKind = "plan_dir_preparation"
+	var lease *PredictionLease
 	check := func() error {
+		if lease != nil && (lease != s.prediction.Load() || !s.now().Before(lease.Until) || !s.now().Before(lease.Peak)) {
+			return ErrBrokerConflict
+		}
 		if !s.now().Before(fence.Until) {
 			return ErrBrokerConflict
 		}
@@ -202,6 +207,12 @@ func (s *SQLiteStore) PlanDirPreparation(ctx context.Context, env Tier1WriterEnv
 		if err != nil {
 			return nil, err
 		}
+		if candidate := s.predictionTarget(tx, &policy, fence.PreparationWorkflows, true); candidate != nil && candidate.Pool == pool {
+			if candidate.Generation != auth.Generation {
+				return nil, ErrDenied
+			}
+			lease = candidate
+		}
 		sc := b.Scope
 		enabled := false
 		for _, repo := range policy.Repositories {
@@ -235,11 +246,17 @@ func (s *SQLiteStore) PlanDirPreparation(ctx context.Context, env Tier1WriterEnv
 			return nil, ErrDenied
 		}
 		id := evidenceDigest([]byte(fmt.Sprintf("dir-preparation/v1/%s/%s/%d", act.Spec.LineageID, r.RequestKey, env.ExpectedSequence)))
+		if lease != nil {
+			id = lease.id()
+		}
 		seq, err := nativeAuditSequence(tx, "dir_preparation_preparing", id, now)
 		if err != nil {
 			return nil, err
 		}
 		p := DirPreparation{ID: id, Pool: pool, Host: k.Host, Repository: sc.RepositoryID, GroupID: k.GroupID, State: "preparing", Profile: b.SizeProfile, RequestKey: r.RequestKey, Controller: k.Controller, LineageID: act.Spec.LineageID, PublicKey: act.Spec.DirPreparationKeys[pool], Epoch: k.Epoch, Generation: auth.Generation, Size: size, Sequence: seq}
+		if lease != nil {
+			p.Prediction = lease.Approval
+		}
 		data, _ := json.Marshal(p)
 		_, err = tx.Exec("INSERT INTO dir_preparations(id,pool,request_key,state,seq,payload,digest) VALUES(?,?,?,?,?,?,?)", id, pool, p.RequestKey, p.State, seq, data, evidenceDigest(data))
 		return nil, err
