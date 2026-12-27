@@ -543,6 +543,7 @@ export function App() {
         <Brand />
         <div className="eyebrow login-eyebrow">READ-ONLY MANAGEMENT</div>
         <h1>Connect to your ledger</h1>
+        <a href="/#recovery" onClick={()=>setTimeout(()=>window.location.reload(),0)}>Runner recovery</a>
         <a href="/#fleet-document" onClick={()=>setTimeout(()=>window.location.reload(),0)}>Fleet policy as code</a>
         <a href="/#team" onClick={()=>setTimeout(()=>window.location.reload(),0)}>Team certificate access</a>
         <p className="subtitle">
@@ -596,7 +597,10 @@ export function App() {
 }
 if (typeof document !== "undefined") {
   const root=createRoot(document.getElementById("root"));
-  if(window.location.hash==="#fleet-document"){
+  if(window.location.hash==="#recovery"){
+    const Recovery=React.lazy(()=>import("./recovery.jsx"));
+    root.render(<React.Suspense fallback="Opening recovery…"><Recovery/></React.Suspense>);
+  }else if(window.location.hash==="#fleet-document"){
     const Policy=React.lazy(()=>import("./fleet-document.jsx"));
     root.render(<React.Suspense fallback="Opening policy…"><Policy/></React.Suspense>);
   }else if(window.location.hash==="#team"){

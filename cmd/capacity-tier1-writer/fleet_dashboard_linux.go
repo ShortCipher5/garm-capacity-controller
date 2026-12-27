@@ -26,6 +26,7 @@ import (
 )
 
 type writerFleetDashboardConfig struct {
+	RunnerRecovery             bool                           `json:"runner_recovery,omitempty"`
 	PolicyDocuments            bool                           `json:"policy_documents,omitempty"`
 	TeamAccess                 bool                           `json:"team_access,omitempty"`
 	Reporting                  *adminview.ReportingConfig     `json:"reporting,omitempty"`
@@ -99,6 +100,9 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		}
 		defer clear(jobToken)
 		snapshot = usage.snapshot
+	}
+	if cfg.FleetDashboard.RunnerRecovery && (reconciler == nil || cfg.FleetDashboard.WriteToken == "") {
+		return nil, errConfig
 	}
 	if (cfg.FleetDashboard.TeamAccess || cfg.FleetDashboard.PolicyDocuments) && cfg.FleetDashboard.WriteToken == "" {
 		return nil, errConfig
@@ -279,6 +283,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		if cfg.FleetDashboard.TeamAccess {
 			mux.HandleFunc(teamPath, access.protect(teamPath, true, access.team))
 		}
+		mux.HandleFunc(recoveryPath, access.protect(recoveryPath, false, access.recovery(cfg.FleetDashboard.RunnerRecovery)))
 		if cfg.FleetDashboard.PolicyDocuments {
 			mux.HandleFunc(documentPath, access.protect(documentPath, false, access.documents(monitor != nil)))
 		}
@@ -334,6 +339,13 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			dashboard.WatchIncidents(monitorCtx, current)
 		}
 	}()
+	recoveryDone := make(chan struct{})
+	go func() {
+		defer close(recoveryDone)
+		if cfg.FleetDashboard.RunnerRecovery {
+			srv.WatchRecovery(monitorCtx, authority.Generation, reconciler)
+		}
+	}()
 	reportDone := make(chan struct{})
 	go func() { defer close(reportDone); dashboard.WatchReports(monitorCtx, current) }()
 	hostCaptureDone := make(chan struct{})
@@ -356,6 +368,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		<-done
 		<-hostCaptureDone
 		<-reportDone
+		<-recoveryDone
 		closeReports()
 		stop()
 		stopFleetHistory()
