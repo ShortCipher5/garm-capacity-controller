@@ -27,11 +27,20 @@ type GuardedDirInventoryReconciler struct {
 	Stock       GuardedDirStockInventory
 	StockSource func(context.Context) (GuardedDirStockInventory, error)
 
-	collect sync.Mutex
-	mu      sync.RWMutex
-	Hosts   map[string]GuardedDirHostInventory
+	evidence admission.ReaderEvidence
+	collect  sync.Mutex
+	mu       sync.RWMutex
+	Hosts    map[string]GuardedDirHostInventory
 }
 
+func (c *GuardedDirInventoryReconciler) ReaderEvidence() admission.ReaderEvidence {
+	if c == nil {
+		return admission.ReaderEvidence{}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.evidence
+}
 func (c *GuardedDirInventoryReconciler) RegisterHost(host string, source GuardedDirHostInventory) error {
 	if c == nil || c.Store == nil || !c.Store.ActiveTier1WriterBound() || host == "" || source == nil {
 		return ErrUnavailable
@@ -77,6 +86,8 @@ func (c *GuardedDirInventoryReconciler) refresh(ctx context.Context, fence admis
 	return c.capture(ctx, fence, nil)
 }
 func (c *GuardedDirInventoryReconciler) capture(ctx context.Context, fence admission.Fence, dst *admission.GuardedDirInventory) error {
+	summary := admission.ReaderEvidence{Epoch: fence.Epoch, Boots: map[string]string{}, Times: map[string]time.Time{}}
+	defer func() { c.mu.Lock(); c.evidence = summary; c.mu.Unlock() }()
 	hold := func(reason string) error {
 		if ctx.Err() == nil {
 			_ = c.Store.RecordGuardedInventoryHold(ctx, fence, reason)
@@ -133,6 +144,7 @@ func (c *GuardedDirInventoryReconciler) capture(ctx context.Context, fence admis
 		if rows == nil || len(rows) > 10000 || stock.InventoryIdentity() == "" {
 			return hold(admission.GuardedInventoryStockHeld)
 		}
+		summary.At = started
 		in.StockSource = stock.InventoryIdentity()
 		for _, row := range rows {
 			in.Stock = append(in.Stock, admission.GuardedDirInventoryStock{
@@ -149,6 +161,10 @@ func (c *GuardedDirInventoryReconciler) capture(ctx context.Context, fence admis
 			if host.Host == "" {
 				return hold(admission.GuardedInventoryPhysicalHeld)
 			}
+			if host.Complete() {
+				summary.Boots[host.Host] = host.BootID
+				summary.Times[host.Host] = host.ObservedAt
+			}
 			in.Hosts = append(in.Hosts, host)
 		case <-collect.Done():
 			return hold(admission.GuardedInventoryPhysicalHeld)
@@ -160,6 +176,7 @@ func (c *GuardedDirInventoryReconciler) capture(ctx context.Context, fence admis
 	if err := c.Store.CompleteGuardedDirInventory(ctx, fence, in); err != nil {
 		return hold(admission.GuardedInventoryIdentityHeld)
 	}
+	summary.Complete = true
 	if dst != nil {
 		*dst = in
 	}
