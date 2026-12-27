@@ -25,6 +25,7 @@ import (
 )
 
 type writerFleetDashboardConfig struct {
+	Reporting                  *adminview.ReportingConfig     `json:"reporting,omitempty"`
 	CertificateHealth          *certhealth.Reader             `json:"certificate_health,omitempty"`
 	Capture                    *fleetCaptureConfig            `json:"capture_observations,omitempty"`
 	ObservationsDirectory      string                         `json:"observations_directory,omitempty"`
@@ -166,6 +167,12 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			}
 		}()
 	}
+	closeReports := func() {}
+	defer func() {
+		if !started {
+			closeReports()
+		}
+	}()
 	wrap := func(handler *adminview.Handler, token string) (http.Handler, error) {
 		if len(jobToken) > 0 && subtle.ConstantTimeCompare([]byte(strings.TrimSpace(string(jobToken))), []byte(token)) == 1 {
 			return nil, errConfig
@@ -185,6 +192,11 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			}
 		}
 		dashboard = handler
+		stopReports, err := handler.ConfigureReports(cfg.FleetDashboard.Reporting, activation.Spec.LineageID)
+		if err != nil {
+			return nil, err
+		}
+		closeReports = stopReports
 		if err := handler.SetCertificateHealth(cfg.FleetDashboard.CertificateHealth); err != nil {
 			return nil, err
 		}
@@ -282,6 +294,8 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			dashboard.WatchIncidents(monitorCtx, current)
 		}
 	}()
+	reportDone := make(chan struct{})
+	go func() { defer close(reportDone); dashboard.WatchReports(monitorCtx, current) }()
 	hostCaptureDone := make(chan struct{})
 	go func() {
 		defer close(hostCaptureDone)
@@ -300,6 +314,8 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		cancel()
 		<-done
 		<-hostCaptureDone
+		<-reportDone
+		closeReports()
 		stop()
 		stopFleetHistory()
 		stopHistory()

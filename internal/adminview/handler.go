@@ -119,6 +119,7 @@ type Overview struct {
 	Events                       []Event                 `json:"events"`
 }
 type Handler struct {
+	reports                     *reportWorker
 	overviewScope               string
 	certificates                *certhealth.Reader
 	observations                *observations.Archive
@@ -317,6 +318,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return h.certificates.Read(now), nil
 		})
+		return
+	}
+	if r.URL.Path == "/admin/api/v1/metrics" {
+		h.serveMetrics(w, r)
+		return
+	}
+	if r.URL.Path == "/admin/api/v1/reports" {
+		h.serveReport(w, r, func(context.Context) (any, error) { return h.reportingView(time.Now().UTC()), nil })
 		return
 	}
 	if r.URL.Path == timelinePath {

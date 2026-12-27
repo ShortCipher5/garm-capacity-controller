@@ -43,6 +43,7 @@ const CIHealthPanel=panel(()=>import("./ci-health.jsx"),"CIHealthPanel","Jobs an
 const CISizingPanel=panel(()=>import("./ci-health-sizing.jsx"),"CISizingPanel","Runner sizing",["ci-health-sizing", "ci-sizing-*"]);
 const Timeline=panel(()=>import("./timeline.jsx"),"Timeline","Operation timeline",["timeline"]);
 const Outstanding=panel(()=>import("./outstanding.jsx"),"Outstanding","Outstanding allocations",["outstanding"]);
+const Reporting=panel(()=>import("./reporting.jsx"),"Reporting","Report history",["reports"]);
 const CertificateHealth=panel(()=>import("./certificate-health.jsx"),"CertificateHealth","Certificate health",["trust"]);
 
 const fmt = (n) => n.toLocaleString();
@@ -206,6 +207,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         {showCIHealth && <ReplayHosts.Provider value={monitor.hosts}><CIHealthPanel activate={cycle>0} cycle={cycle} enabled={ciHealthAvailable} read={readCIHealth} onActivity={setActivity} /></ReplayHosts.Provider>}
         </div>
         {showCISizing && <CISizingPanel enabled={ciHealthSizingAvailable} read={readCISizing} />}
+        {readReport && <Reporting read={readReport}/>}
         {readReport && <CertificateHealth read={readReport}/>}
         {readReport && <Outstanding read={readReport} hosts={data.hosts}/>}
         {readReport && <Timeline activate={!!trace} read={readReport} selection={trace}/>}
