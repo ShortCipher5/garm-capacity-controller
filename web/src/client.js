@@ -981,7 +981,7 @@ export class ReadSession {
         for(const flight of this.#sharedReads.values())flight.controller.abort();
         this.#sharedReads.clear();
       }
-      this.#overview=scope && etag ? {scope,etag,data:structuredClone(data)} : undefined;
+      this.#overview=scope && etag ? {scope,etag,data:unchanged?{...cached.data,observed_at:at}:structuredClone(data)} : undefined;
       if (signal && data.repository_catalog_available !== true) this.#resetRepositoryCatalog();
       this.#repositoryCatalogAvailable = data.repository_catalog_available === true;
       return data;

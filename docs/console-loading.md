@@ -39,3 +39,32 @@ at most 15 seconds and may be earlier for a feed or grant.
 * With a policy draft open, use the touch button to inspect a host by
   label. Escape returns focus to the initiating control. In-page review
   navigation preserves mounted editors. Unsaved edits remain local.
+
+## Startup budget and measurements after 28690bcc
+
+Run `npm run build -- --manifest` in web, then `node --experimental-vm-modules measure.mjs`. The latter walks static imports once per entry and reports incremental dynamic routes relative to the entry. It also parses and compiles unexecuted ESM using Node 24.18 and its V8 code cache. VM times include module construction and cache decoding. They are a proxy for parse cost. They exclude execution, rendering and network time.
+
+|JavaScript path|Before bytes / gzip|After bytes / gzip|
+|---|---:|---:|
+|Entry|649072 / 189870|382836 / 107927|
+|Required preload|7930 / 2737|7930 / 2737|
+|Total startup|657002 / 192607|390766 / 110664|
+|Fleet overview increment after successful read|0 / 0|176066 / 56455|
+|Jobs increment from startup|96372 / 26788|119339 / 36418|
+|Server editor increment from startup|356345 / 92966|543637 / 154202|
+|Team route increment from startup|20534 / 7719|22496 / 8869|
+
+These are per-file Node gzip sizes, excluding styles and headers. Initial compile fell from 25.75 to 12.61 ms in one capture. Code-cache construction rose from 21.16 to 23.38 ms. Startup plus the first fleet view costs 566832 bytes, 167119 compressed. The 500000-byte target applies to initial sign-in including required imports. Later routes share modules, so do not add the incremental columns together. In particular, servers share the fleet view. Combined cold delivery to servers fell from 1013347 to 934403 bytes while its incremental chunk graph grew. Jobs-only connections skip fleet rendering. Team and management routes request their own modules from the hash and require independent access before reading privileged content.
+
+### Manual local comparison
+
+Use separate fresh loopback origins for each production build in the desktop in-app browser. Serve immutable hashed JavaScript with gzip and a ten-minute cache, HTML and the synthetic read response uncached. Supply only the overview from a detached synthetic fixture with no hosts, no jobs, 200 pools, disabled provisioning and no active credentials. Record navigation start to first token field, submit to first daily job selector, and captured change to the Running jobs heading using a DOM mutation observer and the monotonic clock. Select Running with the keyboard, then reload and reconnect with a new session. These single observations measure DOM readiness, with no claim about paint or installed latency.
+
+|Session|Sign-in ms before / after|Overview ms before / after|Queue switch ms before / after|
+|---|---:|---:|---:|
+|Cold|119 / 98|67 / 38|4 / 5|
+|Reload with warm assets|723 / 111|38 / 30|2 / 1|
+
+The old reload is an outlier. No repeat distribution was measured. The cold switch regressed by 1 ms. On a slow 1 Mbit/s connection the 81943-byte initial gzip saving represents about 656 ms of transfer. A fleet reader then needs about 452 ms plus a module round trip. The extra request may outweigh the saving at high latency. Reconnecting in the same release can reuse modules, while the read session and validated data must be established again.
+
+Jobs, pools and host cards use keyboard-accessible pages of 40. Totals and placement calculations still use the full snapshot. Refresh keeps the page within range. A missing dashboard module clears the read session and offers reconnection. Panel retry retains other mounted drafts. Top-level route failure offers a reload with a draft-loss warning. Publish all hashed assets before the index, keep the old immutable assets through the longest supported open session and rollback window, and retire only after old clients have reconnected. Never cache authenticated responses in shared storage.

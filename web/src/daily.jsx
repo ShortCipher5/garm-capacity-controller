@@ -1,3 +1,4 @@
+import {usePage} from "./page.jsx";
 import {matchedRelease} from "./lane-evidence.js";
 import {useWorkflowReview} from "./workflow-review.jsx";
 import {jobKey,fresh} from "./shift.js";
@@ -234,7 +235,7 @@ export function Daily({scopes,onHandoff,readRepositoryLifecycle,readHostLifecycl
     o.waitAgeMinutes=Math.min(...ages);
   }
   const visible=options.filter(o=>matchesRoute(o,view));
-  const shown=jobs.filter(j=>j.state===phase);
+  const [shown,jobNav]=usePage(jobs.filter(j=>j.state===phase),"jobs",phase);
   const waits=data.fleet_summary?.recent_waits;
   const status=activity?(fresh(activity.observed_at)?"Observed subset · ":"Old or unverified subset · ")+clock(activity.observed_at):history?"Load workflow observations":"Timing source unavailable";
   const unusual=(data.incidents?.rows||[]).filter(r=>r.workload&&!r.recovered);
@@ -263,7 +264,7 @@ export function Daily({scopes,onHandoff,readRepositoryLifecycle,readHostLifecycl
           <select aria-label="Job phase" value={phase} onChange={e=>setPhase(e.target.value)}><option value="queued">Queued</option><option value="running">Running</option></select></div>
         {phase==="queued"&&<ForecastReview/>}
         {!shown.length&&<p>{activity?"None reported in this observation. Other jobs may exist.":"No current job observation."} <a href="#jobs">Inspect job timing</a></p>}
-        <div className="job-list">{shown.map(j=>{
+        {jobNav}<div className="job-list">{shown.map(j=>{
           const decisions=matchWait(j,waits,jobs);
           return <div key={JSON.stringify(jobKey(j))}><strong>Job {j.job} · {elapsed(j.span)}</strong><small>{j.source} · repo {j.repo} / workflow {j.workflow} · run {j.run} #{j.attempt}</small>
             {phase==="queued"&&<JobForecast identity={j}/>}
