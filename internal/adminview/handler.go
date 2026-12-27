@@ -120,6 +120,8 @@ type Overview struct {
 	Events                       []Event                 `json:"events"`
 }
 type Handler struct {
+	readerEvidence              func() admission.ReaderEvidence
+	reviewScope                 string
 	backups                     *recoveryset.Service
 	workers                     *Workers
 	features                    *FleetFeatures
@@ -313,6 +315,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(view)
+		return
+	}
+	if r.URL.Path == "/admin/api/v1/readiness" && h.features != nil {
+		h.serveReport(w, r, h.readiness)
 		return
 	}
 	if r.URL.Path == "/admin/api/v1/backups" && h.workers != nil {

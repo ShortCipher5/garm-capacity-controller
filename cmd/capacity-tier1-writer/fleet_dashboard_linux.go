@@ -211,6 +211,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		}
 		d := cfg.FleetDashboard
 		handler.SetFleetFeatures(adminview.FleetFeatures{Management: writeSecret != "", Team: d.TeamAccess, Maintenance: d.Maintenance, Recovery: d.RunnerRecovery, Documents: d.PolicyDocuments, Sizing: d.RightSizing != nil, Enrollment: d.EnrollmentDir != "", Inventory: reconciler != nil})
+		handler.SetReaderEvidence(reconciler.ReaderEvidence)
 		handler.SetWriterRollout(func(ctx context.Context) map[string]string {
 			if !current(ctx) {
 				return nil
