@@ -454,3 +454,16 @@ func (s *Server) laneReplenishmentReady(ctx context.Context, act admission.Tier1
 	}
 	return ctx.Err() == nil
 }
+
+// ForecastRoute checks only already enrolled public scope. It never contacts
+// the stock observer, reads custody keys or changes a lease.
+func (s *Server) ForecastRoute(host, pool string, repo, workflow int64) bool {
+	if s.SuspendedDirPools()[pool] {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.dirLaneTemplates[laneTemplateKey{host, pool}]
+	return ok && !t.RetainedOnly && t.RepositoryNumericID == repo && slices.Contains(t.AllowedWorkflowIDs, workflow) &&
+		t.Rollout != nil && t.Rollout.AuthorizeAdmission(host, repo, t.AllowedWorkflowIDs) == nil
+}
