@@ -84,3 +84,56 @@ Virtual clock walkthrough of the writer evaluator with one-minute intervals. Ope
 The trace predicts zero false recoveries and zero duplicate openings on replay. The [earlier isolated restart fixture](https://github.com/ShortCipher5/garm-capacity-controller/blob/06421e038f8ffa714085434b52f12110051ea95f/internal/adminview/incident_continuity_linux_test.go) separates accepted and successful receipts. The current trace is a manual review, without a new process restart or fault injection. No external escalation.
 
 For a recorded provisioning history and the offline replay command, see [monitor restarts](incident-replay/README.md).
+
+## Workflow performance detail
+
+Open **Compare this workflow** in delayed workflow review or visit
+`#workflow-detail` through team access. The managed endpoint
+`/admin/api/v1/workflow-detail` accepts GET for the observed selection or
+POST with an optional JSON filter containing source, repository (numeric ID
+as a string), workflow (definition ID), host, revision (profile sequence),
+from and until (RFC 3339). Use up to 31 days. The default spans the last 30
+days of available evidence. Known starts belong to the half-open period.
+For unmatched attempts use the observation instant through the cutoff.
+A host or revision filter excludes unknown routes. Current authorization
+is required again for export. Developers and repository administrators
+see only their grant and a repository-specific host alias. Fleet operators
+use management access. Select a contributor to expand its exact attempt.
+
+The page separates initial and repeated attempts, matrix jobs, distinct
+runs, observed cancellations and unmatched history. The success denominator
+includes known successes and failures. The retry denominator counts distinct
+attempts, independent of matrix width. A failed retry counts once toward
+consumed charge time. Queue to reservation and reservation to execution
+partition total wait. Creation authorization to observed start and observed
+start to registration describe setup. Cleanup covers stop claim to verified
+release. Missing endpoints stay unknown. CPU peaks require complete
+counter coverage. RAM and disk peaks are sampled. Estimated cost uses
+the current approved monthly price divided by 720 hours and host slots,
+multiplied by observed charged hours. Missing rate, capacity or charge
+duration withholds the estimate.
+
+Matching requires a non-synthetic archive record with exact attempt source,
+workflow, run, attempt, job, definition revision, logical job, matrix leg,
+group, size revision, host and execution boundaries. A missing or ambiguous
+leg stays outside performance claims. Each baseline digest pins the v1
+matching rule, route and contributing sample. Within a route compare the
+latest half (at most six) with up to six preceding independent runs. A
+regression requires at least three on each side and the latest three all
+above both prior median plus one second and 120% of median. Cross-route
+comparisons use the latest six per route. Check mix changes and coverage
+before proposing the independently authorized sizing review.
+
+Synthetic examples use one eligible job per run.
+
+* A larger size takes 70 instead of 100 seconds in six independent runs
+  per route, with 12/12 successes and 0/12 retries. At 0.002 versus
+  0.001 currency units per charged second and 20 seconds overhead the
+  larger route costs 0.18 versus 0.12 per job despite faster execution.
+* Setup rises from 30 to 90 seconds in each of three recent runs against
+  three prior runs at 30. Execution stays at 20 seconds with 6/6 successes
+  and 0/6 retries. Inspect startup and registration first.
+* One failure, one successful retry and one cancelled initial attempt give
+  1/2 successes among known non-cancelled results and 1/3 retries. Missing
+  matrix evidence and insufficient independent successes withhold a size
+  comparison. No artifact acquisition is involved.

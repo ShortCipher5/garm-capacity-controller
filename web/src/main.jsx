@@ -625,6 +625,9 @@ if (typeof document !== "undefined") {
   }else if(window.location.hash==="#policy-trial"){
     const Manage=React.lazy(()=>import("./policy-trial.jsx"));
     root.render(<React.Suspense fallback="Opening policy trial…"><Manage/></React.Suspense>);
+  }else if(window.location.hash.split("?")[0]==="#workflow-detail"){
+    const Manage=React.lazy(()=>import("./workflow-detail.jsx"));
+    root.render(<React.Suspense fallback="Opening workflow performance…"><Manage/></React.Suspense>);
   }else if(window.location.hash==="#worker-control"){
     const Manage=React.lazy(()=>import("./workers.jsx"));
     root.render(<React.Suspense fallback="Opening workers…"><Manage/></React.Suspense>);
