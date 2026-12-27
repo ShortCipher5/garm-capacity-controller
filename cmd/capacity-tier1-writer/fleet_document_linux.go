@@ -166,3 +166,25 @@ func (a *controlAccess) bulk(h *adminview.Handler, monitor bool, keys admission.
 		_ = json.NewEncoder(w).Encode(map[string]any{"view": v})
 	}
 }
+
+const upgradePath = "/admin/api/v1/upgrade"
+
+func (a *controlAccess) upgrade(h *adminview.Handler, keys admission.EvidenceKeys) controlAction {
+	return func(w http.ResponseWriter, r *http.Request, leaf string) {
+		var c *admission.UpgradeCommand
+		if r.Method == http.MethodPost {
+			c = new(admission.UpgradeCommand)
+			if gatewayrpc.Decode(http.MaxBytesReader(w, r.Body, 128<<10), c) != nil {
+				w.WriteHeader(400)
+				return
+			}
+		}
+		gate := h.UpgradeGate(r.Context(), a.generation)
+		v, e := a.srv.Store().Upgrade(r.Context(), gate, leaf, c, keys)
+		if e != nil || !a.current(r.Context()) {
+			w.WriteHeader(409)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"view": v})
+	}
+}

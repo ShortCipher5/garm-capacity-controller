@@ -256,6 +256,7 @@ func (h *Handler) Capabilities(ctx context.Context, team *admission.TeamView, op
 		c.feature("recovery-plan", "Management authority", true)
 		c.feature("recovery", "Original-owner verification", f.Recovery)
 		c.feature("retention", "History inventory and reviewed batches", true)
+		c.feature("upgrade", "Version inventory and staged upgrade review", true)
 		c.feature("bulk", "Batch repository preferences", f.Documents)
 		c.feature("budget-settings", "Review slot prices and budget limits", f.Documents)
 		c.feature("sharing", "Reviewed scheduling shares", f.Documents)

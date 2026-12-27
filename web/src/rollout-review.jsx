@@ -68,6 +68,7 @@ export function RolloutReview() {
   </label>;
   return <details>
     <summary>Site rollout record · DIR and ZFS</summary>
+    <p><a href="/#upgrade" target="_blank" rel="noreferrer">Open staged upgrade review on management</a></p>
     <p>Keep DIR paused for #948 and ZFS for #892. Only #53 decides deployment. Use private aliases and short evidence references. Record each host and mode separately. Include configuration changes in component version tags. Leave unknown versions blank.</p>
     <form onSubmit={append}>
       {["Site alias","Host","Release","Topology","Reviewer"].map(k =>
