@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/certhealth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeassembly"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeassettransfer"
@@ -117,6 +118,7 @@ type Overview struct {
 	Events                       []Event                 `json:"events"`
 }
 type Handler struct {
+	certificates                *certhealth.Reader
 	observations                *observations.Archive
 	incidents                   *IncidentMonitor
 	fleetPolicyGeneration       uint64
@@ -303,6 +305,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(view)
+		return
+	}
+	if r.URL.Path == "/admin/api/v1/certificate-health" {
+		h.serveReport(w, r, func(context.Context) (any, error) {
+			now := time.Now().UTC()
+			if h.certificates == nil {
+				return certhealth.View{Provenance: "not_configured", Freshness: "unknown", Checked: now}, nil
+			}
+			return h.certificates.Read(now), nil
+		})
 		return
 	}
 	if r.URL.Path == outstandingPath {
@@ -667,4 +679,17 @@ func backendBindingStatus(state admission.SQLiteSnapshot, host string) string {
 // Only hosts already in the authorized overview receive a status.
 func (h *Handler) SetWriterRollout(read func(context.Context) map[string]string) {
 	h.writerRollout = read
+}
+
+func (h *Handler) SetCertificateHealth(reader *certhealth.Reader) error {
+	if reader == nil {
+		return nil
+	}
+	if !reader.Valid() {
+		return ErrConfiguration
+	}
+	copy := *reader
+	copy.Inventory.Required = append([]certhealth.Role(nil), reader.Inventory.Required...)
+	h.certificates = &copy
+	return nil
 }

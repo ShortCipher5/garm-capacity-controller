@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/certhealth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontroller"
 	"log"
@@ -25,6 +26,7 @@ import (
 )
 
 type adminConfiguration struct {
+	CertificateHealth           *certhealth.Reader                    `json:"certificate_health,omitempty"`
 	HostObservations            *hostmetrics.FleetConfiguration       `json:"host_observations,omitempty"`
 	IncusSetup                  *incusSetupConfiguration              `json:"incus_host_setup,omitempty"`
 	EnableIncusSetup            bool                                  `json:"-"`
@@ -130,6 +132,10 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 	}
 	handler, err := adminview.New(store, strings.TrimSpace(string(token)), root, provision)
 	if err != nil {
+		cleanup()
+		return nil, noop, err
+	}
+	if err := handler.SetCertificateHealth(config.CertificateHealth); err != nil {
 		cleanup()
 		return nil, noop, err
 	}

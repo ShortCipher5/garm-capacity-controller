@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"flag"
 	"fmt"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/certhealth"
 	"io"
 	"slices"
 	"strings"
@@ -193,8 +194,31 @@ func tlsExpiry(args []string, out, diag io.Writer) int {
 	f.SetOutput(io.Discard)
 	path := f.String("config", "", "role to public PEM path map")
 	within := f.Duration("warn-before", 30*24*time.Hour, "renewal warning period")
+	signed := f.Bool("signed", false, "publish a signed certificate inventory")
+	if f.Parse(args) != nil || f.NArg() != 0 || *within <= 0 {
+		return 2
+	}
+	if *signed {
+		var producer certhealth.Producer
+		if !privateJSON(*path, &producer) {
+			fmt.Fprintln(diag, "invalid certificate health inventory")
+			return 2
+		}
+		warnings, err := producer.Publish(time.Now().UTC(), *within)
+		if err != nil {
+			fmt.Fprintln(diag, "certificate report could not be published")
+			return 2
+		}
+		if len(warnings) > 0 {
+			if json.NewEncoder(out).Encode(warnings) != nil {
+				return 2
+			}
+			return 1
+		}
+		return 0
+	}
 	var paths map[string]string
-	if f.Parse(args) != nil || f.NArg() != 0 || *within <= 0 || !privateJSON(*path, &paths) || len(paths) == 0 || len(paths) > 1024 {
+	if !privateJSON(*path, &paths) || len(paths) == 0 || len(paths) > 1024 {
 		fmt.Fprintln(diag, "invalid private certificate inventory or warning period")
 		return 2
 	}

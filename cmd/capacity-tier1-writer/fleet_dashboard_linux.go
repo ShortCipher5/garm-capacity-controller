@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/x509"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/certhealth"
 	"log"
 	"net/http"
 	"path/filepath"
@@ -24,6 +25,7 @@ import (
 )
 
 type writerFleetDashboardConfig struct {
+	CertificateHealth          *certhealth.Reader             `json:"certificate_health,omitempty"`
 	Capture                    *fleetCaptureConfig            `json:"capture_observations,omitempty"`
 	ObservationsDirectory      string                         `json:"observations_directory,omitempty"`
 	Incidents                  *adminview.IncidentConfig      `json:"incidents,omitempty"`
@@ -183,6 +185,9 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			}
 		}
 		dashboard = handler
+		if err := handler.SetCertificateHealth(cfg.FleetDashboard.CertificateHealth); err != nil {
+			return nil, err
+		}
 		handler.SetIncidents(monitor)
 		handler.SetObservations(archive)
 		read := readOnlyFleetDashboard(handler, token, current)
