@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/notify"
 	"os"
 	"path/filepath"
 	"sort"
@@ -20,6 +21,7 @@ import (
 // Incident history is an optional local notification sink. It never mutates
 // admission state. Keep this file in a dedicated private site directory.
 type IncidentConfig struct {
+	Routing         notify.Policy       `json:"routing,omitempty"`
 	AnomalyPercent  int                 `json:"anomaly_percent,omitempty"`
 	IntervalSeconds int64               `json:"interval_seconds,omitempty"`
 	StageSeconds    int64               `json:"stage_seconds,omitempty"`
@@ -40,6 +42,10 @@ type WorkloadReference struct {
 	Synthetic  bool   `json:"synthetic"`
 }
 type Incident struct {
+	Route            notify.Decision    `json:"route"`
+	Assigned         string             `json:"assigned,omitempty"`
+	Acknowledged     time.Time          `json:"acknowledged_at,omitzero"`
+	Note             string             `json:"note,omitempty"`
 	Workload         *WorkloadReference `json:"workload,omitempty"`
 	Measured         *time.Time         `json:"measured,omitempty"`
 	Severity         string             `json:"severity,omitempty"`
@@ -75,6 +81,10 @@ type IncidentTransition struct {
 	State string    `json:"state"`
 }
 type IncidentReport struct {
+	Routed               time.Time            `json:"routed,omitzero"`
+	RoutingRevision      string               `json:"routing_revision,omitempty"`
+	RouteChanges         []RouteChange        `json:"routing_history,omitempty"`
+	RuleChanges          []PolicyChange       `json:"policy_history,omitempty"`
 	Transitions          []IncidentTransition `json:"transitions,omitempty"`
 	FreePercent          int64                `json:"free_percent,omitempty"`
 	PendingProvision     map[string]time.Time `json:"pending_provision,omitempty"`
@@ -101,6 +111,8 @@ type IncidentReport struct {
 	Unavailable bool       `json:"unavailable"`
 }
 type IncidentAction struct {
+	Action      string `json:"action,omitempty"`
+	Assigned    string `json:"assigned,omitempty"`
 	ID          uint64 `json:"id"`
 	Revision    uint64 `json:"revision"`
 	Generation  uint64 `json:"generation"`
@@ -114,7 +126,7 @@ type IncidentMonitor struct {
 }
 
 func OpenIncidents(c IncidentConfig, site string) (*IncidentMonitor, error) {
-	if !c.defaults() {
+	if !c.defaults() || !c.Routing.Valid() {
 		return nil, ErrConfiguration
 	}
 	st, e := os.Lstat(c.Directory)
@@ -208,20 +220,54 @@ func (m *IncidentMonitor) acknowledgeAt(a IncidentAction, operator string, now t
 		now = time.Now().UTC()
 	}
 	r := m.report
-	if r.Unavailable || r.Checked.After(now.Add(5*time.Second)) || now.Sub(r.Checked) > 2*m.config.interval() || a.Revision != r.Revision || len(strings.TrimSpace(a.Handoff)) == 0 || len(a.Handoff) > 160 || a.MuteMinutes < 0 || a.MuteMinutes > 1440 {
+	if r.Unavailable || now.Before(r.Routed) || r.Checked.After(now) || now.Sub(r.Checked) > 2*m.config.interval() || a.Revision != r.Revision || len(strings.TrimSpace(a.Handoff)) == 0 || len(a.Handoff) > 160 || a.MuteMinutes < 0 || a.MuteMinutes > 1440 {
 		return ErrConfiguration
 	}
 	r.Rows = append([]Incident{}, r.Rows...)
 	for i := range r.Rows {
 		row := &r.Rows[i]
 		if row.ID == a.ID && row.Recovered == nil {
-			row.Ack = a.Handoff
+			if a.Action == "" {
+				a.Action = "acknowledge"
+			}
+			if a.Assigned != "" && !notify.Identifier(a.Assigned) {
+				return ErrConfiguration
+			}
+			switch a.Action {
+			case "acknowledge":
+				row.Ack = a.Handoff
+				if row.Acknowledged.IsZero() {
+					row.Acknowledged = now
+				}
+			case "assign", "handoff":
+				if a.Assigned == "" || a.MuteMinutes != 0 {
+					return ErrConfiguration
+				}
+				row.Assigned = a.Assigned
+				if a.Action == "handoff" {
+					row.Ack = ""
+					row.Acknowledged = time.Time{}
+					row.Muted = nil
+				}
+			case "mute":
+				if a.MuteMinutes == 0 {
+					return ErrConfiguration
+				}
+			case "unmute":
+				if a.MuteMinutes != 0 {
+					return ErrConfiguration
+				}
+				row.Muted = nil
+			default:
+				return ErrConfiguration
+			}
 			row.Operator = operator
-			row.Muted = nil
+			row.Note = a.Handoff
 			if a.MuteMinutes > 0 {
 				until := now.Add(time.Duration(a.MuteMinutes) * time.Minute)
 				row.Muted = &until
 			}
+			m.route(&r, now, row.ID, a.Action, operator)
 			return m.save(r)
 		}
 	}
@@ -248,7 +294,7 @@ func (m *IncidentMonitor) evaluateInput(at time.Time, signals map[signal]bool, f
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r := m.report
-	if at.Before(r.Checked) {
+	if at.Before(r.Checked) || at.Before(r.Routed) {
 		return ErrConfiguration
 	}
 	if (input.events != nil || input.failed) && !r.Checked.IsZero() && at.Sub(r.Checked) > 2*m.config.interval() {
@@ -372,6 +418,7 @@ func (m *IncidentMonitor) evaluateInput(at time.Time, signals map[signal]bool, f
 			}
 		}
 	}
+	m.route(&r, at, 0, "evaluation", "")
 	if len(r.Transitions) > 512 {
 		r.Transitions = r.Transitions[len(r.Transitions)-512:]
 	}
