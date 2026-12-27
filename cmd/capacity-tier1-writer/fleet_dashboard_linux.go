@@ -26,6 +26,7 @@ import (
 )
 
 type writerFleetDashboardConfig struct {
+	Maintenance                bool                           `json:"maintenance,omitempty"`
 	RunnerRecovery             bool                           `json:"runner_recovery,omitempty"`
 	PolicyDocuments            bool                           `json:"policy_documents,omitempty"`
 	TeamAccess                 bool                           `json:"team_access,omitempty"`
@@ -101,7 +102,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		defer clear(jobToken)
 		snapshot = usage.snapshot
 	}
-	if cfg.FleetDashboard.RunnerRecovery && (reconciler == nil || cfg.FleetDashboard.WriteToken == "") {
+	if (cfg.FleetDashboard.RunnerRecovery || cfg.FleetDashboard.Maintenance) && (reconciler == nil || cfg.FleetDashboard.WriteToken == "") {
 		return nil, errConfig
 	}
 	if (cfg.FleetDashboard.TeamAccess || cfg.FleetDashboard.PolicyDocuments) && cfg.FleetDashboard.WriteToken == "" {
@@ -282,6 +283,9 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		access := &controlAccess{srv: srv, generation: authority.Generation, operator: writer.operatorLeaf, writeHash: writer.tokenHash, current: current, slots: make(chan struct{}, 4)}
 		if cfg.FleetDashboard.TeamAccess {
 			mux.HandleFunc(teamPath, access.protect(teamPath, true, access.team))
+		}
+		if cfg.FleetDashboard.Maintenance {
+			mux.HandleFunc(maintenancePath, access.protect(maintenancePath, false, access.maintenance(reconciler)))
 		}
 		mux.HandleFunc(recoveryPath, access.protect(recoveryPath, false, access.recovery(cfg.FleetDashboard.RunnerRecovery)))
 		if cfg.FleetDashboard.PolicyDocuments {

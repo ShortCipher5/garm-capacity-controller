@@ -101,6 +101,15 @@ func (s *SQLiteStore) applyPolicyChange(ctx context.Context, change PolicyChange
 }
 
 func (s *SQLiteStore) applyPolicyChangeTx(ctx context.Context, tx *sql.Tx, change PolicyChange, managed, provisioning bool, activeWriter *Tier1ActivationSpec) error {
+	if activeWriter != nil && (change.Action == "host_mode" || change.Action == "host_decommission") {
+		m, e := latestMaintenance(tx)
+		if e != nil || m.active() && slices.Contains(m.Hosts, change.Target) {
+			return ErrDenied
+		}
+	}
+	return s.applyReviewedChange(ctx, tx, change, managed, provisioning, activeWriter)
+}
+func (s *SQLiteStore) applyReviewedChange(ctx context.Context, tx *sql.Tx, change PolicyChange, managed, provisioning bool, activeWriter *Tier1ActivationSpec) error {
 	if change.RequestID != "" && (!managed || !ValidOnboardingRequestID(change.RequestID)) {
 		return ErrDenied
 	}

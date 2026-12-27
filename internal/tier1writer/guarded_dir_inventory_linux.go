@@ -74,6 +74,9 @@ func (c *GuardedDirInventoryReconciler) Refresh(ctx context.Context) error {
 }
 
 func (c *GuardedDirInventoryReconciler) refresh(ctx context.Context, fence admission.Fence) error {
+	return c.capture(ctx, fence, nil)
+}
+func (c *GuardedDirInventoryReconciler) capture(ctx context.Context, fence admission.Fence, dst *admission.GuardedDirInventory) error {
 	hold := func(reason string) error {
 		if ctx.Err() == nil {
 			_ = c.Store.RecordGuardedInventoryHold(ctx, fence, reason)
@@ -156,6 +159,9 @@ func (c *GuardedDirInventoryReconciler) refresh(ctx context.Context, fence admis
 	}
 	if err := c.Store.CompleteGuardedDirInventory(ctx, fence, in); err != nil {
 		return hold(admission.GuardedInventoryIdentityHeld)
+	}
+	if dst != nil {
+		*dst = in
 	}
 	return nil
 }

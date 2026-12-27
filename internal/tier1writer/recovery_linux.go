@@ -10,6 +10,9 @@ import (
 // RefreshEpoch always obtains a new durable barrier before consulting either
 // inventory source. The epoch is only for comparing the completed snapshot.
 func (c *GuardedDirInventoryReconciler) RefreshEpoch(ctx context.Context) (int64, error) {
+	return c.refreshForReview(ctx, nil)
+}
+func (c *GuardedDirInventoryReconciler) refreshForReview(ctx context.Context, dst *admission.GuardedDirInventory) (int64, error) {
 	if c == nil || c.Store == nil || !c.Store.ActiveTier1WriterBound() {
 		return 0, ErrUnavailable
 	}
@@ -21,7 +24,7 @@ func (c *GuardedDirInventoryReconciler) RefreshEpoch(ctx context.Context) (int64
 	if e != nil {
 		return 0, e
 	}
-	if e = c.refresh(ctx, barrier); e != nil {
+	if e = c.capture(ctx, barrier, dst); e != nil {
 		return 0, e
 	}
 	return barrier.Epoch, nil
@@ -82,4 +85,24 @@ func (s *Server) recoverOriginal(ctx context.Context, gen uint64, inventory *Gua
 	if retire.Retire(ctx, gen, target.Original) == nil {
 		result = "Owner notified. Canonical release receipt still required."
 	}
+}
+
+func (s *Server) Maintain(ctx context.Context, inv *GuardedDirInventoryReconciler, actor string, c admission.MaintenanceCommand) error {
+	if inv == nil || inv.Store != s.store {
+		return ErrUnavailable
+	}
+	var epoch int64
+	var in admission.GuardedDirInventory
+	switch c.Action {
+	case "drain", "verify", "handoff", "revalidate", "return":
+		var e error
+		epoch, e = inv.refreshForReview(ctx, &in)
+		if e != nil {
+			return e
+		}
+	case "pause", "cancel":
+	default:
+		return ErrUnavailable
+	}
+	return s.store.ControlMaintenance(ctx, actor, c, s.TeamRoutes(), epoch, in)
 }

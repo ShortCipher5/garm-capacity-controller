@@ -543,6 +543,7 @@ export function App() {
         <Brand />
         <div className="eyebrow login-eyebrow">READ-ONLY MANAGEMENT</div>
         <h1>Connect to your ledger</h1>
+        <a href="/#maintenance" onClick={()=>setTimeout(()=>window.location.reload(),0)}>Server maintenance</a>
         <a href="/#recovery" onClick={()=>setTimeout(()=>window.location.reload(),0)}>Runner recovery</a>
         <a href="/#fleet-document" onClick={()=>setTimeout(()=>window.location.reload(),0)}>Fleet policy as code</a>
         <a href="/#team" onClick={()=>setTimeout(()=>window.location.reload(),0)}>Team certificate access</a>
@@ -597,7 +598,10 @@ export function App() {
 }
 if (typeof document !== "undefined") {
   const root=createRoot(document.getElementById("root"));
-  if(window.location.hash==="#recovery"){
+  if(window.location.hash==="#maintenance"){
+    const Maintenance=React.lazy(()=>import("./maintenance.jsx"));
+    root.render(<React.Suspense fallback="Opening maintenance…"><Maintenance/></React.Suspense>);
+  }else if(window.location.hash==="#recovery"){
     const Recovery=React.lazy(()=>import("./recovery.jsx"));
     root.render(<React.Suspense fallback="Opening recovery…"><Recovery/></React.Suspense>);
   }else if(window.location.hash==="#fleet-document"){
