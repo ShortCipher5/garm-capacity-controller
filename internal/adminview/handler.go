@@ -119,6 +119,7 @@ type Overview struct {
 	Events                       []Event                 `json:"events"`
 }
 type Handler struct {
+	workers                     *Workers
 	features                    *FleetFeatures
 	forecastRoute               ForecastRoute
 	reports                     *reportWorker
@@ -310,6 +311,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(view)
+		return
+	}
+	if r.URL.Path == "/admin/api/v1/workers" && h.workers != nil {
+		h.serveReport(w, r, func(context.Context) (any, error) { return h.workers.View(false), nil })
 		return
 	}
 	if r.URL.Path == "/admin/api/v1/capabilities" && h.features != nil {

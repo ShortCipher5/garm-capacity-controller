@@ -44,6 +44,7 @@ const CIHealthPanel=panel(()=>import("./ci-health.jsx"),"CIHealthPanel","Jobs an
 const CISizingPanel=panel(()=>import("./ci-health-sizing.jsx"),"CISizingPanel","Runner sizing",["ci-health-sizing", "ci-sizing-*"]);
 const Timeline=panel(()=>import("./timeline.jsx"),"Timeline","Operation timeline",["timeline"]);
 const Outstanding=panel(()=>import("./outstanding.jsx"),"Outstanding","Outstanding allocations",["outstanding"]);
+const Workers=panel(()=>import("./workers.jsx"),"Workers","Background jobs",["workers"]);
 const Capabilities=panel(()=>import("./capabilities.jsx"),"Capabilities","Feature availability",["capabilities"]);
 const Reporting=panel(()=>import("./reporting.jsx"),"Reporting","Report history",["reports"]);
 const CertificateHealth=panel(()=>import("./certificate-health.jsx"),"CertificateHealth","Certificate health",["trust"]);
@@ -210,6 +211,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         {showCIHealth && <ReplayHosts.Provider value={monitor.hosts}><CIHealthPanel activate={cycle>0} cycle={cycle} enabled={ciHealthAvailable} read={readCIHealth} onActivity={setActivity} /></ReplayHosts.Provider>}
         </div>
         {showCISizing && <CISizingPanel enabled={ciHealthSizingAvailable} read={readCISizing} />}
+        {readReport && data.fleet_console && <Workers read={readReport} scope={JSON.stringify([data.fleet_policy_generation,data.policy_revision,data.epoch])}/>}
         {readReport && data.fleet_console && <Capabilities read={readReport} scope={JSON.stringify([data.fleet_policy_generation,data.policy_revision,data.epoch])}/>}
         {readReport && <Reporting read={readReport}/>}
         {readReport && <CertificateHealth read={readReport}/>}
@@ -597,7 +599,10 @@ export function App() {
 }
 if (typeof document !== "undefined") {
   const root=createRoot(document.getElementById("root"));
-  if(window.location.hash==="#operator"){
+  if(window.location.hash==="#worker-control"){
+    const Manage=React.lazy(()=>import("./workers.jsx"));
+    root.render(<React.Suspense fallback="Opening workers…"><Manage/></React.Suspense>);
+  }else if(window.location.hash==="#operator"){
     const Discovery=React.lazy(()=>import("./capabilities.jsx"));
     root.render(<React.Suspense fallback="Opening discovery…"><Discovery/></React.Suspense>);
   }else if(window.location.hash==="#sizing"){

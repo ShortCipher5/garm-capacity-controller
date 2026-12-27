@@ -459,89 +459,114 @@ func (m *IncidentMonitor) conditions(view Overview, timing []byte) map[signal]bo
 func (h *Handler) SetIncidents(m *IncidentMonitor) { h.incidents = m }
 func (h *Handler) WatchIncidents(ctx context.Context, current func(context.Context) bool) {
 	base := h.incidents.config
-	t := time.NewTicker(base.interval())
-	defer t.Stop()
-	for {
-		func() {
-			c, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
-			m := h.incidents
-			failed := true
-			defer func() {
-				if failed && ctx.Err() == nil {
-					check, stop := context.WithTimeout(ctx, 2*time.Second)
-					defer stop()
-					if current(check) && m.evaluateInput(time.Now().UTC(), map[signal]bool{}, nil, nil, evaluation{failed: true}) == nil {
-						return
-					}
-					m.mu.Lock()
-					m.report.Unavailable = true
-					m.mu.Unlock()
-				}
-			}()
-			if !current(c) {
-				return
-			}
-			// The worker owns all signal evaluation. Readers of the monitor
-			// report use the same mutex while thresholds are refreshed.
-			alerts, e := h.store.FleetAlerts(c)
-			if e != nil {
-				return
-			}
-			m.mu.Lock()
-			m.config = base
-			if alerts != nil {
-				m.config.QueueSeconds = alerts.Queue
-				m.config.FreePercent = alerts.Free
-				m.config.StageSeconds = alerts.Stage
-				m.config.TempGrowthMiB = alerts.Growth
-				m.config.AnomalyPercent = alerts.Anomaly
-			}
-			m.mu.Unlock()
-			s, e := h.store.ReadSnapshot(c)
-			if e != nil {
-				return
-			}
-			now := time.Now().UTC()
-			view, e := overview(s, h.provision, now)
-			if e != nil {
-				return
-			}
-			h.attachRunnerDiskHealth(&view)
-			var raw []byte
-			if source := h.ciHealth.Load(); source != nil {
-				raw = source.read()
-			}
-			signals := m.conditions(view, raw)
-			if h.ciHealth.Load() != nil {
-				var feed struct{ State string }
-				signals[signal{"Fleet", "Queue feed unavailable"}] = json.Unmarshal(raw, &feed) != nil || feed.State != "observed"
-			}
-			evidence := map[signal]string{}
-			h.monitorSignals(c, now, view, s, signals, evidence)
-			input := evaluation{events: view.Events, evidence: evidence, measured: map[signal]time.Time{}, workload: map[signal]*WorkloadReference{}}
-			h.workloadSignals(c, now, signals, input)
-			if current(c) && c.Err() == nil {
-				var samples []DiskSample
-				for _, host := range view.Hosts {
-					if !host.Fresh {
-						continue
-					}
-					for _, d := range host.RunnerDiskHealth {
-						if d.State == "current" {
-							samples = append(samples, DiskSample{host.ID, d.StoragePool, d.ObservedAt, d.AvailableBytes, d.AvailableInodes})
-						}
-					}
-				}
-				failed = m.evaluateInput(now, signals, failedAllocations(s, view), samples, input) != nil
-			}
-		}()
+	for ctx.Err() == nil {
+		c, cancel := context.WithTimeout(ctx, 10*time.Second)
+		h.checkIncidents(c, current, base)
+		cancel()
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-time.After(base.interval()):
 		}
 	}
+}
+func (h *Handler) checkIncidents(ctx context.Context, current func(context.Context) bool, base IncidentConfig) (out WorkerOutcome) {
+	c := ctx
+	m := h.incidents
+	failed := true
+	out.Failure = "monitor_unavailable"
+	defer func() {
+		if failed && ctx.Err() != nil {
+			m.mu.Lock()
+			m.report.Unavailable = true
+			m.mu.Unlock()
+			return
+		}
+		if failed {
+			check, stop := context.WithTimeout(ctx, 2*time.Second)
+			defer stop()
+			if current(check) && m.evaluateInput(time.Now().UTC(), map[signal]bool{}, nil, nil, evaluation{failed: true}) == nil {
+				return
+			}
+			m.mu.Lock()
+			m.report.Unavailable = true
+			m.mu.Unlock()
+		}
+	}()
+	if !current(c) {
+		return
+	}
+	// The worker owns all signal evaluation. Readers of the monitor
+	// report use the same mutex while thresholds are refreshed.
+	alerts, e := h.store.FleetAlerts(c)
+	if e != nil {
+		return
+	}
+	m.mu.Lock()
+	m.config = base
+	if alerts != nil {
+		m.config.QueueSeconds = alerts.Queue
+		m.config.FreePercent = alerts.Free
+		m.config.StageSeconds = alerts.Stage
+		m.config.TempGrowthMiB = alerts.Growth
+		m.config.AnomalyPercent = alerts.Anomaly
+	}
+	m.mu.Unlock()
+	s, e := h.store.ReadSnapshot(c)
+	if e != nil {
+		return
+	}
+	now := time.Now().UTC()
+	view, e := overview(s, h.provision, now)
+	if e != nil {
+		return
+	}
+	h.attachRunnerDiskHealth(&view)
+	var raw []byte
+	if source := h.ciHealth.Load(); source != nil {
+		raw = source.read()
+	}
+	signals := m.conditions(view, raw)
+	if h.ciHealth.Load() != nil {
+		var feed struct{ State string }
+		signals[signal{"Fleet", "Queue feed unavailable"}] = json.Unmarshal(raw, &feed) != nil || feed.State != "observed"
+	}
+	evidence := map[signal]string{}
+	h.monitorSignals(c, now, view, s, signals, evidence)
+	input := evaluation{events: view.Events, evidence: evidence, measured: map[signal]time.Time{}, workload: map[signal]*WorkloadReference{}}
+	h.workloadSignals(c, now, signals, input)
+	if current(c) && c.Err() == nil {
+		var samples []DiskSample
+		for _, host := range view.Hosts {
+			if !host.Fresh {
+				continue
+			}
+			for _, d := range host.RunnerDiskHealth {
+				if d.State == "current" {
+					samples = append(samples, DiskSample{host.ID, d.StoragePool, d.ObservedAt, d.AvailableBytes, d.AvailableInodes})
+				}
+			}
+		}
+		failed = m.evaluateInput(now, signals, failedAllocations(s, view), samples, input) != nil
+		if failed {
+			out.Failure = "publication_failed"
+		} else {
+			out.Failure = ""
+			for _, host := range s.Config.Hosts {
+				if out.Source.IsZero() || host.ObservedAt.Before(out.Source) {
+					out.Source = host.ObservedAt
+				}
+				if host.ObservedAt.IsZero() {
+					out.Source = time.Time{}
+					break
+				}
+			}
+			if !out.Source.IsZero() {
+				out.Expiry = out.Source.Add(s.Config.MaxObservationAge)
+			}
+		}
+	}
+	return
 }
 
 // Track only exact reservation identities. Unlinked inventory and generic

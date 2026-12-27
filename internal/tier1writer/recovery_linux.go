@@ -2,7 +2,6 @@ package tier1writer
 
 import (
 	"context"
-	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 )
@@ -30,30 +29,25 @@ func (c *GuardedDirInventoryReconciler) refreshForReview(ctx context.Context, ds
 	return barrier.Epoch, nil
 }
 
-func (s *Server) WatchRecovery(ctx context.Context, generation uint64, inventory *GuardedDirInventoryReconciler) {
+// CheckRecovery advances at most one already approved journal entry.
+func (s *Server) CheckRecovery(ctx context.Context, generation uint64, inventory *GuardedDirInventoryReconciler) error {
 	if inventory == nil || inventory.Store != s.store {
-		return
+		return ErrUnavailable
 	}
-	timer := time.NewTimer(0)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-timer.C:
-			call, cancel := context.WithTimeout(ctx, 75*time.Second)
-			j, e := s.store.RecoveryNext(call, generation)
-			if e == nil && j.State == "checking" {
-				s.recoverOriginal(call, generation, inventory, j)
-			}
-			cancel()
-			timer.Reset(15 * time.Second)
-		}
+	j, e := s.store.RecoveryNext(ctx, generation)
+	if e == nil && j.State == "checking" {
+		return s.recoverOriginal(ctx, generation, inventory, j)
 	}
+	return e
 }
-func (s *Server) recoverOriginal(ctx context.Context, gen uint64, inventory *GuardedDirInventoryReconciler, j admission.RecoveryJob) {
+func (s *Server) recoverOriginal(ctx context.Context, gen uint64, inventory *GuardedDirInventoryReconciler, j admission.RecoveryJob) (failure error) {
+	failure = ErrUnavailable
 	result, escalate := "Inventory refresh unavailable. Retain all charges.", false
-	defer func() { _ = s.store.FinishRecovery(ctx, gen, j, result, escalate) }()
+	defer func() {
+		if err := s.store.FinishRecovery(ctx, gen, j, result, escalate); err != nil {
+			failure = err
+		}
+	}()
 	epoch, e := inventory.RefreshEpoch(ctx)
 	if e != nil {
 		return
@@ -84,7 +78,9 @@ func (s *Server) recoverOriginal(ctx context.Context, gen uint64, inventory *Gua
 	result = "Owner reply uncertain. Inspect the original retirement claims."
 	if retire.Retire(ctx, gen, target.Original) == nil {
 		result = "Owner notified. Canonical release receipt still required."
+		failure = nil
 	}
+	return
 }
 
 func (s *Server) Maintain(ctx context.Context, inv *GuardedDirInventoryReconciler, actor string, c admission.MaintenanceCommand) error {

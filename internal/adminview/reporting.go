@@ -211,29 +211,6 @@ func (h *Handler) runReport(ctx context.Context, current func(context.Context) b
 	h.runInvestment(ctx, feed, current, &next)
 }
 
-// Run one bounded analysis at a time. Missed intervals are coalesced and
-// an existing publication supplies the restart deadline.
-func (h *Handler) WatchReports(ctx context.Context, current func(context.Context) bool) {
-	w := h.reports
-	if w == nil {
-		return
-	}
-	interval := time.Duration(w.config.Interval) * time.Second
-	for ctx.Err() == nil {
-		due := w.state.Load().Attempt.Add(interval)
-		timer := time.NewTimer(min(interval, max(time.Duration(0), time.Until(due))))
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-			c, cancel := context.WithTimeout(ctx, time.Duration(w.config.Timeout)*time.Second)
-			h.runReport(c, current)
-			cancel()
-		}
-	}
-}
-
 func (h *Handler) reportingView(now time.Time) reportView {
 	w := h.reports
 	if w == nil {
@@ -271,13 +248,19 @@ func (h *Handler) serveMetrics(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	if h.reports == nil {
+	if h.reports == nil && h.workers == nil {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	now := time.Now().UTC()
 	v := h.reportingView(now)
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	if h.workers != nil {
+		h.workers.metrics(w)
+	}
+	if h.reports == nil {
+		return
+	}
 	metric := func(name, kind, help string, value any) {
 		fmt.Fprintf(w, "# HELP garm_capacity_%s %s\n# TYPE garm_capacity_%s %s\ngarm_capacity_%s %v\n", name, help, name, kind, name, value)
 	}
