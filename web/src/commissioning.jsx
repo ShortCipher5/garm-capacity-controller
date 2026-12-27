@@ -1,3 +1,4 @@
+import {ReviewReturn} from "./workflow-review.jsx";
 import {CapacityFit} from "./capacity-fit.jsx";
 import {scopeStatus} from "./fleet-scopes.js";
 import React from "react";
@@ -43,7 +44,7 @@ export function Commissioning({requestSummary, status, scopes, writer, data, hos
     : !data.experimental_provisioning_enabled ? "Provisioning off. Review installed authorization."
     : "Admission open at capture. Verify each route on the active writer.";
   return <section className="card commissioning" id="commissioning" aria-labelledby="commission-title">
-    <h2 id="commission-title">Commissioning and readiness</h2>
+    <h2 id="commission-title">Commissioning and readiness</h2><ReviewReturn/>
     <p role="status"><strong>{block}</strong> Site qualification and owner approval must be checked separately.</p>
     <ol className="journey">
       <li>{catalog ? <a href="#github-repository-catalog">Select GitHub repositories</a> : "Configure the GitHub App catalog"}

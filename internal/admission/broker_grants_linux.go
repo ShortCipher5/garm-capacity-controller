@@ -75,6 +75,7 @@ func (v BrokerGrantState) PoolBinding(pool, host string) (HostBinding, bool) {
 }
 
 type BrokerGrantState struct {
+	FairUse map[string]FairStatus `json:"fair_use,omitempty"`
 	// ReadyDirCharges are frozen reservations discounted only in the
 	// concurrent grant plan so each lane can redeem its existing slot.
 	ReadyDirCharges    []BrokerPlanningCharge         `json:"ready_dir_charges,omitempty"`
@@ -275,7 +276,7 @@ func sqliteAllocationsForPurpose(tx *sql.Tx, c Config, r map[string]Reservation,
 		if _, ok := c.Pools[g.Spec.Authority.PoolID]; !ok {
 			return Allocations{}, ErrBrokerGrant
 		}
-		if !out.addPoolCharge(g.Spec.Host, g.Spec.Authority.PoolID, g.Spec.Resources) {
+		if !out.addPoolCharge(c, g.Spec.Host, g.Spec.Authority.PoolID, g.Spec.Resources) {
 			return Allocations{}, ErrBrokerGrant
 		}
 	}
@@ -304,7 +305,7 @@ func sqliteAllocationsForPurpose(tx *sql.Tx, c Config, r map[string]Reservation,
 			}
 		}
 	} else {
-		if err := addReservedDirLaneCharges(tx, &out); err != nil {
+		if err := addReservedDirLaneCharges(tx, c, &out); err != nil {
 			return Allocations{}, err
 		}
 	}
@@ -321,7 +322,7 @@ func sqliteBrokerPolicy(tx *sql.Tx) (BrokerPolicy, error) {
 	if e = tx.QueryRow("SELECT document FROM broker_group_policy WHERE id=1").Scan(&groups); e != nil {
 		return p, e
 	}
-	if json.Unmarshal(groups, &p.Groups) != nil || p.Groups == nil {
+	if !p.readGroupDocument(groups) {
 		return p, ErrBrokerGrant
 	}
 	if json.Unmarshal(raw, &p.Repositories) != nil || ValidateBrokerPolicy(p) != nil {
@@ -355,6 +356,7 @@ func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Prof
 		if e != nil {
 			return e
 		}
+		v.FairUse = fairStatuses(tx, v.Config, s.now())
 		v.Ready = v.Ready && sqliteObservationsFresh(v.Config, s.now())
 		if v.HostBindings, e = sqliteHostBindings(tx, v.Config); e != nil {
 			return e
@@ -731,9 +733,18 @@ func (s *SQLiteStore) issueBrokerGrantsObservedTx(tx *sql.Tx, b BrokerGrantBatch
 	}
 	perPoolBindings := map[string]map[string]HostBinding{}
 	expires := b.Grants[0].ExpiresAt
+	checkedCPU := map[string]FairStatus{}
 	for _, g := range b.Grants {
 		if g.ExpiresAt.Before(expires) {
 			expires = g.ExpiresAt
+		}
+		status, seen := checkedCPU[g.Host]
+		if !seen {
+			status = fairStatus(tx, config, g.Host, now)
+			checkedCPU[g.Host] = status
+		}
+		if !config.Hosts[g.Host].FairUse.AllowsPool(status, g.Authority.PoolID) {
+			return nil, ErrBrokerGrant
 		}
 		id := g.Authority.PoolID
 		scoped, loaded := perPoolBindings[id]
@@ -794,7 +805,7 @@ func (s *SQLiteStore) issueBrokerGrantsObservedTx(tx *sql.Tx, b BrokerGrantBatch
 		if !brokerGrantPlacementFits(g, config, scoped, allocated, now) {
 			return nil, ErrDenied
 		}
-		if !allocated.addPoolCharge(g.Host, g.Authority.PoolID, g.Resources) {
+		if !allocated.addPoolCharge(config, g.Host, g.Authority.PoolID, g.Resources) {
 			return nil, ErrBrokerGrant
 		}
 		if shared != nil {
@@ -838,7 +849,7 @@ func brokerGrantPlacementFits(g BrokerGrantSpec, config Config, bindings map[str
 	binding, bok := bindings[g.Host]
 	return ok && pok && bok && binding.Sequence == g.HostBindingSequence && contains(pool.Hosts, g.Host) &&
 		host.Mode == "enabled" && host.Healthy && g.ExpiresAt.After(now) && !g.ExpiresAt.After(now.Add(24*time.Hour)) &&
-		fits(allocated.Global, g.Resources, config.Global) && fits(allocated.Hosts[g.Host], g.Resources, host.Budget) &&
+		allocated.fitsHeavy(g.Host, host, g.Resources) && fits(allocated.Global, g.Resources, config.Global) && fits(allocated.Hosts[g.Host], g.Resources, host.Budget) &&
 		fits(allocated.Pools[g.Authority.PoolID], g.Resources, pool.Budget)
 }
 

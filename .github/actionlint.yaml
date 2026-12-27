@@ -1,0 +1,2 @@
+self-hosted-runner:
+  labels: [garm-independent-qualification, disposable, debian13, linux-6.12]

@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -50,6 +51,31 @@ func TestFleetConsoleActivePolicyOverTLS(t *testing.T) {
 	}
 	mux := http.NewServeMux()
 	mutations := &fleetPolicyHandler{remap: handler.RemapActivePoolProfile, store: srv.Store(), generation: authority.Generation, operatorLeaf: act.Spec.OperatorClientLeaf, tokenHash: sha256.Sum256([]byte("Bearer " + write))}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	monitor, err := adminview.OpenIncidents(adminview.IncidentConfig{Directory: dir, FreePercent: 10, QueueSeconds: 300}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler.SetIncidents(monitor)
+	mutations.current = func(context.Context) bool { return true }
+	mutations.incidents = monitor
+	watch, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan struct{})
+	go func() { defer close(done); handler.WatchIncidents(watch, mutations.current) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for monitor.Report().Revision == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond * 10)
+	}
+	stop()
+	<-done
+	if monitor.Report().Revision != 1 {
+		t.Fatal("background pass missing")
+	}
+	mux.Handle("/admin/api/v1/incident-action", mutations)
 	mux.Handle("/admin/api/v1/fleet-policy", mutations)
 	mux.Handle("/admin/api/v1/fleet-policy/receipts/", mutations)
 	mux.Handle("/", readOnlyFleetDashboard(handler, read, func(ctx context.Context) bool {
@@ -97,6 +123,21 @@ func TestFleetConsoleActivePolicyOverTLS(t *testing.T) {
 		t.Fatalf("overview %+v %v", overview, err)
 	}
 	body := []byte(`{"generation":1,"operation_id":"` + strings.Repeat("1", 64) + `","profile":{"action":"upsert","name":"medium","cpu_millis":2000,"ram_mib":4096,"disk_mib":2048}}`)
+	const incident = "/admin/api/v1/incident-action"
+	if overview.Incidents == nil || overview.Incidents.Revision != 1 {
+		t.Fatal("missing journal")
+	}
+	action, _ := json.Marshal(adminview.IncidentAction{Generation: 1, ID: 1, Revision: 1, Handoff: "review inventory", MuteMinutes: 5})
+	send(reader, "POST", incident, write, ts.URL, action, 403)
+	send(operator, "POST", incident, read, ts.URL, action, 401)
+	send(operator, "POST", incident, write, "https://untrusted.invalid", action, 403)
+	if len(overview.Incidents.Rows) > 0 {
+		send(operator, "POST", incident, write, ts.URL, action, 204)
+		if monitor.Report().Rows[0].Ack != "review inventory" {
+			t.Fatal("missing handoff")
+		}
+	}
+	send(operator, "POST", incident, write, ts.URL, action, 409)
 	const endpoint = "/admin/api/v1/fleet-policy"
 	send(reader, "POST", endpoint, write, ts.URL, body, 403)
 	send(operator, "POST", endpoint, read, ts.URL, body, 401)

@@ -42,6 +42,9 @@ type PolicySpec struct {
 	Pools               map[string]Pool `json:"pools"`
 }
 type Pool struct {
+	RequireDIRQuota bool `json:"require_dir_quota,omitempty"`
+	// Optional DIR bandwidth budget within the allocated cpuset, in 10 mCPU steps.
+	GuestCPU    int64  `json:"guest_cpu_millis,omitempty"`
 	Flavor      string `json:"flavor"`
 	Image       string `json:"image"`
 	Fingerprint string `json:"fingerprint"`
@@ -82,6 +85,12 @@ func newPolicy(spec PolicySpec, dir bool) (Policy, error) {
 		return Policy{}, ErrPolicy
 	}
 	for id, p := range spec.Pools {
+		if p.RequireDIRQuota && !dir {
+			return Policy{}, ErrPolicy
+		}
+		if p.GuestCPU != 0 && (!dir || p.GuestCPU < 10 || p.GuestCPU > 4096000 || p.GuestCPU%10 != 0) {
+			return Policy{}, ErrPolicy
+		}
 		if dir && p.ZFSDataset != "" {
 			return Policy{}, ErrPolicy
 		}
@@ -181,7 +190,7 @@ func (p Prepared) Name() string   { return p.name }
 // Pool registration uses this method without manufacturing a job/JIT payload.
 func (p Policy) ValidateAllocation(a Allocation) error {
 	pool, ok := p.spec.Pools[a.Pool]
-	if !hash(p.digest) || !ok || a.Controller != p.spec.Controller || a.Host != p.spec.Host || !name(a.Name) || !hash(a.RequestKey) || a.CPU <= 0 || a.CPU%1000 != 0 || a.RAM <= 0 || a.RAM > (1<<63-1)/(1<<20) || a.Disk <= 0 || a.Disk > (1<<63-1)/(1<<20) || a.Runners != 1 || a.Flavor != pool.Flavor || a.Image != pool.Image || a.Fingerprint != pool.Fingerprint || a.Type != pool.Type || a.Arch != pool.Arch || !reflect.DeepEqual(a.Profiles, pool.ExpectedProfiles) {
+	if !hash(p.digest) || !ok || pool.GuestCPU > a.CPU || a.Controller != p.spec.Controller || a.Host != p.spec.Host || !name(a.Name) || !hash(a.RequestKey) || a.CPU <= 0 || a.CPU%1000 != 0 || a.RAM <= 0 || a.RAM > (1<<63-1)/(1<<20) || a.Disk <= 0 || a.Disk > (1<<63-1)/(1<<20) || a.Runners != 1 || a.Flavor != pool.Flavor || a.Image != pool.Image || a.Fingerprint != pool.Fingerprint || a.Type != pool.Type || a.Arch != pool.Arch || !reflect.DeepEqual(a.Profiles, pool.ExpectedProfiles) {
 		return ErrPolicy
 	}
 	return nil
@@ -205,6 +214,9 @@ func (p Policy) Compile(a Allocation, userData string) (Prepared, error) {
 	if p.spec.Version == PartitionPolicyVersion || p.spec.Version == GuardedDirPolicyVersion {
 		// Closed paths only: name validation forbids separators and raw options.
 		config["raw.lxc"] = "lxc.cgroup.relative = 0\nlxc.cgroup.dir.container = guests/" + a.Name + "\nlxc.cgroup.dir.container.inner = payload\nlxc.cgroup.dir.monitor = monitors/" + a.Name + "\nlxc.cgroup.dir.monitor.pivot = monitors\n"
+	}
+	if pool.GuestCPU > 0 {
+		config["limits.cpu.allowance"] = strconv.FormatInt(pool.GuestCPU/10, 10) + "ms/100ms"
 	}
 	if pool.Type == "container" {
 		config["limits.memory.enforce"] = "hard"

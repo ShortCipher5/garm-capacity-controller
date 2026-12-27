@@ -39,7 +39,12 @@ func TestPhysicalHostChallengeRequiresAuthorizedOriginalCompleteObservation(t *t
 	if got, err := enrolled.Inventory(ctx); err != nil || got.ObservedAt.IsZero() {
 		t.Fatal(got, err)
 	}
-	if _, err := outsider.Inventory(ctx); err == nil {
+	if _, one, err := enrolled.InventoryEvidence(ctx); err != nil || len(one) == 0 {
+		t.Fatal(err)
+	} else if _, two, err := enrolled.InventoryEvidence(ctx); err != nil || len(two) == 0 || string(one) == string(two) {
+		t.Fatal("reused challenge")
+	}
+	if _, evidence, err := outsider.InventoryEvidence(ctx); err == nil || evidence != nil {
 		t.Fatal("same-CA foreign reader got host census")
 	}
 	observation.Generations = nil

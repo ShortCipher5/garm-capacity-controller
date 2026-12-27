@@ -1,0 +1,141 @@
+#observation-review {
+  overflow-wrap: anywhere;
+  scroll-margin-top: 1rem;
+}
+#observation-review form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
+  gap: 0.6rem;
+  align-items: end;
+}
+#observation-review label {
+  display: inline-grid;
+  gap: 0.4rem;
+  margin: 0.25rem 0.6rem 0.25rem 0;
+  max-width: 100%;
+  font-size: 0.85rem;
+}
+#observation-review :is(input, select, button) {
+  max-width: 100%;
+  min-width: 0;
+}
+#observation-review form :is(input, select) {
+  width: 100%;
+}
+#observation-review details {
+  margin-top: 0.65rem;
+  border-top: 1px solid #374457;
+  padding-block: 0.65rem;
+}
+#observation-review summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+#observation-review .history-bars {
+  max-height: 14rem;
+}
+#observation-review .history-bars button {
+  grid-template-columns: minmax(0, 2fr) 1fr 7rem;
+}
+#observation-review pre {
+  white-space: pre-wrap;
+}
+@media (max-width: 600px) {
+  #observation-review .history-bars button {
+    grid-template-columns: 1fr 6rem;
+  }
+}
+#observation-review > summary {
+  font-size: 1.12rem;
+}
+#observation-review form {
+  padding: 0.75rem 0;
+  border-block: 1px solid #384054;
+  margin: 1rem 0;
+}
+#observation-review form label span {
+  text-transform: capitalize;
+}
+#observation-review
+  :is(select, input:not([type="checkbox"]), button:not(.quiet)) {
+  border: 1px solid #465066;
+  border-radius: 6px;
+  background: #121722;
+  color: #e6edf8;
+  min-height: 40px;
+  padding: 0.45rem 0.65rem;
+}
+#observation-review button:not(.quiet) {
+  background: #21434a;
+  color: #c8fff3;
+  border-color: #47877a;
+  font-weight: 600;
+}
+#observation-review .history-bars {
+  margin-block: 0.75rem 1.5rem;
+}
+#observation-review :is(th, td) {
+  padding: 10px;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+#observation-review td {
+  min-width: 4.5rem;
+}
+#observation-review h3 {
+  scroll-margin-top: 1rem;
+  font-size: 1.05rem;
+}
+#observation-review h4 {
+  color: #9ddbcc;
+}
+#observation-review :is(h3, h4) {
+  margin-block: 0.8rem;
+}
+#observation-review .table-wrap {
+  margin-top: 0.75rem;
+}
+@media (max-width: 1000px) {
+  #observation-review .table-wrap {
+    max-height: 24rem;
+  }
+  #observation-review :is(table, tbody) {
+    display: block;
+    min-width: 0;
+  }
+  #observation-review thead {
+    position: absolute;
+    height: 1px;
+    width: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  #observation-review tr {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(135px, 100%), 1fr));
+    padding-block: 6px;
+    border-top: 1px solid #384054;
+  }
+  #observation-review td {
+    min-width: 0;
+    border: 0;
+    padding: 0.4rem;
+    overflow-wrap: anywhere;
+  }
+  #observation-review td:before {
+    content: attr(data-label);
+    display: block;
+    color: #adb7ce;
+    font-size: 11px;
+    margin-bottom: 3px;
+  }
+}
+@media (max-width: 760px) {
+  #observation-review,
+  #observation-review :is(h3, summary) {
+    scroll-margin-top: 4rem;
+  }
+  #observation-review .table-wrap {
+    max-height: none;
+  }
+}

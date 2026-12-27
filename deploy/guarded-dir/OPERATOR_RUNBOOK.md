@@ -1,5 +1,7 @@
 # Guarded Incus `dir` Controlled Live Autoscaling — Operator Runbook
 
+For a manual Actions trial see [Installed A → B](INSTALLED_PAIR.md). It is separate from three-job and failure-injection acceptance.
+
 Review the [commissioning handoff](../../docs/commissioning-handoff.md) and [console handbook](../../docs/operator-handbook.md) first. The #907 issue closure did not authorize dispatch or satisfy the installed cases below.
 
 This runbook covers host onboarding, commissioning, disposable installed acceptance, rollout controls, and safe pause/rollback for controlled live shared scaling on Debian 13 / Linux 6.12 / stock Incus 7.0.2 / stock GARM v0.2.2.
@@ -695,6 +697,12 @@ pins. A historical receipt check cannot authorize a new release.
    capacity-ledger restore --source "$snapdir/writer.db" --destination "$REVIEW_ROOT/restored.db" --old-writers-fenced
    capacity-ledger assess-recovery --source "$REVIEW_ROOT/restored.db"
    ```
+
+   Run the [disabled comparison](../../docs/disabled-recovery.md) before
+   making a rollback decision. Include a separately preserved later archive
+   from the original ledger if available. Never reopen a writer to obtain
+   one. Missing evidence, divergent histories or an unknown owner require
+   a hold and escalation to the independent recovery reviewer.
 
    Compare global charges and every page of reservations against the backup,
    signed original receipts and later host journals. Use `--after` with

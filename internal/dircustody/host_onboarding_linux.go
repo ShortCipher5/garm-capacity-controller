@@ -10,11 +10,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"golang.org/x/sys/unix"
 )
 
@@ -232,7 +234,7 @@ func defaultOnboardingProbe() OnboardingProbe {
 		},
 		CheckHostBootID: readHostBootID,
 		PreflightReadySummary: func(path string) (bool, string) {
-			raw, err := os.ReadFile(path)
+			raw, err := securefiles.Read(path, 1<<20)
 			if err != nil {
 				return false, "preflight_report_unreadable"
 			}
@@ -316,7 +318,7 @@ func checkUnitOrdering(raw string, req UnitOrderRequirement) (bool, string) {
 // CheckHostOnboarding performs strictly read-only host onboarding and
 // coexistence verification and reports every missing prerequisite clearly.
 func CheckHostOnboarding(ctx context.Context, cfg OnboardingConfig) OnboardingReport {
-	return checkHostOnboarding(ctx, cfg, defaultOnboardingProbe())
+	return checkSuccessorOnboarding(ctx, cfg, setupRecordProbe(cfg))
 }
 
 func checkHostOnboarding(ctx context.Context, cfg OnboardingConfig, probe OnboardingProbe) OnboardingReport {
@@ -492,6 +494,11 @@ func checkHostOnboarding(ctx context.Context, cfg OnboardingConfig, probe Onboar
 			} else {
 				report.SetupStatus = st.Status
 				ok := st.Status == "completed" && st.ConfigSHA256 == cfg.Digest() && st.FailureReason == ""
+				if cfg.RequireCleanSetupRecord {
+					ok = ok && st.Host == cfg.Host && st.HostMode == cfg.HostMode && st.BootID != "" && probe.CheckHostBootID != nil && st.BootID == probe.CheckHostBootID() &&
+						maps.Equal(st.PreservedPoolsSnapshot, report.PreservedExistingPools) && maps.Equal(st.PreservedMountsSnapshot, report.PreservedBootMounts) &&
+						!st.StartedAt.IsZero() && st.CompletedAt != nil && !st.CompletedAt.Before(st.StartedAt) && !st.CompletedAt.After(time.Now())
+				}
 				add("mount_and_service_ordering", "setup_state_completed", ok,
 					fmt.Sprintf("status=%s failure=%s", st.Status, st.FailureReason),
 					"failed or interrupted setup stays ineligible for shared scaling", "setup_incomplete_or_failed")
@@ -563,7 +570,7 @@ type SetupResult struct {
 // If any check fails or setup is interrupted, setup-state.json records the
 // incomplete/failed status and the host stays ineligible for shared scaling.
 func RunRepeatableSetup(ctx context.Context, cfg OnboardingConfig, apply bool) (SetupResult, error) {
-	return runRepeatableSetup(ctx, cfg, apply, defaultOnboardingProbe())
+	return runRepeatableSetup(ctx, cfg, apply, setupRecordProbe(cfg))
 }
 
 func runRepeatableSetup(ctx context.Context, cfg OnboardingConfig, apply bool, probe OnboardingProbe) (SetupResult, error) {
@@ -577,7 +584,7 @@ func RunBirthOnlySetup(ctx context.Context, cfg OnboardingConfig, apply bool) (S
 }
 func runHostSetup(ctx context.Context, cfg OnboardingConfig, apply bool, probe OnboardingProbe, birthOnly bool) (SetupResult, error) {
 	out := SetupResult{DryRun: !apply}
-	if ctx == nil || ctx.Err() != nil || cfg.Host == "" || cfg.SetupStateFile == "" ||
+	if ctx == nil || ctx.Err() != nil || cfg.Host == "" || !filepath.IsAbs(cfg.SetupStateFile) || filepath.Clean(cfg.SetupStateFile) != cfg.SetupStateFile || cfg.SetupStateFile == "/" ||
 		(cfg.HostMode != HostModeCoexistenceScoped && cfg.HostMode != HostModeDedicated) {
 		out.Rejected = "invalid_onboarding_config"
 		return out, ErrHeld
@@ -628,10 +635,18 @@ func runHostSetup(ctx context.Context, cfg OnboardingConfig, apply bool, probe O
 		"mark setup-state.json completed only if every check passes",
 	)
 	if !apply {
-		out.Report = checkHostOnboarding(ctx, cfg, probe)
+		out.Report = checkSuccessorOnboarding(ctx, cfg, probe)
 		return out, nil
 	}
 
+	if os.MkdirAll(filepath.Dir(cfg.SetupStateFile), 0700) != nil {
+		return out, ErrHeld
+	}
+	dir, err := lockSetupDirectory(cfg.SetupStateFile)
+	if err != nil {
+		return out, err
+	}
+	defer dir.Close()
 	boot := ""
 	if probe.CheckHostBootID != nil {
 		boot = probe.CheckHostBootID()
@@ -647,14 +662,21 @@ func runHostSetup(ctx context.Context, cfg OnboardingConfig, apply bool, probe O
 		PreservedMountsSnapshot: beforeMounts,
 	}
 	writeState := func(s SetupState) error {
-		if err := os.MkdirAll(filepath.Dir(cfg.SetupStateFile), 0700); err != nil {
+		f, err := os.CreateTemp(filepath.Dir(cfg.SetupStateFile), ".host-setup-*")
+		if err != nil {
 			return err
 		}
-		tmp := cfg.SetupStateFile + ".tmp"
-		if err := os.WriteFile(tmp, canonical(s), 0600); err != nil {
-			return err
+		defer os.Remove(f.Name())
+		if _, err = f.Write(canonical(s)); err == nil {
+			err = f.Sync()
 		}
-		return os.Rename(tmp, cfg.SetupStateFile)
+		if closeErr := f.Close(); err != nil || closeErr != nil {
+			return ErrHeld
+		}
+		if os.Rename(f.Name(), cfg.SetupStateFile) != nil {
+			return ErrHeld
+		}
+		return dir.Sync()
 	}
 	if err := writeState(state); err != nil {
 		out.Rejected = "setup_state_write_failed"
@@ -708,12 +730,16 @@ func runHostSetup(ctx context.Context, cfg OnboardingConfig, apply bool, probe O
 	checkCfg.RequireCleanSetupRecord = false
 	checkCfg.SetupStateFile = ""
 	preReport := checkHostOnboarding(ctx, checkCfg, probe)
+	if !birthOnly && cfg.RequireCleanSetupRecord && !matchingPreflights(cfg) {
+		preReport.EligibleForSharedScaling = false
+		preReport.MissingItems = append(preReport.MissingItems, "role_preflights_unverified")
+	}
 	if !preReport.EligibleForSharedScaling && !(birthOnly && eligibleForHostBirth(preReport)) {
 		state.Status = "failed"
 		state.FailureReason = "missing_prerequisites:" + strings.Join(preReport.MissingItems, ",")
 		_ = writeState(state)
 		out.State = state
-		out.Report = checkHostOnboarding(ctx, cfg, probe)
+		out.Report = checkSuccessorOnboarding(ctx, cfg, probe)
 		return out, ErrHeld
 	}
 
@@ -732,7 +758,7 @@ func runHostSetup(ctx context.Context, cfg OnboardingConfig, apply bool, probe O
 	}
 	out.Applied = true
 	out.State = state
-	out.Report = checkHostOnboarding(ctx, cfg, probe)
+	out.Report = checkSuccessorOnboarding(ctx, cfg, probe)
 	if !out.Report.EligibleForSharedScaling && !(birthOnly && birthHostReady(ctx, cfg, probe) == nil) {
 		return out, ErrHeld
 	}

@@ -26,7 +26,13 @@ func TestInstalledPressureRefusesRootCollectorAndWritableInputs(t *testing.T) {
 	if installedObserverProcess() {
 		t.Fatal("root accepted as collector")
 	}
-	dir, err := os.MkdirTemp("/run", "garm-pressure-input-fixture-")
+	// An isolated root-owned parent can replace /run in restricted test environments.
+	// The production private-path checks still apply to every ancestor.
+	parent := os.Getenv("GARM_TEST_PRIVATE_ROOT")
+	if parent == "" {
+		parent = "/run"
+	}
+	dir, err := os.MkdirTemp(parent, "garm-pressure-input-fixture-")
 	if err != nil {
 		t.Fatal(err)
 	}

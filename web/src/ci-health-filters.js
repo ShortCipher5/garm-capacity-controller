@@ -1,7 +1,7 @@
 import {ciJobKey} from "./ci-health-client.js";
 import {ciWorkflowKey} from "./ci-health-counts.js";
 
-export const emptyWorkflowFilter = {run: "", attempt: "", job: "", runner: "", repo: "", workflow: "", server: "", profile: "", from: "", to: ""};
+export const emptyWorkflowFilter = {group: "", run: "", attempt: "", job: "", runner: "", repo: "", workflow: "", server: "", profile: "", from: "", to: ""};
 export const repositoryKey = a => a.source + ":" + a.repository_id;
 
 // Inputs have already passed their independent display leases. Match an exact
@@ -29,13 +29,13 @@ export function matchesJob(id, placement, filter) {
   return (!filter.job || filter.job === id) &&
     (!filter.runner || filter.runner === placement?.runner_id) &&
     (!filter.server || filter.server === placement?.server) &&
-    (!filter.profile || filter.profile === placement?.profile);
+    (!filter.profile || filter.profile === placement?.profile) && (!filter.group || filter.group === placement?.group_id);
 }
 
 export function filterAttempts(attempts, filter) {
   return attempts.flatMap(a => {
     if (!matchesAttempt(a, filter)) return [];
-    if (!filter.server && !filter.profile && !filter.job && !filter.runner) return [a];
+    if (!filter.group && !filter.server && !filter.profile && !filter.job && !filter.runner) return [a];
     const jobs = a.jobs.filter(j => matchesJob(j.id, j.executionPlacement ?? j.resource_usage?.measured?.placement, filter));
     return jobs.length ? [{...a, jobs}] : [];
   });

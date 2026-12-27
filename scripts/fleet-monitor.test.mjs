@@ -112,3 +112,10 @@ test("private reports and acknowledgements bind the journal without making an HT
     assert.equal(JSON.parse(run("report").stdout).incidents[0].ack,"operator");
   }finally{rmSync(dir,{recursive:true});}
 });
+
+test("standalone monitor declines an active writer evaluator even if the report was too large",async()=>{
+ const {checkEvaluator}=await import("./fleet-monitor.mjs");
+ assert.throws(()=>checkEvaluator({incidents:{}}),/active writer/);
+ assert.throws(()=>checkEvaluator({},"writer"),/active writer/);
+ assert.doesNotThrow(()=>checkEvaluator({}));
+});

@@ -1,0 +1,43 @@
+name: Installed guarded DIR one-slot turnover
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_revision:
+        description: Approved installed controller commit (40 lowercase hex digits)
+        type: string
+        required: true
+permissions:
+  contents: read
+# One fixed disposable pair. Never derive the lock from operator inputs.
+concurrency:
+  group: guarded-dir-installed-disposable-pair
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.ref == 'refs/heads/main' && github.repository == 'ShortCipher5/garm-capacity-controller'
+    environment: installed-dir-pilot
+    runs-on: [self-hosted, linux, garm-independent-qualification]
+    timeout-minutes: 32
+    env:
+      APPROVED_PROFILE_SHA256: ${{ vars.APPROVED_PROFILE_SHA256 }}
+      REVIEWED_REVISION: ${{ inputs.reviewed_revision }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Verify installed A then B
+        id: pair
+        run: python3 -I -B deploy/runtime/trusted-job-recovery/installed_pair.py
+      - name: Reconcile cancelled or interrupted controls
+        if: (cancelled() || failure()) && (steps.pair.outcome == 'failure' || steps.pair.outcome == 'cancelled')
+        timeout-minutes: 1
+        run: python3 -I -B deploy/runtime/trusted-job-recovery/installed_pair.py --close
+      - name: Archive only the redacted result
+        if: always() && steps.pair.outcome != 'skipped'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: installed-pair-${{ github.run_id }}-${{ github.run_attempt }}
+          path: pair-receipt.json
+          if-no-files-found: error
+          retention-days: 14

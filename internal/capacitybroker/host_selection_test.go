@@ -246,3 +246,35 @@ func TestPriorityAgingServesOldestFittingQueueBeforeNewUrgentWork(t *testing.T) 
 		}
 	}
 }
+
+func TestHeavyQueueBoundaryWithContinuousSmallArrivals(t *testing.T) {
+	now := time.Date(2026, 1, 1, 10, 30, 0, 0, time.UTC)
+	small := Resources{1000, 1024, 4096, 1}
+	heavy := Resources{4000, 4096, 8192, 1}
+	for _, weight := range []uint32{0, 2} {
+		for _, offset := range []time.Duration{-time.Nanosecond, 0, time.Nanosecond} {
+			for _, fits := range []bool{false, true} {
+				s := Snapshot{Complete: true, Revision: "fixed", ObservedAt: now, Global: heavy, Hosts: map[string]Host{"server": {Budget: heavy, AcceptNew: true}},
+					Repositories: map[string]Repository{"build": {MaxRunners: 1, Weight: weight}, "quick": {MaxRunners: 1, Priority: 9, Weight: weight / 2}},
+					Pools:        map[string]Pool{"build": {Repository: "build", Size: heavy, Hosts: []string{"server"}, MaxRunners: 1}, "quick": {Repository: "quick", Size: small, Hosts: []string{"server"}, MaxRunners: 1}}}
+				if !fits {
+					s.Global[0]--
+				}
+				jobs := []QueuedDemand{{ID: "old", Candidates: []string{"build"}, CreatedAt: now.Add(-priorityAgingWindow - offset)}}
+				for i := range 20 {
+					jobs = append(jobs, QueuedDemand{ID: fmt.Sprintf("small-%d", i), Candidates: []string{"quick"}, CreatedAt: now.Add(-time.Duration(i) * time.Minute)})
+				}
+				want := "quick"
+				if fits && offset >= 0 {
+					want = "build"
+				}
+				for range 2 {
+					plan, err := BuildForJobs(s, Options{Now: now, MaxAge: time.Minute, MaxAssignments: 1}, jobs)
+					if err != nil || len(plan.Assignments) != 1 || plan.Assignments[0].Pool != want {
+						t.Fatalf("age offset %v weight %d fit %v got %v %v", offset, weight, fits, plan.Assignments, err)
+					}
+				}
+			}
+		}
+	}
+}

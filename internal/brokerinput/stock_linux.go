@@ -185,6 +185,14 @@ func stockPlanWithClaims(capacity capacitybroker.Snapshot, policy admission.Brok
 	}
 	hash := sha256.Sum256(raw)
 	capacity.Revision = hex.EncodeToString(hash[:])
+	if policy.Placement != "" {
+		opt.PreserveSoleFits = policy.Placement == admission.PlacementPreserveSoleFits
+	}
+	// A reviewed redirect policy opts in to the same equivalent-route
+	// comparison when pressure is present, even with default fleet ordering.
+	if len(capacity.Restricted) > 0 {
+		opt.PreserveSoleFits = true
+	}
 	if chronological {
 		return capacitybroker.BuildForStockScaling(capacity, opt, jobs, idleOnly)
 	}

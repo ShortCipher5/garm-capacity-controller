@@ -40,6 +40,9 @@ type GuardedDirHostAdmission struct {
 	OnboardingConfigSHA256 string `json:"onboarding_config_sha256"`
 	Eligible               bool   `json:"eligible"`
 	Commissioned           bool   `json:"commissioned"`
+	// ProspectiveBirth authorizes only a verified first reservation and
+	// staging, not a runner grant, launch or successor.
+	ProspectiveBirth bool `json:"prospective_birth,omitempty"`
 }
 
 func validHexDigest(s string) bool {
@@ -102,7 +105,7 @@ func (p GuardedDirRolloutPolicy) Validate() error {
 		return ErrRolloutWorkflowDenied
 	}
 	for host, adm := range p.AdmittedHosts {
-		if !adm.Valid(host) {
+		if !adm.Valid(host) || (adm.ProspectiveBirth && (adm.Eligible || adm.Commissioned)) {
 			return ErrRolloutHostUnqualified
 		}
 	}
@@ -146,6 +149,34 @@ func (p GuardedDirRolloutPolicy) AuthorizeAdmission(host string, repositoryNumer
 	}
 	for _, wf := range workflowIDs {
 		if !slices.Contains(p.AllowedWorkflowIDs, wf) {
+			return ErrRolloutWorkflowDenied
+		}
+	}
+	return nil
+}
+
+// AuthorizeProspectiveBirth checks the explicit policy and numeric allowlists.
+// It grants no authority by itself: the reserve handler must also authenticate
+// the exact pending scope and observe commissioning, stock and the queued job.
+func (p GuardedDirRolloutPolicy) AuthorizeProspectiveBirth(host string, repositoryID int64, workflowIDs []int64) error {
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	if p.Mode != GuardedDirModeCommissionedLive {
+		return ErrRolloutObservationOnly
+	}
+	h, ok := p.AdmittedHosts[host]
+	if !ok || !h.Valid(host) || !h.ProspectiveBirth {
+		return ErrRolloutHostUnqualified
+	}
+	if repositoryID <= 0 || !slices.Contains(p.AllowedRepositoryIDs, repositoryID) {
+		return ErrRolloutRepositoryDenied
+	}
+	if !validSortedPositiveInt64(workflowIDs, 64) {
+		return ErrRolloutWorkflowDenied
+	}
+	for _, id := range workflowIDs {
+		if !slices.Contains(p.AllowedWorkflowIDs, id) {
 			return ErrRolloutWorkflowDenied
 		}
 	}

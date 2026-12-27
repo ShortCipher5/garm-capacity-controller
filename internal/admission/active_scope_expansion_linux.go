@@ -742,7 +742,7 @@ func writeActiveBrokerPolicyTx(tx *sql.Tx, oldPolicy, next BrokerPolicy, now tim
 	if err := invalidateEditedRepositoryPauses(tx, oldPolicy, next); err != nil {
 		return err
 	}
-	groups, err := json.Marshal(next.Groups)
+	groups, err := next.groupDocument()
 	if err != nil {
 		return err
 	}

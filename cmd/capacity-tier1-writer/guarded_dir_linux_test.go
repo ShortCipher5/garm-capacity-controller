@@ -13,7 +13,9 @@ import (
 	"testing"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircapsule"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
@@ -339,5 +341,44 @@ func TestProspectiveTemplateDoesNotInventStoragePolicy(t *testing.T) {
 				t.Fatal("unproven route claimed policy readiness")
 			}
 		})
+	}
+}
+
+func TestProspectiveBirthServeConfigRequiresExactCommissioningAndOptIn(t *testing.T) {
+	// Exercise the writer config boundary, not the separate signed reader.
+	// A passing preflight never fabricates successful live commissioning.
+	cfg := fixtureGuardedDirServeConfig()
+	d := &cfg.GuardedDir[0]
+	a := d.Route.Allocation
+	d.LaneTemplateOnly = true
+	d.Route.Allocation = nativeidentity.DirAllocation{Controller: a.Controller, Host: a.Host,
+		GARMPoolID: a.GARMPoolID, RepositoryID: a.RepositoryID, GroupID: a.GroupID}
+	d.Fence = &writerGuardedDirFenceConfig{}
+	d.Intake = &writerGuardedDirIntakeConfig{}
+	d.InitialCommissioning = &dircommission.ReaderConfig{Scope: dircommission.Scope{
+		Host: a.Host, RepositoryID: a.RepositoryID, RepositoryNumericID: 101,
+	}}
+	cfg.DirLaneProvisioners = []string{strings.Repeat("a", 64)}
+	cfg.GuardedDirJobs = &writerJobLifecycleConfig{GitHubConfig: "fixture-only.json",
+		Repositories: []demandobserver.CIHealthRepositoryPin{{GarmID: a.RepositoryID, GitHubID: 101}}}
+	p := cfg.GuardedDirRollout.AdmittedHosts[a.Host]
+	p.Eligible, p.Commissioned, p.ProspectiveBirth = false, false, true
+	cfg.GuardedDirRollout.AdmittedHosts[a.Host] = p
+	if err := validateServeConfig(cfg); err != nil {
+		t.Fatalf("empty commissioned birth template rejected: %v", err)
+	}
+	if cfg.GuardedDirRollout.CommissionedLiveReady() {
+		t.Fatal("prospective-only policy was allowed to auto-enable live writer startup")
+	}
+	commission := d.InitialCommissioning
+	d.InitialCommissioning = nil
+	if err := validateServeConfig(cfg); err == nil {
+		t.Fatal("prospective template accepted without initial commissioning configuration")
+	}
+	d.InitialCommissioning = commission
+	p.ProspectiveBirth = false
+	cfg.GuardedDirRollout.AdmittedHosts[a.Host] = p
+	if err := validateServeConfig(cfg); err == nil {
+		t.Fatal("prospective template accepted without explicit opt-in")
 	}
 }

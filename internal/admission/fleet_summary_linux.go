@@ -28,14 +28,25 @@ type FleetLaneSize struct {
 }
 
 type FleetLaneObservation struct {
-	Size       *Resources        `json:"size,omitempty"`
-	Host       string            `json:"host"`
-	Pool       string            `json:"pool"`
-	JobID      string            `json:"job_id"`
-	WorkflowID string            `json:"workflow_id"`
-	RequestKey string            `json:"request_key"`
-	State      string            `json:"state"`
-	Release    *FleetLaneRelease `json:"release,omitempty"`
+	RepositoryID string            `json:"repository_id"`
+	Operation    string            `json:"reservation_operation,omitempty"`
+	Epoch        string            `json:"lane_epoch,omitempty"`
+	Allocation   string            `json:"allocation_sha256,omitempty"`
+	Stage        string            `json:"observed_stage,omitempty"`
+	Original     string            `json:"original_sha256,omitempty"`
+	RunnerID     string            `json:"runner_id,omitempty"`
+	RunID        string            `json:"run_id,omitempty"`
+	Attempt      string            `json:"attempt,omitempty"`
+	Cancelled    bool              `json:"cancelled,omitempty"`
+	StockRequest string            `json:"stock_request_key,omitempty"`
+	Size         *Resources        `json:"size,omitempty"`
+	Host         string            `json:"host"`
+	Pool         string            `json:"pool"`
+	JobID        string            `json:"job_id"`
+	WorkflowID   string            `json:"workflow_id"`
+	RequestKey   string            `json:"request_key"`
+	State        string            `json:"state"`
+	Release      *FleetLaneRelease `json:"release,omitempty"`
 }
 
 // FleetLaneRelease links the staged request to the stock request that actually
@@ -113,10 +124,10 @@ func fleetSummary(tx *sql.Tx, active bool, now time.Time) *FleetSummary {
 	}
 	lanes := []FleetLaneObservation{}
 	if exists {
-		query := "SELECT host,pool,workflow_job_id,workflow_definition_id,request_key,state,NULL,NULL,NULL FROM guarded_dir_lane_reservations ORDER BY rowid DESC LIMIT 20"
+		query := "SELECT host,pool,repository_numeric_id,workflow_job_id,workflow_definition_id,request_key,state,NULL,NULL,NULL FROM guarded_dir_lane_reservations ORDER BY rowid DESC LIMIT 20"
 		if sizes, err := liveLaneSizes(tx); err == nil {
 			view.LiveSizes = sizes
-			query = `SELECT r.host,r.pool,r.workflow_job_id,r.workflow_definition_id,r.request_key,r.state,s.cpu,s.ram,s.disk
+			query = `SELECT r.host,r.pool,r.repository_numeric_id,r.workflow_job_id,r.workflow_definition_id,r.request_key,r.state,s.cpu,s.ram,s.disk
 				FROM guarded_dir_lane_reservations r LEFT JOIN guarded_dir_lane_resources s ON s.lane_id=r.lane_id
 				ORDER BY r.rowid DESC LIMIT 20`
 		}
@@ -127,14 +138,15 @@ func fleetSummary(tx *sql.Tx, active bool, now time.Time) *FleetSummary {
 		defer rows.Close()
 		for rows.Next() {
 			var lane FleetLaneObservation
-			var job, workflow int64
+			var repository, job, workflow int64
 			var cpu, ram, disk sql.NullInt64
-			if rows.Scan(&lane.Host, &lane.Pool, &job, &workflow, &lane.RequestKey, &lane.State, &cpu, &ram, &disk) != nil || job <= 0 || workflow <= 0 || !nonZeroDigest(lane.RequestKey) {
+			if rows.Scan(&lane.Host, &lane.Pool, &repository, &job, &workflow, &lane.RequestKey, &lane.State, &cpu, &ram, &disk) != nil || repository <= 0 || job <= 0 || workflow <= 0 || !nonZeroDigest(lane.RequestKey) {
 				return view
 			}
 			if cpu.Valid && ram.Valid && disk.Valid {
 				lane.Size = &Resources{CPU: cpu.Int64, RAM: ram.Int64, Disk: disk.Int64, Runners: 1}
 			}
+			lane.RepositoryID = strconv.FormatInt(repository, 10)
 			lane.JobID = strconv.FormatInt(job, 10)
 			lane.WorkflowID = strconv.FormatInt(workflow, 10)
 			lanes = append(lanes, lane)
@@ -144,6 +156,7 @@ func fleetSummary(tx *sql.Tx, active bool, now time.Time) *FleetSummary {
 		}
 	}
 	for i := range lanes {
+		observeLaneProgress(tx, &lanes[i])
 		if lanes[i].State == "released" {
 			lanes[i].Release = fleetLaneRelease(tx, lanes[i])
 		}
@@ -261,6 +274,8 @@ func preparationSummary(snapshot *SQLiteSnapshot, spec Tier1ActivationSpec, shar
 		out.Reason = "evidence_unavailable"
 	case shared.accounting(pool.ID).Resources != out.Size || shared.accounting(pool.ID).SizeProfile != out.Profile || out.Host != b.Scope.Host:
 		out.Reason = "profile_mismatch"
+	case heavyCharge(host, out.Size) > 0 && a.Heavy[out.Host] > host.FairUse.HeavyMax:
+		out.Reason = "host_heavy_limit"
 	case row.State != "":
 		// Existing charges are included in the ledger totals. Check for
 		// lowered ceilings with a zero increment, never a second original.

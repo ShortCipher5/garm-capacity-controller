@@ -129,7 +129,7 @@ func (s *SQLiteStore) observeSharedGroupCapDenialReadOnly(ctx context.Context, c
 			!shared.permitsHost(candidate.Authority.PoolID, candidate.Host, hostBind.Sequence, config) {
 			return nil
 		}
-		if !fits(allocated.Global, candidate.Resources, config.Global) ||
+		if !allocated.fitsHeavy(candidate.Host, hostCfg, candidate.Resources) || !fits(allocated.Global, candidate.Resources, config.Global) ||
 			!fits(allocated.Hosts[candidate.Host], candidate.Resources, hostCfg.Budget) ||
 			!fits(allocated.Pools[candidate.Authority.PoolID], candidate.Resources, poolCfg.Budget) {
 			return nil

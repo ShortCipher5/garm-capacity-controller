@@ -52,7 +52,12 @@ func (o *GuardedDirNativeOwner) AllocationCounters(ctx context.Context, original
 	if err != nil || point.CgroupIno != original.CgroupInode || point.Device != usage.Device {
 		return none, ErrUnavailable
 	}
-	risk, err := jobcounters.ReadRisk(ctx, group)
+	var risk jobcounters.RiskCounters
+	if o.prepared.GuestCPUQuota() > 0 {
+		risk, err = jobcounters.ReadGuestRisk(ctx, group, original.CgroupInode)
+	} else {
+		risk, err = jobcounters.ReadRisk(ctx, group)
+	}
 	if err != nil || o.config.Native.VerifyGuardedDirRunning(ctx, o.prepared, o.guest) != nil {
 		return none, ErrUnavailable
 	}

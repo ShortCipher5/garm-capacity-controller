@@ -392,6 +392,9 @@ func preparedActiveTier1Schema(tx *sql.Tx) bool {
 			return false
 		}
 	}
+	if !checkRenewalCatalog(tx, expected) {
+		return false
+	}
 	for table, want := range expected {
 		var objects int
 		if err := tx.QueryRow(`SELECT COUNT(*) FROM main.sqlite_schema
@@ -806,6 +809,9 @@ func openActiveTier1SQLiteInternal(ctx context.Context, path, identityPath, expe
 			return err
 		}
 		if requireActivated {
+			if err := checkRenewalFloor(tx, lineageID, true); err != nil {
+				return err
+			}
 			if _, _, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, false); err != nil {
 				return err
 			}
@@ -1044,7 +1050,7 @@ func (s *SQLiteStore) loadActiveTier1ActivationAndAuthorityTx(tx *sql.Tx, requir
 	if requireActiveStatus && auth.Status != "active" {
 		return Tier1ActivationRecord{}, Tier1WriterAuthorityState{}, ErrTier1NotActivated
 	}
-	if err := applyActiveScopeExpansions(tx, &spec); err != nil {
+	if err := applyEnrolledScopes(tx, &spec); err != nil {
 		return Tier1ActivationRecord{}, Tier1WriterAuthorityState{}, err
 	}
 	if err := applyBirthPromotions(tx, &spec); err != nil {

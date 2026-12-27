@@ -60,6 +60,7 @@ type configuration struct {
 }
 
 type garmDemandConfig struct {
+	History              *decisionHistory     `json:"decision_history,omitempty"`
 	AdditionalDemandFile string               `json:"additional_demand_file,omitempty"`
 	Endpoint             string               `json:"endpoint"`
 	Token                string               `json:"token_file,omitempty"`
@@ -272,6 +273,14 @@ func run(ctx context.Context, cfg configuration, checkOnly bool) error {
 				return provisioner.ReadyLaneBindings(ctx)
 			},
 		}
+		if gd.History != nil {
+			closeHistory, err := gd.History.open()
+			if err != nil {
+				return err
+			}
+			defer closeHistory()
+			gd.History.attach(&baseDemand)
+		}
 		demand = baseDemand
 		if extend != nil {
 			fleet := fleetDemand{baseDemand, gd, garmDemand, extend}
@@ -305,7 +314,18 @@ func run(ctx context.Context, cfg configuration, checkOnly bool) error {
 		if report.Ready != nil {
 			fmt.Printf("lane ready: host=%s epoch=%d\n", report.Ready.Host, report.Ready.Epoch)
 		}
+		for _, exhausted := range report.Exhausted {
+			cause := exhausted.Failure
+			if cause == "" {
+				cause = "unavailable"
+			}
+			fmt.Printf("lane retry budget exhausted: lane=%s host=%q epoch=%d phase=%q attempts=%d last_failure=%q reconcile original with writer before retry\n", exhausted.LaneID, exhausted.Host, exhausted.Epoch, exhausted.Phase, exhausted.Attempts, cause)
+		}
 		for host, reason := range report.Holds {
+			if reason == laneprovision.SuccessorAdmissionRequired {
+				fmt.Printf("lane hold: host=%s reason=%s first-runner approval only. Review onboarding and independent full host approval in writer rollout. Preserve the original journal.\n", host, reason)
+				continue
+			}
 			fmt.Printf("lane hold: host=%s reason=%s\n", host, reason)
 		}
 		select {

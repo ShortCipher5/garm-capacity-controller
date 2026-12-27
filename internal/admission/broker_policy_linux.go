@@ -24,7 +24,15 @@ type BrokerPoolPolicy struct {
 	WarmIdle    int64  `json:"warm_idle"`
 	MinPrepared int64  `json:"min_prepared,omitempty"`
 }
+
+const (
+	PlacementDefault          = "default"
+	PlacementPreserveSoleFits = "preserve_sole_fits"
+)
+
 type BrokerPolicy struct {
+	// Omitted by legacy editors. An explicit default resets the tie-break.
+	Placement    string                   `json:"placement,omitempty"`
 	Groups       []ServerGroup            `json:"groups,omitempty"`
 	Revision     int64                    `json:"revision"`
 	Repositories []BrokerRepositoryPolicy `json:"repositories"`
@@ -46,6 +54,9 @@ PRAGMA user_version=12;
 // live inventory. IDs must later be verified against authoritative ownership
 // before a runtime adapter can consume this policy.
 func ValidateBrokerPolicy(p BrokerPolicy) error {
+	if p.Placement != "" && p.Placement != PlacementDefault && p.Placement != PlacementPreserveSoleFits {
+		return ErrDenied
+	}
 	if p.Revision < 0 || p.Revision >= 9007199254740991 || p.Repositories == nil || len(p.Repositories) > 1000 {
 		return ErrDenied
 	}
@@ -131,6 +142,9 @@ func (s *SQLiteStore) replaceBrokerPolicyTx(ctx context.Context, tx *sql.Tx, p B
 	if old.Revision != p.Revision {
 		return ErrBrokerConflict
 	}
+	if p.Placement == "" {
+		p.Placement = old.Placement
+	}
 	// Legacy clients omit groups; they cannot silently clear group constraints.
 	if p.Groups == nil {
 		p.Groups = old.Groups
@@ -199,7 +213,7 @@ func (s *SQLiteStore) persistBrokerPolicyTx(tx *sql.Tx, p BrokerPolicy) error {
 	if err != nil {
 		return err
 	}
-	groups, err := json.Marshal(p.Groups)
+	groups, err := p.groupDocument()
 	if err != nil {
 		return err
 	}
@@ -225,4 +239,30 @@ func (s *SQLiteStore) persistBrokerPolicyTx(tx *sql.Tx, p BrokerPolicy) error {
 func (a Tier1ActivationSpec) CanPrepareDirPool(pool string) bool {
 	_, commissioned := a.CommissionedBirthScope(pool)
 	return commissioned && a.ConcurrentDirPools && nonZeroDigest(a.DirPreparationKeys[pool])
+}
+
+// Keep the legacy array until the operator explicitly configures placement.
+// The repository document remains an array for SQLite's membership triggers.
+type groupPolicyDocument struct {
+	Groups    []ServerGroup `json:"groups"`
+	Placement string        `json:"placement"`
+}
+
+func (p BrokerPolicy) groupDocument() ([]byte, error) {
+	if p.Placement == "" {
+		return json.Marshal(p.Groups)
+	}
+	return json.Marshal(groupPolicyDocument{p.Groups, p.Placement})
+}
+
+func (p *BrokerPolicy) readGroupDocument(raw []byte) bool {
+	if json.Unmarshal(raw, &p.Groups) == nil {
+		return p.Groups != nil
+	}
+	var doc groupPolicyDocument
+	if json.Unmarshal(raw, &doc) != nil || doc.Groups == nil || doc.Placement == "" {
+		return false
+	}
+	p.Groups, p.Placement = doc.Groups, doc.Placement
+	return true
 }

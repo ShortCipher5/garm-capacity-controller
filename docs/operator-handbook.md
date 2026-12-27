@@ -1,5 +1,14 @@
 # Operator handbook and CJ commissioning handoff
 
+## Investigate a waiting or expensive job
+
+1. In **Overview** check the age of the last successful evaluation. Open **Queue** and select the exact repository and job. Compare proposed competitors, the first ranking, held resources and limits with the decision time. Recheck the active writer before intervening.
+2. With full fleet read access, open **Job archive** and choose the evidence source. Read the UTC window and load older pages before drawing conclusions. Narrow to the original request to inspect conflicting or late evidence. A filter can itself exclude lifecycle stages.
+3. Select a job in the comparison chart. Check allocation, sample coverage and the last independent run under **Measured resources and profile review**. Review any smaller size manually. Compare waiting and displacement under **Replay recorded routes**. The model holds execution duration fixed.
+4. Under **Residency and ownership cost** enter each server's amount, period and supplied slots separately. Reconcile unexplained amounts before comparing workflows. In **Incidents** review gaps before acknowledging or handing over. Maintenance can suppress reminders while evidence collection continues.
+
+See [archive setup and recovery](fleet-observations.md), [writer journal configuration](../deploy/fleet-monitor/README.md) and [synthetic examples](daily-review/README.md#integrated-review).
+
 For routine work start on **Overview**. See the [daily workflow, screenshots and evidence limits](fleet-operations-938.md) and the [CJ handoff](fleet-operations-938.md#cj-handoff).
 
 Use **Commissioning** after connecting to the TLS admin listener. The gateway
@@ -206,3 +215,60 @@ These local GET-only fixtures use three servers, three repositories, twelve jobs
 | Jobs | [Timing](operator-evidence/before-jobs.png) | [Timing](operator-evidence/after-jobs.png) · [Comparisons](operator-evidence/after-analytics.png) |
 
 To reproduce, build in `web`, start the disposable `go run ./e2e/server` from that directory and run `node e2e/operator-walkthrough.mjs` with local Chromium. The [walkthrough](../web/e2e/operator-walkthrough.mjs) checks the preview, exported job count, exact provisioning intervals, writer readback and mobile width. Reserve `--before` for the original bundle.
+
+## Reviewing fleet activity
+
+Use **Overview** to read job activity, saved capacity and server metrics independently. Select a waiting job and open **Check current constraints**. A recorded decision can predate the current policy. When comparing policy drafts, freeze the current queue. Only the latest refusal for an unambiguous waiting job enters replay. Release the snapshot and verify current limits before making a change.
+
+Under **Repository capacity**, save a named view for one group, repository, server or profile. These private-browser preferences store aliases and fingerprints. They filter the current route list only. Recheck all affected routes in the withdrawal preview. Historical assignments keep their original identities.
+
+**Servers** supports inspection, new setup and existing-host review. Save only the intended connection and step. After resuming, inspect the approved connection again. A monitoring receipt cannot grant capacity. In **Continuity**, use the same non-sensitive alias on both independently authenticated consoles to check a pool reference. The fingerprint includes the alias, registered repository, pool and profile binding. Verify the site and role independently. For withdrawal, compare prior routes to fresh inventory and retain unknown originals. Confirm native cleanup separately even when the route has disappeared.
+
+Server, withdrawal and rollout plans are opt-in and local to this browser and origin. Each save replaces that plan type. The passphrase protects the stored record and cannot be recovered here. Resume checks its seven-day expiry. Discard after use. Keep the browser profile private. The separate GitHub checklist stores identity fingerprints and requires another catalog read and review. None of these mechanisms restores authorization.
+
+### Optional writer incident history
+
+The [standalone monitor](fleet-operations-938.md#independent-monitoring) can still watch an older installation. A writer built with this change can instead evaluate the attached overview and timing feeds internally. Use one incident history per operational scope. These journals do not synchronize.
+
+On a separately authorized new setup, an operator can add the following member inside the existing `fleet_dashboard` configuration. The absolute directory must already exist, be dedicated to this one writer, private to its service account and writable. Leave the member absent to keep the evaluator off.
+
+```json
+{
+  "incidents": {
+    "directory": "/var/lib/garm-capacity/incidents",
+    "queue_seconds": 300,
+    "free_percent": 10
+  }
+}
+```
+
+Example thresholds need local review under #939. At the configured interval (default one minute) the writer checks authority, host availability, freshness, resource limits, held slots, runner filesystem bytes and inodes, delayed jobs and repeated failed allocations. Two distinct failed reservation identities observed within 15 minutes count as repeated failures. Polling can miss transitions between reads. A failed allocation alone cannot identify the failing provisioning step. A missing reading is unknown. Inspect the last evaluation time, refresh on reconnect and verify instrumentation before clearing an underlying fault. The disk estimate requires three declining readings with gaps no larger than three minutes. It is conditional on the current loss rate continuing.
+
+The local `incidents.json` file holds the last 128 occurrences plus outstanding ones and up to 4,096 recent storage samples. The dashboard bounds incident rows at 256 and drops sample detail first when necessary to preserve overview availability. Review the private file locally for older outstanding rows. It contains sensitive operational history and handoff text. Keep it separate from ledger backups. The site lineage must match. Never edit an active journal.
+
+Use the writer's existing operator certificate and management token to acknowledge an incident. A handoff is limited to 160 bytes. Avoid private information. A temporary mute expires within 24 hours and leaves risk visible. Refresh after a revision conflict. Opening, recovery and recurrence remain local records. No external dispatch, cleanup, grant, release or recovery occurs.
+
+### Reading job evidence
+
+The writer joins original audit entries by request identity in one read transaction. Each endpoint must occur exactly once, in sequence, within the reporting window and in clock order. Bootstrap precedes start authorization. Recorded assignment may lag execution. Intervals can overlap and must not be added. Missing boot or registration measurements stay blank. In **Job stages and resource evidence**, review the exact job, group primary attempts separately and enter a verified workflow revision, logical job and matrix leg together. The optional peak check holds out a later independent run, needs five prior runs and adds a 20 percent margin. CPU coverage below 90 percent or incomplete gauges suppress it. Sample peaks cannot exclude short bursts. Keep the existing risk checks and independent review for any profile change.
+
+Cost allocation uses explicit monthly assumptions. Optional prepared, held, failed and unused slot hours must exclude executions and each other. Blank categories stay unknown. The same host supply bounds the total. Compare the worst wait in every repository before reserving a spare or considering new hardware. See the [issue ledger and installed boundary](roadmap-938.md).
+
+## Shared servers and CPU allowances · #1031
+
+1. Keep physical headroom in **Servers → Reserved server headroom**. Set a host runner ceiling and review the shared group's resource and profile limits. The existing informational CPU cap does not activate the rolling policy.
+2. Before attaching an allowance, coordinate compatible inventory helpers, gateway, writer, controller and policy clients. Configure [signed server history](admin-ui.md#signed-server-history) on the authority making admissions. Set `GARM_HOST_METRICS_COUNTERS=1` in the restricted helper's approved launch environment. Keep the signing key and pin separate from management. Allow at least two retention days for a 24-hour rule. Observe counters for the longest window plus stabilization, or the burst duration if longer.
+3. In **Servers → Ledger policy management → Shared server resource policy**, select the target. Start blank or copy another server's values. Copies are independent. Enter up to eight unique windows, each 5–1440 minutes. For example, `5=95, 15=80, 180=50` permits 90 full-host minutes over the last three hours, subject to both shorter ceilings. Zero or blank disables optional fields. Enter quota in millicores only when the actual hosting limit is known. Root free space and inodes are distinct from runner backing storage.
+4. Choose optional thresholds. At 85% warning the three-hour rule flags 76.5 consumed minutes. A 5% unused margin stops new work at 85.5 minutes. The instant threshold uses the latest short CPU reading. Preferred CPU uses uninterrupted counter intervals at or above target and holds after the burst allowance. A zero burst holds immediately. Any binding limit or missing required reading holds this destination. Rolling recovery needs every window strictly below its admission threshold throughout the stabilization period. No new approval is needed for normal recovery.
+5. Review the proposed effective allowances, supply an audit reason and use the existing authorized save. Check the refreshed server and the active writer receipt. If an outcome is uncertain, recover the original operation before trying another write. Removal requires a separate policy review. Neither removal nor recovery releases outstanding resources.
+6. In **Scaling groups**, review **Queued job placement**. The opt-in `preserve_sole_fits` rule prefers equivalent destinations that strand fewer sole-fit candidates, then avoids a server reporting CPU warnings when the impact is equal. It does not preempt jobs or substitute another image outside the eligible routes. The default retains the prior ordering. A hard hold blocks new claims regardless of strategy. Check the recorded candidate reasons and current server status separately.
+
+The rolling calculation uses successive signed Linux tick deltas. Default non-idle accounting includes wait and steal. Executing-only accounting excludes both but includes kernel and interrupt time. Both are normalized by online CPU count and the smaller of online capacity and declared quota. Each disjoint interval contributes its elapsed milliseconds at the observed rate rounded upward to a basis point. The oldest partial interval assumes uniform consumption inside that sample. Window averages end at the last sample. Remaining time uses full-host seconds. Forecasts project the latest interval while older usage expires and do not authorize admission. A changed binding, boot, capacity, reset, time reversal or gap over 150 seconds can require fresh continuous history. The same SQLite history survives a writer restart.
+
+**Choose protection deliberately.** Observe and warn leave CPU admission unchanged. Restrict holds new work when limits bind. Redirect additionally prefers compatible alternatives during warnings and avoids preparing new capacity there. Legacy mode follows the saved placement setting. Enforcement requires the [dedicated runner CPU service](../deploy/runner-cpu/README.md) and fresh inventory readback of the same policy. It cannot guarantee a whole-host contract. A management edit does not start or stop this service. Changing its approved policy is a separate host operation. An unsupported host must not rely on CPU enforcement.
+
+**Runner limits.** Set the runner count in the server budget. In the resource policy set the heavy threshold in requested millicores and the heavy ceiling together. For example, a six-runner server with a 3000 mCPU threshold and ceiling two accepts at most two such runners across groups. Observe and warn leave the heavy ceiling and dedicated preference inactive. Lowering a limit can delay future work while retained originals finish. It does not reclaim existing runners.
+
+**Shared defaults.** Explicitly link a host to the fleet default or a named class to inherit edits. Review all affected hosts and local overrides before saving. An independent copy does not follow updates. Unlinking keeps the current effective policy. Delete a class only after removing every link. A policy change in enforcement mode requires corresponding independent host approval and matching readback before new admissions can resume.
+
+**Recovery and downgrade.** Review the [host qualification procedure](../deploy/runner-cpu/QUALIFY.md). Preserve SQLite and each separate host journal. Pause admissions and remove optional policies with compatible readers before downgrading. Keep all outstanding charges and require independent verification of the actual kernel limits.

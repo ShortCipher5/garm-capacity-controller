@@ -357,9 +357,8 @@ func loadBirthPromotion(tx *sql.Tx, b Tier1BirthScope) (dirBirthPromotion, bool,
 // view adds real native authorities proven by the immutable promotion chain.
 func applyBirthPromotions(tx *sql.Tx, spec *Tier1ActivationSpec) error {
 	for _, b := range spec.BirthScopes {
-		if err := verifyPreparedBirth(tx, spec.LineageID, b); err != nil {
-			return err
-		}
+		// applyEnrolledScopes has verified the original receipt and any
+		// permanent renewal before deriving this effective scope.
 		p, ok, err := loadBirthPromotion(tx, b)
 		if err != nil {
 			return err
@@ -419,6 +418,43 @@ func (s *SQLiteStore) bindFirstBirthHost(tx *sql.Tx, host string, o nativeidenti
 	}
 	_, err = tx.Exec("INSERT INTO host_bindings(host,server_key,origin,scope,server_name,server_version,bound_sequence,bound_at)VALUES(?,?,?,?,?,?,?,?)", host, binding.ServerKeyFingerprint, binding.OriginFingerprint, binding.ScopeFingerprint, binding.ServerName, binding.ServerVersion, binding.Sequence, binding.ObservedAt.UTC().Format(time.RFC3339Nano))
 	return binding, err
+}
+
+// VerifyPromotedDirBirthRoute ties prospective dispatch to the exact first
+// allocation durably promoted and enrolled by the writer. It does not issue a
+// grant or replace any live owner, custody, fence, or placement check.
+func (s *SQLiteStore) VerifyPromotedDirBirthRoute(ctx context.Context, route GuardedDirRoute, onboardingSHA string, repositoryID int64) error {
+	a := route.Allocation
+	if s == nil || ctx == nil || !s.ActiveTier1WriterBound() || !route.ValidDeployed() ||
+		!a.Staged() || route.PreviousAllocationSHA != "" || !nonZeroDigest(onboardingSHA) || repositoryID <= 0 {
+		return ErrGuardedDirLifecycle
+	}
+	raw, err := json.Marshal(route)
+	if err != nil {
+		return err
+	}
+	return s.readTransaction(ctx, func(tx *sql.Tx) error {
+		act, auth, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, true)
+		if err != nil || auth.Status != "active" || auth.GrantsPaused {
+			return ErrGuardedDirLifecycle
+		}
+		b, ok := act.Spec.CommissionedBirthScope(a.GARMPoolID)
+		if !ok || b.Scope.RequestKey != a.RequestKey || b.Scope.Host != a.Host || b.Scope.GroupID != a.GroupID ||
+			b.Scope.Controller != a.Controller || b.Scope.RepositoryID != a.RepositoryID ||
+			b.Scope.RepositoryNumericID != repositoryID || b.Scope.OnboardingSHA256 != onboardingSHA || b.BootID != a.BootID {
+			return ErrGuardedDirLifecycle
+		}
+		proof, promoted, err := loadBirthPromotion(tx, b)
+		if err != nil || !promoted || proof.Generation != auth.Generation || proof.Allocation != a.Digest() ||
+			proof.Route != evidenceDigest(raw) || !guardedDirRouteMatches(act, route, "", nil) {
+			return ErrGuardedDirLifecycle
+		}
+		current, _, err := latestDirGeneration(tx, a)
+		if err != nil || current != route {
+			return ErrGuardedDirLifecycle
+		}
+		return nil
+	})
 }
 
 // PromoteDirBirthScope joins the separately authenticated stock and physical

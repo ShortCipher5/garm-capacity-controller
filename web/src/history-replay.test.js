@@ -37,3 +37,13 @@ test("uncertain assignments, queue bounds and sizing holdout stay separate",()=>
   const review=screen(sample,trace[0].profile,[2000,1000,1000,1],()=>undefined);
   assert.deepEqual(review,[{total:1,risk:0,unknown:1},{total:1,risk:1,unknown:0}]);
 });
+test("withdrawn slots leave supply and an incompatible route cannot borrow a prepared slot",()=>{
+  const single=[4000,6000,6000,1], machines=[single,single];
+  const a={...trace[0],routes:[0]}, b={...trace[1],routes:[1]};
+  assert.equal(model([b],single,{...base,machines,withdrawn:[0]}).utilization,1);
+  const standby={repo:a.repo,profile:a.profile};
+  const result=model([a,b],single,{...base,machines,groupCap:1,standby});
+  assert.equal(result.warm,1);
+  assert.equal(result.unserved,1);
+  assert.equal(model([a,b],single,{...base,machines,withdrawn:[0],standby}),null);
+});

@@ -35,7 +35,7 @@ export function costReport(jobs,host,amount,supply,basis,asOf){
     const name=item.key.split(" / ",2).join(" / ");
     repositories.set(name,(repositories.get(name)||0n)+item.cents);
   }
-  return {rows,repositories:[...repositories],residual,unknown,successful,cents};
+  return {rows,repositories:[...repositories],residual,unknown,successful,cents,elapsed};
 }
 
 export function timeBuckets(jobs){
@@ -112,4 +112,23 @@ export function recurring(jobs,start,slots,asOf){
     const estimate=history.every(w=>w.peak)?prior[1]:null;
     return {utc:new Date(at).toISOString(),history,estimate,error:estimate===null?null:recent-estimate};
   });
+}
+
+// Input is a reviewed partition of NON-execution occupancy for exactly
+// the same host and period. A blank is missing evidence, not zero.
+export function overheadCosts(cost,supply,values){
+ if(!cost||cost.exceeded||!Number.isSafeInteger(supply)||supply<=0)return null
+ const capacity=BigInt(supply)*30n*24n*3600n*1000000000n
+ let units=0n,remaining=cost.residual
+ const rows=[]
+ for(const [name,value] of Object.entries(values)){
+   if(value==="")continue
+   if(!/^\d{1,10}(\.\d{1,3})?$/.test(value))return null
+   const ns=BigInt(Math.round(Number(value)*1000))*3600000000n
+   const cents=ns*cost.cents/capacity
+   units+=ns
+   remaining-=cents
+   rows.push({name,hours:value,cents:String(cents)})
+ }
+ return units+cost.elapsed>capacity||remaining<0n?null:{rows,remaining:String(remaining)}
 }

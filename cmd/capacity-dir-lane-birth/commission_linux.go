@@ -35,6 +35,7 @@ type commissioningConfig struct {
 }
 
 type commissioner struct {
+	serverSPKI      string
 	server          *http.Server
 	withdrawalReady func(context.Context) error
 	inspect         func(context.Context) (string, error)
@@ -93,7 +94,7 @@ func makeCommissioner(c config, onboard dircustody.OnboardingConfig, native tls.
 	trust.MinVersion = tls.VersionTLS13
 	trust.MaxVersion = tls.VersionTLS13
 	trust.SessionTicketsDisabled = true
-	return &commissioner{server: &http.Server{Addr: k.Listen, Handler: handler, TLSConfig: trust, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 8 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 8192}, inspect: inspect, withdrawalReady: withdrawalReady}, nil
+	return &commissioner{serverSPKI: serverPin, server: &http.Server{Addr: k.Listen, Handler: handler, TLSConfig: trust, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 8 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 8192}, inspect: inspect, withdrawalReady: withdrawalReady}, nil
 }
 
 func (c *commissioner) serve(ctx context.Context) error {

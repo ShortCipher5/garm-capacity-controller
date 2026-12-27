@@ -57,6 +57,35 @@ func prepareDormantBirthGroup(ctx context.Context, args []string, out, diagnosti
 	if gatewayrpc.Decode(bytes.NewReader(b), &c) != nil || len(c.Lanes) != 2 || c.Controller == "" {
 		return fail("config")
 	}
+	store, err := admission.OpenRuntimeSQLite(*source, *identity)
+	if err != nil {
+		return fail("private ledger")
+	}
+	defer store.Close()
+	read, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	ev, stock, step := observeDormantPair(read, c)
+	if step != "" {
+		return fail(step)
+	}
+	r, err := store.InitializeDormantBirthGroup(read, ev, stock)
+	if err != nil {
+		return fail("atomic new-ledger policy check")
+	}
+	if json.NewEncoder(out).Encode(r) != nil {
+		fmt.Fprintln(diagnostics, "dormant group committed; output failed. Inspect existing policy/audit before any retry.")
+		return 1
+	}
+	return 0
+}
+
+func observeDormantPair(read context.Context, c dormantBirthGroupConfig) ([]admission.DormantBirthLaneEvidence, stockidentity.EmptyManagedInventory, string) {
+	fail := func(step string) ([]admission.DormantBirthLaneEvidence, stockidentity.EmptyManagedInventory, string) {
+		return nil, stockidentity.EmptyManagedInventory{}, step
+	}
+	if len(c.Lanes) != 2 || c.Controller == "" {
+		return fail("config")
+	}
 	trust, err := securefiles.LoadTLS(c.Stock.TLS)
 	if err != nil {
 		return fail("managed stock TLS")
@@ -72,13 +101,6 @@ func prepareDormantBirthGroup(ctx context.Context, args []string, out, diagnosti
 		pins[x.ServerSPKI], pins[i.ServerSPKI] = true, true
 		endpoints[x.Endpoint], endpoints[i.Endpoint] = true, true
 	}
-	store, err := admission.OpenRuntimeSQLite(*source, *identity)
-	if err != nil {
-		return fail("private ledger")
-	}
-	defer store.Close()
-	read, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
 	ev := make([]admission.DormantBirthLaneEvidence, 2)
 	var last stockidentity.Configuration
 	// Serial collection is bounded by a common deadline and every proof has
@@ -112,13 +134,5 @@ func prepareDormantBirthGroup(ctx context.Context, args []string, out, diagnosti
 		}
 		ev[i].Pool = pool
 	}
-	r, err := store.InitializeDormantBirthGroup(read, ev, stock)
-	if err != nil {
-		return fail("atomic new-ledger policy check")
-	}
-	if json.NewEncoder(out).Encode(r) != nil {
-		fmt.Fprintln(diagnostics, "dormant group committed; output failed. Inspect existing policy/audit before any retry.")
-		return 1
-	}
-	return 0
+	return ev, stock, ""
 }

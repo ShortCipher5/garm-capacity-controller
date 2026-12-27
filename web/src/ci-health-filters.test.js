@@ -31,3 +31,9 @@ test("exact run, attempt, job and runner filters preserve large IDs and require 
   }
   assert.deepEqual(filterAttempts([a],{...emptyWorkflowFilter,job:a.jobs[1].id})[0].jobs,[a.jobs[1]]);
 });
+
+test("original group filter excludes unknown placement and current membership",()=>{
+ const attempt={observed_at:"2026-12-01T00:00:00Z",jobs:[{id:"1",executionPlacement:{group_id:"old"}},{id:"2"},{id:"3",executionPlacement:{group_id:"new"}}]};
+ const result=filterAttempts([attempt],{...emptyWorkflowFilter,group:"old"});
+ assert.deepEqual(result[0].jobs.map(j=>j.id),["1"]);
+});

@@ -89,6 +89,7 @@ jobs:
               (mod + "internal/tier1writer", "TestGuardedDirInstalledStockCreateBrokerCommissionToRelease"): [],
               (mod + "internal/tier1writer", "TestUnattendedTwoHostThreeJobTurnover"): [],
               (mod + "internal/tier1writer", "TestFirstCommissionedTwoHostThreeJobTurnover"): [],
+              (mod + "internal/tier1writer", "TestFirstBirthRolloutStartsWithoutFullHostAdmission"): [],
               (mod + "internal/tier1writer", "TestFirstCommissionedFourPoolOverflow"): [],
               (mod + "internal/tier1writer", "TestFirstCommissionedSiblingPoolDispatchesAndRetiresOnOriginalHost"): [],
               (mod + "internal/tier1writer", "TestGuardedDirInventoryExpiryAndColdRecovery"): [],

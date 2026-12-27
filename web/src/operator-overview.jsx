@@ -1,3 +1,4 @@
+import {matchedRelease} from "./lane-evidence.js";
 import React, { useEffect, useState } from "react";
 
 import {completeRunnerStates} from "./server-runner-states.jsx";
@@ -94,7 +95,7 @@ export function useWarningPreferences() {
   return [settings, save];
 }
 
-export function FleetNavigation({ catalog, history, sizing, managesRepos }) {
+export function FleetNavigation({ observations=false, incidents, catalog, history, sizing, managesRepos }) {
   const [hash, setHash] = useState("overview");
   useEffect(() => {
     const update = () => setHash(window.location.hash.slice(1) || "overview");
@@ -105,7 +106,8 @@ export function FleetNavigation({ catalog, history, sizing, managesRepos }) {
   const links = [
     ["overview", "Overview"], ["servers", "Servers"], [managesRepos ? "garm-management" : catalog ? "catalog-start" : "pools", "Repositories"],
     ["broker-policy", "Scaling groups"], ["profiles", "Runner profiles"],
-    ["jobs", "Jobs"], ["analytics", "Analytics"], ["notification-settings", "Settings"],
+    ["jobs", "Jobs"], ["daily-jobs","Queue"], ["lifecycle","Runner lifecycle"], ["analytics", "Analytics"], ...(observations?[["observation-review","Job archive"]]:[]),
+    ["withdrawal","Maintenance"], [incidents?"incidents":"incident-history", "Incidents"], ["notification-settings", "Settings"],
     ["commissioning", "Commissioning"], ["continuity","Continuity"],
     ...(history ? [["ci-health", "CI Health"]] : []), ...(sizing ? [["ci-health-sizing", "Runner sizing"]] : []),
     ...(catalog ? [["github-repository-catalog", "Repository catalog"]] : []),
@@ -114,7 +116,7 @@ export function FleetNavigation({ catalog, history, sizing, managesRepos }) {
   return <nav aria-label="Fleet navigation">{links.map(([id, label]) =>
     <a className={hash === id ? "nav active" : "nav"} href={`#${id}`} key={id}
       aria-current={hash === id ? "location" : undefined}
-      onClick={id === "notification-settings" ? () => { const el = document.getElementById(id); if (el instanceof HTMLDetailsElement) el.open = true; } : undefined}>{label}</a>
+      onClick={() => { const el = document.getElementById(id); if (el instanceof HTMLDetailsElement) el.open = true; }}>{label}</a>
   )}</nav>;
 }
 
@@ -129,6 +131,9 @@ export function SetupGuide({ data }) {
 
 const waitReason = {
   lane_occupied: "This allocation lane is occupied. Check its current job and retirement status.",
+  dir_cpu_boundary_unverified: "The commissioned DIR CPU boundary is unverified. Ask the host owner to check signed quota readback.",
+  host_heavy_limit: "The server has reached its heavy runner limit across all groups. Check retained runners and other approved servers before changing the ceiling.",
+  host_resource_policy: "New work is paused by the server resource policy. Inspect signed CPU history, remaining allowance and free space, or review another approved route.",
   profile_disk_below_backing: "The runner profile reserves less disk than the storage requires. Review the profile disk size.",
   host_eligibility: "The selected server is ineligible for this pool. Review its enrollment and runner profile mapping.",
   placement_budget: "The runner did not fit the current placement limits. Review host mode, health, reserved headroom and available capacity.",
@@ -175,11 +180,38 @@ function PreparationSummary({rows}) {
   </section>;
 }
 
-const laneStatus = {
-  reserved: "Capacity reserved. The writer is waiting for the allocation and grant to be matched.",
-  consumed: "Allocation charged. Capacity stays in use through verified retirement.",
-  released: "The original retirement returned capacity to the shared budget.",
+const laneProgress = {
+  reserved: ["Capacity reserved", "The provisioner operator should match the original journal to the writer reservation and check attachment before any retry."],
+  grant: ["Grant linked", "The allocator operator should check the exact grant and stock CREATE receipt. No launch is confirmed by this grant."],
+  create: ["Stock request charged", "The provider operator should read back the original CREATE and START operations. A missing reply cannot establish failure."],
+  started: ["Runner start recorded", "The workflow observer should match the runner to this job attempt. Assignment remains unconfirmed."],
+  assigned: ["Assignment observed", "The workflow observer should obtain the terminal event for this runner and attempt."],
+  completed: ["Completion observed", "The host custodian should verify original deletion and storage retirement, then check the writer release receipt."],
+  conflict: ["Conflicting original evidence", "The writer operator should reconcile the original assignment, host and stock records before any further action."],
 };
+
+function LaneProgress({lane}) {
+  const released = lane.state === "released";
+  const matched = matchedRelease(lane);
+  const stage = lane.observed_stage;
+  const [label, action] = Object.hasOwn(laneProgress, stage) ? laneProgress[stage] :
+    ["Stage unavailable", "The writer operator should inspect the original request and reconcile the current charge."];
+  return <>
+    <p><strong>{label}</strong>{lane.runner_id && <> · Runner {lane.runner_id}</>}</p>
+    <p>Repository {lane.repository_id} · epoch {lane.lane_epoch || "unverified"} · writer state {lane.state}</p>
+    {lane.run_id && <p>Run {lane.run_id} · attempt {lane.attempt}{stage === "completed" && lane.cancelled && " · cancellation observed"}</p>}
+    {lane.reservation_operation ? <p>Reservation operation <code>{lane.reservation_operation}</code></p> :
+      <p>Reservation operation unavailable. The writer operator should check the original audit entry before any retry.</p>}
+    {lane.allocation_sha256 && <p>Allocation <code>{lane.allocation_sha256}</code></p>}
+    {lane.stock_request_key && <p>Stock request <code>{lane.stock_request_key}</code></p>}
+    {lane.original_sha256 && <p>Original runner <code>{lane.original_sha256}</code></p>}
+    {released ? <p>{matched
+      ? "The writer recorded a matching retirement receipt. The provisioner operator should confirm the journal seal and refresh the eligible queue. Retirement alone cannot confirm job completion."
+      : stage === "conflict" ? "Release unresolved in this view. " + action
+      : "Release unresolved in this view. The writer operator should reconcile the original and retained receipt before inferring usable capacity."}</p>
+      : <p>{action} Queue withdrawal or cancellation alone cannot release the original. Keep its charge until verified retirement.</p>}
+  </>;
+}
 
 function originalSize(size) {
   if (![size?.cpu_millis, size?.ram_mib, size?.disk_mib].every(n => Number.isSafeInteger(n) && n > 0)) return "Original size unavailable";
@@ -227,14 +259,15 @@ export function FleetSummary({ data, historyAvailable, activity }) {
         <li key={host + JSON.stringify(size)}><strong>{host}</strong> · {originalSize(size)} · {reserved} reserved · {consumed} charged to grants or runners</li>)}</ul>
     </section>}
     {Array.isArray(summary?.recent_lanes) && <details><summary>Recent allocation receipts</summary>
-      {summary.recent_lanes.length === 0 ? <p>No unattended allocations recorded.</p> : <ul>
+      <p>Latest 20 reservations in this snapshot. Earlier requests can still hold capacity. Compare live totals and the original journal after reconnecting.</p>
+      {summary.recent_lanes.length === 0 ? <p>No receipts in this snapshot. Unattended operation is unverified.</p> : <ul>
         {summary.recent_lanes.map(lane => <li key={lane.request_key}><strong>Job {lane.job_id} · {lane.host}</strong>
-          <p>{Object.hasOwn(laneStatus,lane.state) ? laneStatus[lane.state] : "Outcome unavailable."}</p>
+          <LaneProgress lane={lane}/>
           <p>{originalSize(lane.size)}</p>
           <p>Requested pool {lane.pool} · Workflow {lane.workflow_id}</p>
           <p>Original request <code>{lane.request_key}</code></p>
           {lane.release && <details id={`release-${lane.release.release_id}`}><summary>View retirement receipt</summary>
-            <p>Released <time dateTime={lane.release.released_at}>{new Date(lane.release.released_at).toLocaleString()}</time>.</p>
+            <p>Recorded release time <time dateTime={lane.release.released_at}>{new Date(lane.release.released_at).toLocaleString()}</time>.</p>
             <dl>{[["Stock request",lane.release.stock_request_key],["Original runner",lane.release.original_sha256],
               ["Allocation",lane.release.allocation_sha256],["Release",lane.release.release_id],["Receipt SHA-256",lane.release.receipt_sha256],
               ["Custodian checkpoint",lane.release.checkpoint_sha256]].map(([label,value]) =>

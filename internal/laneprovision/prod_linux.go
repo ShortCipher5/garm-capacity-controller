@@ -303,7 +303,7 @@ func (e *ProductionEffects) Reserve(ctx context.Context, key LaneKey, laneID str
 	}
 	planning, err := e.writer.ReadPlanningState(ctx)
 	if err != nil {
-		return nil, HoldError{Class: "authority_unavailable", Err: err}
+		return nil, beforeMutation{HoldError{Class: "authority_unavailable", Err: err}}
 	}
 	operation := laneReserveOperationID(laneID)
 	requestKey := laneAllocationID(key)
@@ -327,6 +327,9 @@ func (e *ProductionEffects) Reserve(ctx context.Context, key LaneKey, laneID str
 		},
 	})
 	if err != nil {
+		if errors.Is(err, tier1writer.ErrSuccessorAdmissionRequired) {
+			return nil, HoldError{Class: SuccessorAdmissionRequired, Err: err}
+		}
 		if errors.Is(err, admission.ErrBrokerConflict) {
 			return nil, HoldError{Class: "lane_plan_changed", Err: err}
 		}
@@ -445,7 +448,7 @@ func (e *ProductionEffects) Allocate(ctx context.Context, key LaneKey, reservati
 		}
 		planning, err := e.writer.ReadPlanningState(ctx)
 		if err != nil {
-			return nil, err
+			return nil, beforeMutation{HoldError{Class: "authority_unavailable", Err: err}}
 		}
 		row, err := reader.ReadDirLaneStatus(ctx, tier1writer.GuardedDirLaneStatusRequest{Generation: planning.Generation, RequestKey: laneAllocationID(key)})
 		if err != nil || row.State != "reserved" || row.LaneID != key.id() || row.Host != key.Host || row.Controller != key.Controller ||
@@ -565,7 +568,7 @@ func (e *ProductionEffects) AttachRoute(ctx context.Context, key LaneKey, alloca
 	}
 	planning, err := e.writer.ReadPlanningState(ctx)
 	if err != nil {
-		return nil, HoldError{Class: "authority_unavailable", Err: err}
+		return nil, beforeMutation{HoldError{Class: "authority_unavailable", Err: err}}
 	}
 	delta.MutationHeader = tier1writer.MutationHeader{OperationID: tier1writer.DeterministicOperationID("dir-lane-attach", key.id()), Generation: planning.Generation}
 	receipt, err := e.writer.AttachGuardedDirLane(ctx, delta)
@@ -729,6 +732,12 @@ func (p *Provisioner) DriveDemand(ctx context.Context, cfg ProductionConfig, dem
 					reason = Classify(err)
 				}
 				report.Holds[host.Host] = reason
+				if reason == "retry_budget_exhausted" {
+					report.Exhausted = append(report.Exhausted, RetryDiagnostic{
+						LaneID: key.id(), Host: key.Host, Epoch: key.Epoch, Phase: st.HoldPhase,
+						Attempts: st.Attempts[st.HoldPhase], Failure: st.LastEffectFailure,
+					})
+				}
 				continue
 			}
 			report.Ready = &key
@@ -744,10 +753,22 @@ func (p *Provisioner) DriveDemand(ctx context.Context, cfg ProductionConfig, dem
 // At most 630 ms of backoff per lane per poll, excluding fresh observations.
 const maxLaneReplans = 6
 
+// RetryDiagnostic is read-only. A blank failure means the cause was not
+// recorded, for example on a prior version or an interrupted final RPC.
+type RetryDiagnostic struct {
+	LaneID   string
+	Host     string
+	Epoch    uint64
+	Phase    string
+	Attempts int
+	Failure  string
+}
+
 // DriveReport names the lane that reached ready and every host hold reason.
 type DriveReport struct {
-	Ready *LaneKey
-	Holds map[string]string
+	Ready     *LaneKey
+	Holds     map[string]string
+	Exhausted []RetryDiagnostic `json:",omitempty"`
 }
 
 // DemandFileSource is the production DemandSource seam: the operator's

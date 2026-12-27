@@ -295,10 +295,10 @@ export function CIHealthTiming({snapshot, now = Date.now(), canNavigate, canExpo
   const retainedUsage = historyVisible && showRetainedUsage && Date.parse(snapshot.retained_usage?.expires_at) > now
     ? validateCIHealthSnapshot(snapshot).retained_usage : null;
   const safeLive = withRecordedPlacements(usageVisible ? live : live.map(a => ({...a, jobs: a.jobs.map(({resource_usage, ...job}) => job)})), snapshot.recorded_jobs?.jobs);
-  const archived = retainedAttempts(historyVisible ? snapshot.history : null, retainedUsage);
+  const archived = withRecordedPlacements(retainedAttempts(historyVisible ? snapshot.history : null, retainedUsage),snapshot.recorded_jobs?.jobs);
   const attempts = filterAttempts(safeLive, filter);
   const saved = filterAttempts(archived, filter);
-  const wholeWorkflow = !filter.from && !filter.to && !filter.server && !filter.profile &&
+  const wholeWorkflow = !filter.group && !filter.from && !filter.to && !filter.server && !filter.profile &&
     !filter.run && !filter.attempt && !filter.job && !filter.runner;
   const showTrends = historyVisible && wholeWorkflow;
   const scopedGroups = groups.filter(g => matchesWorkflow(g, filter));

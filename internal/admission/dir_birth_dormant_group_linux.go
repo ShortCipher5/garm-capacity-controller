@@ -193,10 +193,20 @@ func (s *SQLiteStore) InitializeDormantBirthGroup(ctx context.Context, lanes []D
 }
 
 func dormantBirthHistoryClear(tx *sql.Tx) error {
+	return requireUnusedBirthLedger(tx, false)
+}
+
+func requireUnusedBirthLedger(tx *sql.Tx, activated bool) error {
 	required := []string{"host_bindings", "native_domain_bindings", "broker_pool_profiles", "reservations", "inventory", "broker_grants", "broker_grant_batches", "releases"}
-	optional := []string{"tier1_active_activations", "tier1_writer_authority", "tier1_active_scope_expansions", "guarded_dir_charges",
+	optional := []string{"tier1_active_scope_expansions", "guarded_dir_charges",
 		"guarded_dir_lane_reservations", "dir_birth_native_domains", "tier1_dir_birth_promotions", "broker_grant_archives",
 		"host_binding_history_exclusions", "stock_prepared_routes", "stock_scoped_prepared_routes"}
+	if !activated {
+		optional = append(optional, "tier1_active_activations", "tier1_writer_authority")
+	} else {
+		required = append(required, "dispatches", "guarded_stock_create_intents", "guarded_stock_physical_bindings", "native_retirement_intents", "tier1_active_releases", "tier1_writer_handovers")
+		optional = append(optional, "tier1_birth_lane_operations", "guarded_dir_identity_events", "guarded_dir_grant_links")
+	}
 	for i, tables := range [][]string{required, optional} {
 		for _, table := range tables {
 			var exists bool

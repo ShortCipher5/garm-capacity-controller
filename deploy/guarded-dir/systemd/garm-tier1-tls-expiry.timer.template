@@ -1,0 +1,11 @@
+[Unit]
+Description=Review private role certificate expiry daily
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=15m
+Unit=garm-tier1-tls-expiry.service
+
+[Install]
+WantedBy=timers.target

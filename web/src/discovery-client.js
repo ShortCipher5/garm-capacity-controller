@@ -6,6 +6,7 @@
 import { ProfileResponseError } from "./profiles-client.js";
 import { runnerPlanningReviewWindow } from "./host-budget.js";
 export class DiscoveryResponseError extends Error {}
+export class EnrollmentOutcomeUnknown extends ProfileResponseError {}
 const object = (value) => value && typeof value === "object" && !Array.isArray(value);
 const integer = (value) => Number.isSafeInteger(value) && value >= 0;
 const positive = (value) => Number.isSafeInteger(value) && value > 0;
@@ -169,17 +170,17 @@ export async function enrollHost(token, request, /** @type {import("./client.js"
       signal,
     });
   } catch {
-    throw new ProfileResponseError("Enrollment outcome unknown. Refresh the snapshot before attempting another enrollment. No automatic retry was made.");
+    throw new EnrollmentOutcomeUnknown("Enrollment outcome unknown. Refresh the snapshot before attempting another enrollment. No automatic retry was made.");
   }
   if (response.status === 401) throw new ProfileResponseError("Management token rejected. The read token cannot authorize enrollment.");
   if (response.status === 403) throw new ProfileResponseError(await serverError(response, "Same origin required. This console only writes to its own admin API."));
   if (response.status === 409) throw new ProfileResponseError(await serverError(response, "Host already enrolled. Enrollment never rewrites an existing host."));
   if (response.status === 400) throw new ProfileResponseError(await serverError(response, "Invalid host enrollment. No host was enrolled."));
-  if (!response.ok) throw new ProfileResponseError(await serverError(response, "Enrollment outcome unknown. Refresh the snapshot before attempting another enrollment."));
+  if (!response.ok) throw new EnrollmentOutcomeUnknown(await serverError(response, "Enrollment outcome unknown. Refresh the snapshot before attempting another enrollment."));
   const receipt = await response.json().catch(() => null);
   if (response.status !== 201 || receipt?.enrolled !== true || receipt.name !== name ||
       receipt.review_recorded !== !!review || (review && !matchesEnrollmentReview(receipt.review, review))) {
-    throw new ProfileResponseError("The enrollment receipt did not match the reviewed server. Check the original enrollment receipt.");
+    throw new EnrollmentOutcomeUnknown("The enrollment receipt did not match the reviewed server. Check the original enrollment receipt.");
   }
 }
 

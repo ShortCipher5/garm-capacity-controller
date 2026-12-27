@@ -3,6 +3,9 @@ package brokerinput
 import (
 	"context"
 	"encoding/json"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observations"
+	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -188,7 +191,49 @@ func TestNewLaneSelectionRespectsPhysicalHostAcrossPoolTemplates(t *testing.T) {
 				view.LaneWork = []admission.LanePlanningWork{{Host: "host-a", Pool: scPoolB, WorkflowJobID: 44}}
 			}
 			definitions := map[string]int64{scRepoA + ":1": 21, scRepoA + ":2": 21, scRepoA + ":3": 21}
-			plan, _, err := SelectStockLane(view, obs, definitions, time.Now().UTC())
+			now := time.Now().UTC()
+			plan, _, err := SelectStockLane(view, obs, definitions, now)
+			var review LaneReview
+			got, _, reviewErr := SelectReviewedLane(view, obs, definitions, now, &review)
+			if reviewErr != nil || !reflect.DeepEqual(got, plan) {
+				t.Fatalf("observation changed plan %v", reviewErr)
+			}
+			events := review.Events(view, obs, definitions, map[string]int64{scRepoA: 11}, got, now)
+			if len(events) != len(tc.jobs) {
+				t.Fatalf("missing decisions %+v", events)
+			}
+			ranked, selected := 0, 0
+			for _, e := range events {
+				for _, c := range e.Decision.Candidates {
+					if c.Rank != nil {
+						ranked++
+					}
+					if c.Selected {
+						selected++
+					}
+					if tc.busy && c.Server == "host-a" && len(c.Reasons) == 0 {
+						t.Fatal("unexplained withheld host")
+					}
+				}
+			}
+			if selected != tc.want || ranked == 0 {
+				t.Fatalf("selected %d, ranked %d", selected, ranked)
+			}
+			dir := t.TempDir()
+			if e := os.Chmod(dir, 0700); e != nil {
+				t.Fatal(e)
+			}
+			if e := observations.Init(dir, "fixture", 7, 100); e != nil {
+				t.Fatal(e)
+			}
+			a, e := observations.Open(dir, "fixture", true)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer a.Close()
+			if n, e := a.Import(ctx, events); e != nil || n != len(events) {
+				t.Fatal(n, e)
+			}
 			if err != nil || len(plan.Assignments) != tc.want {
 				t.Fatalf("assignments %+v, want %d, err %v", plan.Assignments, tc.want, err)
 			}

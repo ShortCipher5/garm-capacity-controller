@@ -1,5 +1,9 @@
+import {PrivatePlan} from "./private-plan.jsx";
+import {RepositoryJourney} from "./repository-journey.jsx";
+import {checklistFields,reviewChecklist} from "./repository-journey.js";
+import {repositoryTransitions} from "./broker-policy-assistance.js";
 import {downloadHistory} from "./comparisons.js";
-import {validatePlan,savePlan,savedPlan,discardPlan,resumePlan} from "./operator-preferences.js";
+import {validatePlan,savedPlan,discardPlan,resumePlan} from "./operator-preferences.js";
 import {useRepositorySelection} from "./repository-selection.jsx";
 import React, { useEffect, useRef, useState } from "react";
 
@@ -8,7 +12,8 @@ function matchesListing(row, review) {
     field => review.repository[field] === row[field]);
 }
 
-export function RepositoryCatalog({ read }) {
+export function RepositoryCatalog({ read, scenario = undefined }) {
+  const [transitions,track]=useState([]);
   const [rows, setRows] = useState(null);
   const [selected, setSelected] = useState("");
   const [review, setReview] = useState(null);
@@ -29,11 +34,36 @@ export function RepositoryCatalog({ read }) {
     running.current = null;
   }, []);
 
+  const credential=useRef(null);
+  async function reopen(savedRows){
+    if(running.current)return "Wait for the current read.";
+    const token=credential.current.value;
+    credential.current.value="";
+    const op=new AbortController();
+    running.current=op;
+    setBusy(true);
+    setReview(null);setResume("");setSelected("");setProgress("");setPicked([]);setQuery("");
+    setPlan([]);track([]);setFailed(false);setRows(null);
+    try{
+      const listing=await read({signal:op.signal});
+      const {accepted,progress}=await reviewChecklist(savedRows,listing.repositories,read,token,op.signal);
+      if(op.signal.aborted || running.current!==op)return "Cancelled. No approvals restored.";
+      setRows(listing.repositories);
+      setPlan(accepted);track(progress);
+      return accepted.length+" accessible "+(accepted.length===1?"row":"rows")+" restored for review. Recheck unverified handoffs in Servers.";
+    }catch{
+      if(!op.signal.aborted)setFailed(true);
+      return "Unable to verify access. Saved progress remains private.";
+    }finally{
+      if(running.current===op){running.current=null;setBusy(false);}
+    }
+  }
+
   async function restore(file=null){
     if(running.current)return;
     const op=new AbortController();
     running.current=op;
-    setBusy(true);setPicked([]);setProgress("");setPlan([]);setReview(null);setRows(null);setSelected("");setQuery("");setFailed(false);
+    track([]);setBusy(true);setPicked([]);setProgress("");setPlan([]);setReview(null);setRows(null);setSelected("");setQuery("");setFailed(false);
     try{
       if(file&&file.size>250000)throw Error();
       const plan=file?validatePlan(JSON.parse(await file.text())):savedPlan();
@@ -66,7 +96,7 @@ export function RepositoryCatalog({ read }) {
       setResume("");
       setPicked([]);
       setQuery("");
-      setPlan([]);
+      setPlan([]);track([]);
       setRows(null);
       setSelected("");
     }
@@ -76,7 +106,9 @@ export function RepositoryCatalog({ read }) {
         const blocked = [];
         for (const row of picked) {
           setProgress("Checking "+(accepted.length+blocked.length+1)+" of "+picked.length+"…");
-          const result = await read({id:row.id, signal:controller.signal});
+          let result;
+          try{result=await read({id:row.id, signal:controller.signal});}
+          catch{if(controller.signal.aborted)return;blocked.push(row.owner+"/"+row.name);continue;}
           if (running.current !== controller || controller.signal.aborted) return;
           if (!matchesListing(row, result) || result.disabled || result.archived) blocked.push(row.owner+"/"+row.name);
           else accepted.push(result.repository);
@@ -89,7 +121,11 @@ export function RepositoryCatalog({ read }) {
       }
       const result = await read({id, signal: controller.signal});
       if (running.current !== controller || controller.signal.aborted) return;
-      if (id === undefined) setRows(result.repositories);
+      if (id === undefined) {
+        setRows(result.repositories);
+        track(repositoryTransitions(plan,result.repositories).filter(c=>c.state!=="unchanged")
+          .map(c=>({...c,origin:plan.find(row=>row.id===c.id)})));
+      }
       else {
         if (!matchesListing(rows?.find(row=>row.id===id), result) || result.archived || result.disabled) {
           setPlan(previous => previous.filter(row => row.id !== id));
@@ -100,7 +136,7 @@ export function RepositoryCatalog({ read }) {
       if (running.current === controller && !controller.signal.aborted) {
         setProgress("");
         setFailed(true);
-        setPlan([]);
+        setPlan(previous=>previous.filter(row=>id!==undefined && row.id!==id));
       }
     } finally {
       if (running.current === controller) {
@@ -117,12 +153,14 @@ export function RepositoryCatalog({ read }) {
     <button type="button" className="secondary" disabled={busy} onClick={() => void request(undefined)}>
       {rows === null ? "Load repository catalog" : "Refresh repository catalog"}
     </button>
-    <details><summary>Save or resume onboarding</summary>
-      <p>Private browser only. Save identity fingerprints and previous link progress for seven days on this origin. Anyone with access to this browser and catalog can resume. No approvals or credentials are saved.</p>
-      <button disabled={!plan.length||busy} onClick={async()=>{
-        try{await savePlan(plan);setSaved(savedPlan());setResume("Saved this selection. Recheck access when resuming.");}
-        catch{setResume("Storage unavailable. Continue in this tab.");}
-      }}>Save local checklist</button>
+    <p>Keep an encrypted seven-day checklist on a private browser. Resume replaces this selection and checks App access separately for each row.</p>
+    <p>Saving again keeps previous handoff references for unchanged identities, including links that still need verification. Only a fresh status read can verify a link.</p>
+    <label>Optional handoff management token for fresh status checks on resume
+      <input type="password" autoComplete="off" ref={credential} disabled={busy}/>
+    </label>
+    <PrivatePlan kind="onboarding" disabled={busy} selection={checklistFields(plan,transitions)} onResume={reopen}/>
+    <details><summary>Older checklist fingerprints</summary>
+      <p>Legacy files recover possible matches only. Review each row again and discard older browser copies.</p>
       <label>Review a private checklist file <input type="file" accept=".json" disabled={busy} onChange={e=>{
         const file=e.target.files[0];e.target.value="";if(file)void restore(file);
       }}/></label>
@@ -140,6 +178,17 @@ export function RepositoryCatalog({ read }) {
       setProgress("Read cancelled. No new selections added.");
     }}>Cancel read</button>}
     {failed && <p role="alert">GitHub repository information is unavailable. No changes were made. Check the installation, selected access and gateway pins, then reload the catalog.</p>}
+    {rows&&transitions.length>0&&<section aria-label="Changed repository identities">
+      <h3>Progress since the prior checklist</h3>
+      {transitions.map(row=><article key={row.id}>
+        <strong>Original repository {row.id} · {row.state}</strong> · {row.linked?"previously linked":"link unverified"}
+        {row.state==="renamed"? " Review the new name and original UUID." :
+          !plan.some(p=>p.id===row.id)?" Ask the App owner to check current access and the registration operator to review outstanding work.":""}
+        {!plan.some(p=>p.id===row.id)&&<button type="button" disabled={busy} onClick={()=>track(transitions.filter(r=>r.id!==row.id))}>Exclude {row.id} from next saved checklist</button>}
+        {row.linked && row.state!=="registration verified again"&&<RepositoryJourney row={row.origin} scenario={scenario} historical/>}
+      </article>)}
+      <p>Current App selection grants no authority to change original jobs. Review the <a href="#garm-management">original registration and drain status</a> before withdrawal.</p>
+    </section>}
     {rows?.length === 0 && <p role="status">No repositories were observed in the configured installation. Check the repository selection in GitHub.</p>}
     {rows?.length > 0 && <>
       <p role="status">{rows.length} repositories observed. Review reads the selected repository again.</p>
@@ -186,12 +235,13 @@ export function RepositoryCatalog({ read }) {
     </div>}
     {plan.length > 0 && <section aria-label="Repository onboarding checklist">
       <h3>Onboarding checklist ({plan.length})</h3>
-      <p>Review another repository to add it here. This temporary list clears on catalog reload, read failure or disconnect. Recheck access before commissioning each repository.</p>
+      <p>Review another repository to add it here. Catalog reload and disconnect clear this list. A failed row check removes only that row. Recheck access before commissioning each repository.</p>
       <ul>{plan.map(row => <li key={row.id}>
         <strong>{row.owner}/{row.name}</strong> · GitHub repository {row.id} · owner {row.owner_id}{" "}
         {row.registration ? <>· Verified GARM registration <code>{row.registration}</code>{" "}</> : "· Awaiting verified registration "}
+        <RepositoryJourney row={row} scenario={scenario}/>
         <button type="button" disabled={busy} onClick={()=>{setSelected(row.id);void request(row.id);}}>Recheck {row.name}</button>
-        <button type="button" className="quiet" disabled={busy} onClick={() => setPlan(plan.filter(item => item.id !== row.id))}>Remove {row.name} from checklist</button>
+        <button type="button" className="quiet" disabled={busy} onClick={() => {setPlan(plan.filter(item => item.id !== row.id));track(transitions.filter(item=>item.id!==row.id));}}>Remove {row.name} from checklist</button>
       </li>)}</ul>
       <ol>
         <li>Verify each registration in stock GARM or register it there with the approved GARM credential. Keep its returned UUID separate from the GitHub ID.</li>

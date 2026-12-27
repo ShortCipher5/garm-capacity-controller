@@ -31,6 +31,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativebundle"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeplanning"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeregistration"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observations"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/onboarding"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/overheadrefresh"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/retirement"
@@ -45,6 +46,11 @@ type Allocation struct {
 	Allocated admission.Resources `json:"allocated"`
 }
 type Host struct {
+	FairUseParent             string                `json:"fair_use_parent,omitempty"`
+	FairUseOverride           bool                  `json:"fair_use_override,omitempty"`
+	FairUse                   *admission.FairUse    `json:"fair_use,omitempty"`
+	FairStatus                *admission.FairStatus `json:"fair_status,omitempty"`
+	WriterRollout             string                `json:"writer_rollout,omitempty"`
 	BackendBindingStatus      string                `json:"backend_binding_status"`
 	MonitoringBindingSequence int64                 `json:"monitoring_binding_sequence,omitempty"`
 	Drain                     retirement.Assessment `json:"drain_assessment"`
@@ -78,6 +84,10 @@ type Event struct {
 	At         time.Time `json:"at"`
 }
 type Overview struct {
+	FairUseTemplates map[string]admission.FairUse `json:"fair_use_templates,omitempty"`
+
+	ObservationsAvailable        bool                    `json:"observations_available,omitempty"`
+	Incidents                    *IncidentReport         `json:"incidents,omitempty"`
 	FleetSummary                 *admission.FleetSummary `json:"fleet_summary,omitempty"`
 	FleetConsole                 *FleetConsoleCapability `json:"fleet_console,omitempty"`
 	FleetPolicyGeneration        uint64                  `json:"fleet_policy_generation,omitempty"`
@@ -107,8 +117,11 @@ type Overview struct {
 	Events                       []Event                 `json:"events"`
 }
 type Handler struct {
+	observations                *observations.Archive
+	incidents                   *IncidentMonitor
 	fleetPolicyGeneration       uint64
 	fleetConsole                *FleetConsoleCapability
+	writerRollout               func(context.Context) map[string]string
 	repositoryIdentityReader    repositoryIdentityReader
 	repositoryRemoval           RepositoryRemovalBackend
 	incusSetup                  *setupHandler
@@ -219,7 +232,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// History and selected stock-pool GET handlers validate their exact query parameters.
 	// Credentials are never accepted in URLs.
 	stockPoolRecipe := strings.HasPrefix(r.URL.Path, "/admin/api/v1/garm/repository-lifecycle/") && strings.HasPrefix(r.URL.RawQuery, "pool_recipe_id=")
-	if r.URL.RawQuery != "" && !((usagePath || fleetHistoryPath || stockPoolRecipe) && r.Method == http.MethodGet) {
+	if r.URL.RawQuery != "" && !((usagePath || fleetHistoryPath || stockPoolRecipe || r.URL.Path == observationPath) && r.Method == http.MethodGet) {
 		fail(http.StatusBadRequest)
 		return
 	}
@@ -428,6 +441,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveUsage(w, r)
 		return
 	}
+	if r.URL.Path == observationPath {
+		h.serveObservations(w, r)
+		return
+	}
 	if fleetHistoryPath {
 		h.serveFleetObservations(w, r)
 		return
@@ -466,6 +483,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		view.FleetSummary = snapshot.FleetSummary
 		view.FleetPolicyGeneration = h.fleetPolicyGeneration
 		view.FleetConsole = h.fleetConsole
+		if h.writerRollout != nil {
+			modes := h.writerRollout(r.Context())
+			for i, host := range view.Hosts {
+				view.Hosts[i].WriterRollout = modes[host.ID]
+			}
+		}
 		view.ManagementEnabled = h.management
 		view.GarmManagementAvailable = h.garm != nil
 		view.StockRepositoryHandoffIDs = h.commissionedRepositoryIDs("")
@@ -474,10 +497,24 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		view.RepositoryCatalogAvailable = h.repositoryCatalog != nil
 		view.OnboardingPreflightAvailable = h.onboarding != nil
+		view.ObservationsAvailable = h.observations != nil
 		view.CIHealthAvailable = h.ciHealth.Load() != nil
 		view.CIHealthSizingAvailable = h.ciSizing.Load() != nil
 		h.attachRunnerDiskHealth(&view)
+		if h.incidents != nil {
+			w.Header().Set("X-GARM-Incident-Evaluator", "writer")
+			r := h.incidents.Report()
+			view.Incidents = &r
+		}
 		data, err := json.Marshal(view)
+		if view.Incidents != nil && len(data) > 2<<20 {
+			view.Incidents.Samples = nil
+			data, err = json.Marshal(view)
+			if len(data) > 2<<20 {
+				view.Incidents = nil
+				data, err = json.Marshal(view)
+			}
+		}
 		if err != nil || len(data) > 2<<20 {
 			fail(http.StatusServiceUnavailable)
 			return
@@ -546,7 +583,7 @@ func overview(state admission.SQLiteSnapshot, provision bool, now time.Time) (Ov
 	if err != nil {
 		return Overview{}, err
 	}
-	result := Overview{NonPoolOverhead: overhead, ExecutionPlanCount: state.ExecutionPlanCount, UnplannedReservationCount: state.UnplannedReservationCount, LegacySourcePreparationCount: state.LegacySourcePreparationCount, PolicyRevision: admission.PolicyRevision(state.Config), Mode: "experimental-ledger", Provisioning: provision, Ready: state.Ready, Epoch: state.Epoch, At: now, Global: Allocation{state.Config.Global, state.Allocated.Global}, Hosts: []Host{}, Pools: []Pool{}, States: map[string]int{}, Events: []Event{}}
+	result := Overview{FairUseTemplates: state.Config.FairUseTemplates, NonPoolOverhead: overhead, ExecutionPlanCount: state.ExecutionPlanCount, UnplannedReservationCount: state.UnplannedReservationCount, LegacySourcePreparationCount: state.LegacySourcePreparationCount, PolicyRevision: admission.PolicyRevision(state.Config), Mode: "experimental-ledger", Provisioning: provision, Ready: state.Ready, Epoch: state.Epoch, At: now, Global: Allocation{state.Config.Global, state.Allocated.Global}, Hosts: []Host{}, Pools: []Pool{}, States: map[string]int{}, Events: []Event{}}
 	result.GuardedInventoryHold = state.GuardedInventoryHold
 	for id, host := range state.Config.Hosts {
 		drain, err := retirement.Assess(state, id, now)
@@ -571,7 +608,15 @@ func overview(state admission.SQLiteSnapshot, provision bool, now time.Time) (Ov
 		if counts, ok := state.HostRunnerStates[id]; ok {
 			runnerStates = &counts
 		}
-		result.Hosts = append(result.Hosts, Host{BackendBindingStatus: bindingStatus, MonitoringBindingSequence: monitorSequence, Drain: drain, ID: id, Mode: host.Mode, Healthy: host.Healthy, Fresh: fresh, ObservationValidUntil: validUntil, ObservedAt: host.ObservedAt, AdmissionPaused: bindingStatus != "bound_observation" || !provision || !state.Ready || host.Mode != "enabled" || !host.Healthy || !fresh, CPUCapMillis: host.CPUCapMillis, Detected: host.Detected, Metadata: host.Metadata, RunnerStates: runnerStates, Allocation: Allocation{host.Budget, state.Allocated.Hosts[id]}})
+		var fair *admission.FairStatus
+		if host.FairUse != nil {
+			status, ok := state.FairUse[id]
+			if !ok {
+				status = host.FairUse.ApplyMode(admission.FairStatus{Held: true, Reason: "Resource policy evidence unavailable"})
+			}
+			fair = &status
+		}
+		result.Hosts = append(result.Hosts, Host{FairUseParent: host.FairUseParent, FairUseOverride: host.FairUseOverride, FairUse: host.FairUse, FairStatus: fair, BackendBindingStatus: bindingStatus, MonitoringBindingSequence: monitorSequence, Drain: drain, ID: id, Mode: host.Mode, Healthy: host.Healthy, Fresh: fresh, ObservationValidUntil: validUntil, ObservedAt: host.ObservedAt, AdmissionPaused: fair != nil && fair.Held || bindingStatus != "bound_observation" || !provision || !state.Ready || host.Mode != "enabled" || !host.Healthy || !fresh, CPUCapMillis: host.CPUCapMillis, Detected: host.Detected, Metadata: host.Metadata, RunnerStates: runnerStates, Allocation: Allocation{host.Budget, state.Allocated.Hosts[id]}})
 	}
 	sort.Slice(result.Hosts, func(i, j int) bool { return result.Hosts[i].ID < result.Hosts[j].ID })
 	for id, pool := range state.Config.Pools {
@@ -612,4 +657,10 @@ func backendBindingStatus(state admission.SQLiteSnapshot, host string) string {
 		return "bound_observation"
 	}
 	return "unbound"
+}
+
+// SetWriterRollout installs a read-only source before the listener starts.
+// Only hosts already in the authorized overview receive a status.
+func (h *Handler) SetWriterRollout(read func(context.Context) map[string]string) {
+	h.writerRollout = read
 }

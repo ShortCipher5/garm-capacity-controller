@@ -1,6 +1,21 @@
 # Everyday fleet operations
 
+The [integrated review](daily-review/README.md#integrated-review) adds planner candidates, retained lifecycle events, measurement coverage and closed residency costs. Follow the [current operator workflow](operator-handbook.md#investigate-a-waiting-or-expensive-job) and [upgrade notes](fleet-observations.md).
+
+Follow-up review of the writer journal, queue matching, history intervals and resumable plans is in [the issue ledger](roadmap-938.md). The operator handbook covers the opt-in writer configuration. The standalone monitor remains available.
+
 Use a private browser. The gateway manages setup. The active writer owns placements. Confirm the console role and revision before acting. See the [operator handbook](operator-handbook.md) for GitHub App setup, Incus enrollment, limits and activation.
+
+## Follow a delayed job
+
+Choose **Investigate oldest** or **Investigate job** on a queued row. Check
+the attempt, decision time and recorded route before following the role
+link. Use **Return to workflow review** and **Return to filtered queue**
+to keep the current phase. If the original disappears, refresh the feeds
+and reconcile the original separately. In Continuity, export selected items
+for a private comparison on an independently authenticated console. Read the
+[synthetic timing and keyboard review](console-review/interactive.md) for
+the scope of this workflow.
 
 ## Start a shift
 

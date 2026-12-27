@@ -4,6 +4,7 @@ package tier1writer
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"maps"
 	"net/http"
@@ -23,6 +24,12 @@ const (
 	RouteGuardedDirLaneReserve   = "/v1/tier1/dir/lane-reserve"
 	RouteGuardedDirLaneRelease   = "/v1/tier1/dir/lane-release"
 )
+
+// ErrSuccessorAdmissionRequired is a refusal of this reserve call only.
+// It never proves resource absence or authorizes dropping an older attempt.
+var ErrSuccessorAdmissionRequired = errors.New("successor requires full host admission")
+
+const successorAdmissionCode = "successor_admission_required"
 
 type GuardedDirLaneReserveRequest struct {
 	BackingBytes     uint64    `json:"backing_bytes,omitempty"`
@@ -64,8 +71,20 @@ func (s *Server) serveDirLaneReserve(w http.ResponseWriter, r *http.Request, pee
 	template, ok := s.dirLaneTemplates[laneTemplateKey{in.Reservation.Host, in.Reservation.Pool}]
 	s.mu.Unlock()
 	if !ok || template.Route.Allocation.GroupID != in.Reservation.GroupID || template.Route.Allocation.Controller != in.Reservation.Controller || template.Rollout == nil || template.RepositoryNumericID != in.Reservation.RepositoryNumericID ||
-		!slices.Contains(template.AllowedWorkflowIDs, in.Reservation.WorkflowDefinitionID) ||
-		template.Rollout.AuthorizeAdmission(in.Reservation.Host, in.Reservation.RepositoryNumericID, []int64{in.Reservation.WorkflowDefinitionID}) != nil {
+		!slices.Contains(template.AllowedWorkflowIDs, in.Reservation.WorkflowDefinitionID) {
+		failed("dir_held")
+		return
+	}
+	prospective := template.Rollout.AdmittedHosts[in.Reservation.Host].ProspectiveBirth
+	a := in.Reservation
+	wf := []int64{a.WorkflowDefinitionID}
+	if prospective {
+		if role != admission.Tier1RoleBirth || a.RequestKey == "" ||
+			template.Rollout.AuthorizeProspectiveBirth(a.Host, a.RepositoryNumericID, wf) != nil {
+			failed("dir_held")
+			return
+		}
+	} else if template.Rollout.AuthorizeAdmission(a.Host, a.RepositoryNumericID, wf) != nil {
 		failed("dir_held")
 		return
 	}
@@ -76,23 +95,63 @@ func (s *Server) serveDirLaneReserve(w http.ResponseWriter, r *http.Request, pee
 	env.ExpectedSequence = in.PlanningSequence
 	fence := admission.DirLanePlanFence{Until: in.PlanUntil, WaitOnly: in.WaitOnly, BackingBytes: in.BackingBytes}
 	if role == admission.Tier1RoleBirth {
-		act, _, err := s.store.LookupTier1Activation(r.Context())
+		act, current, err := s.store.LookupTier1Activation(r.Context())
 		a := in.Reservation
 		if err != nil || !act.Spec.AuthorizesLanePeer(a.Host, a.Pool, peer) || in.PlanningSequence == 0 {
 			failed("dir_held")
 			return
 		}
 		b, pending := act.Spec.PendingBirthScope(a.Pool)
-		if pending || act.Spec.ConcurrentDirPools {
+		if prospective && a.Epoch != 1 {
+			// A promoted original is not standing authorization. Distinguish a
+			// clean policy wait only for the pinned peer and a new operation.
+			// Errors, collisions and ambiguous replays retain the generic hold.
+			scope, ok := act.Spec.CommissionedBirthScope(a.Pool)
+			key := admission.DirLaneIdentity{Controller: a.Controller, GroupID: a.GroupID, Host: a.Host, Epoch: a.Epoch}
+			if act.Spec.ConcurrentDirPools {
+				key.Pool = a.Pool
+			}
+			expected := key.AllocationID()
+			if in.WaitOnly {
+				expected = admission.DirLaneWaitKey(expected, a.RepositoryNumericID, a.WorkflowJobID)
+			}
+			if !pending && ok && a.Epoch > 1 && scope.BirthClientLeaf == peer &&
+				current.Status == "active" && !current.GrantsPaused && current.Generation == in.Generation &&
+				key.Digest() == a.LaneID && expected == a.RequestKey && scope.Scope.Controller == a.Controller && scope.Scope.GroupID == a.GroupID &&
+				scope.Scope.Host == a.Host && scope.Scope.RepositoryNumericID == a.RepositoryNumericID {
+				_, committed, lookupErr := s.store.LookupActiveTier1Operation(r.Context(), env.OperationID, env.Generation, role, peer, "reserve_guarded_dir_lane", digest)
+				if lookupErr == nil && !committed {
+					if _, rowErr := s.store.LookupDirLaneReservation(r.Context(), a.RequestKey); errors.Is(rowErr, sql.ErrNoRows) {
+						failed(successorAdmissionCode)
+						return
+					}
+				}
+			}
+			failed("dir_held")
+			return
+		}
+		if pending || act.Spec.ConcurrentDirPools || prospective {
 			if !pending {
 				b, _ = act.Spec.CommissionedBirthScope(a.Pool)
+			}
+			birthKey := b.Scope.RequestKey
+			if in.WaitOnly {
+				birthKey = admission.DirLaneWaitKey(birthKey, a.RepositoryNumericID, a.WorkflowJobID)
+			}
+			if prospective && (birthKey != a.RequestKey || b.Scope.Host != a.Host ||
+				b.Scope.PoolID != a.Pool || b.Scope.Controller != a.Controller || b.Scope.GroupID != a.GroupID ||
+				b.Scope.RepositoryNumericID != a.RepositoryNumericID) {
+				failed("dir_held")
+				return
 			}
 			if b.BirthClientLeaf != peer {
 				failed("dir_held")
 				return
 			}
 			_, committed, err := s.store.LookupActiveTier1Operation(r.Context(), env.OperationID, env.Generation, role, peer, "reserve_guarded_dir_lane", digest)
-			if err != nil {
+			// Once promoted, a prospective host can only recover the exact
+			// original committed reply. New capacity needs full admission.
+			if err != nil || prospective && !pending && !committed {
 				failed("dir_held")
 				return
 			}

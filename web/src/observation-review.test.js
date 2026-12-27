@@ -1,0 +1,164 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  jobEvidence,
+  fitReview,
+  residency,
+  archiveTrace,
+} from "./observation-review.js";
+import { model } from "./history-replay.js";
+const base = Date.parse("2026-04-14T10:00:00Z");
+const at = (n) => new Date(base + n * 1000).toISOString();
+const size = {
+  cpu_millis: 2000,
+  memory_bytes: 4000,
+  disk_bytes: 5000,
+  runners: 1,
+};
+function run(i) {
+  const event = (kind, n, extras = {}) => ({
+    repository: "r",
+    workflow: "w",
+    run_id: String(i),
+    attempt: 1,
+    job_id: String(i),
+    server: "h",
+    profile: "heavy",
+    profile_revision: "2",
+    group: "build",
+    request_id: "req" + i,
+    logical_job: "unit",
+    revision: "v1",
+    matrix: "a",
+    kind,
+    confidence: "provider",
+    occurred_at: at(200 * i + n),
+    ...extras,
+  });
+  return [
+    event("queued", -40),
+    event("decision", -20, {
+      decision: {
+        policy_revision: "p",
+        candidates: [
+          { eligible: true, server: "h", profile: "heavy", capacity: size },
+        ],
+      },
+    }),
+    event("reserved", -10, { resources: size }),
+    event("execution_started", 0),
+    event("completed", 100, { result: "success" }),
+    ...Array.from({ length: 11 }, (_, j) =>
+      event("sample", j * 10, {
+        sample: { cpu_millis: 100, memory_bytes: 200, disk_bytes: 300 },
+      }),
+    ),
+  ];
+}
+test("late observations, ambiguous phases and inferred events never fabricate intervals", () => {
+  const rows = run(1).reverse();
+  const job = jobEvidence(rows)[0];
+  assert.equal(job.wait, 40);
+  assert.equal(job.duration, 100);
+  const points = rows.filter((e) => e.sample);
+  points.forEach((e, i) => (e.sample.cpu_seconds = i));
+  assert.equal(jobEvidence(rows)[0].stats.cpu_seconds.delta, undefined);
+  points.forEach((e, i) => (e.sample.cpu_seconds = 10 - i));
+  assert.equal(jobEvidence(rows)[0].stats.cpu_seconds.delta, 10);
+  assert.equal(job.startup, undefined);
+  assert.equal(
+    jobEvidence([...rows, { ...rows.at(-1), confidence: "inferred" }])[0].wait,
+    40,
+  );
+  assert.equal(jobEvidence([...rows, rows.at(-1)])[0].wait, undefined);
+  assert.equal(
+    jobEvidence([...rows, { ...rows[0], attempt: 2 }])[0].duration,
+    undefined,
+  );
+});
+test("fit requires independent comparable jobs, complete counters and no outlier or change", () => {
+  const jobs = jobEvidence(Array.from({ length: 6 }, (_, i) => run(i)).flat());
+  const limits = [500, 500, 500];
+  assert.match(fitReview(jobs, limits), /Held-out peaks fit/);
+  assert.match(fitReview([...jobs, jobs[0]], limits), /independent/);
+  jobs[0].stats.cpu_millis.peak = 180;
+  assert.match(fitReview(jobs, limits), /changed/);
+  jobs[1].adequate = false;
+  assert.match(fitReview(jobs, limits), /complete/);
+});
+test("closed residency is priced once and overlap refuses attribution", () => {
+  const events = run(1);
+  const held = {
+    kind: "held",
+    server: "h",
+    occurred_at: at(50),
+    until: at(150),
+    request_id: "req1",
+  };
+  const result = residency([...events, held], "h", 1, 1, "864", base + 400000);
+  assert.equal(result.ledger.length, 2);
+  assert.equal(result.residual, 86200);
+  assert.ok(
+    residency(
+      [...events, { ...held, until: at(201) }],
+      "h",
+      1,
+      1,
+      "864",
+      base + 400000,
+    ).conflict,
+  );
+});
+test("recorded eligibility, withdrawal, capacity growth and membership exclusion", () => {
+  const { trace, machines } = archiveTrace(jobEvidence(run(1)), "build", "p");
+  const opt = { cap: 1, groupCap: 2, machines, weighted: true };
+  assert.equal(model(trace, machines[0], opt).completed, 1);
+  assert.equal(
+    model(trace, machines[0], { ...opt, withdrawn: [0] }).unserved,
+    1,
+  );
+  assert.equal(
+    model(trace, machines[0], { ...opt, withdrawn: [0], clone: true })
+      .completed,
+    1,
+  );
+  assert.equal(
+    model([{ ...trace[0], routes: [] }], machines[0], opt).unserved,
+    1,
+  );
+});
+import { occupancyHours, cleanupEvidence } from "./observation-review.js";
+test("held and prepared residency require closed originals and cleanup is scoped", () => {
+  const held = {
+    request_id: "req1",
+    server: "h",
+    repository: "r",
+    pool: "p",
+    kind: "held",
+    occurred_at: at(210),
+    until: at(240),
+  };
+  const [row] = occupancyHours([...run(1), held]);
+  assert.equal(row.hours, 30 / 3600);
+  assert.equal(row.usage[0], (2 * 30) / 3600);
+  assert.equal(occupancyHours([held, held])[0].hours, undefined);
+  const withdrawal = { ...held, kind: "withdrawn" },
+    proof = {
+      ...held,
+      kind: "cleanup_verified",
+      confidence: "provider",
+      occurred_at: at(250),
+    };
+  for (const mismatch of [
+    { server: "b" },
+    { pool: "q" },
+    { synthetic: true },
+    { confidence: "inferred" },
+    { occurred_at: at(110) },
+  ])
+    assert.equal(
+      cleanupEvidence([withdrawal, { ...proof, ...mismatch }])[0].verified,
+      undefined,
+    );
+  assert.equal(cleanupEvidence([withdrawal, proof])[0].verified, proof);
+});

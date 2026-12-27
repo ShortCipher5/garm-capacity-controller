@@ -39,6 +39,8 @@ test("initial application renders login without an authenticated snapshot", asyn
     const dashboard = renderToStaticMarkup(
       React.createElement(Dashboard, { data }),
     );
+    assert.match(dashboard, /Management console · local · revision unknown/);
+    assert.match(dashboard, /Snapshot revision unknown/);
     const placement = renderToStaticMarkup(React.createElement(Dashboard, { data: { ...data, pools: [{id:"pool-a", hosts:["missing-host"], budget:resources, allocated:resources}] } }));
     assert.match(placement, /0 host gates not paused · 0 paused · 1 unavailable in this snapshot/);
     assert.match(placement, /not live health, available budget, pool admission or a permission to provision/);

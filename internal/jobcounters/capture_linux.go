@@ -358,3 +358,43 @@ func capture(ctx context.Context, device string, read func(string) (string, erro
 	}
 	return p, nil
 }
+
+// ReadGuestRisk reads throttle counters at the Incus guest limit, one level
+// above its delegated payload. A slice's unrelated throttling must never be
+// added here. The caller holds the original payload and verifies its quota
+// and running identity on both sides of the observation.
+func ReadGuestRisk(ctx context.Context, payload *os.File, inode uint64) (RiskCounters, error) {
+	if ctx == nil || ctx.Err() != nil || payload == nil || inode == 0 {
+		return RiskCounters{}, ErrUnverified
+	}
+	conn, err := payload.SyscallConn()
+	if err != nil {
+		return RiskCounters{}, ErrUnverified
+	}
+	var group *os.File
+	err = conn.Control(func(fd uintptr) {
+		var fs unix.Statfs_t
+		var st, child unix.Stat_t
+		if unix.Fstatfs(int(fd), &fs) != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC ||
+			unix.Fstat(int(fd), &st) != nil || st.Ino != inode || st.Nlink == 0 {
+			return
+		}
+		n, e := unix.Openat(int(fd), "..", unix.O_DIRECTORY|unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if e != nil {
+			return
+		}
+		if unix.Fstatat(n, "payload", &child, unix.AT_SYMLINK_NOFOLLOW) != nil || child.Dev != st.Dev || child.Ino != st.Ino {
+			unix.Close(n)
+			return
+		}
+		group = os.NewFile(uintptr(n), "incus-guest-limit")
+	})
+	if group == nil {
+		return RiskCounters{}, ErrUnverified
+	}
+	defer group.Close()
+	if err != nil {
+		return RiskCounters{}, ErrUnverified
+	}
+	return ReadRisk(ctx, group)
+}

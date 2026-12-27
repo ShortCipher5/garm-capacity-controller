@@ -164,7 +164,16 @@ func TestUnattendedQueueRequiresApprovedGitHubParentRun(t *testing.T) {
 }
 
 func TestUnattendedTwoHostThreeJobTurnover(t *testing.T) {
-	exerciseTwoHostThreeJobTurnover(t, tier1writer.NewUnattendedFixture(t))
+	exerciseTwoHostTurnover(t, tier1writer.NewUnattendedFixture(t), 3)
+}
+
+func TestFirstBirthRolloutStartsWithoutFullHostAdmission(t *testing.T) {
+	x := tier1writer.NewBirthOnlyRolloutFixture(t, func(controller, group, host string) string {
+		return (laneprovision.LaneKey{Controller: controller, GroupID: group, Host: host, Epoch: 1}).AllocationID()
+	})
+	// Exercise both originals without supplying full host eligibility at any
+	// point, including after writer restart, grant, launch and retirement.
+	exerciseTwoHostTurnover(t, x, 2)
 }
 
 func TestFirstCommissionedTwoHostThreeJobTurnover(t *testing.T) {
@@ -185,7 +194,7 @@ func TestFirstCommissionedTwoHostThreeJobTurnover(t *testing.T) {
 			t.Fatalf("pre-existing host allocation on %s: routes=%d allocations=%d err=%v", h.Spec.Host, len(routes), h.AllocationCount(), err)
 		}
 	}
-	receipts := exerciseTwoHostThreeJobTurnover(t, x)
+	receipts := exerciseTwoHostTurnover(t, x, 3)
 	promoted, _, err := x.Server.Store().LookupTier1Activation(t.Context())
 	if err != nil || promoted.PayloadHash != original.PayloadHash || len(promoted.Spec.Owners) != 2 || len(promoted.Spec.Scopes) != 2 {
 		t.Fatalf("expected two promoted hosts with original activation, owners=%d scopes=%d err=%v", len(promoted.Spec.Owners), len(promoted.Spec.Scopes), err)
@@ -193,7 +202,7 @@ func TestFirstCommissionedTwoHostThreeJobTurnover(t *testing.T) {
 	checkTurnoverWitness(t, x, receipts)
 }
 
-func exerciseTwoHostThreeJobTurnover(t *testing.T, x *tier1writer.UnattendedFixture) []tier1writer.GatewayDeleteResponse {
+func exerciseTwoHostTurnover(t *testing.T, x *tier1writer.UnattendedFixture, jobs int) []tier1writer.GatewayDeleteResponse {
 	t.Helper()
 	roots := []string{t.TempDir(), t.TempDir()}
 	daemons := make([]unattendedDaemon, 2)
@@ -221,7 +230,7 @@ func exerciseTwoHostThreeJobTurnover(t *testing.T, x *tier1writer.UnattendedFixt
 	names := []string{"runner-original", "runner-successor", "runner-third"}
 	hosts := []int{0, 1, 0}
 	runnerIDs := []int64{123, 456, 789}
-	for i, host := range hosts {
+	for i, host := range hosts[:jobs] {
 		job := int64(91 + i)
 		x.Queue(host, job)
 		d := daemons[host]
@@ -241,13 +250,16 @@ func exerciseTwoHostThreeJobTurnover(t *testing.T, x *tier1writer.UnattendedFixt
 		// Both local daemons observe both repositories. Poll the other host first.
 		order := []int{1 - host, host}
 		var selected []laneprovision.LaneKey
+		var reports []laneprovision.DriveReport
 		for _, idx := range order {
-			if r := daemons[idx].drive(t); r.Ready != nil {
+			r := daemons[idx].drive(t)
+			reports = append(reports, r)
+			if r.Ready != nil {
 				selected = append(selected, *r.Ready)
 			}
 		}
 		if len(selected) != 1 || selected[0].Host != x.Hosts[host].Spec.Host {
-			t.Fatalf("job %d selected lanes %+v", job, selected)
+			t.Fatalf("job %d selected lanes %+v, reports %+v", job, selected, reports)
 		}
 
 		rows, err := x.Server.Store().ReadDirLaneReservations(t.Context(), x.Group)
@@ -268,6 +280,35 @@ func exerciseTwoHostThreeJobTurnover(t *testing.T, x *tier1writer.UnattendedFixt
 			}
 		}
 
+		h := x.Hosts[host]
+		policy := h.Template.Rollout.AdmittedHosts[h.Spec.Host]
+		if policy.ProspectiveBirth {
+			proved := false
+			for _, route := range x.Server.GuardedDirRoutes() {
+				if route.Allocation.Host != h.Spec.Host {
+					continue
+				}
+				proved = true
+				verify := x.Server.Store().VerifyPromotedDirBirthRoute
+				if err := verify(t.Context(), route, policy.OnboardingConfigSHA256, h.Numeric); err != nil {
+					t.Fatalf("exact promoted route was not authorized: %v", err)
+				}
+				if verify(t.Context(), route, strings.Repeat("f", 64), h.Numeric) == nil {
+					t.Fatal("promotion authorized a changed onboarding pin")
+				}
+				if verify(t.Context(), route, policy.OnboardingConfigSHA256, x.Hosts[1-host].Numeric) == nil {
+					t.Fatal("promotion authorized a different repository")
+				}
+				route.FreeFloor++
+				if verify(t.Context(), route, policy.OnboardingConfigSHA256, h.Numeric) == nil {
+					t.Fatal("promotion authorized a modified route")
+				}
+			}
+			if !proved {
+				t.Fatal("first birth did not attach a proven route")
+			}
+		}
+
 		issueQueuedLaneGrant(t, x)
 		_, retire := x.StartJob(host, job, names[i], runnerIDs[i])
 		retire(false)
@@ -275,7 +316,7 @@ func exerciseTwoHostThreeJobTurnover(t *testing.T, x *tier1writer.UnattendedFixt
 		if err != nil || rows[i].State != "consumed" {
 			t.Fatalf("lost retirement charge: %+v %v", rows, err)
 		}
-		if i < 2 {
+		if i+1 < jobs {
 			next := hosts[i+1]
 			before := x.Hosts[next].AllocationCount()
 			if host == 0 {
@@ -309,17 +350,19 @@ func exerciseTwoHostThreeJobTurnover(t *testing.T, x *tier1writer.UnattendedFixt
 				t.Fatal(err)
 			}
 		}
-		if i == 1 {
+		if i == 1 && jobs == 3 {
 			if err := os.WriteFile(daemons[0].cfg.Hosts[0].OnboardedMarker, []byte("commissioned"), 0600); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
 	state, err := x.Server.Store().ReadBrokerGrantState(t.Context())
-	if err != nil || state.Allocated.Global.Runners != 0 || x.Hosts[0].AllocationCount() != 2 || x.Hosts[1].AllocationCount() != 1 {
+	if err != nil || state.Allocated.Global.Runners != 0 || x.Hosts[0].AllocationCount() != int32(jobs-1) || x.Hosts[1].AllocationCount() != 1 {
 		t.Fatalf("unexpected final balance %+v %v", state.Allocated, err)
 	}
-	checkRetiredTurnoverHistory(t, x, receipts)
+	if jobs == 3 {
+		checkRetiredTurnoverHistory(t, x, receipts)
+	}
 	return receipts
 }
 

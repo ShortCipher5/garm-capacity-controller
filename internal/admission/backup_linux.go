@@ -632,6 +632,9 @@ func sqliteCheckTier1ExportCatalog(tx *sql.Tx, lineage string) error {
 			return ErrTier1ActiveMigration
 		}
 	}
+	if !checkRenewalCatalog(tx, expected) {
+		return ErrTier1ActiveMigration
+	}
 	for table, want := range expected {
 		if tx.QueryRow("SELECT count(*) FROM main.sqlite_schema WHERE tbl_name=? AND (type!='index' OR sql IS NOT NULL)", table).Scan(&count) != nil ||
 			count != want {
@@ -682,7 +685,7 @@ func sqliteCheckTier1ExportActivation(tx *sql.Tx, lineage string) error {
 			return ErrTier1NotActivated
 		}
 	}
-	if err := applyActiveScopeExpansions(tx, &spec); err != nil {
+	if err := applyEnrolledScopes(tx, &spec); err != nil {
 		return err
 	}
 	return applyBirthPromotions(tx, &spec)

@@ -1020,3 +1020,79 @@ main#overview h1 { font-size: 26px; margin: 0; }
 .job-history dl { display:grid; grid-template-columns:1fr 1.6fr; gap:6px; overflow-wrap:anywhere; }
 .job-history dd { margin:0; }
 @media(max-width:640px){.history-bars button {grid-template-columns:1fr 5rem}.history-bars span{grid-column:1/-1}}
+
+/* Keep the route list and the handoff return target keyboard accessible. */
+#daily .route-link { padding: 2px 4px; border: none; background: none; color: #9edbf9; font: inherit; text-decoration: underline; }
+#daily .withdrawal-read { margin-top: .75rem; padding-block: .5rem; border-top: 1px solid #394459; }
+#daily .withdrawal-read button { margin: 4px 0; }
+#daily :is(input,select,button), #continuity :is(input,select,button) { max-width: 100%; }
+#daily-routes:focus, #daily .route-link:focus-visible { outline: 2px solid #9edbf9; outline-offset: 2px; }
+#continuity, #pool-handoff, #daily .withdrawal-read { overflow-wrap: anywhere; }
+
+#daily-servers .commission-review {
+  margin-top:8px;
+  padding:8px 12px;
+  border-left:3px solid #80ade7;
+  background:#202939;
+  overflow-wrap:anywhere;
+}
+#daily-servers .commission-review p { line-height:1.5; margin-bottom:0; }
+#daily-servers .commission-review strong { color:#d6e7ff; }
+.triage {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem 1rem;
+  padding: 0.7rem 0;
+  scroll-margin-top: 5rem;
+  font-size: 0.89rem;
+  overflow-wrap: anywhere;
+}
+.triage strong {
+  color: #ffd080;
+}
+.triage > details {
+  width: 100%;
+  padding: 1rem;
+  background: #1b2331;
+  border-left: 3px solid #efbd67;
+}
+#workflow-review { scroll-margin-top: 1rem; min-width: 0; }
+#workflow-review p { margin-block: .65rem; }
+#workflow-review a { color: #9edbf9; text-decoration: underline; text-underline-offset: 3px; }
+#workflow-review button { margin-block: .25rem; }
+#workflow-review summary { font-weight: 600; scroll-margin-top: 1rem; }
+#workflow-review p:first-of-type { color: #c3d8ed; }
+.review-return {
+  display: inline-block;
+  margin: 0 0 1rem;
+  color: #ffcf80;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+#daily-jobs .job-list button { margin-block: .5rem; }
+#daily .table-wrap:focus-visible, #broker-policy .table-wrap:focus-visible {
+  outline-offset: -2px;
+}
+#shift-report label {
+  display: inline-flex;
+  gap: 0.5rem;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 0.5rem 0.8rem 0.5rem 0;
+  max-width: 100%;
+}
+#shift-report input {
+  max-width: 100%;
+  min-width: 0;
+}
+#shift-report,
+#selected-original,
+#route-model {
+  scroll-margin-top: 5rem;
+  overflow-wrap: anywhere;
+}
+:focus-visible {
+  outline: 2px solid #ffd080;
+  outline-offset: 3px;
+}
