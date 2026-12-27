@@ -6,7 +6,7 @@ The initial source review spans `1fb86b1e` through `cdcf3f47`. The changes were 
 
 **Hold the installed trial.** The [last pilot checkpoint](https://github.com/ShortCipher5/garm-capacity-controller/issues/907#issuecomment-8101892892) and [expired identity discovery](https://github.com/ShortCipher5/garm-capacity-controller/issues/1033) precede any new authenticated run. The two role stacks were reported stopped and the replacement material staged. There is no verified deployment of these merges. Keep the original ledger, all obligations and independent fences intact. The stock GARM preview is read-only. Existing registered idle runners can still accept work during a pause.
 
-The final #982 head `09fd555b` includes the #1029 dashboard change `d1fec642`. The [original comparison](original-runner-review.md) separates that packaging work from first birth. The #981 integration is already in the baseline. The [strategy draft](https://github.com/ShortCipher5/garm-capacity-controller/pull/1030) at `7004d47c` remains separate. No change to stock GARM is required.
+The final #982 head `09fd555b` includes the #1029 dashboard change `d1fec642`. The [original comparison](original-runner-review.md) separates that packaging work from first birth. The #981 integration is already in the baseline. The [12–24 month fleet strategy](fleet-strategy-983.md) links each module to its approved direction and review evidence. No change to stock GARM is required.
 
 | Question | Evidence and next action |
 | --- | --- |
