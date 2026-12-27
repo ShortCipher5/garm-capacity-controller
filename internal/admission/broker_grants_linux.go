@@ -75,7 +75,8 @@ func (v BrokerGrantState) PoolBinding(pool, host string) (HostBinding, bool) {
 }
 
 type BrokerGrantState struct {
-	FairUse map[string]FairStatus `json:"fair_use,omitempty"`
+	WorkflowChoices []WorkflowChoice      `json:"workflow_choices,omitempty"`
+	FairUse         map[string]FairStatus `json:"fair_use,omitempty"`
 	// ReadyDirCharges are frozen reservations discounted only in the
 	// concurrent grant plan so each lane can redeem its existing slot.
 	ReadyDirCharges    []BrokerPlanningCharge         `json:"ready_dir_charges,omitempty"`
@@ -387,6 +388,22 @@ func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Prof
 			return e
 		}
 		if laneWork != nil {
+			if s.ActiveTier1WriterBound() && s.teamEnabled.Load() {
+				policy, err := loadTeamPolicy(tx)
+				if err != nil {
+					return err
+				}
+				if policy.revision > 0 {
+					act, auth, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, true)
+					if err != nil {
+						return err
+					}
+					v.WorkflowChoices, err = policy.mappings(tx, act.Spec, auth.Generation, s.now())
+					if err != nil {
+						return err
+					}
+				}
+			}
 			if *laneWork, e = readLanePlanningWork(tx); e != nil {
 				return e
 			}

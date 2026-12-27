@@ -170,7 +170,8 @@ type ServiceRank struct {
 }
 
 type Options struct {
-	Service map[[2]string]ServiceRank `json:"-"`
+	Preferred map[string]string         `json:"-"`
+	Service   map[[2]string]ServiceRank `json:"-"`
 	// Strategy is set only for an explicit alternative with complete inputs.
 	Strategy string              `json:"-"`
 	Scores   map[[2]string]int64 `json:"-"`
@@ -549,7 +550,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 			var best placementRank
 			soleHostDemand := map[string]int{}
 			var constrained map[string][]string
-			if (opt.PreserveSoleFits || opt.Strategy != "") && phase == 0 {
+			if (opt.PreserveSoleFits || opt.Strategy != "" || len(opt.Preferred) > 0) && phase == 0 {
 				constrained = map[string][]string{}
 			}
 			var ranks map[string]placementRank
@@ -667,7 +668,9 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 				if explain {
 					review = *opt.Review
 				}
-				selected = preferTemplate(opt, s, jobs, selected, ranks, constrained, hosts, heavy, review)
+				if winner := jobs.path(selected); opt.PreserveSoleFits || opt.Strategy != "" || len(winner) == 1 && opt.Preferred[jobs.rows[winner[0].row].ID] != "" {
+					selected = preferTemplate(opt, s, jobs, selected, ranks, constrained, hosts, heavy, review)
+				}
 				host = s.Pools[selected].Hosts[0]
 			}
 			if explain {
@@ -750,7 +753,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 				// Each constrained pool appears under only one host, so this
 				// lookahead adds at most one fit check per pool per round.
 				loss := 0
-				if len(constrained[candidate]) > 0 {
+				if (opt.PreserveSoleFits || opt.Strategy != "") && len(constrained[candidate]) > 0 {
 					after, _ := add(used, p.Size) // already verified to fit
 					for _, other := range constrained[candidate] {
 						if other == selected {
@@ -892,9 +895,16 @@ func preferTemplate(opt Options, s Snapshot, jobs *jobQueue, selected string, ra
 			review[id].Hosts = map[string]HostReview{h: {LostSoleFits: loss}}
 		}
 		current := s.Pools[selected].Hosts[0]
+		preferred := opt.Preferred[jobs.rows[row].ID]
 		choose := loss < bestLoss || loss == bestLoss && !s.Restricted[h] && s.Restricted[current]
 		if opt.Strategy != "" {
 			choose = preferRoute(opt, s, used, id, h, selected, current, loss, bestLoss)
+		}
+		if opt.Strategy == "" && !opt.PreserveSoleFits {
+			choose = false
+		}
+		if preferred != "" && (id == preferred || selected == preferred) && s.Restricted[h] == s.Restricted[current] && (loss == bestLoss || !opt.PreserveSoleFits) {
+			choose = id == preferred
 		}
 		if choose {
 			bestLoss, selected = loss, id
