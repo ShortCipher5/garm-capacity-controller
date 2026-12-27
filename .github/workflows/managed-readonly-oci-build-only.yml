@@ -13,8 +13,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      APP_COMMIT: 19292e0b8f5e0b03cc1709d5999c1dbc70841f06
-      APP_TREE: a96960bcdd29380d93e00f0c3c8e82def18b63ff
+      APP_COMMIT: e73a3fbaf2a8a1aa4d94a2ba5543e24adcd155e2
+      APP_TREE: 262b3e4eb0df08554bac908e90979f13bf0d9cda
       RENDER_COMMIT: 19292e0b8f5e0b03cc1709d5999c1dbc70841f06
       INSPECT_COMMIT: 6542a370b50daeb46009765361c14f17c63453ca
       INSPECT_TREE: a0118adb2ecdad5eaa40ddca1ff0e3a01a37e88a
