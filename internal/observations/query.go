@@ -57,6 +57,7 @@ func (a *Archive) Query(ctx context.Context, f Filter) (Page, error) {
 	if err != nil {
 		return Page{}, err
 	}
+	defer a.timings.Reader()()
 	defer tx.Rollback()
 	page := Page{AsOf: now, Events: []Event{}}
 	if tx.QueryRowContext(ctx, "SELECT retention,max_events,removed FROM settings WHERE id=1 AND version=1 AND lineage=?", a.site).Scan(&page.RetentionDays, &page.MaxEvents, &page.Removed) != nil || !validBounds(page.RetentionDays, page.MaxEvents) {

@@ -3,7 +3,7 @@ import {useFreshReport} from "./fresh-report.jsx";
 import {discover} from "./control.js";
 
 const actions=new Map([["team","team"],["diagnostics","diagnostics"],["worker-control","worker-control"],["sizing","sizing"],["maintenance","maintenance"],["recovery-plan","recovery"],["fleet-document","fleet-document"]]);
-const sections=new Map([["trust","trust"],["readiness","readiness"],["backups","backups"],["workers","workers"],["reports","reports"],["jobs","jobs"],["outstanding","outstanding"],["timeline","timeline"],["observation-review","observation-review"]]);
+const sections=new Map([["trust","trust"],["database-health","database-health"],["readiness","readiness"],["backups","backups"],["workers","workers"],["reports","reports"],["jobs","jobs"],["outstanding","outstanding"],["timeline","timeline"],["observation-review","observation-review"]]);
 
 function Catalogue({v,management}){
   if(!Array.isArray(v?.items)||!v.revision||!management&&v.role!=="fleet_reader")return <p>Unknown catalogue. Check client compatibility.</p>;

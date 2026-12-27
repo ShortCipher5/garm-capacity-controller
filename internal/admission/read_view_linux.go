@@ -43,6 +43,7 @@ func (s *SQLiteStore) readTransaction(ctx context.Context, read func(*sql.Tx) er
 	if err != nil {
 		return err
 	}
+	defer s.timings.Reader()()
 	defer tx.Rollback()
 	var queryOnly, application, version int
 	if err = tx.QueryRow("PRAGMA query_only").Scan(&queryOnly); err != nil {

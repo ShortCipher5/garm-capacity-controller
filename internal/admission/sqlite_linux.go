@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dbhealth"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -25,6 +26,7 @@ var ErrFence = errors.New("stale or inactive reconciliation fence")
 // SQLiteStore is a local, single-controller-machine allocation ledger.
 // It is an offline core, not a provider adapter or production enforcement mode.
 type SQLiteStore struct {
+	timings           dbhealth.Timing
 	teamEnabled       atomic.Bool
 	sizingLease       atomic.Pointer[sizingLease]
 	path              string
@@ -690,6 +692,7 @@ func beginSQLiteWrite(ctx context.Context, attempts int, begin func() (*sql.Tx, 
 }
 
 func (s *SQLiteStore) runTransaction(ctx context.Context, fn func(*sql.Tx) error, observation bool, attempts int) error {
+	started := time.Now()
 	tx, err := beginSQLiteWrite(ctx, attempts, func() (*sql.Tx, error) {
 		if err := s.runtimePathCheck(); err != nil {
 			return nil, err
@@ -697,8 +700,11 @@ func (s *SQLiteStore) runTransaction(ctx context.Context, fn func(*sql.Tx) error
 		if s.poisoned.Load() {
 			return nil, ErrUncertain
 		}
-		return s.db.BeginTx(ctx, nil)
+		tx, e := s.db.BeginTx(ctx, nil)
+		s.timings.Error(e)
+		return tx, e
 	})
+	defer s.timings.Begin(started, err == nil)()
 	if err != nil {
 		return err
 	}
@@ -722,9 +728,11 @@ func (s *SQLiteStore) runTransaction(ctx context.Context, fn func(*sql.Tx) error
 		}
 	}
 	if err := fn(tx); err != nil {
+		s.timings.Error(err)
 		return err
 	}
 	if err := tx.Commit(); err != nil {
+		s.timings.Error(err)
 		if observation && ctx.Err() != nil && (errors.Is(err, ctx.Err()) || errors.Is(err, sql.ErrTxDone)) {
 			return ctx.Err()
 		}
@@ -1363,4 +1371,13 @@ func (s *SQLiteStore) Snapshot(ctx context.Context) (SQLiteSnapshot, error) {
 		return SQLiteSnapshot{}, err
 	}
 	return result, nil
+}
+
+func (s *SQLiteStore) DatabaseHealth(ctx context.Context) dbhealth.Values {
+	if s.runtimePathCheck() != nil || s.poisoned.Load() {
+		return dbhealth.Values{}
+	}
+	v := s.timings.Sample(ctx, s.path, s.db)
+	s.timings.Writes(v)
+	return v
 }

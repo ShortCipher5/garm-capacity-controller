@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dbhealth"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -48,6 +49,8 @@ CREATE INDEX by_workflow ON events(workflow,seq);
 CREATE INDEX by_profile ON events(profile,seq);`
 
 type Archive struct {
+	path     string
+	timings  dbhealth.Timing
 	db       *sql.DB
 	site     string
 	writable bool
@@ -80,7 +83,7 @@ func connect(directory, lineage string, writable bool) (*Archive, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	return &Archive{db: db, site: fmt.Sprintf("%x", sha256.Sum256([]byte(lineage))), writable: writable}, nil
+	return &Archive{path: path, db: db, site: fmt.Sprintf("%x", sha256.Sum256([]byte(lineage))), writable: writable}, nil
 }
 
 func validBounds(days, maxEvents int) bool {
@@ -151,12 +154,15 @@ func (a *Archive) Capture(ctx context.Context, events []Event, current func() bo
 	return a.appendBatch(ctx, events, current)
 }
 
-func (a *Archive) appendBatch(ctx context.Context, events []Event, current func() bool) (int, error) {
+func (a *Archive) appendBatch(ctx context.Context, events []Event, current func() bool) (count int, failure error) {
+	defer func() { a.timings.Error(failure) }()
 	if !a.writable || len(events) > MaxBatch {
 		return 0, ErrInvalid
 	}
 	now := time.Now().UTC()
+	started := time.Now()
 	tx, err := a.db.BeginTx(ctx, nil)
+	defer a.timings.Begin(started, err == nil)()
 	if err != nil {
 		return 0, err
 	}
@@ -268,4 +274,18 @@ func (a *Archive) appendBatch(ctx context.Context, events []Event, current func(
 		return 0, err
 	}
 	return inserted, nil
+}
+
+func (a *Archive) DatabaseHealth(ctx context.Context, producer *Archive) dbhealth.Values {
+	v := a.timings.Sample(ctx, a.path, a.db)
+	if producer != nil && producer.site == a.site && producer.path == a.path {
+		producer.timings.Writes(v)
+	}
+	var days, events, removed int64
+	if a.db.QueryRowContext(ctx, "SELECT retention,max_events,removed FROM settings WHERE id=1 AND version=1 AND lineage=?", a.site).Scan(&days, &events, &removed) == nil {
+		v["retention_days"] = days
+		v["max_events"] = events
+		v["removed_total"] = removed
+	}
+	return v
 }

@@ -257,6 +257,7 @@ func (h *Handler) serveMetrics(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	if h.workers != nil {
 		h.workers.metrics(w)
+		h.databaseMetrics(w)
 	}
 	if h.reports == nil {
 		return
