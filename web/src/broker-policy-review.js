@@ -17,6 +17,8 @@ export function brokerPolicyDraftReview(saved,draft,stale){
  try{validateBrokerPolicy(draft);}catch{return {state:'invalid',rows:[]};}
  const rows=[];
  const placement=p=>p.placement==="preserve_sole_fits"?"Preserve sole fits":p.placement && p.placement!=="default"?p.placement:"Default";
+ const targets=p=>JSON.stringify(p.queue_targets);
+ if(targets(saved)!==targets(draft))rows.push({repository:"Fleet",fields:[{label:"Queue targets",before:targets(saved),after:targets(draft)}]});
  const estimates=p=>JSON.stringify(p.placement_model);
  if(estimates(saved)!==estimates(draft))rows.push({repository:"Fleet",fields:[{label:"Placement estimates",before:estimates(saved),after:estimates(draft)}]});
  if(placement(saved)!==placement(draft))rows.push({repository:"Fleet",fields:[{label:"Queued job placement",before:placement(saved),after:placement(draft)}]});

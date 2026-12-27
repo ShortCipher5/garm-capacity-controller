@@ -164,7 +164,13 @@ type HostReview struct {
 
 type Review map[string]*CandidateReview
 
+type ServiceRank struct {
+	Priority uint32
+	Reserved bool
+}
+
 type Options struct {
+	Service map[[2]string]ServiceRank `json:"-"`
 	// Strategy is set only for an explicit alternative with complete inputs.
 	Strategy string              `json:"-"`
 	Scores   map[[2]string]int64 `json:"-"`
@@ -240,6 +246,7 @@ func fits(used, request, budget Resources) bool {
 const priorityAgingWindow = 30 * time.Minute
 
 type placementRank struct {
+	service       ServiceRank
 	groupPriority uint32
 	groupShare    *big.Rat
 	repo          string
@@ -256,6 +263,8 @@ func (a placementRank) precedes(b placementRank) bool {
 		return a.aged
 	case a.aged && !a.oldest.Equal(b.oldest):
 		return a.oldest.Before(b.oldest)
+	case a.service.Reserved != b.service.Reserved:
+		return a.service.Reserved
 	case a.groupPriority != b.groupPriority:
 		return a.groupPriority > b.groupPriority
 	}
@@ -263,6 +272,9 @@ func (a placementRank) precedes(b placementRank) bool {
 		if cmp := a.groupShare.Cmp(b.groupShare); cmp != 0 {
 			return cmp < 0
 		}
+	}
+	if a.service.Priority != b.service.Priority {
+		return a.service.Priority > b.service.Priority
 	}
 	if a.priority != b.priority {
 		return a.priority > b.priority
@@ -314,7 +326,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 	if !s.Complete || s.Revision == "" || opt.Now.IsZero() || s.ObservedAt.IsZero() || s.ObservedAt.After(opt.Now) || opt.MaxAge <= 0 || opt.Now.Sub(s.ObservedAt) > opt.MaxAge || opt.MaxAssignments < 1 || opt.MaxAssignments > 10000 || !valid(s.Global) || len(s.Pools) > 1000 || len(s.Hosts) > 1000 || len(s.Charges) > 100000 {
 		return Plan{}, ErrSnapshot
 	}
-	hasPriorities := false
+	hasPriorities := len(opt.Service) > 0
 	for _, r := range s.Repositories {
 		if r.Priority > 0 {
 			hasPriorities = true
@@ -601,6 +613,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 				}
 				oldest := p.OldestWaiting
 				hasDemand := demand[id] > 0
+				var service ServiceRank
 				if phase == 0 && jobs != nil {
 					path := jobs.path(id)
 					if jobs.exhausted {
@@ -608,7 +621,11 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 					}
 					hasDemand = len(path) > 0
 					if hasDemand {
-						oldest = jobs.rows[path[0].row].CreatedAt
+						job := jobs.rows[path[0].row]
+						oldest = job.CreatedAt
+						if len(path) == 1 {
+							service = opt.Service[[2]string{job.ID, id}]
+						}
 					}
 				}
 				if !hasDemand {
@@ -620,7 +637,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 						constrained[placement] = append(constrained[placement], id)
 					}
 				}
-				rank := placementRank{repo: p.Repository, priority: r.Priority, stockPriority: p.StockPriority, share: share(repos[p.Repository], s.Global, weight(r))}
+				rank := placementRank{service: service, repo: p.Repository, priority: r.Priority, stockPriority: p.StockPriority, share: share(repos[p.Repository], s.Global, weight(r))}
 				if s.Groups != nil && len(s.Groups.Ranking) > 0 {
 					group := s.Groups.ByPool[id]
 					policy := s.Groups.Ranking[group]

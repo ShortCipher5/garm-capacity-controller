@@ -28,6 +28,8 @@ type JobPlan struct {
 	RemainingJobs      []QueuedDemand
 }
 type jobQueue struct {
+	service    map[[2]string]ServiceRank
+	now        time.Time
 	rows       []QueuedDemand
 	done       map[string]bool
 	byPool     map[string][]int
@@ -120,7 +122,7 @@ func buildForJobs(s Snapshot, opt Options, jobs []QueuedDemand, idleOnly map[str
 		}
 	}
 	s.Pools = copyPools
-	q := &jobQueue{done: map[string]bool{}, byPool: map[string][]int{}, assigned: map[string]string{}, paths: map[string][]jobStep{}}
+	q := &jobQueue{service: opt.Service, now: opt.Now, done: map[string]bool{}, byPool: map[string][]int{}, assigned: map[string]string{}, paths: map[string][]jobStep{}}
 	matchJobs := make([]DemandJob, 0, len(jobs))
 	edges := 0
 	for _, j := range jobs {
@@ -227,7 +229,26 @@ type jobStep struct {
 	row  int
 }
 
-// path finds the oldest unmet job reachable from a prospective pool slot through
+// Keep the oldest protection even within a shared pool. Direct matches
+// may claim a target preference. Augmentations keep earlier slots covered.
+func (q *jobQueue) before(row, best int, pool, other string) bool {
+	if len(q.service) > 0 {
+		a, b := q.rows[row], q.rows[best]
+		if !a.CreatedAt.After(q.now.Add(-priorityAgingWindow)) || !b.CreatedAt.After(q.now.Add(-priorityAgingWindow)) {
+			return row < best
+		}
+		x, y := q.service[[2]string{a.ID, pool}], q.service[[2]string{b.ID, other}]
+		if x.Reserved != y.Reserved {
+			return x.Reserved
+		}
+		if x.Priority != y.Priority {
+			return x.Priority > y.Priority
+		}
+	}
+	return row < best
+}
+
+// path finds the preferred unmet job reachable from a prospective pool slot through
 // previously planned slots. Each existing job stays covered. Idle matches remain
 // fixed. Work is globally bounded per BuildForJobs invocation.
 func (q *jobQueue) path(pool string) []jobStep {
@@ -260,11 +281,11 @@ search:
 			j := q.rows[row]
 			assigned, planned := q.assigned[j.ID]
 			if !q.done[j.ID] {
-				if best < 0 || row < best {
+				if best < 0 || q.before(row, best, current, end) {
 					best = row
 					end = current
 				}
-				if best == oldest {
+				if best == oldest && len(q.service) == 0 {
 					break search
 				}
 			} else if planned && !seen[assigned] {

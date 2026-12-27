@@ -40,7 +40,7 @@ export function Scenario({data,hosts,scaling,base,draft,activity,review,checking
       matched++
       const match=activity?.rows.filter(j=>j.state==="queued"&&j.job===w.job_id&&j.repo===w.repository_id&&j.workflow===w.workflow_id);
       const timing=match?.length===1?match[0].span:null;
-      return {...item,label:"Reported job "+w.job_id,age:timing?.basis==="observed_endpoints"?Number(timing.nanoseconds)/1e9:0};
+      return {...item,workflow:w.workflow_id,label:"Reported job "+w.job_id,age:timing?.basis==="observed_endpoints"?Number(timing.nanoseconds)/1e9:0};
     }),...(extra?[{...item,label:"Example "+route.p.size_profile+" on "+route.id,age:0}]:[])];
   });
   let rows;
@@ -50,7 +50,7 @@ export function Scenario({data,hosts,scaling,base,draft,activity,review,checking
   }catch{}
   return <details><summary>Preview queue order and capacity</summary>
     <button type="button" className="quiet" onClick={()=>freeze(locked?null:structuredClone(snapshot))}>{locked?"Release snapshot":"Freeze current queue and budgets"}</button>
-    <p>{locked?"Frozen":"Latest"} capacity {scaling.observed_at} · jobs {activity?.observed_at??"unavailable"} · {matched} of {waiting.length} reported waiting jobs mapped. Latest refusal per uniquely identified job only. Refresh the policy before saving. Recorded refusals can be historical. Only exact waits age at 30 minutes when priorities are configured. Unknown ages compare as new. Weight 2 targets twice the dominant resource share of 1 at equal priority, without guaranteeing two jobs. Existing charges stay reserved.</p>
+    <p>{locked?"Frozen":"Latest"} capacity {scaling.observed_at} · jobs {activity?.observed_at??"unavailable"} · {matched} of {waiting.length} reported waiting jobs mapped. Latest refusal per uniquely identified job only. Refresh the policy before saving. Recorded refusals can be historical. Only exact waits age at 30 minutes when priorities are configured. Unknown ages compare as new. The preview uses observed wait for service boosts. Stock creation age at planning can differ. Weight 2 targets twice the dominant resource share of 1 at equal priority, without guaranteeing two jobs. Existing charges stay reserved.</p>
     <details><summary>Original charges retained in both scenarios</summary>
       <p>mCPU / RAM MiB / disk MiB / slots. A retained charge does not establish runner activity.</p>
       {[scaling.global,...(scaling.hosts||[]),...(scaling.groups||[])].map((r,i)=>
@@ -60,10 +60,10 @@ export function Scenario({data,hosts,scaling,base,draft,activity,review,checking
     <label><input type="checkbox" checked={extra} onChange={e=>setExtra(e.target.checked)}/> Include one hypothetical request per mapped host and pool</label>
     {!rows?<p>Check draft validity and snapshot coverage. Preview supports up to 64 requests.</p>:!demand.length?<p>No matching placement decisions. Try example demand.</p>:
       <div className="table-wrap"><table><thead><tr><th>Request</th><th>Saved</th><th>Draft</th></tr></thead><tbody>
-        {demand.map((d,i)=><tr key={i}><td>{d.label} · {d.pool} · {d.host}</td>{rows.map((run,j)=>{
+        {demand.map((d,i)=><tr key={i}><td>{rows[0].some(c=>c.index===i&&c.position)&&!rows[1].some(c=>c.index===i&&c.position)&&<strong>Displaced · </strong>}{d.label} · {d.pool} · {d.host}</td>{rows.map((run,j)=>{
           const c=run.find(r=>r.index===i);
           return <td key={j}>{c.position?"Rank "+c.position:"Waiting · "+c.reasons.join(", ")}
-            <small>Group {c.group||"unverified"} · weighted dominant share {(100*c.groupShare).toFixed(1)}%</small>
+            <small>Group {c.group||"unverified"} · service priority {c.service}{c.reserved?" · reserved":""} · weighted dominant share {(100*c.groupShare).toFixed(1)}%</small>
             Repository dominant share {(100*c.dominant).toFixed(1)}% · weighted share {(100*c.share).toFixed(1)}%{c.aged&&" · aged"}</td>;
         })}</tr>)}</tbody></table></div>}
     {review && <button type="button" className="quiet" disabled={!locked||checking||!rows} onClick={()=>review(true)}>

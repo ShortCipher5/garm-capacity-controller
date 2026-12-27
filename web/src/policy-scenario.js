@@ -1,3 +1,4 @@
+import {targetRank} from "./queue-targets.js";
 import {dimensions} from "./operations.js";
 
 const byId=(list,id)=>list?.find(x=>x.id===id);
@@ -9,7 +10,7 @@ export function differences(base,draft,current){
       changes.push({path,field,before:b?.[field],after:d?.[field],current:c?.[field],canApply:!!(b&&c&&d)&&equal(b[field],c[field])&&!["hosts","pools","repositories","profile_limits","parent_id"].includes(field)&&!equal(b[field],d[field])});
     }
   }
-  compare(["fleet"],base,draft,current,["placement","placement_model"]);
+  compare(["fleet"],base,draft,current,["placement","placement_model","queue_targets"]);
   for(const type of ["groups","repositories"]){
     for(const id of new Set([base,draft,current].flatMap(x=>x[type]?.map(r=>r.id)||[]))){
       const [b,d,c]=[base,draft,current].map(p=>byId(p[type],id));
@@ -42,7 +43,7 @@ export function reapply(policy,changes){
 const plus=(a,b)=>Object.fromEntries(dimensions.map(k=>[k,(a?.[k]??0)+(b?.[k]??0)]));
 const share=(a,b,w)=>Math.max(0,...dimensions.map(k=>b[k]>0?(a[k]||0)/b[k]:0))/(w||1);
 const before=(a,b)=>Number(b.aged)-Number(a.aged)||(a.aged?b.age-a.age:0)||
-  b.groupPriority-a.groupPriority||a.groupShare-b.groupShare||b.priority-a.priority||
+  Number(b.reserved)-Number(a.reserved)||b.groupPriority-a.groupPriority||a.groupShare-b.groupShare||b.service-a.service||b.priority-a.priority||
   a.share-b.share||b.age-a.age||(a.repo===b.repo?b.native-a.native:0)||a.index-b.index;
 
 // Fixed trace, one named pool and host per row. No invented alternatives.
@@ -62,7 +63,7 @@ export function replay(policy,observation,demand){
     }
     set("r"+r.repository_id,{}, {...total,runners:r.live_allocated_runners});
   }
-  const priorities=[...policy.repositories,...policy.groups||[]].some(r=>r.priority);
+  const priorities=policy.queue_targets?.promote||[...policy.repositories,...policy.groups||[]].some(r=>r.priority);
   const weighted=policy.groups?.some(g=>g.weight);
   const pending=demand.map((item,index)=>({...item,index}));
   while(pending.length){
@@ -102,7 +103,7 @@ export function replay(policy,observation,demand){
         if(!Number.isSafeInteger(charge)||!Number.isSafeInteger(limit)||!Number.isSafeInteger(size[dim])||size[dim]<=0)reasons.push("Incomplete resource evidence");
         else if(limit-charge<size[dim])reasons.push((k==="global"?"Fleet":k[0]==="g"?"Group":k[0]==="p"?"Pool":"Host")+" "+dim);
       }
-      return {...item,group:outer?.id,groupWeight:outer?.weight||0,dominant:share(used.get("r"+r?.id)||{},global.budget,1),reasons:[...new Set(reasons)],size,keys,repo:r?.id,aged:priorities&&age>=1800,groupPriority:outer?.priority||0,
+      return {...item,...targetRank(policy,outer?.id,r?.id,item.workflow,pool,age),group:outer?.id,groupWeight:outer?.weight||0,dominant:share(used.get("r"+r?.id)||{},global.budget,1),reasons:[...new Set(reasons)],size,keys,repo:r?.id,aged:priorities&&age>=1800,groupPriority:outer?.priority||0,
         groupShare:weighted&&outer?share(used.get("g"+outer.id)||{},global.budget,outer.weight):0,
         priority:r?.priority||0,share:share(used.get("r"+r?.id)||{},global.budget,r?.weight),native:p?.upstream_garm?.priority||0};
     });

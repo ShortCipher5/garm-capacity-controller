@@ -194,6 +194,8 @@ func comparable(key attemptID, route admission.FleetScopeRow, history ciRecorded
 }
 
 type predictedJob struct {
+	reserved         bool
+	service          uint32
 	row              forecast
 	route            admission.FleetScopeRow
 	age              time.Duration
@@ -411,6 +413,11 @@ func (h *Handler) forecastJob(v admission.ForecastLedger, feed reportTiming, key
 			p.weight, p.priority = max(1, repo.Weight), repo.Priority
 		}
 	}
+	if targets := v.Policy.Targets; targets != nil && targets.Promote {
+		if t, ok := targets.Resolve(p.route.GroupID, p.route.RepositoryID, key.Workflow); ok {
+			p.service, p.reserved = t.Score(age, p.route.PoolID)
+		}
+	}
 	p.times = comparable(key, p.route, feed.Recorded)
 	r.Samples, r.Candidates = len(p.times.execution), p.times.candidates
 	if !p.times.enough() {
@@ -440,6 +447,12 @@ func rankForecasts(jobs []predictedJob, v admission.ForecastLedger) {
 				return x.age >= 30*time.Minute
 			}
 			if x.age < 30*time.Minute {
+				if x.reserved != y.reserved {
+					return x.reserved
+				}
+				if x.service != y.service {
+					return x.service > y.service
+				}
 				if x.priority != y.priority {
 					return x.priority > y.priority
 				}
@@ -456,7 +469,7 @@ func rankForecasts(jobs []predictedJob, v admission.ForecastLedger) {
 	}
 }
 
-func (h *Handler) buildForecasts(ctx context.Context, feed reportTiming, current func(context.Context) bool) forecastView {
+func (h *Handler) buildForecasts(ctx context.Context, feed reportTiming, current func(context.Context) bool, targets *targetView) forecastView {
 	result := forecastView{Feed: feed.At, Status: "unavailable", Rows: []forecast{}}
 	w := h.reports
 	if feed.At.IsZero() {
@@ -467,7 +480,7 @@ func (h *Handler) buildForecasts(ctx context.Context, feed reportTiming, current
 		return result
 	}
 	result.Head = ledger.Head
-	type match struct{ repo, wf, job string }
+	type match = decisionKey
 	decisions := map[match]observations.Event{}
 	if h.observations != nil {
 		simulated := false
@@ -526,6 +539,7 @@ func (h *Handler) buildForecasts(ctx context.Context, feed reportTiming, current
 		}
 		result.Rows = append(result.Rows, r)
 	}
+	*targets = h.buildTargets(ctx, ledger, feed, result.Rows, decisions, current)
 	book, err := w.loadPairs(w.state.Load().History.Site)
 	if err != nil {
 		return forecastView{Status: "history unavailable"}
