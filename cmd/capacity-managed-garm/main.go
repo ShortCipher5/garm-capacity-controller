@@ -37,6 +37,16 @@ func run(args []string) error {
 			return managedgarm.ErrBoundary
 		}
 		return managedgarm.Bootstrap(context.Background(), p)
+	case "inspect-initial-stock":
+		var p managedgarm.Specification
+		if d.Decode(&p) != nil || d.Decode(new(any)) != io.EOF {
+			return managedgarm.ErrBoundary
+		}
+		if err := managedgarm.InspectInitialStock(context.Background(), p); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return err
+		}
+		return nil
 	case "inspect-provider":
 		var p struct {
 			Boundary    managedgarm.Specification
