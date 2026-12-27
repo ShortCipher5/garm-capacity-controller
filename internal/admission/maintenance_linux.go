@@ -216,6 +216,9 @@ func (s *SQLiteStore) maintenanceBlocker(tx *sql.Tx, m *MaintenanceRecord, v For
 	if m.Charges > 0 || m.Native > 0 {
 		return "Outstanding charges or physical resources remain"
 	}
+	if !maintenanceStockSettled(tx, act, scopes, in.StockSource) {
+		return "A previously observed stock identity has no verified original release"
+	}
 	for _, r := range m.Tracked {
 		if verifiedRecoveryRelease(tx, r) == "" {
 			return "Original release receipt unavailable"
@@ -341,4 +344,104 @@ func (s *SQLiteStore) ControlMaintenance(ctx context.Context, actor string, c Ma
 		return nil, e
 	})
 	return e
+}
+
+// Keep the first observation of every identity, even during a background
+// refresh or a lost maintenance response. Pending rows may predate the
+// creation of a guarded origin. Disappearance cannot settle that interval.
+var maintenanceStock = observationCatalog{table: "maintenance_stock", ddl: []string{
+	`CREATE TABLE maintenance_stock (plan TEXT NOT NULL, source TEXT NOT NULL, instance TEXT NOT NULL, pool TEXT NOT NULL, host TEXT NOT NULL, name_digest TEXT NOT NULL, agent INTEGER NOT NULL, seq INTEGER NOT NULL REFERENCES audit(sequence), PRIMARY KEY(plan,source,instance,pool,host,name_digest,agent)) STRICT`,
+}}
+
+type stockSight struct {
+	source, instance, pool, host, name string
+	agent                              int64
+}
+
+func maintenancePlanID(tx *sql.Tx) (string, error) {
+	var op string
+	if tx.QueryRow("SELECT operation FROM operator_journal WHERE kind='maintenance' AND subject='paused' ORDER BY seq DESC LIMIT 1").Scan(&op) != nil || !nonZeroDigest(op) {
+		return "", ErrDenied
+	}
+	return op, nil
+}
+func observeMaintenanceStock(tx *sql.Tx, now time.Time, scopes map[string]guardedInventoryScope, in GuardedDirInventory) error {
+	m, e := latestMaintenance(tx)
+	if e != nil || !m.active() {
+		return e
+	}
+	id, e := maintenancePlanID(tx)
+	if e != nil {
+		return e
+	}
+	if _, e = maintenanceStock.check(tx, true); e != nil {
+		return e
+	}
+	for _, r := range in.Stock {
+		sc := scopes[r.Pool]
+		if !slices.Contains(m.Hosts, sc.Host) {
+			continue
+		}
+		name := evidenceDigest([]byte(r.Name))
+		var recorded bool
+		if e = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM maintenance_stock WHERE plan=? AND source=? AND instance=? AND pool=? AND host=? AND name_digest=? AND agent=?)", id, in.StockSource, r.RowID, r.Pool, sc.Host, name, r.AgentID).Scan(&recorded); e != nil {
+			return e
+		}
+		if recorded {
+			continue
+		}
+		seq, e := nativeAuditSequence(tx, "maintenance_stock_seen", id, now)
+		if e != nil {
+			return e
+		}
+		if _, e = tx.Exec("INSERT INTO maintenance_stock VALUES(?,?,?,?,?,?,?,?)", id, in.StockSource, r.RowID, r.Pool, sc.Host, name, r.AgentID, seq); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+func maintenanceStockSettled(tx *sql.Tx, act Tier1ActivationRecord, scopes map[string]guardedInventoryScope, source string) bool {
+	if ok, e := maintenanceStock.check(tx, false); e != nil || !ok {
+		return false
+	}
+	id, e := maintenancePlanID(tx)
+	if e != nil {
+		return false
+	}
+	rows, e := tx.Query("SELECT source,instance,pool,host,name_digest,agent FROM maintenance_stock WHERE plan=? LIMIT ?", id, guardedInventoryLimit+1)
+	if e != nil {
+		return false
+	}
+	defer rows.Close()
+	var items []stockSight
+	for rows.Next() {
+		var r stockSight
+		if len(items) >= guardedInventoryLimit || rows.Scan(&r.source, &r.instance, &r.pool, &r.host, &r.name, &r.agent) != nil {
+			return false
+		}
+		items = append(items, r)
+	}
+	if rows.Err() != nil {
+		return false
+	}
+	for _, r := range items {
+		sc, ok := scopes[r.pool]
+		var key string
+		if !ok || sc.Host != r.host || source != r.source || tx.QueryRow("SELECT request_key FROM guarded_dir_stock_origins WHERE stock_source=? AND stock_instance=?", r.source, r.instance).Scan(&key) != nil {
+			return false
+		}
+		p, e := readDirProviderOriginal(tx, act, sc.Authority, key, true)
+		if e != nil || p.Release == nil || p.Request.Host != r.host || p.Request.Pool != r.pool {
+			return false
+		}
+		a := p.Original.PreStart.Allocation
+		origin, e := readDirStockOrigin(tx, key, a)
+		if e != nil || origin.StockSource != r.source || origin.StockInstance != r.instance || evidenceDigest([]byte(origin.Runner.Name)) != r.name || r.agent != 0 && r.agent != origin.Runner.RunnerID {
+			return false
+		}
+		if verifiedRecoveryRelease(tx, RecoveryEntryView{Host: r.host, Pool: r.pool, Charge: key, Request: a.RequestKey, Allocation: a.Digest(), Original: p.Original.Digest()}) == "" {
+			return false
+		}
+	}
+	return true
 }
