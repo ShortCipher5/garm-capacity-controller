@@ -107,3 +107,20 @@ func (a *controlAccess) prediction(h *adminview.Handler, c adminview.PredictionC
 		_ = json.NewEncoder(w).Encode(map[string]any{"view": v})
 	}
 }
+
+const sharingPath = "/admin/api/v1/sharing"
+
+func (a *controlAccess) sharing(h *adminview.Handler) controlAction {
+	return func(w http.ResponseWriter, r *http.Request, leaf string) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(405)
+			return
+		}
+		v, err := h.SharingReview(r.Context())
+		if err != nil || !a.current(r.Context()) {
+			w.WriteHeader(409)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"view": map[string]any{"generation": a.generation, "sharing": v}})
+	}
+}

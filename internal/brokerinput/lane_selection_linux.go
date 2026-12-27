@@ -143,6 +143,41 @@ func SelectReviewedLane(view tier1writer.PlanningStateResponse, obs garmapi.Dema
 			}
 		}
 	}
+	if c := policy.Sharing; c != nil {
+		opt.Shares = map[string]capacitybroker.SharePreference{}
+		waiting := map[string]bool{}
+		for _, j := range obs.Jobs {
+			waiting[j.RepositoryID] = true
+		}
+		spare := int64(0)
+		for id, x := range c.Shares {
+			n := int64(0)
+			for pool, p := range state.PoolProfiles {
+				if p.Repository == id {
+					n += state.Allocated.Pools[pool].Runners
+				}
+			}
+			if x.Lend && !waiting[id] {
+				spare += max(0, x.Normal-max(x.Protected, n)-state.Lent[id])
+			}
+			pref := capacitybroker.SharePreference{Normal: x.Normal, Protected: x.Protected}
+			if i := slices.Index(state.Repayment, id); i >= 0 {
+				pref.Repayment = len(state.Repayment) - i
+			}
+			opt.Shares[id] = pref
+		}
+		for i := range policy.Repositories {
+			r := &policy.Repositories[i]
+			x, ok := c.Shares[r.ID]
+			if !ok {
+				continue
+			}
+			r.MaxRunners = min(r.MaxRunners, x.Normal+min(spare, x.Burst))
+			for k := range r.Pools {
+				r.Pools[k].MaxRunners = min(r.Pools[k].MaxRunners, r.MaxRunners)
+			}
+		}
+	}
 	transfers, err := matchPrepared(view, snap, policy, &obs)
 	if err != nil {
 		return capacitybroker.JobPlan{}, time.Time{}, err

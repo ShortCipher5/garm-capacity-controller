@@ -390,6 +390,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		}
 		mux.HandleFunc(recoveryPath, access.protect(recoveryPath, false, access.recovery(cfg.FleetDashboard.RunnerRecovery)))
 		if cfg.FleetDashboard.PolicyDocuments {
+			mux.HandleFunc(sharingPath, access.protect(sharingPath, false, access.sharing(handler)))
 			mux.HandleFunc(advicePath, access.protect(advicePath, false, access.advice(handler)))
 			mux.HandleFunc(documentPath, access.protect(documentPath, false, access.documents(monitor != nil, handler)))
 		}

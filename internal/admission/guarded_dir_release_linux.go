@@ -75,6 +75,9 @@ func (s *SQLiteStore) ActiveReleaseGuardedDir(ctx context.Context, env Tier1Writ
 			if _, err := tx.Exec("UPDATE guarded_dir_lane_reservations SET state='released' WHERE state='consumed' AND request_key=? AND host=? AND pool=?", pin.Allocation.RequestKey, req.Host, req.Pool); err != nil {
 				return nil, err
 			}
+			if err := returnLoan(tx, pin.Allocation.RequestKey, s.now()); err != nil {
+				return nil, err
+			}
 		}
 		return json.Marshal(r)
 	})

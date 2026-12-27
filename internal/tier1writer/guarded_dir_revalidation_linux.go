@@ -111,3 +111,61 @@ func (s *Server) stagedGrantRevalidation(ctx context.Context, lane GuardedDirWri
 	proof.Pressure = s.readPlacementPressure(ctx, operation, authority)
 	return proof, nil
 }
+
+// Re-read potential lenders through their own authenticated stock clients.
+// Any demand, including an ambiguous lock, prevents lending that share.
+// Nothing in this observation can retire existing work.
+func (s *Server) observeLenders(ctx context.Context, act admission.Tier1ActivationSpec, borrower string) admission.LendingFence {
+	var f admission.LendingFence
+	p, e := s.store.BrokerPolicy(ctx)
+	if e != nil || p.Sharing == nil || p.Sharing.Shares[borrower].Burst == 0 {
+		return f
+	}
+	c := p.Sharing
+	f = admission.LendingFence{Revision: p.Revision, Until: time.Now().Add(15 * time.Second), Free: map[string]bool{}}
+	sample, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	for _, repo := range p.Repositories {
+		if repo.ID == borrower || !c.Shares[repo.ID].Lend {
+			continue
+		}
+		ok := true
+		for _, pool := range repo.Pools {
+			b, found := act.CommissionedBirthScope(pool.ID)
+			if !found || b.Scope.RepositoryID != repo.ID || b.Scope.Host != c.Host || s.SuspendedDirPools()[pool.ID] {
+				ok = false
+				break
+			}
+			s.mu.Lock()
+			lane, found := s.dirLaneTemplates[laneTemplateKey{c.Host, pool.ID}]
+			s.mu.Unlock()
+			if !found || lane.RetainedOnly || lane.Rollout == nil || lane.Rollout.AuthorizeAdmission(c.Host, b.Scope.RepositoryNumericID, lane.AllowedWorkflowIDs) != nil {
+				ok = false
+				break
+			}
+			q, e := observeLaneQueue(sample, lane, b.Authority)
+			if e != nil || q.SourceIdentity() != b.SourceIdentity || q.StartedAt.IsZero() || q.FinishedAt.Before(q.StartedAt) || q.FinishedAt.After(time.Now()) || q.Digest == "" || len(q.Jobs) > 0 {
+				ok = false
+				break
+			}
+			enabled := false
+			for _, r := range q.Pools {
+				if r.ID == pool.ID && r.Enabled {
+					enabled = true
+					break
+				}
+			}
+			if !enabled {
+				ok = false
+				break
+			}
+			if until := q.StartedAt.Add(15 * time.Second); until.Before(f.Until) {
+				f.Until = until
+			}
+		}
+		if ok {
+			f.Free[repo.ID] = true
+		}
+	}
+	return f
+}

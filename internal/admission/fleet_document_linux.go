@@ -120,7 +120,7 @@ func fleetChanges(a, b FleetDocument) []string {
 			}
 		}
 	}
-	for k, row := range map[string][2]any{"groups": {a.Policy.Groups, b.Policy.Groups}, "repositories": {a.Policy.Repositories, b.Policy.Repositories}, "placement": {a.Policy.Placement, b.Policy.Placement}, "estimates": {a.Policy.Model, b.Policy.Model}, "targets": {a.Policy.Targets, b.Policy.Targets}, "workflows": {a.Workflows, b.Workflows}, "alerts": {a.Alerts, b.Alerts}} {
+	for k, row := range map[string][2]any{"sharing": {a.Policy.Sharing, b.Policy.Sharing}, "groups": {a.Policy.Groups, b.Policy.Groups}, "repositories": {a.Policy.Repositories, b.Policy.Repositories}, "placement": {a.Policy.Placement, b.Policy.Placement}, "estimates": {a.Policy.Model, b.Policy.Model}, "targets": {a.Policy.Targets, b.Policy.Targets}, "workflows": {a.Workflows, b.Workflows}, "alerts": {a.Alerts, b.Alerts}} {
 		if fleetHash(row[0]) != fleetHash(row[1]) {
 			out = append(out, k)
 		}

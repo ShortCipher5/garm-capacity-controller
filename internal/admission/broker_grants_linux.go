@@ -77,6 +77,8 @@ func (v BrokerGrantState) PoolBinding(pool, host string) (HostBinding, bool) {
 }
 
 type BrokerGrantState struct {
+	Lent            map[string]int64      `json:"lent,omitempty"`
+	Repayment       []string              `json:"repayment,omitempty"`
 	Sizing          *SizingRoute          `json:"sizing,omitempty"`
 	WorkflowChoices []WorkflowChoice      `json:"workflow_choices,omitempty"`
 	FairUse         map[string]FairStatus `json:"fair_use,omitempty"`
@@ -433,6 +435,22 @@ func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Prof
 			}
 		}
 		if planning && s.ActiveTier1WriterBound() {
+			if v.Policy.Sharing != nil {
+				v.Lent = map[string]int64{}
+				history, err := loanHistory(tx, s.now())
+				if err != nil {
+					return err
+				}
+				for i := len(history) - 1; i >= 0; i-- {
+					l := history[i]
+					if l.Returned == 0 {
+						v.Lent[l.Lender]++
+					}
+					if l.Returned == 0 && !slices.Contains(v.Repayment, l.Lender) {
+						v.Repayment = append(v.Repayment, l.Lender)
+					}
+				}
+			}
 			s.predictionTarget(tx, &v.Policy, nil, false)
 		}
 		if laneWork != nil && s.ActiveTier1WriterBound() && s.sizingLease.Load() != nil {

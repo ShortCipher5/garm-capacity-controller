@@ -73,6 +73,7 @@ func (store *SQLiteStore) birthPoolsForState(tx *sql.Tx, state *BrokerGrantState
 // ownership evidence: resolve each candidate and every retained pool charge via
 // the observed, immutable profile history in the same write transaction.
 type sharedAdmission struct {
+	hard           map[string]int64
 	groups         *groupIndex
 	pending        map[string]PendingBirthPool
 	profiles       map[string]BrokerPoolProfile
@@ -107,7 +108,7 @@ func (store *SQLiteStore) readSharedAdmission(tx *sql.Tx, policy BrokerPolicy, a
 	if err != nil {
 		return nil, err
 	}
-	s := &sharedAdmission{profiles: profiles, repoLimits: map[string]int64{}, poolLimits: map[string]int64{}, runners: map[string]int64{}}
+	s := &sharedAdmission{hard: map[string]int64{}, profiles: profiles, repoLimits: map[string]int64{}, poolLimits: map[string]int64{}, runners: map[string]int64{}}
 	s.pending, err = store.pendingBirthPools(tx)
 	if err != nil {
 		return nil, err
@@ -119,6 +120,12 @@ func (store *SQLiteStore) readSharedAdmission(tx *sql.Tx, policy BrokerPolicy, a
 	}
 	for _, repo := range policy.Repositories {
 		s.repoLimits[repo.ID] = repo.MaxRunners
+		s.hard[repo.ID] = repo.MaxRunners
+		if c := policy.Sharing; c != nil {
+			if x, ok := c.Shares[repo.ID]; ok {
+				s.repoLimits[repo.ID] = min(x.Normal, repo.MaxRunners)
+			}
+		}
 		for _, pool := range repo.Pools {
 			if s.accounting(pool.ID).Repository != repo.ID || ambiguous[pool.ID] {
 				return nil, ErrBrokerGrant
@@ -196,10 +203,14 @@ func (s *sharedAdmission) permitsCharge(pool string, size Resources, additional,
 			return false
 		}
 	}
+	repoLimit := s.repoLimits[p.Repository]
+	if additional == 0 && s.hard != nil {
+		repoLimit = s.hard[p.Repository]
+	}
 	limit, enrolled := s.poolLimits[pool]
 	return enrolled && p.Resources == size &&
 		fitsBounded(poolRunners, additional, limit) &&
-		fitsBounded(s.runners[p.Repository], additional, s.repoLimits[p.Repository])
+		fitsBounded(s.runners[p.Repository], additional, repoLimit)
 }
 
 func (s *sharedAdmission) permitsExecution(pool string, execution ExecutionImage, authority *StockProviderAuthority) bool {

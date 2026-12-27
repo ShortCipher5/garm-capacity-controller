@@ -239,7 +239,7 @@ func (s *SQLiteStore) PlanDirPreparation(ctx context.Context, env Tier1WriterEnv
 			return nil, ErrDenied
 		}
 		var size Resources
-		if err := s.checkDirLaneCapacity(tx, act, auth, b.BirthClientLeaf, r, now, &size, b.SizeProfile); err != nil {
+		if err := s.checkDirLaneCapacity(tx, act, auth, b.BirthClientLeaf, r, now, &size, b.SizeProfile, nil); err != nil {
 			return nil, err
 		}
 		if size != b.Resources {
