@@ -138,6 +138,8 @@ export class ReadSession {
   #token = "";
   #generation = 0;
   #request;
+  #overview;
+  #sharedReads=new Map();
   #onboardingRequest;
   #onboardingGeneration=0;
   #entityRequest;
@@ -165,6 +167,9 @@ export class ReadSession {
     this.fetcher = fetcher.bind(globalThis);
   }
   disconnect() {
+    this.#overview=undefined;
+    for(const flight of this.#sharedReads.values())flight.controller.abort();
+    this.#sharedReads.clear();
     this.#ciHealthRequest?.abort();
     this.#ciHealthRequest = undefined;
     this.#ciJobLinkRequest?.abort();
@@ -855,6 +860,34 @@ export class ReadSession {
   }
   async #hostHistory(route, validate, host, /** @type {ReadOptions & {since?: Date|string, until?: Date|string, limit?: number, order?: string}} */ { since, until, limit, order, signal } = {}, query = new URLSearchParams()) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
+    // Coalesce only identical GETs in this session. The last subscriber
+    // owns transport cancellation. Each caller retains an independent lease.
+    const key=JSON.stringify([route,host,since,until,limit,order,query.toString()]);
+    let flight=this.#sharedReads.get(key);
+    if(!flight || flight.controller.signal.aborted){
+      const controller=new AbortController();
+      const promise=this.#readHistory(route,validate,host,{since,until,limit,order,signal:controller.signal},query);
+      flight={controller,promise,consumers:0};
+      this.#sharedReads.set(key,flight);
+      const finish=()=>{if(this.#sharedReads.get(key)===flight)this.#sharedReads.delete(key);};
+      promise.then(finish,finish);
+    }
+    flight.consumers++;
+    let stop;
+    try {
+      const cancelled=new Promise((_,reject)=>{
+        stop=()=>reject(new SessionEnded());
+        signal?.addEventListener("abort",stop,{once:true});
+      });
+      const result=await Promise.race([flight.promise,cancelled]);
+      if(signal?.aborted||flight.controller.signal.aborted)throw new SessionEnded();
+      return structuredClone(result);
+    } finally {
+      signal?.removeEventListener("abort",stop);
+      if(!--flight.consumers)flight.controller.abort();
+    }
+  }
+  async #readHistory(route,validate,host,{since,until,limit,order,signal},query){
     // Concurrent calls are independent: every host card owns its request.
     // A shared single-flight abort here would strand every card but the last
     // on 'Loading…', and a shared generation guard would turn concurrent
@@ -899,6 +932,7 @@ export class ReadSession {
     // intact. A manual refresh still supersedes earlier reads.
     if (!signal) this.#resetRepositoryCatalog();
     this.#request?.abort();
+    const cached=this.#overview;
     const generation = signal ? this.#generation : ++this.#generation;
     const controller = new AbortController();
     this.#request = controller;
@@ -909,6 +943,7 @@ export class ReadSession {
       const response = await this.fetcher(endpoint, {
         method: "GET",
         headers: {
+          ...(cached?.etag ? {"If-None-Match":cached.etag} : {}),
           Authorization: `Bearer ${this.#token}`,
           Accept: "application/json",
         },
@@ -923,13 +958,30 @@ export class ReadSession {
         throw new Error(
           "Read token rejected or expired. Reconnect with a valid token.",
         );
-      if (!response.ok)
+      const scope=response.headers?.get?.("X-Overview-Scope");
+      const etag=response.headers?.get?.("ETag");
+      const at=response.headers?.get?.("X-Overview-At");
+      if(cached && cached.scope!==scope)throw Error("Observation authority changed. Disconnected. Reconnect to reload this fleet.");
+      const unchanged=response.status===304;
+      if(unchanged && (!cached?.etag||etag!==cached.etag||!scope||!Number.isFinite(Date.parse(at))||
+        Date.parse(at)<Date.parse(cached.data.observed_at)))throw Error("Snapshot continuity lost. Disconnected.");
+      if (!response.ok && !unchanged)
         throw new Error(
           "The admin overview is unavailable. Disconnected; try reconnecting.",
         );
-      const data = validateOverview(await response.json());
+      const data = validateOverview(unchanged ? {...structuredClone(cached.data),observed_at:at} : await response.json());
       if (generation !== this.#generation || this.#request !== controller) throw new SessionEnded();
       if (controller.signal.aborted) throw new Error("Read observation expired.");
+      if(cached && (data.mode!==cached.data.mode || Date.parse(data.observed_at)<Date.parse(cached.data.observed_at)))throw Error("View changed. Disconnected.");
+      if(cached && (cached.data.policy_revision!==data.policy_revision || cached.data.epoch!==data.epoch ||
+          cached.data.fleet_policy_generation!==data.fleet_policy_generation ||
+          cached.data.observations_available!==data.observations_available ||
+          cached.data.ci_health_sizing_available!==data.ci_health_sizing_available ||
+          cached.data.ci_health_available!==data.ci_health_available)){
+        for(const flight of this.#sharedReads.values())flight.controller.abort();
+        this.#sharedReads.clear();
+      }
+      this.#overview=scope && etag ? {scope,etag,data:structuredClone(data)} : undefined;
       if (signal && data.repository_catalog_available !== true) this.#resetRepositoryCatalog();
       this.#repositoryCatalogAvailable = data.repository_catalog_available === true;
       return data;

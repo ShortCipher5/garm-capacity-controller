@@ -1,8 +1,7 @@
 import {WorkflowReview} from "./workflow-review.jsx";
 import {Triage} from "./shift.jsx";
 import {FairStatus} from "./fair-use.jsx";
-import {ObservationReview} from "./observation-review.jsx";
-import {ReplayHosts} from "./history-replay.jsx";
+import {ReplayHosts} from "./replay-context.jsx";
 import {Continuity} from "./continuity.jsx";
 import {Daily} from "./daily.jsx";
 import { FleetAttention, FleetNavigation, FleetSummary, SetupGuide, useWarningPreferences } from "./operator-overview.jsx";
@@ -13,35 +12,38 @@ import {MixPrefillProvider} from "./mix-prefill-context.jsx";
 import { PoolMappings } from "./broker-profiles.jsx";
 import { AllocatorStatus } from "./allocator-status.jsx";
 import { StockApplyControllerView } from "./stock-apply-view.jsx";
-import { CertificateHealth } from "./certificate-health.jsx";
-import {Timeline} from "./timeline.jsx";
 import {TraceContext} from "./trace-link.jsx";
-import { Outstanding } from "./outstanding.jsx";
 import { Lifecycle } from "./lifecycle.jsx";
 import { CapacityStates } from "./capacity-states.jsx";
-import { BrokerPolicy } from "./broker-policy.jsx";
 import { createEntityInventoryReader } from "./entity-inventory-client.js";
 import React, { useEffect, useRef, useState, useMemo, useCallback } from "react";
 import { createRoot } from "react-dom/client";
 import { ReadSession, SessionEnded } from "./client.js";
 import "./style.css";
 import {Commissioning} from "./commissioning.jsx";
-import { OnboardingPreflight } from "./onboarding.jsx";
-import { GarmManagement } from "./garm-management.jsx";
 import { ScalingLimitsSummary } from "./scaling-limits.jsx";
 import { RepositorySelection } from "./repository-selection.jsx";
-import { RepositoryCatalog } from "./repository-catalog.jsx";
 import { repositoryCatalogNavigationAvailable } from "./repository-catalog-client.js";
 import { filterHosts } from "./host-filter.js";
 import { poolPlacementSummary } from "./pool-placement.js";
 import { AuditEvents } from "./audit-events.jsx";
-import { Servers } from "./servers.jsx";
-import { Profiles } from "./profiles.jsx";
 import { Usage, dimensions, allocationText } from "./usage-bars.jsx";
 import { validateProfilesList } from "./profiles-client.js";
 import { validateUsageHistory } from "./usage-client.js";
-import { CIHealthPanel, ciHealthNavigationAvailable } from "./ci-health.jsx";
-import { CISizingPanel, ciSizingNavigationAvailable } from "./ci-health-sizing.jsx";
+
+import {panel} from "./deferred.jsx";
+const ObservationReview=panel(()=>import("./observation-review.jsx"),"ObservationReview","Job archive",["observation-review", "selected-original", "original-decision", "route-model"],"review-observations");
+const GarmManagement=panel(()=>import("./garm-management.jsx"),"GarmManagement","Repository management",["garm-management", "commissioned-pools", "repository-lifecycle"]);
+const RepositoryCatalog=panel(()=>import("./repository-catalog.jsx"),"RepositoryCatalog","Repository catalog",["github-repository-catalog", "catalog-start", "github-repository-candidate"]);
+const BrokerPolicy=panel(()=>import("./broker-policy.jsx"),"BrokerPolicy","Capacity policy and planning",["broker-policy"]);
+const Servers=panel(()=>import("./servers.jsx"),"Servers","Server setup and history",["servers", "server-*", "management", "ssh-*", "native-*", "incus-*", "connection-management"]);
+const Profiles=panel(()=>import("./profiles.jsx"),"Profiles","Runner profiles",["profiles", "profile-management"]);
+const OnboardingPreflight=panel(()=>import("./onboarding.jsx"),"OnboardingPreflight","Onboarding",["onboarding-preflight"]);
+const CIHealthPanel=panel(()=>import("./ci-health.jsx"),"CIHealthPanel","Jobs and analytics",["ci-health", "read-timing", "analytics", "ci-active-*", "ci-workflow-*", "ci-longest-*"],"load-job-timing");
+const CISizingPanel=panel(()=>import("./ci-health-sizing.jsx"),"CISizingPanel","Runner sizing",["ci-health-sizing", "ci-sizing-*"]);
+const Timeline=panel(()=>import("./timeline.jsx"),"Timeline","Operation timeline",["timeline"]);
+const Outstanding=panel(()=>import("./outstanding.jsx"),"Outstanding","Outstanding allocations",["outstanding"]);
+const CertificateHealth=panel(()=>import("./certificate-health.jsx"),"CertificateHealth","Certificate health",["trust"]);
 
 const fmt = (n) => n.toLocaleString();
 const date = (value) => new Date(value).toLocaleString();
@@ -102,8 +104,8 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
   const visibleHosts = filterHosts(monitor.hosts, hostFilter);
   // The authenticated overview must explicitly advertise an attached source;
   // do not probe the optional route when the marker is absent.
-  const showCIHealth = ciHealthNavigationAvailable(ciHealthAvailable, readCIHealth);
-  const showCISizing = ciSizingNavigationAvailable(ciHealthSizingAvailable, readCISizing);
+  const showCIHealth = ciHealthAvailable===true && typeof readCIHealth==="function";
+  const showCISizing = ciHealthSizingAvailable===true && typeof readCISizing==="function";
   const showRepositoryCatalog = repositoryCatalogNavigationAvailable(data.repository_catalog_available, readRepositoryCatalog);
   const currentActivity=!monitor.interrupted && activity?.read===readCIHealth ? activity : null;
   const currentScaling=!monitor.interrupted && groupObservation?.overview===data && groupObservation.summary?.policy_revision===data.policy_revision ? groupObservation.summary : null;
@@ -146,7 +148,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         <div className="daily-tools">
           <strong>Experimental · Not production qualified</strong>
           <button className="quiet" disabled={busy||monitor.interrupted} onClick={()=>{allPending.current=true;refresh();}}>Refresh fleet</button>
-          {showCIHealth&&<button className="quiet" onClick={()=>document.getElementById("read-timing")?.click()}>Read jobs</button>}
+          {showCIHealth&&<button className="quiet" onClick={()=>window.dispatchEvent(new Event("load-job-timing"))}>Read jobs</button>}
           {readScalingSummary&&<button className="quiet" onClick={()=>summaryReader.current?.load()}>Read capacity</button>}
           <a href="#commissioning">Commissioning →</a>
         </div>
@@ -201,12 +203,12 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         {data.observations_available && <ObservationReview read={readFleetHistory}/>}
         <div id="jobs">{!showCIHealth && <section className="card commissioning"><h2 id="analytics">Jobs and analytics</h2>
           <p>Workflow history unavailable. Ask the administrator to configure an approved timing source. <a href="#servers">Inspect server readings</a> separately.</p></section>}
-        {showCIHealth && <ReplayHosts.Provider value={monitor.hosts}><CIHealthPanel cycle={cycle} enabled={ciHealthAvailable} read={readCIHealth} onActivity={setActivity} /></ReplayHosts.Provider>}
+        {showCIHealth && <ReplayHosts.Provider value={monitor.hosts}><CIHealthPanel activate={cycle>0} cycle={cycle} enabled={ciHealthAvailable} read={readCIHealth} onActivity={setActivity} /></ReplayHosts.Provider>}
         </div>
         {showCISizing && <CISizingPanel enabled={ciHealthSizingAvailable} read={readCISizing} />}
         {readReport && <CertificateHealth read={readReport}/>}
         {readReport && <Outstanding read={readReport} hosts={data.hosts}/>}
-        {readReport && <Timeline read={readReport} selection={trace}/>}
+        {readReport && <Timeline activate={!!trace} read={readReport} selection={trace}/>}
         <Lifecycle data={{...data, hosts:monitor.hosts}} readRetirementStatus={data.fleet_console ? undefined : readRetirementStatus} />
         {(data.garm_management_available || data.stock_repository_handoff_id || data.stock_repository_handoff_ids?.length || data.fleet_console || data.fleet_policy_generation) && <GarmManagement onReadback={view => setScopeObservation({overview:data,view})} refresh={refresh} readFleetScopes={readFleetScopes} fleetConsole={data.fleet_console} fleetGeneration={data.fleet_policy_generation} readBrokerPolicy={readBrokerPolicy} readPoolMappings={readPoolMappings} readProfiles={readProfiles} read={readGarm} readRepositoryPreactivation={readRepositoryPreactivation} readDisabledPoolStage={readDisabledPoolStage} readRepositoryLifecycle={readRepositoryLifecycle} stockRepositoryID={data.stock_repository_handoff_id} stockRepositoryIDs={data.stock_repository_handoff_ids} {...entityReaders} />}
         {typeof readScalingSummary === "function" && <ScalingLimitsSummary reader={summaryReader} onStatus={setSummaryStatus} overview={data} follow={monitor.enabled && !monitor.interrupted} read={readScalingSummary} onObservation={summary => setGroupObservation({ overview: data, summary })} />}
@@ -326,7 +328,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
           </div>
           <PoolMappings fleetGeneration={data.fleet_policy_generation} readMappings={readPoolMappings} readProfiles={readProfiles} />
         </section>
-        <Servers scaling={currentScaling} scopes={!monitor.interrupted&&scopeObservation?.overview===data?scopeObservation.view:null} displayHosts={monitor.hosts} data={data} readOnboarding={readOnboarding} readUsage={readUsage} readFleetHistory={readFleetHistory} readHostLifecycle={readHostLifecycle} refresh={refresh} readOverheadRefresh={readOverheadRefresh} readNativeEnrollment={readNativeEnrollment} />
+        <Servers activate={!!handoff || cycle>0} scaling={currentScaling} scopes={!monitor.interrupted&&scopeObservation?.overview===data?scopeObservation.view:null} displayHosts={monitor.hosts} data={data} readOnboarding={readOnboarding} readUsage={readUsage} readFleetHistory={readFleetHistory} readHostLifecycle={readHostLifecycle} refresh={refresh} readOverheadRefresh={readOverheadRefresh} readNativeEnrollment={readNativeEnrollment} />
         <Profiles fleetGeneration={data.fleet_policy_generation} managementEnabled={data.management_enabled === true} readProfiles={readProfiles} readMix={readMix} hosts={data.hosts} />
         {!data.fleet_console && <DemandObserverStatus read={readDemandObserverStatus} />}
         <BrokerPolicy readCatalog={showRepositoryCatalog?readRepositoryCatalog:undefined} scenario={{data,hosts:monitor.hosts,scaling:currentScaling,activity:currentActivity}} fleetConsole={data.fleet_console} verifiedNativeLinks={Boolean(data.stock_repository_handoff_ids?.length)} readGarm={data.garm_management_available ? readGarm : undefined} fleetGeneration={data.fleet_policy_generation} readPolicy={readBrokerPolicy} readPlan={data.fleet_console ? undefined : readAllocatorPlan} />
@@ -368,6 +370,7 @@ export function App() {
   const readDemandObserverStatus=useCallback(async(options)=>{try{return await session.current.demandObserverStatusSnapshot(options);}catch(error){if(error instanceof SessionEnded&&error.message){disconnect();setError(error.message);}throw error;}},[disconnect]);
   const readAllocatorStatus=useCallback(async(options)=>{try{return await session.current.allocatorStatusSnapshot(options);}catch(error){if(error instanceof SessionEnded&&error.message){disconnect();setError(error.message);}throw error;}},[disconnect]);
   const readRetirementStatus=useCallback(async(options)=>{try{return await session.current.nativeRetirementStatusSnapshot(options);}catch(error){if(error instanceof SessionEnded&&error.message){disconnect();setError(error.message);}throw error;}},[disconnect]);
+  const readScope=JSON.stringify([data?.policy_revision,data?.epoch,data?.fleet_policy_generation,data?.observations_available,data?.ci_health_available,data?.ci_health_sizing_available]);
   const readCIHealth = useCallback(async (options) => {
     try {
       return options?.jobLink
@@ -377,26 +380,26 @@ export function App() {
           : await session.current.ciHealthSnapshot(options);
     }
     catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
-  }, [disconnect]);
+  }, [disconnect,readScope]);
   const readCISizing = useCallback(async (options) => {
     try {
       return await session.current.ciHealthSizingSnapshot(options);
     }
     catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
-  }, [disconnect]);
+  }, [disconnect,readScope]);
   // Refresh measured history once per manual read, avoiding automatic fan-out on busy
   // transitions. Stable identity also prevents unrelated renders aborting reads.
   const readUsage = useCallback(async (host, options) => {
     try { return await session.current.usageHistory(host, options); }
     catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
-  }, [disconnect, historyRevision]);
+  }, [disconnect, historyRevision,readScope]);
   const readFleetHistory = useCallback(async (host, options) => {
     try {
       if (options?.archive) return await session.current.observations(options.archive,options);
       return await session.current.fleetHistory(host, options);
     }
     catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
-  }, [disconnect, historyRevision]);
+  }, [disconnect, historyRevision,readScope]);
   useEffect(() => {
     window.addEventListener("pagehide", disconnect);
     return () => {
@@ -404,7 +407,12 @@ export function App() {
       session.current.disconnect();
     };
   }, []);
+  const overviewFlight=useRef(null);
   const load = useCallback(async (token = undefined, signal = undefined) => {
+    if(token===undefined && overviewFlight.current && (!overviewFlight.current.signal || signal && !overviewFlight.current.signal.aborted))return overviewFlight.current.done;
+    let finish;
+    const flight={signal,done:new Promise(resolve=>{finish=resolve;})};
+    overviewFlight.current=flight;
     const request = ++generation.current;
     setBusy(true);
     setError("");
@@ -422,6 +430,8 @@ export function App() {
         setError(err.message);
       }
     } finally {
+      finish();
+      if(overviewFlight.current===flight)overviewFlight.current=null;
       if (request === generation.current) setBusy(false);
     }
   }, []);
@@ -432,7 +442,7 @@ export function App() {
         <aside className="sidebar"><Brand /><a className="nav" href="#ci-health">CI Health</a></aside>
         <main>
           <div className="topline"><span>Workflow resource history</span><button className="quiet" onClick={disconnect}>Disconnect</button></div>
-          <CIHealthPanel enabled={true} read={readCIHealth} />
+          <CIHealthPanel activate enabled={true} read={readCIHealth} />
         </main>
       </>
     );

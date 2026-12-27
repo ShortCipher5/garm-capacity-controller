@@ -4,6 +4,7 @@ package adminview
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -118,6 +119,7 @@ type Overview struct {
 	Events                       []Event                 `json:"events"`
 }
 type Handler struct {
+	overviewScope               string
 	certificates                *certhealth.Reader
 	observations                *observations.Archive
 	incidents                   *IncidentMonitor
@@ -197,7 +199,7 @@ func New(store *admission.SQLiteStore, token string, assets *os.Root, provision 
 	if store == nil || err != nil || len(decoded) != 32 || token != strings.ToLower(token) {
 		return nil, ErrConfiguration
 	}
-	return &Handler{store: store, tokenHash: sha256.Sum256([]byte("Bearer " + token)), assets: assets, provision: provision, inFlight: make(chan struct{}, 16)}, nil
+	return &Handler{overviewScope: rand.Text(), store: store, tokenHash: sha256.Sum256([]byte("Bearer " + token)), assets: assets, provision: provision, inFlight: make(chan struct{}, 16)}, nil
 }
 
 // SetFleetPolicyGeneration advertises a separately authenticated active-writer
@@ -537,6 +539,28 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil || len(data) > 2<<20 {
 			fail(http.StatusServiceUnavailable)
+			return
+		}
+		// Recompute every freshness and eligibility decision under the
+		// current authority. Only the read clock can change on a 304.
+		observed := view.At
+		view.At = time.Time{}
+		stable, err := json.Marshal(view)
+		if err != nil {
+			fail(http.StatusServiceUnavailable)
+			return
+		}
+		scope := sha256.Sum256([]byte(h.overviewScope + "|" + h.store.RuntimeLineageFingerprint()))
+		version := sha256.New()
+		version.Write(scope[:])
+		version.Write(stable)
+		tag := `W/"` + hex.EncodeToString(version.Sum(nil)) + `"`
+		w.Header().Set("ETag", tag)
+		w.Header().Set("X-Overview-Scope", hex.EncodeToString(scope[:]))
+		w.Header().Set("X-Overview-At", observed.Format(time.RFC3339Nano))
+		w.Header().Set("Vary", "Authorization")
+		if tags := r.Header.Values("If-None-Match"); len(tags) == 1 && tags[0] == tag {
+			w.WriteHeader(http.StatusNotModified)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

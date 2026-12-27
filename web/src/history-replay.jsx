@@ -2,7 +2,8 @@ import React,{useContext,useState} from "react";
 import {axes,historyTrace,model,screen} from "./history-replay.js";
 import {diskPeak} from "./resource-report.js";
 
-export const ReplayHosts=React.createContext([]);
+import {ReplayHosts} from "./replay-context.jsx";
+export {ReplayHosts};
 const whole=v=>v===""?NaN:Number(v);
 const seconds=v=>v===undefined?"—":v.toFixed(1);
 export function Replay({jobs}){
