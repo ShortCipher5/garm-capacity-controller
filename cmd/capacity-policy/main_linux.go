@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
@@ -44,7 +45,7 @@ func run() error {
 	previous := flag.String("before", "", "operation whose previous configuration to review")
 	flag.Parse()
 	if flag.NArg() != 1 {
-		return errors.New("choose export, status, validate, diff, dry-run, rollback or apply")
+		return errors.New("choose capabilities, export, status, validate, diff, dry-run, rollback or apply")
 	}
 	mode := flag.Arg(0)
 	origin, e := url.Parse(*endpoint)
@@ -76,7 +77,11 @@ func run() error {
 			}
 			body = bytes.NewReader(raw)
 		}
-		req, err := http.NewRequest(method, *endpoint+"/admin/api/v1/fleet-document", body)
+		path := "fleet-document"
+		if mode == "capabilities" {
+			path = "control-capabilities"
+		}
+		req, err := http.NewRequest(method, *endpoint+"/admin/api/v1/"+path, body)
 		if err != nil {
 			return invalid
 		}
@@ -102,6 +107,17 @@ func run() error {
 		enc.SetIndent("", "  ")
 	}
 	enc.SetEscapeHTML(false)
+	if mode == "capabilities" {
+		var v adminview.Catalogue
+		if err := call(nil, &v); err != nil {
+			return err
+		}
+		now := time.Now()
+		if v.Version != 1 || v.Role != "fleet_operator" || v.Generation == 0 || v.Site == "" || len(v.Items) == 0 || v.At.After(now) || !now.Before(v.Until) {
+			return errors.New("unknown or expired capability catalogue")
+		}
+		return enc.Encode(v)
+	}
 	var plan reviewFile
 	if mode == "apply" {
 		raw, e := securefiles.Read(*file, 2<<20)

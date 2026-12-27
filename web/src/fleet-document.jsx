@@ -1,5 +1,5 @@
 import React,{useEffect,useRef,useState} from "react";
-import {operationID,control,downloadJSON} from "./control.js";
+import {discover,operationID,control,downloadJSON} from "./control.js";
 
 const json=v=>JSON.stringify(v,null,2);
 export default function FleetDocument(){
@@ -20,7 +20,9 @@ export default function FleetDocument(){
     try{
       const call=body=>control("fleet-document",token.current.value,body,c.signal);
       if(action==="load"){
+        const cap=await discover(token.current.value,c.signal,"fleet-document");
         const v=await call();
+        if(cap.generation!==v.generation||Date.now()>=Date.parse(cap.valid_until))throw Error();
         if(c.signal.aborted)return;
         show(v);edit(json(v.current));review(null);
       }else if(action==="review"){
@@ -42,12 +44,12 @@ export default function FleetDocument(){
         show(v);edit(json(v.current));
         set(v.history.some(h=>h.operation===id)?"Committed and read back "+id:"Check the operation in writer history before continuing.");
       }
-    }catch{
+    }catch(error){
       if(!c.signal.aborted){
         const id=plan?.edit.operation;
         review(null);
         if(action==="apply"||action==="load"){show(null);edit("")}
-        set(action==="apply"?"Check status for "+id+" before submitting again.":"Check identity, exact JSON fields, commissioned resources, limits and the current revision.");
+        set(action==="apply"?"Check status for "+id+" before submitting again.":error.reason||"Check identity, exact JSON fields, commissioned resources, limits and the current revision.");
       }
     }finally{if(pending.current===c)wait(false)}
   }

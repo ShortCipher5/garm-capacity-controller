@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
@@ -122,4 +123,38 @@ func (a *controlAccess) team(w http.ResponseWriter, r *http.Request, leaf string
 		return
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"review": review, "operation": c.Operation, "committed": c.Review != ""})
+}
+
+const controlCapabilitiesPath = "/admin/api/v1/control-capabilities"
+
+func (a *controlAccess) catalogue(h *adminview.Handler) controlAction {
+	return func(w http.ResponseWriter, r *http.Request, leaf string) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(405)
+			return
+		}
+		ctx := r.Context()
+		var team *admission.TeamView
+		if leaf != a.operator {
+			v, err := a.srv.Store().TeamRead(ctx, a.generation, leaf, a.srv.TeamRoutes())
+			if err != nil {
+				w.WriteHeader(403)
+				return
+			}
+			team = &v
+		}
+		c, err := h.Capabilities(ctx, team, leaf == a.operator)
+		for _, chain := range r.TLS.VerifiedChains {
+			for _, cert := range chain {
+				if cert.NotAfter.Before(c.Until) {
+					c.Until = cert.NotAfter
+				}
+			}
+		}
+		if err != nil || c.Generation != a.generation || team != nil && !a.srv.Store().TeamCurrent(ctx, *team, leaf) || !a.current(ctx) || !time.Now().Before(c.Until) {
+			w.WriteHeader(403)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(c)
+	}
 }

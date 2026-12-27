@@ -1,5 +1,5 @@
 import React,{useEffect,useRef,useState} from "react";
-import {operationID,control,downloadJSON} from "./control.js";
+import {discover,operationID,control,downloadJSON} from "./control.js";
 
 function Grants({policy,review}){
   const [grants,set]=useState(policy.grants);
@@ -63,9 +63,12 @@ export default function Team(){
     const c=pending.current=new AbortController();
     setBusy(true);status("");
     try{
+      const cap=!body&&await discover(token.current.value,c.signal,"team");
       const result=await control("team",token.current.value,body,c.signal);
       if(c.signal.aborted)return;
       if(!body){
+        if(cap.generation!==result.generation||Date.now()>=Date.parse(cap.valid_until)||
+           (cap.role==="fleet_operator"?"fleet_admin":cap.role)!==result.role)throw Error();
         stage(null);show(result);
         if(download)downloadJSON("team-usage",result);
       }else if(!body.review){
@@ -75,10 +78,10 @@ export default function Team(){
         if(!result.committed||result.operation!==body.operation)throw Error();
         reset();status("Recorded "+result.operation+". Read current access to confirm.");
       }
-    }catch{
+    }catch(error){
       if(!c.signal.aborted){
         reset();
-        status(body?.review?"Outcome unconfirmed. Check history for "+body.operation+" before any new submission.":"Unavailable. Check access, draft, expiry and revision.");
+        status(body?.review?"Outcome unconfirmed. Check history for "+body.operation+" before any new submission.":error.reason||"Unavailable. Check access, draft, expiry and revision.");
       }
     }finally{if(pending.current===c)setBusy(false)}
   }
