@@ -64,12 +64,7 @@ func commissionedHostReady(ctx context.Context, cfg OnboardingConfig, probe Onbo
 	return nil
 }
 
-type InitialHostCommission struct {
-	Scope        dircommission.Scope `json:"scope"`
-	BootID       string              `json:"boot_id"`
-	ServerSPKI   string              `json:"commission_server_spki"`
-	ObserverLeaf string              `json:"observer_leaf"`
-}
+type InitialHostCommission = dircommission.InitialHostCommission
 
 // VerifyHostCommission retains the immutable first scope under the root-owned
 // ext4 host journal. The resulting proof cannot create a runnable route.

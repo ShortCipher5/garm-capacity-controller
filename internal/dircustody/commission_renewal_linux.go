@@ -5,15 +5,14 @@ package dircustody
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 )
@@ -23,43 +22,7 @@ const (
 	renewalSeal  = "prospective-renewal.json"
 )
 
-// HostCommissionRenewal is a single, independently approved successor of the
-// first commissioning record. Generation refers to the writer, never a birth.
-type HostCommissionRenewal struct {
-	PlanSHA256 string                `json:"plan_sha256"`
-	Lineage    string                `json:"lineage_id"`
-	Generation uint64                `json:"writer_generation"`
-	WriterLeaf string                `json:"writer_leaf"`
-	Previous   InitialHostCommission `json:"previous"`
-	Next       InitialHostCommission `json:"next"`
-}
-
-func (r HostCommissionRenewal) Digest() string {
-	if !validHash(r.PlanSHA256) || !validHash(r.Lineage) || r.Generation != 2 || !validHash(r.WriterLeaf) {
-		return ""
-	}
-	roles := map[string]int{r.WriterLeaf: 4}
-	for _, c := range []InitialHostCommission{r.Previous, r.Next} {
-		if !c.Scope.Valid() || !validHash(c.ServerSPKI) || c.BootID == "" {
-			return ""
-		}
-		for i, leaf := range []string{c.Scope.BirthClientLeaf, c.Scope.OwnerClientLeaf, c.Scope.OwnerServerLeaf, c.ObserverLeaf} {
-			if other, exists := roles[leaf]; !validHash(leaf) || exists && other != i {
-				return ""
-			}
-			roles[leaf] = i
-		}
-	}
-	allowed := r.Previous
-	allowed.ObserverLeaf = r.Next.ObserverLeaf
-	allowed.Scope.BirthClientLeaf = r.Next.Scope.BirthClientLeaf
-	allowed.Scope.OwnerClientLeaf = r.Next.Scope.OwnerClientLeaf
-	allowed.Scope.OwnerServerLeaf = r.Next.Scope.OwnerServerLeaf
-	if allowed != r.Next {
-		return ""
-	}
-	return fmt.Sprintf("%x", sha256.Sum256(append([]byte("dir-host-commission-renewal/v1\x00"), canonical(r)...)))
-}
+type HostCommissionRenewal = dircommission.HostCommissionRenewal
 
 // A missing approval permits only the untouched original journal. With the
 // platform floor installed, even restoring a snapshot of that journal holds.
@@ -89,7 +52,7 @@ func verifyCommissionRecord(dir *os.File, claim InitialHostCommission, original 
 	}
 	var r HostCommissionRenewal
 	if approved == "" || err != nil || json.Unmarshal(raw, &r) != nil || !bytes.Equal(raw, canonical(r)) ||
-		r.Digest() != approved || !bytes.Equal(original, canonical(r.Previous)) || claim != r.Next {
+		r.Digest() != approved && r.RebootDigest() != approved || !bytes.Equal(original, canonical(r.Previous)) || claim != r.Next {
 		return false, ErrHeld
 	}
 	return true, nil
@@ -99,7 +62,14 @@ func verifyCommissionRecord(dir *os.File, claim InitialHostCommission, original 
 // plan. A read-only invocation reports whether this exact change is durable.
 // Never initialize a missing first seal or replace an existing successor.
 func RenewHostCommission(ctx context.Context, root, storage, handoff string, cfg OnboardingConfig, claim InitialHostCommission, r HostCommissionRenewal, apply bool) (bool, error) {
-	digest := r.Digest()
+	return renewCommission(ctx, root, storage, handoff, cfg, claim, r, r.Digest(), apply)
+}
+
+func RebootHostCommission(ctx context.Context, root, storage, handoff string, cfg OnboardingConfig, claim InitialHostCommission, r HostCommissionRenewal, apply bool) (bool, error) {
+	return renewCommission(ctx, root, storage, handoff, cfg, claim, r, r.RebootDigest(), apply)
+}
+
+func renewCommission(ctx context.Context, root, storage, handoff string, cfg OnboardingConfig, claim InitialHostCommission, r HostCommissionRenewal, digest string, apply bool) (bool, error) {
 	if digest == "" || claim != r.Next || cfg.HostMode != HostModeDedicated || currentCommissionHost(ctx, root, cfg, claim, false) != nil {
 		return false, ErrHeld
 	}

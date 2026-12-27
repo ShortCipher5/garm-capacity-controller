@@ -21,6 +21,8 @@ Keep all plans, certificates, receipts, configuration and site evidence private.
   epoch and no pending handover. It works before or after expiry. It never
   signs certificates, changes the clock, alters an original row of enrollment
   history, removes a charge or starts a service.
+* For a pair with both boots changed and only proved administrative edits,
+  follow the separate [reboot procedure](rebooted-dir-renewal.md).
 * For any other state, hold. Preserve the ledger and its independent fence.
   A previously used host, missing original, outstanding grant, operation,
   reservation, retirement or uncertainty about queue contents requires
