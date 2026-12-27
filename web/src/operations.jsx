@@ -108,7 +108,7 @@ export function Incidents({ data, refresh }) {
         {stale
           ? "Unavailable, last state retained"
           : "Opening and recovery records"}{" "}
-        · external delivery off
+        · review optional delivery separately in the operator outbox
       </p>
       <p>
         Last successful snapshot {at(report.last_success)} · every {report.interval_seconds || 60}s

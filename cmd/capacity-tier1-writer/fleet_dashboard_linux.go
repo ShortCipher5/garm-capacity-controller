@@ -9,6 +9,7 @@ import (
 	"crypto/subtle"
 	"crypto/x509"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/certhealth"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/delivery"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/recoveryset"
 	"log"
 	"net/http"
@@ -27,6 +28,7 @@ import (
 )
 
 type writerFleetDashboardConfig struct {
+	Delivery                   *delivery.Config               `json:"delivery,omitempty"`
 	DatabaseHealth             adminview.DatabaseLimits       `json:"database_health,omitempty"`
 	Backups                    *recoveryset.Config            `json:"backups,omitempty"`
 	RightSizing                *admission.SizingConfig        `json:"right_sizing,omitempty"`
@@ -273,7 +275,14 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			}
 			return false
 		})
-		workers = handler.ConfigureWorkers(authority.Generation, current,
+		if d.Delivery != nil && writeSecret == "" {
+			return nil, errConfig
+		}
+		sender, err := handler.DeliveryWorker(d.Delivery, activation.Spec.LineageID, authority.Generation, current)
+		if err != nil {
+			return nil, errConfig
+		}
+		workers = handler.ConfigureWorkers(authority.Generation, current, sender,
 			sampler, handler.BackupWorker(backups, authority.Generation, current),
 			adminview.WorkerSpec{Name: "requests", Owner: "Team request expiry", Enabled: d.TeamAccess, Interval: 10, Timeout: 8, Run: func(c context.Context) adminview.WorkerOutcome {
 				if store.ExpireRequests(c, authority.Generation) != nil {
@@ -355,6 +364,9 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		mux := http.NewServeMux()
 		access := &controlAccess{inputs: func() admission.TeamInputs { return handler.RequestInputs(srv.TeamRoutes(), d.Maintenance) }, srv: srv, generation: authority.Generation, operator: writer.operatorLeaf, writeHash: writer.tokenHash, current: current, slots: make(chan struct{}, 4)}
 		mux.HandleFunc(diagnosticPath, access.protect(diagnosticPath, false, access.diagnostics(handler)))
+		if box := handler.Delivery(); box != nil {
+			mux.HandleFunc(deliveryPath, access.protect(deliveryPath, false, access.deliveryControl(box)))
+		}
 		mux.HandleFunc(workerPath, access.protect(workerPath, false, access.workerControl(workers)))
 		mux.HandleFunc(controlCapabilitiesPath, access.protect(controlCapabilitiesPath, d.TeamAccess, access.catalogue(handler)))
 		if cfg.FleetDashboard.TeamAccess {
