@@ -104,7 +104,7 @@ export default function Team(){
     {v&&<fieldset disabled={busy}>
       <legend>{v.role} · {v.scope} · revision {v.revision}</legend>
       {v.role!=="fleet_admin"&&!draft&&<Find key={v.generation+v.scope+v.revision} team/>}
-      {["developer","repository_admin"].includes(v.role)&&<p><a href="/#workflow-detail" target="_blank" rel="noreferrer">Compare workflow performance</a> · <a href="/#chargeback" target="_blank" rel="noreferrer">Monthly charges</a></p>}
+      {["developer","repository_admin"].includes(v.role)&&<p><a href="/#workflow-detail" target="_blank" rel="noreferrer">Compare workflow performance</a> · <a href="/#chargeback" target="_blank" rel="noreferrer">Monthly charges</a> · <a href="/#summaries" target="_blank" rel="noreferrer">Scheduled summaries</a></p>}
       <h2>Usage on commissioned pools</h2>
       <p>{v.charged.runners} charged slots · {v.charged.cpu_millis} mCPU · {v.charged.ram_mib} MiB memory · {v.charged.disk_mib||0} MiB disk</p>
       {v.pools.map(p=><p key={p.pool}>{p.pool} · {p.charged.runners} slots · {p.held} unresolved or retiring records</p>)}

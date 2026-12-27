@@ -111,6 +111,9 @@ func (h *Handler) ConfigureWorkers(gen uint64, current func(context.Context) boo
 			if st.Playback == nil {
 				out.Failure = "playback_unavailable"
 			}
+			if st.SummaryError != "" {
+				out.Failure = st.SummaryError
+			}
 			if st.Pressure.Version == 0 {
 				out.Failure = "pressure_unavailable"
 			}

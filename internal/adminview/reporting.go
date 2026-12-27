@@ -18,11 +18,12 @@ import (
 )
 
 type ReportingConfig struct {
-	Planning  *PlanningConfig `json:"planning,omitempty"`
-	Directory string          `json:"directory"`
-	Interval  int             `json:"interval_seconds"`
-	Timeout   int             `json:"timeout_seconds"`
-	Retain    int             `json:"retain"`
+	Schedules []PeriodSchedule `json:"summaries,omitempty"`
+	Planning  *PlanningConfig  `json:"planning,omitempty"`
+	Directory string           `json:"directory"`
+	Interval  int              `json:"interval_seconds"`
+	Timeout   int              `json:"timeout_seconds"`
+	Retain    int              `json:"retain"`
 }
 type reportSample struct {
 	Ledger  admission.ReportingSample `json:"ledger"`
@@ -36,6 +37,9 @@ type reportHistory struct {
 	Samples []reportSample `json:"samples"`
 }
 type reportStatus struct {
+	SummaryError  string
+	Schedules     []periodStatus
+	Publications  []periodEdition
 	Playback      *playbackBook
 	Pressure      pressureView
 	Arrivals      []planningArrival
@@ -95,6 +99,10 @@ func (h *Handler) ConfigureReports(c *ReportingConfig, lineage string) (func(), 
 		return noop, ErrConfiguration
 	}
 	site := fmt.Sprintf("%x", sha256.Sum256([]byte("reports/v1\x00"+lineage)))
+	if !validSchedules(site, c.Schedules) {
+		closeDir()
+		return noop, ErrConfiguration
+	}
 	state := reportStatus{History: reportHistory{Version: 1, Site: site, Samples: []reportSample{}}}
 	path := filepath.Join(c.Directory, reportFile)
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
@@ -213,6 +221,7 @@ func (h *Handler) runReport(ctx context.Context, current func(context.Context) b
 	h.runInvestment(ctx, feed, current, &next)
 	h.runPressure(ctx, feed, current, &next)
 	h.recordPlayback(ctx, feed, current, &next)
+	h.runPeriods(ctx, feed, current, &next)
 }
 
 func (h *Handler) reportingView(now time.Time) reportView {

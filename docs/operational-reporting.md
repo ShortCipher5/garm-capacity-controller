@@ -99,3 +99,25 @@ Synthetic review examples
   missed crossing remains in the miss count with its observation time.
 * A peer with twice the memory is excluded even if its free percentage
   matches. Compare exact profiles and verify attribution first.
+
+## Scheduled summaries
+
+Add a `summaries` list under reporting. Start with a local preview.
+
+```json
+[{"period":"daily","zone":"UTC","hour":6,"scope":"fleet","audience":"operators","mode":"preview","retain":14}]
+```
+
+Use daily, weekly (Monday) or monthly (first day). An IANA zone sets midnight boundaries and publication hour. A repeated hour fires at the first occurrence, a skipped hour at the next available minute. The next successful sample catches up the last three closed windows, including first enablement. Older gaps stay missing. Use the exact `repository/<uuid>` for team scope. Configure at most 16 distinct scope and cadence pairs with 3–64 revisions each, at most 512 total.
+
+Open **Scheduled summaries** on management, inspect the preview and copy its schedule digest into `review` before changing `mode` to `enabled`. The private site book must also contain that preview. Re-preview after changing parameters. Cancel with `cancelled` to keep existing editions and withdraw pending notices. Removing an entry retires its history at the next publication with other schedules configured. Keep the book in private custody. Interrupted writes preserve the previous complete edition. Overflow (16 MiB, 36,000 job records or 10,000 incidents) stops publication and raises an error. Sample more often than hourly for meaningful coverage.
+
+Read or export at `/admin/api/v1/summaries` with GET or POST `{}`. A repository certificate sees only its grant, excluding previews. The audience selects distribution. To request notices, preview with both `recipient` and the approved `principal_sha256`. Separately approve a report destination matching recipient, audience and schedule review. Only the fleet operator for fleet or the currently enrolled repository administrator for their own scope qualifies. Revocation before dispatch removes the candidate. No external link, subject identifier or attachment is included. Never configure delivery as part of a rehearsal.
+
+### Synthetic review
+
+* After a missed 06:00 run the next sample at 07:20 publishes yesterday once. 18 of 24 hourly snapshots show 58% sampled charged slots and two outstanding at last observation. Of 40 non-cancelled completions two failed. Three of 30 attempts were retries. Of 36 timed jobs p95 was 82 seconds. Four of 30 evaluated waits breached. Missing trust, targets and hours suppress comparison.
+* A UTC monthly review has 698 of 720 hourly samples and five unpriced segments. Cost is unavailable. A late verified price correction fills the month at 125,000,000 micros. The new edition references the prior digest. Missing hours still suppress comparisons. Fleet incidents count openings and recoveries in the window. Trust counts exceptions or expiry within 14 days. Review workflow, chargeback and fleet evidence for the indicated interval.
+* An unchanged pass reuses the saved edition. The outbox key binds revision and approved destination. Only the latest revision per period qualifies for 24 hours. A revoked grant produces no candidate even on retry. An uncertain send remains subject to the delivery journal's review rules. The newest three windows take priority, then recent publications including corrections.
+
+Counts reflect observed subsets. Differences require matching schedule, policy, duration, currency, target and timestamp coverage with no detected gaps. A missing denominator is unavailable. A zero count reports observations only.

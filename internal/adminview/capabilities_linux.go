@@ -95,6 +95,15 @@ func (h *Handler) Capabilities(ctx context.Context, team *admission.TeamView, op
 	now := time.Now().UTC()
 	c := newCatalogue(act.Spec.LineageID, role, auth.Generation, now)
 	if operator || team != nil && (team.Role == "developer" || team.Role == "repository_admin") {
+		available := false
+		if h.reports != nil {
+			for _, p := range h.reports.config.Schedules {
+				if team == nil || p.Scope == team.Scope && p.Mode != "preview" {
+					available = true
+				}
+			}
+		}
+		c.feature("summaries", "Scheduled period reports", available)
 		c.feature("chargeback", "Operator price book", h.store.BillingEnabled(ctx))
 		c.feature("workflow-detail", "Recorded workflow performance", h.ciHealth.Load() != nil)
 	}

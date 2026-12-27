@@ -51,7 +51,12 @@ type Payload struct {
 	Link    string `json:"link"`
 }
 
-func (p Payload) text() string               { return "Capacity v1 · " + p.Summary + " · " + p.Link }
+func (p Payload) text() string {
+	if p.Link == "" {
+		return "Capacity v1 · " + p.Summary
+	}
+	return "Capacity v1 · " + p.Summary + " · " + p.Link
+}
 func (d Destination) pin(site string) string { d.Enabled = false; return notify.Hash([]any{site, d}) }
 
 var digest = regexp.MustCompile("^[a-f0-9]{64}$")
