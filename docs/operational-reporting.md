@@ -47,3 +47,55 @@ Every scenario uses one ordered demand digest for the last seven days. Replay ac
 - Execution cost uses a 30-day month, uniform per-slot rates and measured execution seconds rounded down to cents per job. Unsuccessful attempts take precedence over successful retry and first-success categories. Unattributed cost includes setup, retirement, unused time, missing samples and rounding. Idle and held monthly rates project the current snapshot separately. They cannot be added to the execution totals.
 
 Advice requires representative, fresh, complete evidence, at least 30 completions on five UTC days, no unresolved demand, current prices and a budget. The least expensive option must clear the target during normal, maintenance and slower runs and remain affordable at 20% higher prices. An addition also needs misses on three separate days both observed and modeled on current capacity. Treat all results as inputs to a review. Old reports describe conditions at publication.
+
+## Host forecasts
+
+Open **Host forecasts** or GET `/admin/api/v1/host-forecasts` with the
+fleet reader. The scheduled reports worker publishes a private site-bound
+`pressure.v1.json` book (32 MiB, up to 128 hosts and 1024 series). Use a
+report interval of one or two minutes. The forecast expires within three
+minutes. The report requires signed counters with boot identity and a
+healthy enabled host. Compare only peers with the same online CPU count,
+memory, root size, admission budget, fair-use policy and profile mix.
+
+Root free inodes have an absolute floor of 10,000. The alarm levels are
+90% for root, matched runner storage bytes and inodes, measured profile
+scratch peaks, host non-idle CPU and memory use, 10% for memory stalls
+and 300 seconds for reservation to start or completion to release.
+Managed CPU is a measured boundary rate. Other CPU includes host work
+and other tenants and may include wait or steal. No unused share is
+attributed to a particular tenant. Root space cannot stand in for runner
+storage. Missing counters and feed gaps stay unknown.
+
+The recent model needs at least six readings spanning twenty minutes and
+uses median pairwise slopes at least ten minutes apart. Weekly changes
+compare the matching UTC hour with one and six hours later in two or
+three prior weeks. Only earlier publications train the model. The
+10th–90th percentile range describes alternative slopes, without a
+statistical confidence guarantee. Leading pressure is the greatest
+projected relative threshold excess with precedence for sustained alarms.
+
+Each series scores one non-overlapping origin per model and horizon
+against subsequent readings. The first crossing supplies lead time.
+The first observation at or within fifteen minutes after the horizon
+supplies absolute endpoint error. Gaps over twenty minutes, maintenance,
+counter regression, boot or capacity changes censor pending outcomes
+and reset training and warning eligibility. Scores retain historical
+misses. Two independent high projections at least four minutes apart
+are required for a local incident. Even the lower estimate must cross,
+with at least four scored windows, two hits, three hits per false alarm
+and two hits per miss since reset. Unobserved series cannot clear an
+alarm. A supported upper estimate below threshold allows recovery.
+Existing incident mute, maintenance and deduplication policy applies.
+No cleanup or placement change follows a warning.
+
+Synthetic review examples
+
+* At 84% with steady two-point hourly growth, the six-hour projection
+  reaches 96% and crosses in three hours. A warning still needs history.
+* A release spike followed by a decline widens the range. A predicted
+  crossing that never occurs adds one false alarm at the horizon.
+* Restarting during maintenance censors the pending evaluation. A prior
+  missed crossing remains in the miss count with its observation time.
+* A peer with twice the memory is excluded even if its free percentage
+  matches. Compare exact profiles and verify attribution first.
