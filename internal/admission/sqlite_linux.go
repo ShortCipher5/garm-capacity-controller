@@ -26,6 +26,7 @@ var ErrFence = errors.New("stale or inactive reconciliation fence")
 // It is an offline core, not a provider adapter or production enforcement mode.
 type SQLiteStore struct {
 	teamEnabled       atomic.Bool
+	sizingLease       atomic.Pointer[sizingLease]
 	path              string
 	db                *sql.DB
 	poisoned          atomic.Bool

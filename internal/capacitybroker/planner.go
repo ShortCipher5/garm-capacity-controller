@@ -170,6 +170,7 @@ type ServiceRank struct {
 }
 
 type Options struct {
+	Trials    map[string][2]string      `json:"-"`
 	Preferred map[string]string         `json:"-"`
 	Service   map[[2]string]ServiceRank `json:"-"`
 	// Strategy is set only for an explicit alternative with complete inputs.
@@ -550,7 +551,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 			var best placementRank
 			soleHostDemand := map[string]int{}
 			var constrained map[string][]string
-			if (opt.PreserveSoleFits || opt.Strategy != "" || len(opt.Preferred) > 0) && phase == 0 {
+			if (opt.PreserveSoleFits || opt.Strategy != "" || len(opt.Preferred) > 0 || len(opt.Trials) > 0) && phase == 0 {
 				constrained = map[string][]string{}
 			}
 			var ranks map[string]placementRank
@@ -670,6 +671,21 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 				}
 				if winner := jobs.path(selected); opt.PreserveSoleFits || opt.Strategy != "" || len(winner) == 1 && opt.Preferred[jobs.rows[winner[0].row].ID] != "" {
 					selected = preferTemplate(opt, s, jobs, selected, ranks, constrained, hosts, heavy, review)
+				}
+				// A trial can only reduce a direct winner on the same host,
+				// after normal ranking and full independent fit checks.
+				if path := jobs.path(selected); len(path) == 1 {
+					pair := opt.Trials[jobs.rows[path[0].row].ID]
+					if pair[0] == selected {
+						from, to := s.Pools[selected], s.Pools[pair[1]]
+						candidate, ok := ranks[pair[1]]
+						original := ranks[selected]
+						if ok && !candidate.precedes(original) && !original.precedes(candidate) && len(to.Hosts) == 1 && to.Hosts[0] == from.Hosts[0] && to.Repository == from.Repository && to.Size[0] <= from.Size[0] && to.Size[1] <= from.Size[1] && to.Size[2] <= from.Size[2] && to.Size[3] == from.Size[3] {
+							if next := jobs.path(pair[1]); len(next) == 1 && next[0].row == path[0].row {
+								selected = pair[1]
+							}
+						}
+					}
 				}
 				host = s.Pools[selected].Hosts[0]
 			}

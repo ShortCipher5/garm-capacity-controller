@@ -26,6 +26,7 @@ import (
 )
 
 type writerFleetDashboardConfig struct {
+	RightSizing                *admission.SizingConfig        `json:"right_sizing,omitempty"`
 	Maintenance                bool                           `json:"maintenance,omitempty"`
 	RunnerRecovery             bool                           `json:"runner_recovery,omitempty"`
 	PolicyDocuments            bool                           `json:"policy_documents,omitempty"`
@@ -101,6 +102,9 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		}
 		defer clear(jobToken)
 		snapshot = usage.snapshot
+	}
+	if c := cfg.FleetDashboard.RightSizing; c != nil && (!c.Valid() || jobs == nil || cfg.GuardedDirJobs == nil || cfg.FleetDashboard.WriteToken == "") {
+		return nil, errConfig
 	}
 	if (cfg.FleetDashboard.RunnerRecovery || cfg.FleetDashboard.Maintenance) && (reconciler == nil || cfg.FleetDashboard.WriteToken == "") {
 		return nil, errConfig
@@ -284,6 +288,9 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		if cfg.FleetDashboard.TeamAccess {
 			mux.HandleFunc(teamPath, access.protect(teamPath, true, access.team))
 		}
+		if c := cfg.FleetDashboard.RightSizing; c != nil {
+			mux.HandleFunc(sizingPath, access.protect(sizingPath, false, access.sizing(jobs, *c)))
+		}
 		if cfg.FleetDashboard.Maintenance {
 			mux.HandleFunc(maintenancePath, access.protect(maintenancePath, false, access.maintenance(reconciler)))
 		}
@@ -343,6 +350,11 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			dashboard.WatchIncidents(monitorCtx, current)
 		}
 	}()
+	sizingDone := make(chan struct{})
+	go func() {
+		defer close(sizingDone)
+		watchSizing(monitorCtx, srv, jobs, cfg.FleetDashboard.RightSizing, authority.Generation, activation.Spec.OperatorClientLeaf, current)
+	}()
 	recoveryDone := make(chan struct{})
 	go func() {
 		defer close(recoveryDone)
@@ -372,6 +384,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		<-done
 		<-hostCaptureDone
 		<-reportDone
+		<-sizingDone
 		<-recoveryDone
 		closeReports()
 		stop()
