@@ -256,6 +256,8 @@ Cost allocation uses explicit monthly assumptions. Optional prepared, held, fail
 
 ## Shared servers and CPU allowances · #1031
 
+Use the [offline CPU study](rolling-cpu-study.md) to compare the exact expiry boundary and retention across a ledger restart before changing a policy.
+
 1. Keep physical headroom in **Servers → Reserved server headroom**. Set a host runner ceiling and review the shared group's resource and profile limits. The existing informational CPU cap does not activate the rolling policy.
 2. Before attaching an allowance, coordinate compatible inventory helpers, gateway, writer, controller and policy clients. Configure [signed server history](admin-ui.md#signed-server-history) on the authority making admissions. Set `GARM_HOST_METRICS_COUNTERS=1` in the restricted helper's approved launch environment. Keep the signing key and pin separate from management. Allow at least two retention days for a 24-hour rule. Observe counters for the longest window plus stabilization, or the burst duration if longer.
 3. In **Servers → Ledger policy management → Shared server resource policy**, select the target. Start blank or copy another server's values. Copies are independent. Enter up to eight unique windows, each 5–1440 minutes. For example, `5=95, 15=80, 180=50` permits 90 full-host minutes over the last three hours, subject to both shorter ceilings. Zero or blank disables optional fields. Enter quota in millicores only when the actual hosting limit is known. Root free space and inodes are distinct from runner backing storage.
