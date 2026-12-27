@@ -9,7 +9,7 @@ export function differences(base,draft,current){
       changes.push({path,field,before:b?.[field],after:d?.[field],current:c?.[field],canApply:!!(b&&c&&d)&&equal(b[field],c[field])&&!["hosts","pools","repositories","profile_limits","parent_id"].includes(field)&&!equal(b[field],d[field])});
     }
   }
-  compare(["fleet"],base,draft,current,["placement"]);
+  compare(["fleet"],base,draft,current,["placement","placement_model"]);
   for(const type of ["groups","repositories"]){
     for(const id of new Set([base,draft,current].flatMap(x=>x[type]?.map(r=>r.id)||[]))){
       const [b,d,c]=[base,draft,current].map(p=>byId(p[type],id));

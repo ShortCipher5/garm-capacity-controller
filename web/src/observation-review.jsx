@@ -1,3 +1,4 @@
+import {Alternatives,PlacementShadows} from "./placement-shadows.jsx";
 import {DecisionComparison} from "./decision-comparison.jsx";
 import {DemandCoverage} from "./demand-coverage.jsx";
 import { anomalyReview, median } from "./anomalies.js";
@@ -124,6 +125,7 @@ function Decision({ event }) {
       <h4>
         Policy {d.policy_revision} · {stamp(time(event))} UTC
       </h4>
+      <Alternatives decision={d} Grid={Grid}/>
       <p>Requested labels · {Array.isArray(event.labels) && event.labels.join(", ") || "Unavailable"}</p>
       {d.refusal && (
         <p role="alert">
@@ -280,6 +282,7 @@ function Analysis({ events, asOf, partial, coverage, focusJob, changeScope, sing
   if (id && !job) return <p role="status">{partial?"Load older events to find the original job.":"The original job is outside the retained range. No substitute selected."}</p>;
   return (
     <>
+      <PlacementShadows jobs={jobs} partial={partial} Grid={Grid}/>
       <details>
         <summary>Workflow labels and runner profile suggestions ({routes.length})</summary>
         <p>Latest observed planning decision per job in loaded pages. A past fit requires a current eligibility check. Review the workflow and pool before changing <a href="#broker-policy">scaling groups</a>.</p>

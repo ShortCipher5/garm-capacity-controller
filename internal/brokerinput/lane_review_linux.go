@@ -15,9 +15,16 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
 )
 
+type shadowRound struct {
+	strategy, fallback string
+	assignments        map[string]capacitybroker.Assignment
+	failed             bool
+}
+
 // LaneReview is populated only for an opted-in caller. No references are
 // retained by the allocator. A proposed transfer never proves a prepared hit.
 type LaneReview struct {
+	rounds    []shadowRound
 	Snapshot  capacitybroker.Snapshot
 	Pools     capacitybroker.Review
 	Transfers []capacitybroker.Assignment
@@ -50,12 +57,27 @@ func (r LaneReview) Events(view tier1writer.PlanningStateResponse, obs garmapi.D
 			assignments[c.Host] = append(assignments[c.Host], fmt.Sprintf("repo %d · %x", numeric[r.Snapshot.Pools[c.Pool].Repository], sha256.Sum256([]byte(c.ID))))
 		}
 	}
+	estimates := currentEstimates(view.State.Policy, r.Snapshot, now.Unix())
 	for _, job := range obs.Jobs {
 		key := queuedKey(job)
 		if numeric[job.RepositoryID] <= 0 || job.WorkflowJobID <= 0 {
 			continue
 		}
 		d := &observations.Decision{Candidates: []observations.Candidate{}, SnapshotAt: &plan.ObservedAt, PolicyRevision: strconv.FormatInt(view.State.Policy.Revision, 10), Fairness: "First-round pool order · weighted share and priority with 30-minute aging when enabled"}
+		d.Strategy = view.State.Policy.Placement
+		if d.Strategy == "" {
+			d.Strategy = admission.PlacementDefault
+		}
+		for _, round := range r.rounds {
+			a := round.assignments[key]
+			alt := observations.Alternative{Strategy: round.strategy, Fallback: round.fallback, Excluded: round.failed, Host: a.Host, Pool: a.Pool}
+			if v, ok := estimates[[2]string{a.Pool, a.Host}]; ok {
+				alt.CostMicros = v.CostMicros
+				alt.Currency = view.State.Policy.Model.Currency
+				alt.CompletionSeconds = v.CompletionSeconds
+			}
+			d.Alternatives = append(d.Alternatives, alt)
+		}
 		if view.State.Policy.Placement == admission.PlacementPreserveSoleFits {
 			d.Fairness += " · Prefer equivalent destinations that strand fewer sole-fit pools"
 		}

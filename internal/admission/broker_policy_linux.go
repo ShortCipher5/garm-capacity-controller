@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"slices"
 )
 
@@ -30,7 +31,29 @@ const (
 	PlacementPreserveSoleFits = "preserve_sole_fits"
 )
 
+var placementToken = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+var currencyCode = regexp.MustCompile(`^[A-Z]{3}$`)
+
+type PlacementEstimate struct {
+	Pool              string `json:"pool"`
+	Host              string `json:"host"`
+	Profile           string `json:"profile"`
+	CompletionSeconds int64  `json:"completion_seconds"`
+	CostMicros        *int64 `json:"cost_micros"`
+	ValidUntil        int64  `json:"valid_until"`
+}
+type PlacementModel struct {
+	Version  int                 `json:"version"`
+	Currency string              `json:"currency"`
+	Routes   []PlacementEstimate `json:"routes"`
+}
+
+func PlacementStrategies() []string {
+	return []string{PlacementDefault, PlacementPreserveSoleFits, "first_compatible", "best_fit", "balanced", "shortest_completion", "lowest_cost"}
+}
+
 type BrokerPolicy struct {
+	Model *PlacementModel `json:"placement_model,omitempty"`
 	// Omitted by legacy editors. An explicit default resets the tie-break.
 	Placement    string                   `json:"placement,omitempty"`
 	Groups       []ServerGroup            `json:"groups,omitempty"`
@@ -54,7 +77,7 @@ PRAGMA user_version=12;
 // live inventory. IDs must later be verified against authoritative ownership
 // before a runtime adapter can consume this policy.
 func ValidateBrokerPolicy(p BrokerPolicy) error {
-	if p.Placement != "" && p.Placement != PlacementDefault && p.Placement != PlacementPreserveSoleFits {
+	if p.Placement != "" && !slices.Contains(PlacementStrategies(), p.Placement) {
 		return ErrDenied
 	}
 	if p.Revision < 0 || p.Revision >= 9007199254740991 || p.Repositories == nil || len(p.Repositories) > 1000 {
@@ -75,6 +98,19 @@ func ValidateBrokerPolicy(p BrokerPolicy) error {
 			if len(pools) > 1000 {
 				return ErrDenied
 			}
+		}
+	}
+	if m := p.Model; m != nil {
+		if m.Version != 1 || !currencyCode.MatchString(m.Currency) || m.Routes == nil || len(m.Routes) > 1000 {
+			return ErrDenied
+		}
+		seen := map[[2]string]bool{}
+		for _, r := range m.Routes {
+			k := [2]string{r.Pool, r.Host}
+			if !pools[r.Pool] || seen[k] || !placementToken.MatchString(r.Host) || !placementToken.MatchString(r.Profile) || r.CompletionSeconds < 1 || r.CompletionSeconds > 2592000 || r.CostMicros == nil || *r.CostMicros < 0 || *r.CostMicros > 1000000000000 || r.ValidUntil < 1 || r.ValidUntil > 7258118400 {
+				return ErrDenied
+			}
+			seen[k] = true
 		}
 	}
 	_, err := indexGroups(p)
@@ -144,6 +180,9 @@ func (s *SQLiteStore) replaceBrokerPolicyTx(ctx context.Context, tx *sql.Tx, p B
 	}
 	if p.Placement == "" {
 		p.Placement = old.Placement
+	}
+	if p.Model == nil {
+		p.Model = old.Model
 	}
 	// Legacy clients omit groups; they cannot silently clear group constraints.
 	if p.Groups == nil {
@@ -244,15 +283,16 @@ func (a Tier1ActivationSpec) CanPrepareDirPool(pool string) bool {
 // Keep the legacy array until the operator explicitly configures placement.
 // The repository document remains an array for SQLite's membership triggers.
 type groupPolicyDocument struct {
-	Groups    []ServerGroup `json:"groups"`
-	Placement string        `json:"placement"`
+	Model     *PlacementModel `json:"placement_model,omitempty"`
+	Groups    []ServerGroup   `json:"groups"`
+	Placement string          `json:"placement"`
 }
 
 func (p BrokerPolicy) groupDocument() ([]byte, error) {
-	if p.Placement == "" {
+	if p.Placement == "" && p.Model == nil {
 		return json.Marshal(p.Groups)
 	}
-	return json.Marshal(groupPolicyDocument{p.Groups, p.Placement})
+	return json.Marshal(groupPolicyDocument{Groups: p.Groups, Placement: p.Placement, Model: p.Model})
 }
 
 func (p *BrokerPolicy) readGroupDocument(raw []byte) bool {
@@ -260,9 +300,9 @@ func (p *BrokerPolicy) readGroupDocument(raw []byte) bool {
 		return p.Groups != nil
 	}
 	var doc groupPolicyDocument
-	if json.Unmarshal(raw, &doc) != nil || doc.Groups == nil || doc.Placement == "" {
+	if json.Unmarshal(raw, &doc) != nil || doc.Groups == nil || (doc.Placement == "" && doc.Model == nil) {
 		return false
 	}
-	p.Groups, p.Placement = doc.Groups, doc.Placement
+	p.Groups, p.Placement, p.Model = doc.Groups, doc.Placement, doc.Model
 	return true
 }

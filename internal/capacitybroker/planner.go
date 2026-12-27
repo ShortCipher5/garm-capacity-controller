@@ -165,6 +165,9 @@ type HostReview struct {
 type Review map[string]*CandidateReview
 
 type Options struct {
+	// Strategy is set only for an explicit alternative with complete inputs.
+	Strategy string              `json:"-"`
+	Scores   map[[2]string]int64 `json:"-"`
 	// PreserveSoleFits prefers destinations that strand fewer sole-host
 	// candidates. Applies to queued hosts and equivalent single-host templates.
 	PreserveSoleFits bool    `json:"-"`
@@ -189,6 +192,7 @@ type RunnerCapProposal struct {
 }
 
 type Plan struct {
+	PlacementFallback string `json:"placement_fallback,omitempty"`
 	runnerCapProposal *RunnerCapProposal
 	Revision          string
 	ObservedAt        time.Time
@@ -533,7 +537,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 			var best placementRank
 			soleHostDemand := map[string]int{}
 			var constrained map[string][]string
-			if opt.PreserveSoleFits && phase == 0 {
+			if (opt.PreserveSoleFits || opt.Strategy != "") && phase == 0 {
 				constrained = map[string][]string{}
 			}
 			var ranks map[string]placementRank
@@ -646,7 +650,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 				if explain {
 					review = *opt.Review
 				}
-				selected = preferTemplate(s, jobs, selected, ranks, constrained, hosts, heavy, review)
+				selected = preferTemplate(opt, s, jobs, selected, ranks, constrained, hosts, heavy, review)
 				host = s.Pools[selected].Hosts[0]
 			}
 			if explain {
@@ -755,7 +759,11 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 				if constrained != nil && s.Restricted[candidate] != s.Restricted[host] {
 					lessDemand = !s.Restricted[candidate]
 				}
-				if loss < bestLoss || (loss == bestLoss && lessDemand) {
+				choose := loss < bestLoss || (loss == bestLoss && lessDemand)
+				if phase == 0 && opt.Strategy != "" {
+					choose = preferRoute(opt, s, hosts, selected, candidate, selected, host, loss, bestLoss)
+				}
+				if choose {
 					host, bestLoss = candidate, loss
 				}
 			}
@@ -820,7 +828,7 @@ func hostReasons(target Host, used Resources, heavy int64, size Resources, allow
 // Commissioned lanes use separate single-host templates. Compare only
 // equally ranked, equally sized direct matches for the exact winning job.
 // Paths requiring reassignment retain the ordinary pool choice.
-func preferTemplate(s Snapshot, jobs *jobQueue, selected string, ranks map[string]placementRank, constrained map[string][]string, used map[string]Resources, heavy map[string]int64, review Review) string {
+func preferTemplate(opt Options, s Snapshot, jobs *jobQueue, selected string, ranks map[string]placementRank, constrained map[string][]string, used map[string]Resources, heavy map[string]int64, review Review) string {
 	path := jobs.path(selected)
 	if len(path) != 1 {
 		return selected
@@ -866,7 +874,12 @@ func preferTemplate(s Snapshot, jobs *jobQueue, selected string, ranks map[strin
 		if review != nil {
 			review[id].Hosts = map[string]HostReview{h: {LostSoleFits: loss}}
 		}
-		if loss < bestLoss || loss == bestLoss && !s.Restricted[h] && s.Restricted[s.Pools[selected].Hosts[0]] {
+		current := s.Pools[selected].Hosts[0]
+		choose := loss < bestLoss || loss == bestLoss && !s.Restricted[h] && s.Restricted[current]
+		if opt.Strategy != "" {
+			choose = preferRoute(opt, s, used, id, h, selected, current, loss, bestLoss)
+		}
+		if choose {
 			bestLoss, selected = loss, id
 		}
 	}
@@ -880,4 +893,36 @@ func (q *jobQueue) hasOtherDemand(pool string, winner int) bool {
 		}
 	}
 	return false
+}
+
+// Both routes already fit and have the same job, size and scheduling rank.
+// Keep the reviewed pressure redirect ahead of any optional preference.
+func preferRoute(opt Options, s Snapshot, used map[string]Resources, pool, host, otherPool, otherHost string, loss, bestLoss int) bool {
+	if bestLoss == math.MaxInt {
+		return true
+	}
+	if opt.PreserveSoleFits && loss != bestLoss {
+		return loss < bestLoss
+	}
+	if s.Restricted[host] != s.Restricted[otherHost] {
+		return !s.Restricted[host]
+	}
+	switch opt.Strategy {
+	case "best_fit", "balanced":
+		load := func(p, h string) *big.Rat {
+			after, _ := add(used[h], s.Pools[p].Size)
+			// One-lane templates always saturate the slot axis. Compare physical load.
+			after[3] = 0
+			return share(after, s.Hosts[h].Budget, 1)
+		}
+		if c := load(pool, host).Cmp(load(otherPool, otherHost)); c != 0 {
+			return (c > 0) == (opt.Strategy == "best_fit")
+		}
+	case "shortest_completion", "lowest_cost":
+		a, b := opt.Scores[[2]string{pool, host}], opt.Scores[[2]string{otherPool, otherHost}]
+		if a != b {
+			return a < b
+		}
+	}
+	return host < otherHost || host == otherHost && pool < otherPool
 }

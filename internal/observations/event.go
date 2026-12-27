@@ -98,20 +98,33 @@ type Sample struct {
 	TXBytes                *int64   `json:"tx_bytes,omitempty"`
 }
 
+type Alternative struct {
+	Strategy          string `json:"strategy"`
+	Fallback          string `json:"fallback,omitempty"`
+	Excluded          bool   `json:"excluded,omitempty"`
+	Host              string `json:"host,omitempty"`
+	Pool              string `json:"pool,omitempty"`
+	CompletionSeconds int64  `json:"completion_seconds,omitempty"`
+	CostMicros        *int64 `json:"cost_micros,omitempty"`
+	Currency          string `json:"currency,omitempty"`
+}
+
 type Decision struct {
-	SnapshotValidUntil *time.Time  `json:"snapshot_valid_until,omitempty"`
-	Refusal            string      `json:"refusal,omitempty"`
-	SnapshotAt         *time.Time  `json:"snapshot_at,omitempty"`
-	PolicyRevision     string      `json:"policy_revision"`
-	Priority           *int64      `json:"priority,omitempty"`
-	Weight             *int64      `json:"weight,omitempty"`
-	MinimumIdle        *int64      `json:"minimum_idle,omitempty"`
-	MaximumRunners     *int64      `json:"maximum_runners,omitempty"`
-	GroupLimit         *int64      `json:"group_limit,omitempty"`
-	WaitSeconds        *int64      `json:"wait_seconds,omitempty"`
-	Fairness           string      `json:"fairness,omitempty"`
-	Candidates         []Candidate `json:"candidates"`
-	Competitors        []string    `json:"competitors,omitempty"`
+	Strategy           string        `json:"strategy,omitempty"`
+	Alternatives       []Alternative `json:"alternatives,omitempty"`
+	SnapshotValidUntil *time.Time    `json:"snapshot_valid_until,omitempty"`
+	Refusal            string        `json:"refusal,omitempty"`
+	SnapshotAt         *time.Time    `json:"snapshot_at,omitempty"`
+	PolicyRevision     string        `json:"policy_revision"`
+	Priority           *int64        `json:"priority,omitempty"`
+	Weight             *int64        `json:"weight,omitempty"`
+	MinimumIdle        *int64        `json:"minimum_idle,omitempty"`
+	MaximumRunners     *int64        `json:"maximum_runners,omitempty"`
+	GroupLimit         *int64        `json:"group_limit,omitempty"`
+	WaitSeconds        *int64        `json:"wait_seconds,omitempty"`
+	Fairness           string        `json:"fairness,omitempty"`
+	Candidates         []Candidate   `json:"candidates"`
+	Competitors        []string      `json:"competitors,omitempty"`
 }
 
 type Candidate struct {
@@ -167,6 +180,19 @@ func (d *Decision) valid() bool {
 	}
 	if !validText(d.Refusal) || d.PolicyRevision == "" || !validText(d.PolicyRevision) || !validText(d.Fairness) || !validList(d.Competitors) || len(d.Candidates) < 1 && d.Refusal == "" || len(d.Candidates) > 64 || !validCounts(d.Priority, d.Weight, d.MinimumIdle, d.MaximumRunners, d.GroupLimit, d.WaitSeconds) {
 		return false
+	}
+	if !validText(d.Strategy) || len(d.Alternatives) > 7 {
+		return false
+	}
+	strategies := map[string]bool{}
+	for _, a := range d.Alternatives {
+		if a.CostMicros == nil && (a.Currency != "" || a.CompletionSeconds != 0) {
+			return false
+		}
+		if a.Strategy == "" || strategies[a.Strategy] || !validText(a.Strategy) || !validText(a.Fallback) || !validText(a.Host) || !validText(a.Pool) || !validText(a.Currency) || (a.Host == "") != (a.Pool == "") || a.Excluded && a.Host != "" || !validCounts(a.CostMicros, &a.CompletionSeconds) || (a.CostMicros != nil) != (a.Currency != "" && a.CompletionSeconds > 0 && a.Host != "") {
+			return false
+		}
+		strategies[a.Strategy] = true
 	}
 	selected := false
 	seen := map[[3]string]bool{}

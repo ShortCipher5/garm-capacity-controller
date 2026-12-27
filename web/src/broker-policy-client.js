@@ -4,7 +4,7 @@ const uuid = v => typeof v === 'string' && v !== '00000000-0000-0000-0000-000000
 const count = v => Number.isSafeInteger(v) && v >= 0 && v <= 1000000;
 export function validateBrokerPolicy(p) {
   if (!p || !Number.isSafeInteger(p.revision) || p.revision < 0 || p.revision >= Number.MAX_SAFE_INTEGER || !Array.isArray(p.repositories) || p.repositories.length > 1000) throw new Error('Invalid advisory policy.');
-  if (p.placement !== undefined && !["default", "preserve_sole_fits"].includes(p.placement)) throw new Error("Unknown placement strategy.");
+  if (p.placement !== undefined && !["default","preserve_sole_fits","first_compatible","best_fit","balanced","shortest_completion","lowest_cost"].includes(p.placement)) throw new Error("Unknown placement strategy.");
   const repos = new Set(), pools = new Set();
   for (const [i, r] of p.repositories.entries()) {
     const at = `Invalid repository policy (row ${i + 1})`;
@@ -25,6 +25,16 @@ export function validateBrokerPolicy(p) {
       if (!count(prepared) || prepared > 1 || prepared > pool.max_runners || (prepared && pool.warm_idle)) throw new Error(`${poolAt}: prepared minimum must be 0 or 1 within the pool cap and requires zero warm idle.`);
       pools.add(pool.id);
       if (pools.size > 1000) throw new Error('Too many pools.');
+    }
+  }
+  if(p.placement_model!==undefined){
+    const m=p.placement_model, seen=new Set();
+    if(m?.version!==1 || !/^[A-Z]{3}$/.test(m.currency) || !Array.isArray(m.routes) || m.routes.length>1000) throw Error("Choose a three-letter currency and version 1 estimates.");
+    for(const r of m.routes){
+      const key=r.pool+"/"+r.host;
+      const valid=(n,min,max)=>Number.isSafeInteger(n)&&n>=min&&n<=max;
+      if(seen.has(key)||!pools.has(r.pool)||![r.profile,r.host].every(x=>typeof x==="string"&&/^[a-zA-Z0-9_-]{1,128}$/.test(x))||!valid(r.completion_seconds,1,2592000)||!valid(r.cost_micros,0,1e12)||!valid(r.valid_until,1,7258118400)) throw Error("Check route identities, unique pool and host, cost, duration and expiry.");
+      seen.add(key);
     }
   }
   if (p.groups !== undefined) {

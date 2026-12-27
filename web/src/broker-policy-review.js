@@ -16,7 +16,9 @@ export function brokerPolicyDraftReview(saved,draft,stale){
  if(!saved||!draft||stale||saved.revision!==draft.revision)return {state:'stale',rows:[]};
  try{validateBrokerPolicy(draft);}catch{return {state:'invalid',rows:[]};}
  const rows=[];
- const placement=p=>p.placement==="preserve_sole_fits"?"Preserve sole fits":"Default";
+ const placement=p=>p.placement==="preserve_sole_fits"?"Preserve sole fits":p.placement && p.placement!=="default"?p.placement:"Default";
+ const estimates=p=>JSON.stringify(p.placement_model);
+ if(estimates(saved)!==estimates(draft))rows.push({repository:"Fleet",fields:[{label:"Placement estimates",before:estimates(saved),after:estimates(draft)}]});
  if(placement(saved)!==placement(draft))rows.push({repository:"Fleet",fields:[{label:"Queued job placement",before:placement(saved),after:placement(draft)}]});
  for(const [repository,before,after] of byID(saved.repositories,draft.repositories)){
   const repoChanges=changes(before,after,repoFields);

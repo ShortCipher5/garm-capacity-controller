@@ -193,13 +193,58 @@ func stockPlanWithClaims(capacity capacitybroker.Snapshot, policy admission.Brok
 	if len(capacity.Restricted) > 0 {
 		opt.PreserveSoleFits = true
 	}
+	fallback := ""
+	switch policy.Placement {
+	case "first_compatible", "best_fit", "balanced":
+		opt.Strategy = policy.Placement
+	case "shortest_completion", "lowest_cost":
+		opt.Strategy = policy.Placement
+		opt.Scores = map[[2]string]int64{}
+		for k, v := range currentEstimates(policy, capacity, opt.Now.Unix()) {
+			score := v.CompletionSeconds
+			if opt.Strategy == "lowest_cost" {
+				score = *v.CostMicros
+			}
+			opt.Scores[k] = score
+		}
+		checked := map[string]bool{}
+		for _, j := range jobs {
+			for _, id := range j.Candidates {
+				if checked[id] {
+					continue
+				}
+				checked[id] = true
+				for _, h := range cp[id].Hosts {
+					if _, ok := opt.Scores[[2]string{id, h}]; !ok {
+						opt.Strategy = ""
+						fallback = "Default ordering. A queued route lacks a current pool, host and profile estimate"
+					}
+				}
+			}
+		}
+	}
+	var plan capacitybroker.JobPlan
 	if chronological {
-		return capacitybroker.BuildForStockScaling(capacity, opt, jobs, idleOnly)
+		plan, e = capacitybroker.BuildForStockScaling(capacity, opt, jobs, idleOnly)
+	} else if includeDisabledIdle {
+		plan, e = capacitybroker.BuildForJobsWithIdleOnly(capacity, opt, jobs, idleOnly)
+	} else {
+		plan, e = capacitybroker.BuildForJobs(capacity, opt, jobs)
 	}
-	if includeDisabledIdle {
-		return capacitybroker.BuildForJobsWithIdleOnly(capacity, opt, jobs, idleOnly)
+	plan.PlacementFallback = fallback
+	return plan, e
+}
+
+func currentEstimates(p admission.BrokerPolicy, s capacitybroker.Snapshot, now int64) map[[2]string]admission.PlacementEstimate {
+	out := map[[2]string]admission.PlacementEstimate{}
+	if p.Model != nil {
+		for _, r := range p.Model.Routes {
+			if r.ValidUntil > now && s.Pools[r.Pool].SizeProfile == r.Profile {
+				out[[2]string{r.Pool, r.Host}] = r
+			}
+		}
 	}
-	return capacitybroker.BuildForJobs(capacity, opt, jobs)
+	return out
 }
 
 // stockEnrolledRunnerSlots subtotals each enrolled pool once for the stock
