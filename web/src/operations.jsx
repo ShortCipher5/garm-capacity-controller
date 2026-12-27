@@ -30,6 +30,8 @@ function Response({ row, report, generation, refresh }) {
           generation,
           revision: report.revision,
           id: row.id,
+          action: values.get("action"),
+          assigned: values.get("assigned"),
           handoff: values.get("handoff"),
           mute_minutes: Number(values.get("mute")),
         }),
@@ -45,8 +47,16 @@ function Response({ row, report, generation, refresh }) {
   }
   return (
     <details>
-      <summary>Acknowledge or hand off</summary>
+      <summary>Assign, acknowledge, hand off or mute</summary>
       <form onSubmit={submit}>
+        <label>Response<select name="action">
+          <option value="acknowledge">Acknowledge and stop escalation</option>
+          <option value="assign">Assign responsibility</option>
+          <option value="handoff">Hand off and require acknowledgement again</option>
+          <option value="mute">Mute temporarily</option>
+          <option value="unmute">End mute</option>
+        </select></label>
+        <label>Owner for assignment or handoff<input name="assigned" maxLength={48} pattern="[a-z][a-z0-9_\-]*" /></label>
         <label>
           Handoff note · no secrets
           <input name="handoff" required maxLength={160} />
@@ -65,7 +75,7 @@ function Response({ row, report, generation, refresh }) {
           Writer management token
           <input type="password" autoComplete="off" required name="token" />
         </label>
-        <button disabled={message === "Saving…"}>Record acknowledgement</button>
+        <button disabled={message === "Saving…"}>Record response</button>
         <span role="status">{message}</span>
       </form>
     </details>
@@ -94,7 +104,7 @@ export function Incidents({ data, refresh }) {
         </p>
       )}
       <p>
-        Local sink · last evaluation {at(report.checked)} ·{" "}
+        Incident inbox · last evaluation {at(report.checked)} ·{" "}
         {stale
           ? "Unavailable, last state retained"
           : "Opening and recovery records"}{" "}
@@ -116,6 +126,17 @@ export function Incidents({ data, refresh }) {
         <summary>Local opening and recovery log · latest 512</summary>
         {report.transitions?.length?report.transitions.slice().reverse().map(t=>
           <p key={t.id+"-"+t.state}>#{t.id} · {t.state} · {at(t.at)}</p>):"No retained transitions"}
+      </details>
+      <details>
+        <summary>Routing and escalation history · latest 256 changes</summary>
+        {report.routing_history?.slice().reverse().map((h,i)=><p key={i}>
+          {at(h.at)} · #{h.id} · {h.action} {h.operator} · {h.decision.owner} → {h.decision.recipient} · {h.decision.reason}
+          {h.cancelled&&" · superseded "+h.cancelled.slice(0,12)}
+        </p>)}
+      </details>
+      <details>
+        <summary>Routing policy revisions</summary>
+        {report.policy_history?.slice().reverse().map((p,i)=><p key={i}>{at(p.at)} · {p.rules} rules · {p.revision}</p>)}
       </details>
       {incidentGroups(report.rows).map(([key, rows]) => (
         <article key={key}>
@@ -143,7 +164,12 @@ export function Incidents({ data, refresh }) {
                   Opened {at(r.opened)} · last evidence {at(r.last)} ·{" "}
                   {r.version}
                   {r.prior ? " · recurrence of #" + r.prior : ""} {r.operator}{" "}
-                  {r.ack}{" "}
+                  {r.ack}{" "}{r.note!==r.ack&&r.note}{" "}
+                  {r.route?.owner&&<span>Owner {r.route.owner} · {r.route.recipient} · {r.route.reason}
+                    {r.route.issued&&" · issued "+at(r.route.issued)}
+                    {r.route.next&&" · next review "+at(r.route.next)}
+                    {r.route.escalate&&" · tier due "+at(r.route.escalate)}
+                    {r.acknowledged_at&&" · acknowledged "+at(r.acknowledged_at)} </span>}
                   {Date.parse(r.muted) > Date.now()
                     ? "Muted until " + at(r.muted)
                     : ""}
