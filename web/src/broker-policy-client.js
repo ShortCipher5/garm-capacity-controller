@@ -1,3 +1,4 @@
+import {validateTargets} from "./queue-targets.js";
 import { saveFleetChange } from "./fleet-policy-client.js";
 import {validateBrokerStatus} from "./broker-status.js";
 const uuid = v => typeof v === 'string' && v !== '00000000-0000-0000-0000-000000000000' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v);
@@ -63,6 +64,7 @@ export function validateBrokerPolicy(p) {
       for(const id of g.pools){if(!pools.has(id))throw new Error('Group references a pool absent from this draft.');add(poolSet,id);}
     }
   }
+  validateTargets(p);
   return p;
 }
 export function validateBrokerView(v) {

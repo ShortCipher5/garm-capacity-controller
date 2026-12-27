@@ -99,6 +99,26 @@ func SelectReviewedLane(view tier1writer.PlanningStateResponse, obs garmapi.Dema
 			pool.MaxRunners = min(pool.MaxRunners, ceiling)
 		}
 	}
+	if targets := policy.Targets; targets != nil && targets.Promote {
+		opt.Service = map[[2]string]capacitybroker.ServiceRank{}
+		edges := 0
+		for _, j := range obs.Jobs {
+			id := queuedKey(j)
+			wf := strconv.FormatInt(definitions[id], 10)
+			edges += len(j.CandidatePoolIDs)
+			if edges > 100000 {
+				return capacitybroker.JobPlan{}, time.Time{}, capacitybroker.ErrSnapshot
+			}
+			for _, pool := range j.CandidatePoolIDs {
+				if t, ok := targets.Resolve(view.LaneRoutes[pool].Group, j.RepositoryID, wf); ok {
+					priority, reserved := t.Score(now.Sub(j.CreatedAt), pool)
+					if priority > 0 || reserved {
+						opt.Service[[2]string{id, pool}] = capacitybroker.ServiceRank{Priority: priority, Reserved: reserved}
+					}
+				}
+			}
+		}
+	}
 	transfers, err := matchPrepared(view, snap, policy, &obs)
 	if err != nil {
 		return capacitybroker.JobPlan{}, time.Time{}, err

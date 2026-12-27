@@ -53,7 +53,8 @@ func PlacementStrategies() []string {
 }
 
 type BrokerPolicy struct {
-	Model *PlacementModel `json:"placement_model,omitempty"`
+	Targets *QueueTargets   `json:"queue_targets,omitempty"`
+	Model   *PlacementModel `json:"placement_model,omitempty"`
 	// Omitted by legacy editors. An explicit default resets the tie-break.
 	Placement    string                   `json:"placement,omitempty"`
 	Groups       []ServerGroup            `json:"groups,omitempty"`
@@ -113,7 +114,10 @@ func ValidateBrokerPolicy(p BrokerPolicy) error {
 			seen[k] = true
 		}
 	}
-	_, err := indexGroups(p)
+	x, err := indexGroups(p)
+	if err == nil && !p.validTargets(x) {
+		return ErrDenied
+	}
 	return err
 }
 func (s *SQLiteStore) BrokerPolicy(ctx context.Context) (BrokerPolicy, error) {
@@ -181,6 +185,9 @@ func (s *SQLiteStore) replaceBrokerPolicyTx(ctx context.Context, tx *sql.Tx, p B
 	if p.Placement == "" {
 		p.Placement = old.Placement
 	}
+	if p.Targets == nil {
+		p.Targets = old.Targets
+	}
 	if p.Model == nil {
 		p.Model = old.Model
 	}
@@ -236,6 +243,15 @@ func (s *SQLiteStore) replaceBrokerPolicyTx(ctx context.Context, tx *sql.Tx, p B
 	if err = checkGroupEdit(tx, old, p, s.now()); err != nil {
 		return err
 	}
+	if p.Targets != nil {
+		c, _, _, _, e := sqliteMetadata(tx)
+		if e != nil {
+			return e
+		}
+		if e = checkTargetSlots(tx, p, c, activation); e != nil {
+			return e
+		}
+	}
 	if management {
 		if err := checkManagedPoolDetachment(ctx, tx, old, p); err != nil {
 			return err
@@ -283,16 +299,17 @@ func (a Tier1ActivationSpec) CanPrepareDirPool(pool string) bool {
 // Keep the legacy array until the operator explicitly configures placement.
 // The repository document remains an array for SQLite's membership triggers.
 type groupPolicyDocument struct {
+	Targets   *QueueTargets   `json:"queue_targets,omitempty"`
 	Model     *PlacementModel `json:"placement_model,omitempty"`
 	Groups    []ServerGroup   `json:"groups"`
 	Placement string          `json:"placement"`
 }
 
 func (p BrokerPolicy) groupDocument() ([]byte, error) {
-	if p.Placement == "" && p.Model == nil {
+	if p.Placement == "" && p.Model == nil && p.Targets == nil {
 		return json.Marshal(p.Groups)
 	}
-	return json.Marshal(groupPolicyDocument{Groups: p.Groups, Placement: p.Placement, Model: p.Model})
+	return json.Marshal(groupPolicyDocument{Targets: p.Targets, Groups: p.Groups, Placement: p.Placement, Model: p.Model})
 }
 
 func (p *BrokerPolicy) readGroupDocument(raw []byte) bool {
@@ -300,9 +317,10 @@ func (p *BrokerPolicy) readGroupDocument(raw []byte) bool {
 		return p.Groups != nil
 	}
 	var doc groupPolicyDocument
-	if json.Unmarshal(raw, &doc) != nil || doc.Groups == nil || (doc.Placement == "" && doc.Model == nil) {
+	if json.Unmarshal(raw, &doc) != nil || doc.Groups == nil || (doc.Placement == "" && doc.Model == nil && doc.Targets == nil) {
 		return false
 	}
+	p.Targets = doc.Targets
 	p.Groups, p.Placement, p.Model = doc.Groups, doc.Placement, doc.Model
 	return true
 }

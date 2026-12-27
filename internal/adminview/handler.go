@@ -321,6 +321,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if r.URL.Path == "/admin/api/v1/queue-targets" {
+		h.serveReport(w, r, h.readTargets)
+		return
+	}
 	if r.URL.Path == "/admin/api/v1/forecasts" {
 		h.serveReport(w, r, h.readForecasts)
 		return

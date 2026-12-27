@@ -1,3 +1,4 @@
+import {TargetEditor} from "./queue-targets.jsx";
 import {PlacementModel} from "./placement-model.jsx";
 import {ReviewReturn} from "./workflow-review.jsx";
 import {checkListing,checkRegistration} from "./repository-journey.js";
@@ -198,6 +199,7 @@ export function BrokerPolicy({ readCatalog, scenario, fleetGeneration, fleetCons
           <option value="preserve_sole_fits">Preserve sole fits</option>
         </select>
       </label>
+      <TargetEditor policy={view.policy} update={queue_targets=>setView(v=>({...v,policy:{...v.policy,queue_targets}}))}/>
       <PlacementModel policy={view.policy} update={placement_model=>setView(v=>({...v,policy:{...v.policy,placement_model}}))}/>
       <p>Review shadow proposals in observation history. Select Default and save a new revision to revert. Host and pool IDs settle equal scores.</p>
       <p>Preserve sole fits prefers equivalent routes that leave more pools with a host for queued work. Priority, fair share and capacity limits still apply. Fixed-route scenarios cannot compare alternative hosts.</p>

@@ -82,6 +82,9 @@ func (r LaneReview) Events(view tier1writer.PlanningStateResponse, obs garmapi.D
 			d.Fairness += " · Prefer equivalent destinations that strand fewer sole-fit pools"
 		}
 		e := observations.Event{Source: "stock-lane-planner", Kind: "decision", Confidence: "controller", OccurredAt: now, ObservedAt: now, JobID: strconv.FormatInt(job.WorkflowJobID, 10), Repository: strconv.FormatInt(numeric[job.RepositoryID], 10), Workflow: strconv.FormatInt(defs[key], 10), Labels: job.Labels, Decision: d}
+		if t := view.State.Policy.Targets; t != nil && t.Promote {
+			d.Fairness += " · Service targets enabled using stock job age"
+		}
 		if defs[key] <= 0 {
 			e.Workflow = ""
 			d.Refusal = "Workflow identity unavailable. No commissioned eligibility can be confirmed"

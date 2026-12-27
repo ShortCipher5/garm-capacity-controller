@@ -1,3 +1,4 @@
+import {TargetReport} from "./queue-targets.jsx";
 import React,{useEffect,useRef,useState} from "react";
 
 const stamp=x=>x?new Date(x).toLocaleString():"Unavailable";
@@ -22,6 +23,7 @@ export function Reporting({read}){
   }
   return <section id="reports" className="card">
     <h2>Operational reports</h2>
+    <TargetReport read={read}/>
     <button onClick={refresh}>Read published reports</button>
     <p role="status">{message}</p>
     {report && (!report.enabled?<p>Scheduled reporting is disabled.</p>:<>
