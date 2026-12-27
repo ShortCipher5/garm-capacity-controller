@@ -36,6 +36,7 @@ type reportHistory struct {
 	Samples []reportSample `json:"samples"`
 }
 type reportStatus struct {
+	Playback      *playbackBook
 	Pressure      pressureView
 	Arrivals      []planningArrival
 	Planning      []investmentReport
@@ -211,6 +212,7 @@ func (h *Handler) runReport(ctx context.Context, current func(context.Context) b
 	next.Forecasts = h.buildForecasts(ctx, feed, current, &next.Targets)
 	h.runInvestment(ctx, feed, current, &next)
 	h.runPressure(ctx, feed, current, &next)
+	h.recordPlayback(ctx, feed, current, &next)
 }
 
 func (h *Handler) reportingView(now time.Time) reportView {

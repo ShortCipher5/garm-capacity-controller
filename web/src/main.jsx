@@ -50,6 +50,7 @@ const Backups=panel(()=>import("./backups.jsx"),"Backups","Backup and recovery",
 const Readiness=panel(()=>import("./readiness.jsx"),"Readiness","Readiness centre",["readiness"]);
 const DatabaseHealth=panel(()=>import("./database-health.jsx"),"DatabaseHealth","Database health",["database-health"]);
 const HostForecasts=panel(()=>import("./host-forecasts.jsx"),"HostForecasts","Host forecasts",["host-forecasts"]);
+const Playback=panel(()=>import("./playback.jsx"),"Playback","Fleet playback",["playback","playback/*"]);
 const Capabilities=panel(()=>import("./capabilities.jsx"),"Capabilities","Feature availability",["capabilities"]);
 const Reporting=panel(()=>import("./reporting.jsx"),"Reporting","Report history",["reports"]);
 const CertificateHealth=panel(()=>import("./certificate-health.jsx"),"CertificateHealth","Certificate health",["trust"]);
@@ -222,6 +223,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         {readReport && data.fleet_console && <Readiness read={readReport} scope={JSON.stringify([data.fleet_policy_generation,data.policy_revision,data.epoch])}/>}
         {readReport && data.fleet_console && <DatabaseHealth read={readReport} scope={JSON.stringify([data.fleet_policy_generation,data.policy_revision,data.epoch])}/>}
         {readReport && data.fleet_console && <HostForecasts read={readReport} scope={JSON.stringify([data.fleet_policy_generation,data.policy_revision,data.epoch])}/>}
+        {readReport && data.fleet_console && <Playback read={readReport} scope={data.fleet_policy_generation}/>}
         {readReport && data.fleet_console && <Capabilities read={readReport} scope={JSON.stringify([data.fleet_policy_generation,data.policy_revision,data.epoch])}/>}
         {readReport && <Reporting read={readReport}/>}
         {readReport && <CertificateHealth read={readReport}/>}
