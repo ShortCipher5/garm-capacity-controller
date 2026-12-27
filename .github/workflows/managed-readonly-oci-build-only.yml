@@ -13,9 +13,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      APP_COMMIT: 88af24207222cc5b8b945a61b8027e9a988bbf9b
-      APP_TREE: 53646913aa4fbcc489d14d2b7be8e60d8548e0cc
-      RENDER_COMMIT: bdea70d5098f2229574c5a53b5a294317930a289
+      APP_COMMIT: 19292e0b8f5e0b03cc1709d5999c1dbc70841f06
+      APP_TREE: a96960bcdd29380d93e00f0c3c8e82def18b63ff
+      RENDER_COMMIT: 19292e0b8f5e0b03cc1709d5999c1dbc70841f06
       INSPECT_COMMIT: 6542a370b50daeb46009765361c14f17c63453ca
       INSPECT_TREE: a0118adb2ecdad5eaa40ddca1ff0e3a01a37e88a
       INSPECT_SHA256: 94c96f885eae58af7b9fda34316e8c1d946788705de06bd2d65b2fb911edda7b
@@ -61,7 +61,7 @@ jobs:
           python3 -I -B "$stage/render.py" "$stage/ctx/Dockerfile" --platform linux/amd64 \
             --frontend sha256:7b32114e84ca21aeb2d6f871a0b62b3a0762193f75d9afd048ee4cbe889f3148 \
             --node sha256:aaa4b5baf1ecff3b283486bb1f90405cdda225a3e6f79660d2c559fa510a7292 \
-            --go sha256:2dcb1e14f35e4cc1db2186947cba2d19a9fce4d48a27c50658bd203c90fcc183 \
+            --go sha256:66c04b389c4b0a2e0f0d51f3a37de0109650887a321b2a3b8cd9f573d7490a01 \
             --debian sha256:c67e92c8099ba22853ab4cfda7cfb494d253d6012ca82dee98ba8976772af018 \
             > "$stage/recipe/Dockerfile"
           cat > "$stage/config/buildkitd.toml" <<'EOF'
