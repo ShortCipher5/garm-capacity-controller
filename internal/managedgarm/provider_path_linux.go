@@ -114,20 +114,16 @@ func (o *ProviderPathObserver) Check(ctx context.Context) (ProviderPathObservati
 	if err != nil || validateProviderTOML(config, names) != nil {
 		return fail()
 	}
-	garmInfo, err := providerExecutable(root, "usr/bin/garm", o.pins.GarmSHA256)
-	if err != nil {
+	actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", topology.garmPID))
+	if err != nil || verifyManagedProviderGarmExecutable(root, o.pins.GarmSHA256, actual) != nil {
 		return fail()
 	}
 	_, err = providerExecutable(root, "usr/local/bin/capacity-provider", o.pins.BridgeSHA256)
 	if err != nil {
 		return fail()
 	}
-	actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", topology.garmPID))
-	if err != nil || !os.SameFile(actual, garmInfo) {
-		return fail()
-	}
 	command, err := boundedRead(fmt.Sprintf("/proc/%d/cmdline", topology.garmPID), 8192)
-	if err != nil || !bytes.Equal(command, []byte("/usr/bin/garm\x00-config\x00/etc/garm/garm.toml\x00")) {
+	if err != nil || !verifyManagedProviderCommand(command, o.pins.GarmSHA256) {
 		return fail()
 	}
 	status, err := boundedRead(fmt.Sprintf("/proc/%d/status", topology.garmPID), 64<<10)
@@ -156,7 +152,7 @@ func (o *ProviderPathObserver) Check(ctx context.Context) (ProviderPathObservati
 		if err != nil {
 			return fail()
 		}
-		cfg, err := decodeProviderConfiguration(raw, name, controller)
+		cfg, err := decodeProviderConfigurationForOrigin(raw, name, controller, managedProviderCreateOrigin(o.pins.GarmSHA256))
 		if err != nil {
 			return fail()
 		}
@@ -293,11 +289,43 @@ type providerConfiguration struct {
 	CreateOrigin string                `json:"create_origin"`
 }
 
+// Select the native-original route only for the already reviewed stock 0.2.2
+// executable. Other explicitly approved executable pins retain the legacy route.
+func managedProviderCreateOrigin(pin string) string {
+	if pin == StockGARM022AMD64SHA256 {
+		return "stock-native-original-v1"
+	}
+	return "stock-provider-v1"
+}
+
+func verifyManagedProviderGarmExecutable(root *os.Root, pin string, actual os.FileInfo) error {
+	if pin == StockGARM022AMD64SHA256 {
+		return verifyDormantExecutable(root, pin, actual)
+	}
+	image, err := providerExecutable(root, "usr/bin/garm", pin)
+	if err != nil || actual == nil || !os.SameFile(image, actual) {
+		return ErrBoundary
+	}
+	return nil
+}
+
+func verifyManagedProviderCommand(raw []byte, pin string) bool {
+	expected := []string{"/usr/bin/garm", "-config", "/etc/garm/garm.toml"}
+	if pin == StockGARM022AMD64SHA256 {
+		expected = managedStockCommand()
+	}
+	return bytes.Equal(raw, []byte(strings.Join(expected, "\x00")+"\x00"))
+}
+
 func decodeProviderConfiguration(raw []byte, name, controller string) (providerConfiguration, error) {
+	return decodeProviderConfigurationForOrigin(raw, name, controller, "stock-provider-v1")
+}
+
+func decodeProviderConfigurationForOrigin(raw []byte, name, controller, origin string) (providerConfiguration, error) {
 	var p providerConfiguration
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
-	if d.Decode(&p) != nil || d.Decode(new(any)) != io.EOF || p.Gateway != "https://127.0.0.1:9443" || p.Controller != controller || p.CreateOrigin != "stock-provider-v1" || p.StockTLS == nil {
+	if d.Decode(&p) != nil || d.Decode(new(any)) != io.EOF || p.Gateway != "https://127.0.0.1:9443" || p.Controller != controller || (origin != "stock-provider-v1" && origin != "stock-native-original-v1") || p.CreateOrigin != origin || p.StockTLS == nil {
 		return p, ErrBoundary
 	}
 	// Require canonical JSON as produced by the owned deployment, rejecting
@@ -431,6 +459,17 @@ func providerExecutable(root *os.Root, path, expected string) (os.FileInfo, erro
 // EncodeManagedProviderCredentials emits the fixed, non-native credential
 // references for the owned provider. It does not create or distribute any key.
 func EncodeManagedProviderCredentials(name, controller string) ([]byte, error) {
+	return encodeManagedProviderCredentials(name, controller, "stock-provider-v1")
+}
+
+// EncodeManagedNativeOriginalProviderCredentials selects the prospective,
+// native-original callback scope; executable approval is still independently
+// required, and the observer accepts this only for reviewed stock 0.2.2.
+func EncodeManagedNativeOriginalProviderCredentials(name, controller string) ([]byte, error) {
+	return encodeManagedProviderCredentials(name, controller, "stock-native-original-v1")
+}
+
+func encodeManagedProviderCredentials(name, controller, origin string) ([]byte, error) {
 	if !providerName.MatchString(name) || !stockUUID(controller) {
 		return nil, ErrBoundary
 	}
@@ -439,7 +478,7 @@ func EncodeManagedProviderCredentials(name, controller string) ([]byte, error) {
 		return securefiles.TLSFiles{CA: base + "-ca.pem", Certificate: base + "-cert.pem", Key: base + "-key.pem"}
 	}
 	stock := paths("stock")
-	return json.Marshal(providerConfiguration{Gateway: "https://127.0.0.1:9443", Controller: controller, TLS: paths("maintenance"), StockTLS: &stock, CreateOrigin: "stock-provider-v1"})
+	return json.Marshal(providerConfiguration{Gateway: "https://127.0.0.1:9443", Controller: controller, TLS: paths("maintenance"), StockTLS: &stock, CreateOrigin: origin})
 }
 
 func providerPathNoLinks(root *os.Root, path string) (os.FileInfo, error) {
