@@ -25,64 +25,67 @@ type ForecastLedger struct {
 func (s *SQLiteStore) ReadForecastLedger(ctx context.Context) (ForecastLedger, error) {
 	var v ForecastLedger
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		act, auth, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, true)
-		if err != nil {
-			return err
-		}
-		v.At = s.now().UTC()
-		if err := tx.QueryRowContext(ctx, "SELECT coalesce(max(sequence),0) FROM audit").Scan(&v.Head); err != nil {
-			return err
-		}
-		v.Concurrent = act.Spec.ConcurrentDirPools
-		if v.Config, v.Ready, _, _, err = sqliteMetadata(tx); err != nil {
-			return err
-		}
-		hold, err := guardedInventoryHold(tx)
-		if err != nil {
-			return err
-		}
-		if v.Policy, err = sqliteBrokerPolicy(tx); err != nil {
-			return err
-		}
-		if v.Scopes, err = fleetScopesTx(tx, act, auth, v.Policy, v.At); err != nil {
-			return err
-		}
-		if v.Profiles, err = sqliteBrokerPoolProfiles(tx); err != nil {
-			return err
-		}
-		v.Fair = fairStatuses(tx, v.Config, v.At)
-		view := OutstandingView{ObservedAt: v.At}
-		if v.Charges, err = outstandingRows(tx, &view); err != nil {
-			return err
-		}
-		v.Ready = v.Ready && sqliteObservationsFresh(v.Config, v.At) && hold == "" && !auth.GrantsPaused && view.UnmatchedLanes == 0
-		v.Preparations = map[string][]time.Duration{}
-		exists, err := prepCatalog.check(tx, false)
-		if err != nil || !exists {
-			return err
-		}
-		rows, err := tx.QueryContext(ctx, `SELECT p.pool,a.recorded_at,b.recorded_at FROM dir_preparations p
+		return s.forecastLedgerTx(ctx, tx, &v)
+	})
+	return v, err
+}
+func (s *SQLiteStore) forecastLedgerTx(ctx context.Context, tx *sql.Tx, v *ForecastLedger) error {
+	act, auth, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, true)
+	if err != nil {
+		return err
+	}
+	v.At = s.now().UTC()
+	if err := tx.QueryRowContext(ctx, "SELECT coalesce(max(sequence),0) FROM audit").Scan(&v.Head); err != nil {
+		return err
+	}
+	v.Concurrent = act.Spec.ConcurrentDirPools
+	if v.Config, v.Ready, _, _, err = sqliteMetadata(tx); err != nil {
+		return err
+	}
+	hold, err := guardedInventoryHold(tx)
+	if err != nil {
+		return err
+	}
+	if v.Policy, err = sqliteBrokerPolicy(tx); err != nil {
+		return err
+	}
+	if v.Scopes, err = fleetScopesTx(tx, act, auth, v.Policy, v.At); err != nil {
+		return err
+	}
+	if v.Profiles, err = sqliteBrokerPoolProfiles(tx); err != nil {
+		return err
+	}
+	v.Fair = fairStatuses(tx, v.Config, v.At)
+	view := OutstandingView{ObservedAt: v.At}
+	if v.Charges, err = outstandingRows(tx, &view); err != nil {
+		return err
+	}
+	v.Ready = v.Ready && sqliteObservationsFresh(v.Config, v.At) && hold == "" && !auth.GrantsPaused && view.UnmatchedLanes == 0
+	v.Preparations = map[string][]time.Duration{}
+	exists, err := prepCatalog.check(tx, false)
+	if err != nil || !exists {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT p.pool,a.recorded_at,b.recorded_at FROM dir_preparations p
    JOIN audit a ON a.request_key=p.id AND a.kind='dir_preparation_preparing'
    JOIN audit b ON b.request_key=p.id AND b.kind='dir_preparation_prepared' AND b.sequence>a.sequence
    ORDER BY b.sequence DESC LIMIT 512`)
-		if err != nil {
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var pool, start, end string
+		if err := rows.Scan(&pool, &start, &end); err != nil {
 			return err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var pool, start, end string
-			if err := rows.Scan(&pool, &start, &end); err != nil {
-				return err
-			}
-			a, e := time.Parse(time.RFC3339Nano, start)
-			b, f := time.Parse(time.RFC3339Nano, end)
-			if e == nil && f == nil && b.After(a) && !b.After(v.At) {
-				v.Preparations[pool] = append(v.Preparations[pool], b.Sub(a))
-			}
+		a, e := time.Parse(time.RFC3339Nano, start)
+		b, f := time.Parse(time.RFC3339Nano, end)
+		if e == nil && f == nil && b.After(a) && !b.After(v.At) {
+			v.Preparations[pool] = append(v.Preparations[pool], b.Sub(a))
 		}
-		return rows.Err()
-	})
-	return v, err
+	}
+	return rows.Err()
 }
 
 // ForecastConstraint evaluates a detached occupancy projection using the
