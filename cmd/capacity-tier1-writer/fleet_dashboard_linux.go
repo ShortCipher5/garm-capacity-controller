@@ -26,6 +26,7 @@ import (
 )
 
 type writerFleetDashboardConfig struct {
+	PolicyDocuments            bool                           `json:"policy_documents,omitempty"`
 	TeamAccess                 bool                           `json:"team_access,omitempty"`
 	Reporting                  *adminview.ReportingConfig     `json:"reporting,omitempty"`
 	CertificateHealth          *certhealth.Reader             `json:"certificate_health,omitempty"`
@@ -99,7 +100,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		defer clear(jobToken)
 		snapshot = usage.snapshot
 	}
-	if cfg.FleetDashboard.TeamAccess && cfg.FleetDashboard.WriteToken == "" {
+	if (cfg.FleetDashboard.TeamAccess || cfg.FleetDashboard.PolicyDocuments) && cfg.FleetDashboard.WriteToken == "" {
 		return nil, errConfig
 	}
 	if cfg.FleetDashboard.WriteToken != "" {
@@ -277,6 +278,9 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		access := &controlAccess{srv: srv, generation: authority.Generation, operator: writer.operatorLeaf, writeHash: writer.tokenHash, current: current, slots: make(chan struct{}, 4)}
 		if cfg.FleetDashboard.TeamAccess {
 			mux.HandleFunc(teamPath, access.protect(teamPath, true, access.team))
+		}
+		if cfg.FleetDashboard.PolicyDocuments {
+			mux.HandleFunc(documentPath, access.protect(documentPath, false, access.documents(monitor != nil)))
 		}
 		mux.Handle("/admin/api/v1/fleet-policy", writer)
 		mux.Handle("/admin/api/v1/fleet-policy/receipts/", writer)

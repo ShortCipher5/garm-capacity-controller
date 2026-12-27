@@ -458,7 +458,8 @@ func (m *IncidentMonitor) conditions(view Overview, timing []byte) map[signal]bo
 }
 func (h *Handler) SetIncidents(m *IncidentMonitor) { h.incidents = m }
 func (h *Handler) WatchIncidents(ctx context.Context, current func(context.Context) bool) {
-	t := time.NewTicker(h.incidents.config.interval())
+	base := h.incidents.config
+	t := time.NewTicker(base.interval())
 	defer t.Stop()
 	for {
 		func() {
@@ -481,6 +482,22 @@ func (h *Handler) WatchIncidents(ctx context.Context, current func(context.Conte
 			if !current(c) {
 				return
 			}
+			// The worker owns all signal evaluation. Readers of the monitor
+			// report use the same mutex while thresholds are refreshed.
+			alerts, e := h.store.FleetAlerts(c)
+			if e != nil {
+				return
+			}
+			m.mu.Lock()
+			m.config = base
+			if alerts != nil {
+				m.config.QueueSeconds = alerts.Queue
+				m.config.FreePercent = alerts.Free
+				m.config.StageSeconds = alerts.Stage
+				m.config.TempGrowthMiB = alerts.Growth
+				m.config.AnomalyPercent = alerts.Anomaly
+			}
+			m.mu.Unlock()
 			s, e := h.store.ReadSnapshot(c)
 			if e != nil {
 				return

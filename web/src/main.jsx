@@ -543,6 +543,7 @@ export function App() {
         <Brand />
         <div className="eyebrow login-eyebrow">READ-ONLY MANAGEMENT</div>
         <h1>Connect to your ledger</h1>
+        <a href="/#fleet-document" onClick={()=>setTimeout(()=>window.location.reload(),0)}>Fleet policy as code</a>
         <a href="/#team" onClick={()=>setTimeout(()=>window.location.reload(),0)}>Team certificate access</a>
         <p className="subtitle">
           Use the read token issued by your local admin service. No provider or
@@ -595,7 +596,10 @@ export function App() {
 }
 if (typeof document !== "undefined") {
   const root=createRoot(document.getElementById("root"));
-  if(window.location.hash==="#team"){
+  if(window.location.hash==="#fleet-document"){
+    const Policy=React.lazy(()=>import("./fleet-document.jsx"));
+    root.render(<React.Suspense fallback="Opening policy…"><Policy/></React.Suspense>);
+  }else if(window.location.hash==="#team"){
     const Team=React.lazy(()=>import("./team.jsx"));
     root.render(<React.Suspense fallback="Opening team access…"><Team/></React.Suspense>);
   }else root.render(<App />);
