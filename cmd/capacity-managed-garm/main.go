@@ -53,6 +53,22 @@ func run(args []string) error {
 			return managedgarm.PrepareInitialProviderStage(context.Background(), p)
 		}
 		return managedgarm.InstallInitialProviders(context.Background(), p)
+	case "inspect-initial-controller-url-generation":
+		var p managedgarm.InitialControllerURLObservationConfig
+		if d.Decode(&p) != nil || d.Decode(new(any)) != io.EOF {
+			return managedgarm.ErrBoundary
+		}
+		raw, err := managedgarm.InspectInitialControllerURLGeneration(context.Background(), p)
+		if err == nil {
+			fmt.Println(string(raw))
+		}
+		return err
+	case "commission-initial-controller-urls":
+		var p managedgarm.InitialControllerURLCommissioning
+		if d.Decode(&p) != nil || d.Decode(new(any)) != io.EOF {
+			return managedgarm.ErrBoundary
+		}
+		return managedgarm.CommissionInitialControllerURLs(context.Background(), p)
 	case "inspect-initial-stock":
 		var p managedgarm.Specification
 		if d.Decode(&p) != nil || d.Decode(new(any)) != io.EOF {

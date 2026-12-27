@@ -202,3 +202,28 @@ func TestReviewedRepositoryRejectsMissingOrWrongCredentialCreationReceipt(t *tes
 		})
 	}
 }
+
+func TestReviewedCredentialPostRechecksAndCannotExtendOriginalDeadline(t *testing.T) {
+	now := time.Now()
+	original := now.Add(time.Minute)
+	calls := 0
+	ctx, cancel, err := boundReviewedCredentialPost(context.Background(), original, func() (time.Time, error) { calls++; return now.Add(time.Hour), nil })
+	if err != nil || calls != 1 {
+		t.Fatal(err, calls)
+	}
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	if !deadline.Equal(original) {
+		t.Fatal("refreshed review extended operation", deadline)
+	}
+	if _, _, err := boundReviewedCredentialPost(context.Background(), original, func() (time.Time, error) { return time.Time{}, ErrBoundary }); err == nil {
+		t.Fatal("unverified route allowed")
+	}
+	if _, _, err := boundReviewedCredentialPost(context.Background(), now.Add(-time.Second), func() (time.Time, error) { t.Fatal("expired operation revalidated"); return now, nil }); err == nil {
+		t.Fatal("expired operation accepted")
+	}
+	short := time.Now().Add(20 * time.Millisecond)
+	if _, _, err := boundReviewedCredentialPost(context.Background(), short, func() (time.Time, error) { time.Sleep(30 * time.Millisecond); return time.Now().Add(time.Hour), nil }); err == nil {
+		t.Fatal("operation expired during recheck accepted")
+	}
+}

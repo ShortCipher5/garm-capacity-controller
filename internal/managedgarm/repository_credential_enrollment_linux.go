@@ -195,8 +195,8 @@ func EnrollReviewedCredential(ctx context.Context, p RepositoryEnrollment) (out 
 	if e != nil {
 		return out, ErrBoundary
 	}
-	err = withEnrollmentSession(ctx, p, func(f *bootstrapFiles, x enrollmentExchange) error {
-		out, e = enrollCredential(ctx, f, p, key, x, verifyEnrollmentAppWithKey)
+	err = withEnrollmentSession(ctx, p, func(runCtx context.Context, f *bootstrapFiles, x enrollmentExchange) error {
+		out, e = enrollCredential(runCtx, f, p, key, x, verifyEnrollmentAppWithKey)
 		return e
 	})
 	return

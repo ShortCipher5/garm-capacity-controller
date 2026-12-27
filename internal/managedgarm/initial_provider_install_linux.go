@@ -381,6 +381,9 @@ func PrepareInitialProviderStage(ctx context.Context, p InitialProviderTransitio
 		return ErrBoundary
 	}
 	defer s.Close()
+	if verifyInitialControllerURLReceipt(ctx, s, true) != nil {
+		return ErrBoundary
+	}
 	stock, err := s.observeInitialStockResources(ctx)
 	if err != nil || initialProviderExecutable(p.Boundary, p, stock) != nil || initialLoadedProviders(ctx, s, nil) != nil {
 		return ErrBoundary
@@ -657,6 +660,9 @@ func InstallInitialProviders(ctx context.Context, p InitialProviderTransitionCon
 		return ErrBoundary
 	}
 	defer s.Close()
+	if verifyInitialControllerURLReceipt(ctx, s, true) != nil {
+		return ErrBoundary
+	}
 	stock, err := s.observeInitialStockResources(ctx)
 	if err != nil || initialProviderExecutable(p.Boundary, p, stock) != nil || initialLoadedProviders(ctx, s, nil) != nil {
 		return ErrBoundary
@@ -814,6 +820,9 @@ func verifyInitialProviderTransitionComplete(ctx context.Context, s *Session) er
 		return ErrBoundary
 	}
 	defer files.root.Close()
+	if verifyInitialControllerURLReceipt(ctx, s, false) != nil {
+		return ErrBoundary
+	}
 	receipt, err := readInitialProviderTransitionEvidence(files, s.spec)
 	if err != nil {
 		return ErrBoundary
@@ -865,6 +874,9 @@ func InspectInitialProviderStage(ctx context.Context, p InitialProviderTransitio
 		return ErrBoundary
 	}
 	defer s.Close()
+	if verifyInitialControllerURLReceipt(ctx, s, true) != nil {
+		return ErrBoundary
+	}
 	before, err := s.observeInitialStockResources(ctx)
 	if err != nil || initialProviderExecutable(p.Boundary, p, before) != nil || initialLoadedProviders(ctx, s, nil) != nil {
 		return ErrBoundary

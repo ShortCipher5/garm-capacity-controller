@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"syscall"
 )
 
@@ -99,12 +100,14 @@ func initialJobPageEmpty(raw []byte) bool {
 // credential/endpoint absence and exclusive admin custody are independent.
 // Callers may never construct it from an operator-provided JSON receipt.
 type initialStockZeroObservation struct {
-	StockID, ControllerUUID string
-	PID                     int
-	ProcessStart            uint64
-	Namespace               string
-	ContainerPIDs           [3]int
-	ContainerStarts         [3]uint64
+	StockID, ControllerUUID       string
+	PID                           int
+	ProcessStart                  uint64
+	Namespace                     string
+	ContainerPIDs                 [3]int
+	ContainerStarts               [3]uint64
+	BootID, PassthroughGeneration string
+	NamespaceDev, NamespaceInode  uint64
 }
 
 func (s *Session) observeInitialStockResources(ctx context.Context) (initialStockZeroObservation, error) {
@@ -151,7 +154,15 @@ func (s *Session) observeInitialStockResources(ctx context.Context) (initialStoc
 	if err != nil || before.garmPID != after.garmPID || before.processStart != after.processStart || before.namespace != after.namespace || before.namespaceDev != after.namespaceDev || before.namespaceIno != after.namespaceIno || before.containerPIDs != after.containerPIDs || before.containerStarts != after.containerStarts {
 		return initialStockZeroObservation{}, ErrBoundary
 	}
-	return initialStockZeroObservation{StockID: s.spec.GarmID, ControllerUUID: s.record.ControllerID, PID: before.garmPID, ProcessStart: before.processStart, Namespace: before.namespace, ContainerPIDs: before.containerPIDs, ContainerStarts: before.containerStarts}, nil
+	boot, err := boundedRead("/proc/sys/kernel/random/boot_id", 128)
+	if err != nil || !stockUUID(strings.TrimSpace(string(boot))) {
+		return initialStockZeroObservation{}, ErrBoundary
+	}
+	generation, err := passthroughGeneration(after)
+	if err != nil {
+		return initialStockZeroObservation{}, ErrBoundary
+	}
+	return initialStockZeroObservation{StockID: s.spec.GarmID, ControllerUUID: s.record.ControllerID, PID: before.garmPID, ProcessStart: before.processStart, Namespace: before.namespace, ContainerPIDs: before.containerPIDs, ContainerStarts: before.containerStarts, BootID: strings.TrimSpace(string(boot)), PassthroughGeneration: generation, NamespaceDev: before.namespaceDev, NamespaceInode: before.namespaceIno}, nil
 }
 
 // initialProviderOperation describes a fixed six-operation restart plus file

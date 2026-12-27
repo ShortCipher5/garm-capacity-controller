@@ -283,14 +283,14 @@ func EnrollReviewedRepositories(ctx context.Context, p RepositoryEnrollment) (ou
 	if !p.valid() {
 		return nil, ErrBoundary
 	}
-	err = withEnrollmentSession(ctx, p, func(f *bootstrapFiles, x enrollmentExchange) error {
+	err = withEnrollmentSession(ctx, p, func(runCtx context.Context, f *bootstrapFiles, x enrollmentExchange) error {
 		var e error
-		out, e = enrollRepositories(ctx, f, p, x, verifyEnrollmentApp)
+		out, e = enrollRepositories(runCtx, f, p, x, verifyEnrollmentApp)
 		return e
 	})
 	return
 }
-func withEnrollmentSession(ctx context.Context, p RepositoryEnrollment, run func(*bootstrapFiles, enrollmentExchange) error) error {
+func withEnrollmentSession(ctx context.Context, p RepositoryEnrollment, run func(context.Context, *bootstrapFiles, enrollmentExchange) error) error {
 	if os.Geteuid() != 0 || !p.validBase() || ctx == nil || run == nil {
 		return ErrBoundary
 	}
@@ -311,17 +311,25 @@ func withEnrollmentSession(ctx context.Context, p RepositoryEnrollment, run func
 	// Repository enrollment has the separately authenticated credential
 	// creation receipt bound to this same generation; repeating the initial
 	// zero-credential verification after that receipt would be incorrect.
+	credentialMutation := false
+	var routeDeadline time.Time
 	if p.CredentialID == 0 {
 		_, receiptErr := readCredentialEnrollmentReceipt(f, p)
 		if receiptErr != nil {
 			if !errors.Is(receiptErr, os.ErrNotExist) || verifyInitialProviderTransitionComplete(ctx, s) != nil {
 				return ErrBoundary
 			}
+			routeDeadline, e = initialControllerURLReceiptDeadline(ctx, s, false)
+			if e != nil || !time.Now().Before(routeDeadline) {
+				return ErrBoundary
+			}
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, routeDeadline)
+			defer cancel()
+			credentialMutation = true
 		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.record.ControllerID != p.ControllerID {
+	if s.ControllerID() != p.ControllerID {
 		return ErrBoundary
 	}
 	check := func(ctx context.Context) bool {
@@ -333,7 +341,21 @@ func withEnrollmentSession(ctx context.Context, p RepositoryEnrollment, run func
 		return e == nil && g == p.Generation
 	}
 	exchange := func(ctx context.Context, method, path string, body any, collection bool) ([]byte, error) {
-		if !check(ctx) {
+		if method == http.MethodPost && path == "/api/v1/github/credentials" {
+			if !credentialMutation {
+				return nil, ErrBoundary
+			}
+			var cancel context.CancelFunc
+			var err error
+			ctx, cancel, err = boundReviewedCredentialPost(ctx, routeDeadline, func() (time.Time, error) { return initialControllerURLReceiptDeadline(ctx, s, false) })
+			if err != nil {
+				return nil, ErrBoundary
+			}
+			defer cancel()
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if ctx.Err() != nil || !check(ctx) {
 			return nil, ErrBoundary
 		}
 		raw, e := s.exchangeCollection(ctx, method, path, s.token, body, collection)
@@ -342,5 +364,26 @@ func withEnrollmentSession(ctx context.Context, p RepositoryEnrollment, run func
 		}
 		return raw, nil
 	}
-	return run(f, exchange)
+	return run(ctx, f, exchange)
+}
+
+// Revalidate the actual reviewed successor immediately before issuing the
+// one-shot credential POST, and never extend the original operation deadline.
+func boundReviewedCredentialPost(ctx context.Context, original time.Time, review func() (time.Time, error)) (context.Context, context.CancelFunc, error) {
+	if ctx == nil || ctx.Err() != nil || review == nil || original.IsZero() || !time.Now().Before(original) {
+		return nil, nil, ErrBoundary
+	}
+	fresh, err := review()
+	if err != nil || fresh.IsZero() || !time.Now().Before(fresh) || !time.Now().Before(original) || ctx.Err() != nil {
+		return nil, nil, ErrBoundary
+	}
+	if fresh.Before(original) {
+		original = fresh
+	}
+	bound, cancel := context.WithDeadline(ctx, original)
+	if bound.Err() != nil {
+		cancel()
+		return nil, nil, ErrBoundary
+	}
+	return bound, cancel, nil
 }
