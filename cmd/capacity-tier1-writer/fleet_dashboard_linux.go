@@ -28,6 +28,7 @@ import (
 )
 
 type writerFleetDashboardConfig struct {
+	EvidenceKeys               admission.EvidenceKeys         `json:"evidence_keys,omitempty"`
 	Trial                      *admission.TrialRules          `json:"policy_trial,omitempty"`
 	Prediction                 *adminview.PredictionConfig    `json:"prediction,omitempty"`
 	Delivery                   *delivery.Config               `json:"delivery,omitempty"`
@@ -116,7 +117,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 	if (cfg.FleetDashboard.RunnerRecovery || cfg.FleetDashboard.Maintenance) && (reconciler == nil || cfg.FleetDashboard.WriteToken == "") {
 		return nil, errConfig
 	}
-	if (cfg.FleetDashboard.TeamAccess || cfg.FleetDashboard.PolicyDocuments) && cfg.FleetDashboard.WriteToken == "" {
+	if !cfg.FleetDashboard.EvidenceKeys.Valid() || (cfg.FleetDashboard.TeamAccess || cfg.FleetDashboard.PolicyDocuments) && cfg.FleetDashboard.WriteToken == "" {
 		return nil, errConfig
 	}
 	if cfg.FleetDashboard.WriteToken != "" {
@@ -403,6 +404,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		mux.HandleFunc(retentionPath, access.protect(retentionPath, false, access.retention(handler)))
 		mux.HandleFunc(recoveryPath, access.protect(recoveryPath, false, access.recovery(cfg.FleetDashboard.RunnerRecovery)))
 		if cfg.FleetDashboard.PolicyDocuments {
+			mux.HandleFunc(bulkPath, access.protect(bulkPath, false, access.bulk(handler, monitor != nil, d.EvidenceKeys)))
 			mux.HandleFunc(budgetPath, access.protect(budgetPath, false, access.budgets))
 			mux.HandleFunc(sharingPath, access.protect(sharingPath, false, access.sharing(handler)))
 			mux.HandleFunc(advicePath, access.protect(advicePath, false, access.advice(handler)))

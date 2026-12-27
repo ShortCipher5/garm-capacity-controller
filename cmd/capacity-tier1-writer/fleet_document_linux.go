@@ -145,3 +145,24 @@ func (a *controlAccess) trial(h *adminview.Handler, rules *admission.TrialRules)
 		_ = json.NewEncoder(w).Encode(map[string]any{"view": v})
 	}
 }
+
+const bulkPath = "/admin/api/v1/bulk"
+
+func (a *controlAccess) bulk(h *adminview.Handler, monitor bool, keys admission.EvidenceKeys) controlAction {
+	return func(w http.ResponseWriter, r *http.Request, leaf string) {
+		var c *admission.BulkCommand
+		if r.Method == http.MethodPost {
+			c = new(admission.BulkCommand)
+			if gatewayrpc.Decode(http.MaxBytesReader(w, r.Body, 64<<10), c) != nil {
+				w.WriteHeader(400)
+				return
+			}
+		}
+		v, e := a.srv.Store().Bulk(r.Context(), a.generation, leaf, c, keys, a.srv.TeamRoutes(), monitor, h.CompareFleet)
+		if e != nil || !a.current(r.Context()) {
+			w.WriteHeader(409)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"view": v})
+	}
+}
