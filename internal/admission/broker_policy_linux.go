@@ -53,6 +53,7 @@ func PlacementStrategies() []string {
 }
 
 type BrokerPolicy struct {
+	Sharing *SharingPolicy  `json:"sharing,omitempty"`
 	Targets *QueueTargets   `json:"queue_targets,omitempty"`
 	Model   *PlacementModel `json:"placement_model,omitempty"`
 	// Omitted by legacy editors. An explicit default resets the tie-break.
@@ -78,6 +79,9 @@ PRAGMA user_version=12;
 // live inventory. IDs must later be verified against authoritative ownership
 // before a runtime adapter can consume this policy.
 func ValidateBrokerPolicy(p BrokerPolicy) error {
+	if !p.Sharing.valid() {
+		return ErrDenied
+	}
 	if p.Placement != "" && !slices.Contains(PlacementStrategies(), p.Placement) {
 		return ErrDenied
 	}
@@ -189,6 +193,9 @@ func (s *SQLiteStore) replaceBrokerDocumentTx(ctx context.Context, tx *sql.Tx, p
 	if p.Placement == "" {
 		p.Placement = old.Placement
 	}
+	if p.Sharing == nil && !complete {
+		p.Sharing = old.Sharing
+	}
 	if p.Targets == nil && !complete {
 		p.Targets = old.Targets
 	}
@@ -242,6 +249,9 @@ func (s *SQLiteStore) replaceBrokerDocumentTx(ctx context.Context, tx *sql.Tx, p
 		}
 	}
 	if err := checkStockRepositoryPolicyEdit(ctx, tx, old, p, commissionedRepos); err != nil {
+		return err
+	}
+	if err = validateSharing(tx, p, activation); err != nil {
 		return err
 	}
 	if err = checkGroupEdit(tx, old, p, s.now()); err != nil {
@@ -303,6 +313,7 @@ func (a Tier1ActivationSpec) CanPrepareDirPool(pool string) bool {
 // Keep the legacy array until the operator explicitly configures placement.
 // The repository document remains an array for SQLite's membership triggers.
 type groupPolicyDocument struct {
+	Sharing   *SharingPolicy  `json:"sharing,omitempty"`
 	Targets   *QueueTargets   `json:"queue_targets,omitempty"`
 	Model     *PlacementModel `json:"placement_model,omitempty"`
 	Groups    []ServerGroup   `json:"groups"`
@@ -310,10 +321,10 @@ type groupPolicyDocument struct {
 }
 
 func (p BrokerPolicy) groupDocument() ([]byte, error) {
-	if p.Placement == "" && p.Model == nil && p.Targets == nil {
+	if p.Placement == "" && p.Model == nil && p.Targets == nil && p.Sharing == nil {
 		return json.Marshal(p.Groups)
 	}
-	return json.Marshal(groupPolicyDocument{Targets: p.Targets, Groups: p.Groups, Placement: p.Placement, Model: p.Model})
+	return json.Marshal(groupPolicyDocument{Sharing: p.Sharing, Targets: p.Targets, Groups: p.Groups, Placement: p.Placement, Model: p.Model})
 }
 
 func (p *BrokerPolicy) readGroupDocument(raw []byte) bool {
@@ -321,9 +332,10 @@ func (p *BrokerPolicy) readGroupDocument(raw []byte) bool {
 		return p.Groups != nil
 	}
 	var doc groupPolicyDocument
-	if json.Unmarshal(raw, &doc) != nil || doc.Groups == nil || (doc.Placement == "" && doc.Model == nil && doc.Targets == nil) {
+	if json.Unmarshal(raw, &doc) != nil || doc.Groups == nil || (doc.Placement == "" && doc.Model == nil && doc.Targets == nil && doc.Sharing == nil) {
 		return false
 	}
+	p.Sharing = doc.Sharing
 	p.Targets = doc.Targets
 	p.Groups, p.Placement, p.Model = doc.Groups, doc.Placement, doc.Model
 	return true

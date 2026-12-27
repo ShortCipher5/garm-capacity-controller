@@ -169,10 +169,15 @@ type ServiceRank struct {
 	Reserved bool
 }
 
+type SharePreference struct {
+	Normal, Protected int64
+	Repayment         int
+}
 type Options struct {
-	Trials    map[string][2]string      `json:"-"`
-	Preferred map[string]string         `json:"-"`
-	Service   map[[2]string]ServiceRank `json:"-"`
+	Shares    map[string]SharePreference `json:"-"`
+	Trials    map[string][2]string       `json:"-"`
+	Preferred map[string]string          `json:"-"`
+	Service   map[[2]string]ServiceRank  `json:"-"`
 	// Strategy is set only for an explicit alternative with complete inputs.
 	Strategy string              `json:"-"`
 	Scores   map[[2]string]int64 `json:"-"`
@@ -248,6 +253,7 @@ func fits(used, request, budget Resources) bool {
 const priorityAgingWindow = 30 * time.Minute
 
 type placementRank struct {
+	preference    int
 	service       ServiceRank
 	groupPriority uint32
 	groupShare    *big.Rat
@@ -265,6 +271,8 @@ func (a placementRank) precedes(b placementRank) bool {
 		return a.aged
 	case a.aged && !a.oldest.Equal(b.oldest):
 		return a.oldest.Before(b.oldest)
+	case a.preference != b.preference:
+		return a.preference > b.preference
 	case a.service.Reserved != b.service.Reserved:
 		return a.service.Reserved
 	case a.groupPriority != b.groupPriority:
@@ -328,7 +336,7 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 	if !s.Complete || s.Revision == "" || opt.Now.IsZero() || s.ObservedAt.IsZero() || s.ObservedAt.After(opt.Now) || opt.MaxAge <= 0 || opt.Now.Sub(s.ObservedAt) > opt.MaxAge || opt.MaxAssignments < 1 || opt.MaxAssignments > 10000 || !valid(s.Global) || len(s.Pools) > 1000 || len(s.Hosts) > 1000 || len(s.Charges) > 100000 {
 		return Plan{}, ErrSnapshot
 	}
-	hasPriorities := len(opt.Service) > 0
+	hasPriorities := len(opt.Service) > 0 || len(opt.Shares) > 0
 	for _, r := range s.Repositories {
 		if r.Priority > 0 {
 			hasPriorities = true
@@ -652,6 +660,17 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 					}
 				}
 				if phase == 0 {
+					if preference, ok := opt.Shares[p.Repository]; ok {
+						n := repos[p.Repository][3]
+						switch {
+						case n < preference.Protected:
+							rank.preference = 100 + preference.Repayment
+						case n < preference.Normal:
+							rank.preference = 1 + preference.Repayment
+						default:
+							rank.preference = -1
+						}
+					}
 					rank.oldest = oldest
 					rank.aged = hasPriorities && !oldest.IsZero() && !oldest.After(opt.Now.Add(-priorityAgingWindow))
 				}

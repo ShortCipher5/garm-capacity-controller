@@ -170,6 +170,9 @@ func (s *Server) serveDirLaneReserve(w http.ResponseWriter, r *http.Request, pee
 				}
 				if err == nil {
 					fence.PendingJob, err = template.ObservePendingBirthJob(r.Context(), b, a)
+					if err == nil {
+						fence.Lending = s.observeLenders(r.Context(), act.Spec, b.Scope.RepositoryID)
+					}
 				}
 				if err != nil {
 					failed("dir_held")

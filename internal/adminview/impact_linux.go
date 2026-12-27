@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -168,4 +169,39 @@ func (h *Handler) CompareFleet(ctx context.Context, edit admission.FleetEdit, di
 		return empty, admission.ErrBrokerConflict
 	}
 	return impact, nil
+}
+
+// SharingReview stays on the independent operator surface. It compares
+// new openings and never subtracts charges for expired loans.
+func (h *Handler) SharingReview(ctx context.Context) (any, error) {
+	report, e := h.store.Sharing(ctx)
+	if e != nil {
+		return nil, e
+	}
+	out := map[string]any{"report": report}
+	c := report.Policy
+	if c == nil {
+		return out, nil
+	}
+	f, ok := h.reportTiming(time.Now().UTC())
+	if !ok || h.jobRepository == nil {
+		return out, nil
+	}
+	ages := map[string]int64{}
+	for _, a := range f.View.Attempts {
+		id := h.jobRepository(a.Source, a.RepoID)
+		if _, ok := c.Shares[id]; !ok {
+			continue
+		}
+		for _, j := range a.Jobs {
+			if j.Status != "queued" || j.ActiveQueue == nil {
+				continue
+			}
+			if n, err := strconv.ParseInt(j.ActiveQueue.Nanoseconds, 10, 64); err == nil && n >= 0 {
+				ages[id] = max(ages[id], n/int64(time.Second))
+			}
+		}
+	}
+	out["oldest_wait_seconds"] = ages
+	return out, nil
 }

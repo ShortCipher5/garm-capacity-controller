@@ -187,6 +187,7 @@ func DiskChargeCoversBacking(diskMiB int64, backingBytes uint64) bool {
 type DirLaneJobCheck func(Tier1BirthScope, DirLaneReservation, time.Time) (time.Time, bool)
 
 type DirLanePlanFence struct {
+	Lending              LendingFence
 	PreparationWorkflows []int64
 	// PendingJob checks the writer-fetched stock queue and GitHub parent run.
 	// It performs no external I/O while the transaction holds the writer lock.
@@ -210,7 +211,14 @@ func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelop
 	}
 	env.OpKind = "reserve_guarded_dir_lane"
 	var birthExpiry time.Time
+	loan := new(lendingCheck)
+	if len(plans) == 1 {
+		loan.proof = plans[0].Lending
+	}
 	checkPlan := func() error {
+		if loan.loan != nil && !s.now().Before(loan.proof.Until) {
+			return ErrBrokerConflict
+		}
 		if !birthExpiry.IsZero() && !s.now().Before(birthExpiry) {
 			return ErrGuardedDirLifecycle
 		}
@@ -268,7 +276,7 @@ func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelop
 		}
 		if len(plans) > 0 && plans[0].WaitOnly {
 			var size Resources
-			if err := s.checkDirLaneCapacity(tx, act, auth, env.CallerFingerprint, in, s.now(), &size, ""); err != nil {
+			if err := s.checkDirLaneCapacity(tx, act, auth, env.CallerFingerprint, in, s.now(), &size, "", loan); err != nil {
 				return nil, err
 			}
 			if err := checkBacking(size); err != nil {
@@ -308,7 +316,7 @@ func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelop
 			}
 		}
 		var size Resources
-		if err := s.checkDirLaneCapacity(tx, act, auth, env.CallerFingerprint, in, s.now(), &size, prep.Profile); err != nil {
+		if err := s.checkDirLaneCapacity(tx, act, auth, env.CallerFingerprint, in, s.now(), &size, prep.Profile, loan); err != nil {
 			return nil, err
 		}
 		if err := checkBacking(size); err != nil {
@@ -331,6 +339,13 @@ func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelop
 				return nil, ErrGuardedDirLifecycle
 			}
 		}
+		var loanSeq int64
+		if loan.loan != nil {
+			loanSeq, err = nativeAuditSequence(tx, "share_loan", in.LaneID, s.now())
+			if err != nil {
+				return nil, err
+			}
+		}
 		seq, err := nativeAuditSequence(tx, "guarded_dir_lane_reserved", in.LaneID, s.now())
 		if err != nil {
 			return nil, err
@@ -344,6 +359,9 @@ func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelop
 			return nil, err
 		}
 		if _, err := tx.Exec("INSERT INTO guarded_dir_lane_resources VALUES(?,?,?,?,?)", in.LaneID, size.CPU, size.RAM, size.Disk, size.Runners); err != nil {
+			return nil, err
+		}
+		if err := loan.loan.record(tx, in.LaneID, loanSeq); err != nil {
 			return nil, err
 		}
 		in.State, in.Generation, in.Sequence = "reserved", auth.Generation, seq
@@ -386,7 +404,7 @@ func (s *SQLiteStore) ReleaseDirLane(ctx context.Context, env Tier1WriterEnvelop
 	return replay, seq, err
 }
 
-func (s *SQLiteStore) checkDirLaneCapacity(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState, peer string, r DirLaneReservation, now time.Time, size *Resources, requiredProfile string) error {
+func (s *SQLiteStore) checkDirLaneCapacity(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState, peer string, r DirLaneReservation, now time.Time, size *Resources, requiredProfile string, loan *lendingCheck) error {
 	if auth.GrantsPaused || auth.Status != "active" || r.Controller != act.Spec.ControllerID || !act.Spec.AuthorizesLanePeer(r.Host, r.Pool, peer) {
 		return ErrGuardedDirLifecycle
 	}
@@ -432,6 +450,15 @@ func (s *SQLiteStore) checkDirLaneCapacity(tx *sql.Tx, act Tier1ActivationRecord
 	shared, err := s.readSharedAdmission(tx, policy, allocated)
 	if err != nil || shared == nil {
 		return ErrGuardedDirLifecycle
+	}
+	repo := shared.accounting(r.Pool).Repository
+	if loan != nil && policy.Sharing != nil && policy.Sharing.Shares[repo].Normal > 0 && shared.runners[repo] >= policy.Sharing.Shares[repo].Normal {
+		if err := validateSharing(tx, policy, &act.Spec); err != nil {
+			return err
+		}
+		if err := policy.Sharing.selectLoan(tx, shared, policy, r, now, loan); err != nil {
+			return err
+		}
 	}
 	if pending {
 		if birth.Scope.Host != r.Host || birth.Scope.GroupID != r.GroupID || shared.groups.byPool[r.Pool] != r.GroupID {

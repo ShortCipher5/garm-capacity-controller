@@ -145,3 +145,54 @@ the writer requires a new read. An observed baseline of 130 seconds on
 20 arrivals followed by 85 on 12 later arrivals gives 45 seconds of
 observed improvement against 60 predicted. The smaller sample is flagged
 and the result remains observational.
+
+## Repository scheduling shares
+
+Operators with policy documents enabled can inspect **Repository shares** at
+`#sharing`. Submit the optional `broker.sharing` section with a complete
+reviewed replacement. Omit it on a complete replacement to disable future
+lending. Existing charges and attribution survive withdrawal. Example values
+below require matching commissioned repository IDs and pools.
+
+```json
+{
+  "version": 1, "host": "example-a", "group": "builders",
+  "duration_seconds": 900, "window_seconds": 3600,
+  "repositories": {
+    "10000000-0000-4000-8000-000000000001": {"normal": 2, "protected": 1, "lend": true, "max_burst": 0},
+    "10000000-0000-4000-8000-000000000002": {"normal": 1, "protected": 0, "lend": true, "max_burst": 0},
+    "10000000-0000-4000-8000-000000000003": {"normal": 1, "protected": 0, "lend": false, "max_burst": 2}
+  }
+}
+```
+
+Version 1 supports 2–16 repositories on one concurrent DIR host, one outer
+group, identical subdivision membership, profile and resource shape. Normal
+shares together must fit all physical, heavy, group and profile limits.
+Each needs enough separate commissioned pools and hard ceiling for normal
+plus burst. Protected slots are part of normal. Only unprotected idle
+shares with a fresh positive queue check may be lent. Duration is 60–86400
+seconds. The rolling window spans at least that duration and at most seven
+days. Burst limits both simultaneous extra slots and loan starts within the
+window. Both the original window and the current policy apply.
+
+The writer charges grants, preparations and uncertain resources first. Only
+a fresh matching job can initiate a loan. The same transaction records lane,
+physical resources, attribution, policy revision and audit. Replay returns
+the original receipt. After 30 minutes the oldest eligible demand takes
+priority. Within the younger cohort protected demand has priority, with
+returning lenders ordered by oldest outstanding loan within each tier.
+Preference applies to future openings. No start time is guaranteed.
+
+For a synthetic four-slot host with the example shares, the third repository
+can run one normal job and borrow one slot each from the two idle lenders.
+If the first lender returns after 20 minutes, the first loan has expired
+but remains charged. A 1200-second loan of 2000 mCPU contributes 2,400,000
+mCPU-seconds to each side. The lender gets preference at an eligible
+opening. Exhausted disk still blocks that opening. An uncertain grant on
+the second lender consumes its only share even with an empty queue. Reducing
+burst or disabling sharing does not retire either loan. Only verified
+physical retirement records a return. The operator view includes open loans
+and the latest 256 returns, resource-time totals, observed queue ages,
+refusals and independent one-opening projections with lending off. The
+projection preserves retained charges and cannot authorize placement.
