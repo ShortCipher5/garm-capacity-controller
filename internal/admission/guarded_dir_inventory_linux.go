@@ -191,6 +191,9 @@ func joinGuardedDirInventory(tx *sql.Tx, config Config, now time.Time, act Tier1
 	if err := verifyGuardedDirStockRows(tx, act, scopes, in.Stock, in.StockSource); err != nil {
 		return out, err
 	}
+	if err := observeMaintenanceStock(tx, now, scopes, in); err != nil {
+		return out, err
+	}
 	for _, host := range in.Hosts {
 		if len(host.Generations) == 0 {
 			if err := sqliteAudit(tx, "guarded_inventory_host_empty", host.Host, now); err != nil {
