@@ -175,7 +175,8 @@ function ActiveJobGroup({phase, group, jobId, viewJob}) {
             <td><Timing span={row.timing} /></td>
             <td><button type="button" aria-controls={jobId(row.key)}
               aria-label={`View job ${row.job}, run ${row.run}, attempt ${row.attempt}, workflow ${row.workflow}, repository ${row.repository}, source ${row.source}`}
-              onClick={() => viewJob(row.key)}>View job</button></td>
+              onClick={() => viewJob(row.key)}>View job</button>
+              {phase==="queued"&&<TraceLink label="Why is this waiting?" query={{source:row.source,repository:row.repository,workflow:row.workflow,run:row.run,attempt:row.attempt,job:row.job}}/>}</td>
           </tr>)}</tbody>
         </table>
       </div>

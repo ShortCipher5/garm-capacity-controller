@@ -1,3 +1,4 @@
+import {Diagnosis} from "./diagnosis.jsx";
 import React,{useEffect,useRef,useState} from "react";
 import {downloadHistory} from "./comparisons.js";
 
@@ -15,6 +16,7 @@ function TimelineRows({view:v}) {
     events:rows.map(({kind,source,at,context,conflict,duplicate})=>({kind,source,at,context,conflict,duplicate}))});
   const r=v.resources;
   return <>
+    <Diagnosis value={v.diagnosis}/>
     <p>Ledger read {stamp(v.ledger_at)} · archive read {stamp(v.archive_at)} · last matching observation {stamp(v.last_observed)} · incident check {stamp(v.incidents_at)}</p>
     <details><summary>Exact identity and charge</summary>
       {Object.entries(v.identity).map(([k,x])=>x && <p key={k}>{k} <code style={{overflowWrap:"anywhere"}}>{x}</code></p>)}

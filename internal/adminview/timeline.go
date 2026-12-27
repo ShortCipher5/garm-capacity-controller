@@ -25,6 +25,7 @@ type traceEvent struct {
 	Conflict  bool      `json:"conflict,omitempty"`
 }
 type timelineView struct {
+	Diagnosis *Diagnosis          `json:"diagnosis,omitempty"`
 	Identity  map[string]string   `json:"identity"`
 	Ledger    time.Time           `json:"ledger_at"`
 	Archive   time.Time           `json:"archive_at,omitzero"`
@@ -163,6 +164,9 @@ func (h *Handler) serveTimeline(w http.ResponseWriter, r *http.Request) {
 		}
 		if v.Incidents.IsZero() {
 			v.Gaps = append(v.Gaps, "incident history unavailable")
+		}
+		if t.Job.JobID > 0 && !v.Conflict {
+			v.Diagnosis = h.Diagnose(ctx, attemptID{ids["source"], ids["repository"], ids["workflow"], ids["run"], ids["attempt"], ids["job"]}, "")
 		}
 		v.finish(start, end)
 		return v, nil

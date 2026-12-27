@@ -92,3 +92,36 @@ requires fresh approval and is preserved. The requests worker journals expiry
 and conflicts separately. An unavailable worker cannot extend authority.
 Use `reconcile` after inspecting the resulting state. A maintenance plan still
 in progress prevents reconciliation of its applied request.
+
+## Why a job is waiting
+
+In **Team access**, developers and repository administrators can read up to
+128 currently queued jobs in their own repository. Select the full attempt.
+Repository administrators can jump to the request form without replacing
+an unfinished draft. On the fleet console choose **Why is this waiting?**
+in Jobs, or open the exact operation timeline. Return restores the source
+control when still mounted. Open team access in a separate tab to retain
+operator filters and drafts.
+
+The source, numeric repository, workflow, run, attempt and job are decimal
+strings or an exact source label. The active reader maps to one GARM
+repository. Ambiguous jobs and conflicting attempts withhold estimates.
+A stock decision with fewer keys is context for a unique queued attempt.
+It never establishes ownership. All candidates are checked against current
+scope, workflow and policy. The earliest evidence expiry bounds the view.
+Reported competitors are a bounded count of proposed assignments. A
+single-limit preview sets only that ceiling to used plus required, leaving
+every other predicate and charge in place. It cannot predict actual dispatch.
+
+| Synthetic case | Scoped result | Operator follow-up |
+| --- | --- | --- |
+| Two of two repository slots charged | Temporary contention, try three | Check competing proposals and the service target |
+| No matching label set | No fit | Review approved stock pool tags |
+| A 4 GiB profile on 2 GiB hosts | No fit even when empty | Review the size and each commissioned host budget |
+| Inventory expired | Evidence unavailable | Obtain a fresh post-barrier inventory |
+| Cap raised to three while the only lane remains charged | Occupied lane remains | Inspect the exact original in its timeline when identified |
+
+The operator may inspect linked originals. Delegates receive no unrelated
+identities, owner records or infrastructure controls. Wait ranges are
+additional estimates with sample counts. Neither expiry nor predicted
+completion releases any runner.

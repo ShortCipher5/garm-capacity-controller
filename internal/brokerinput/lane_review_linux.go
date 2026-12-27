@@ -196,6 +196,35 @@ func (r LaneReview) Events(view tier1writer.PlanningStateResponse, obs garmapi.D
 		}
 		if len(d.Candidates) == 0 && d.Refusal == "" {
 			d.Refusal = "No commissioned destination for the matching stock pools"
+			if len(job.CandidatePoolIDs) == 0 {
+				owned, matched := 0, 0
+				for _, pool := range obs.Pools {
+					if pool.OwnerID != job.RepositoryID {
+						continue
+					}
+					owned++
+					match := true
+					for _, label := range job.Labels {
+						if !slices.ContainsFunc(pool.Tags, func(tag string) bool { return strings.ToLower(tag) == label }) {
+							match = false
+							break
+						}
+					}
+					if match {
+						matched++
+					}
+				}
+				switch {
+				case owned == 0:
+					d.Refusal = "No stock pool for repository"
+				case matched == 0:
+					d.Refusal = "No stock pool matches all requested labels"
+				case len(job.IdleOnlyPoolIDs) > 0:
+					d.Refusal = "Only disabled pools with idle registrations match"
+				default:
+					d.Refusal = "Only disabled stock pools match"
+				}
+			}
 		}
 		if e.Group == "" && group != "?" {
 			e.Group = group

@@ -77,7 +77,7 @@ export default function Requests({v,review}){
   useEffect(()=>{const timer=setInterval(()=>tick(Date.now()/1000),10000);return ()=>clearInterval(timer)},[]);
   if(!["fleet_admin","server_operator","repository_admin"].includes(v.role))return null;
   const rows=v.requests||[];
-  return <section><h2>Request inbox</h2>
+  return <section id="request-inbox" tabIndex={-1}><h2>Request inbox</h2>
     {v.role!=="fleet_admin"&&<Proposal v={v} review={review}/>}
     {rows.length===0&&<p>No visible requests.</p>}
     {rows.map(r=><Case key={r.id+r.history.at(-1).sequence} r={r} v={v} review={review} now={now}/>)}
