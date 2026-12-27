@@ -19,7 +19,8 @@ import (
 
 type ForecastRoute func(string, string, string, admission.FleetScopeRow) bool
 
-func (h *Handler) SetForecastRoute(r ForecastRoute) { h.forecastRoute = r }
+func (h *Handler) SetJobRepository(resolve func(string, string) string) { h.jobRepository = resolve }
+func (h *Handler) SetForecastRoute(r ForecastRoute)                     { h.forecastRoute = r }
 
 type attemptID struct {
 	Source   string `json:"source"`
@@ -581,4 +582,42 @@ func (h *Handler) readForecasts(ctx context.Context) (any, error) {
 		}
 	}
 	return v, nil
+}
+
+// RequestInputs is private writer input. Only aggregate impact reaches a
+// reviewer. The full attempt identity participates in the evidence digest.
+func (h *Handler) RequestInputs(routes admission.TeamRoutes, maintenance bool) admission.TeamInputs {
+	in := admission.TeamInputs{Routes: routes, Maintenance: maintenance}
+	now := time.Now().UTC()
+	feed, ok := h.reportTiming(now)
+	if !ok || h.jobRepository == nil {
+		return in
+	}
+	in.Observed = feed.At
+	estimates := map[attemptID]forecast{}
+	if h.reports != nil {
+		f := h.reports.state.Load().Forecasts
+		if f.Status == "observed" && f.Feed.Equal(feed.At) && h.reportingView(now).Fresh {
+			for _, r := range f.Rows {
+				if now.Before(r.Until) {
+					estimates[r.Key] = r
+				}
+			}
+		}
+	}
+	for _, a := range feed.View.Attempts {
+		for _, job := range a.Jobs {
+			if job.Status != "queued" {
+				continue
+			}
+			k := attemptID{a.Source, a.RepoID, a.Workflow, a.Run, a.Attempt, job.ID}
+			r := estimates[k]
+			repo := h.jobRepository(a.Source, a.RepoID)
+			if repo == "" {
+				in.Observed = time.Time{}
+			}
+			in.Jobs = append(in.Jobs, admission.TeamDemand{Repository: repo, Pool: r.Pool, Key: catalogueHash(k), Low: r.Low, High: r.High})
+		}
+	}
+	return in
 }

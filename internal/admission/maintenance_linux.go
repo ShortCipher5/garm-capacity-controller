@@ -254,95 +254,99 @@ func (s *SQLiteStore) ControlMaintenance(ctx context.Context, actor string, c Ma
 	}
 	env := Tier1WriterEnvelope{Role: Tier1RoleOperator, CallerFingerprint: actor, Generation: c.Generation, OperationID: c.Operation, OpKind: "maintenance", RequestDigest: fleetHash(c)}
 	_, _, _, e := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState) ([]byte, error) {
-		m, e := latestMaintenance(tx)
-		if e != nil {
-			return nil, e
-		}
-		var v ForecastLedger
-		if e = s.forecastLedgerTx(ctx, tx, &v); e != nil {
-			return nil, e
-		}
-		mode := ""
-		if c.Action == "pause" {
-			p, e := maintenancePreview(v, routes, c, m.Operation)
-			if e != nil || m.active() || p.Preview == nil || p.Preview.Review != c.Review {
-				return nil, ErrDenied
-			}
-			m = MaintenanceRecord{MaintenanceCommand: c, State: "paused"}
-			m.collect(v)
-			mode = "draining"
-		} else {
-			if !m.active() || c.Review != m.Operation {
-				return nil, ErrDenied
-			}
-			before := "draining"
-			if m.State == "maintenance" || m.State == "revalidated" {
-				before = "disabled"
-			}
-			for _, id := range m.Hosts {
-				if v.Config.Hosts[id].Mode != before {
-					return nil, ErrDenied
-				}
-			}
-			m.Action, m.Operation, m.Generation, m.Review = c.Action, c.Operation, c.Generation, c.Review
-			m.collect(v)
-			if c.Action == "cancel" && before == "draining" {
-				m.State, m.Blocker = "cancelled", "Admission remains paused. No capacity released."
-			} else {
-				if epoch <= m.Epoch {
-					return nil, ErrDenied
-				}
-				m.Epoch = epoch
-				m.Blocker = s.maintenanceBlocker(tx, &m, v, in, act, routes)
-				switch c.Action {
-				case "drain", "verify", "handoff":
-					if before != "draining" || c.Action == "handoff" && m.State != "verified" || c.Action == "verify" && m.State == "paused" {
-						return nil, ErrDenied
-					}
-					m.State = "draining"
-					if m.Blocker == "" {
-						if c.Action == "verify" {
-							m.State = "verified"
-						}
-						if c.Action == "handoff" {
-							if v.At.Before(m.Start) || !v.At.Before(m.End) {
-								return nil, ErrDenied
-							}
-							m.State, mode = "maintenance", "disabled"
-						}
-					}
-				case "revalidate", "return":
-					if before != "disabled" || c.Action == "return" && m.State != "revalidated" {
-						return nil, ErrDenied
-					}
-					m.State = "maintenance"
-					if m.Blocker == "" {
-						m.State = "revalidated"
-						if c.Action == "return" {
-							m.State, mode = "returned", "enabled"
-						}
-					}
-				default:
-					return nil, ErrDenied
-				}
-			}
-		}
-		if mode != "" {
-			for _, id := range m.Hosts {
-				config, _, _, _, err := sqliteMetadata(tx)
-				if err != nil {
-					return nil, err
-				}
-				change := PolicyChange{Action: "host_mode", Revision: PolicyRevision(config), Target: id, Mode: mode, Reason: "Maintenance " + m.Action + " " + m.Operation}
-				if err = s.applyReviewedChange(ctx, tx, change, true, true, &act.Spec); err != nil {
-					return nil, err
-				}
-			}
-		}
-		m.At = s.now().UTC()
-		_, e = appendOperator(tx, m.At, auth.Generation, c.Operation, actor, "maintenance", m.Hosts[0], m.State, m)
-		return nil, e
+		return nil, s.maintenanceTx(ctx, tx, act, auth, actor, c, routes, epoch, in)
 	})
+	return e
+}
+
+func (s *SQLiteStore) maintenanceTx(ctx context.Context, tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState, actor string, c MaintenanceCommand, routes TeamRoutes, epoch int64, in GuardedDirInventory) error {
+	m, e := latestMaintenance(tx)
+	if e != nil {
+		return e
+	}
+	var v ForecastLedger
+	if e = s.forecastLedgerTx(ctx, tx, &v); e != nil {
+		return e
+	}
+	mode := ""
+	if c.Action == "pause" {
+		p, e := maintenancePreview(v, routes, c, m.Operation)
+		if e != nil || m.active() || p.Preview == nil || p.Preview.Review != c.Review {
+			return ErrDenied
+		}
+		m = MaintenanceRecord{MaintenanceCommand: c, State: "paused"}
+		m.collect(v)
+		mode = "draining"
+	} else {
+		if !m.active() || c.Review != m.Operation {
+			return ErrDenied
+		}
+		before := "draining"
+		if m.State == "maintenance" || m.State == "revalidated" {
+			before = "disabled"
+		}
+		for _, id := range m.Hosts {
+			if v.Config.Hosts[id].Mode != before {
+				return ErrDenied
+			}
+		}
+		m.Action, m.Operation, m.Generation, m.Review = c.Action, c.Operation, c.Generation, c.Review
+		m.collect(v)
+		if c.Action == "cancel" && before == "draining" {
+			m.State, m.Blocker = "cancelled", "Admission remains paused. No capacity released."
+		} else {
+			if epoch <= m.Epoch {
+				return ErrDenied
+			}
+			m.Epoch = epoch
+			m.Blocker = s.maintenanceBlocker(tx, &m, v, in, act, routes)
+			switch c.Action {
+			case "drain", "verify", "handoff":
+				if before != "draining" || c.Action == "handoff" && m.State != "verified" || c.Action == "verify" && m.State == "paused" {
+					return ErrDenied
+				}
+				m.State = "draining"
+				if m.Blocker == "" {
+					if c.Action == "verify" {
+						m.State = "verified"
+					}
+					if c.Action == "handoff" {
+						if v.At.Before(m.Start) || !v.At.Before(m.End) {
+							return ErrDenied
+						}
+						m.State, mode = "maintenance", "disabled"
+					}
+				}
+			case "revalidate", "return":
+				if before != "disabled" || c.Action == "return" && m.State != "revalidated" {
+					return ErrDenied
+				}
+				m.State = "maintenance"
+				if m.Blocker == "" {
+					m.State = "revalidated"
+					if c.Action == "return" {
+						m.State, mode = "returned", "enabled"
+					}
+				}
+			default:
+				return ErrDenied
+			}
+		}
+	}
+	if mode != "" {
+		for _, id := range m.Hosts {
+			config, _, _, _, err := sqliteMetadata(tx)
+			if err != nil {
+				return err
+			}
+			change := PolicyChange{Action: "host_mode", Revision: PolicyRevision(config), Target: id, Mode: mode, Reason: "Maintenance " + m.Action + " " + m.Operation}
+			if err = s.applyReviewedChange(ctx, tx, change, true, true, &act.Spec); err != nil {
+				return err
+			}
+		}
+	}
+	m.At = s.now().UTC()
+	_, e = appendOperator(tx, m.At, auth.Generation, c.Operation, actor, "maintenance", m.Hosts[0], m.State, m)
 	return e
 }
 

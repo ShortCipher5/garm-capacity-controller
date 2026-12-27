@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"mime"
 	"net/http"
@@ -20,6 +22,7 @@ import (
 // The operator additionally needs the separate management bearer. A team
 // credential never substitutes for either existing dashboard credential.
 type controlAccess struct {
+	inputs     func() admission.TeamInputs
 	srv        *tier1writer.Server
 	generation uint64
 	operator   string
@@ -99,7 +102,7 @@ const teamPath = "/admin/api/v1/team"
 func (a *controlAccess) team(w http.ResponseWriter, r *http.Request, leaf string) {
 	store := a.srv.Store()
 	if r.Method == http.MethodGet {
-		v, err := store.TeamRead(r.Context(), a.generation, leaf, a.srv.TeamRoutes())
+		v, err := store.TeamRead(r.Context(), a.generation, leaf, a.srv.TeamRoutes(), a.inputs())
 		if err != nil {
 			w.WriteHeader(403)
 			return
@@ -117,7 +120,15 @@ func (a *controlAccess) team(w http.ResponseWriter, r *http.Request, leaf string
 		w.WriteHeader(400)
 		return
 	}
-	review, e := store.TeamChange(r.Context(), leaf, c, a.srv.TeamRoutes())
+	if c.Policy != nil {
+		for _, g := range c.Policy.Grants {
+			if g.PriorityCeiling > 0 && !validCeiling(r.TLS.PeerCertificates[0], c.Generation, g) {
+				w.WriteHeader(403)
+				return
+			}
+		}
+	}
+	review, e := store.TeamChange(r.Context(), leaf, c, a.srv.TeamRoutes(), a.inputs())
 	if e != nil {
 		w.WriteHeader(409)
 		return
@@ -230,4 +241,14 @@ func (a *controlAccess) diagnostics(h *adminview.Handler) controlAction {
 		}
 		_, _ = w.Write(encoded)
 	}
+}
+
+func validCeiling(cert *x509.Certificate, generation uint64, g admission.TeamGrant) bool {
+	algo := map[x509.PublicKeyAlgorithm]x509.SignatureAlgorithm{x509.Ed25519: x509.PureEd25519, x509.ECDSA: x509.ECDSAWithSHA256, x509.RSA: x509.SHA256WithRSA}[cert.PublicKeyAlgorithm]
+	sig, e := hex.DecodeString(g.Signature)
+	if e != nil || algo == 0 {
+		return false
+	}
+	msg, e := json.Marshal([]any{"team-short-window/v1", tier1writer.LeafFingerprint(cert), generation, g.Leaf, g.Repository, g.Expires, g.PriorityCeiling})
+	return e == nil && cert.CheckSignature(algo, msg, sig) == nil
 }

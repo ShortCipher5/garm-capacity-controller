@@ -21,3 +21,74 @@ GET `/admin/api/v1/team` returns the commissioned pools for the principal, their
 POST the exact change from the same origin for review, then include the returned review digest to commit. The digest covers the site, caller, writer generation, broker revision, team revision, operation ID and document. The writer rechecks role and scope in the same immediate transaction as the audit entry. Inspect history by operation ID after an uncertain response. Each new policy starts a new delegation period. The operator retains access to prior journal records. Capacity and maintenance requests remain proposals for separate management action.
 
 Preferred routes affect only an eligible, equally ranked direct DIR match of the same size and profile. A missing route cannot introduce eligibility. A new grant list resets all team preferences. To revoke, remove the grant and confirm the complete replacement. An empty list revokes all delegates. To return to single-owner mode, revoke all delegates first, then disable team access. Disabling hides the endpoint and stops using team preferences. Stored history remains available upon re-enabling.
+
+## Request inbox
+
+Open **Team access → Read current access**. The inbox is part of the same
+authenticated GET. Repository administrators can request a temporary
+increase to a positive repository limit. Server operators can propose one
+maintenance window. The window must fit within 30 days and the grant.
+Supply a justification. An old proposal needs a revision with dates before
+approval. An owner can revise or withdraw a pending request. A fleet
+operator can ask for information or reject with a requester-visible reason.
+Omit other tenant identities and sensitive details from that reason.
+
+POST a `request` in place of `policy` or `action`. Use a fresh operation
+per transition. For `submit` include `start_unix`, `until_unix`, `reason`
+and the desired `runners` for capacity. Subsequent actions include `id` and
+the latest history `sequence`. `revise` replaces the proposal. Use the same
+review and confirmation round trip described above. A 409 requires fresh
+readback. After a lost response retry the identical reviewed command only.
+An operation ID identifies a single mutation. The original request ID
+continues across revisions.
+
+The operator sees current charged runners, uncharged global slots, affected
+pools, workflows and service targets. Eligible lane counts compare one
+independent placement per lane with the same charges. Potential displacement
+counts queued jobs competing on the affected hosts, or queued work losing
+a route during maintenance. Wait ranges summarize available current
+estimates. Missing observations mean unknown impact. No projection releases
+a slot. Only the requester sees their own case under their current delegation.
+The operator can also see prior decisions.
+
+Use `approve` then a **separate** `apply`, each with a newly confirmed
+`evidence_sha256`. Re-read after each. Exact permissions, reviewer, scope,
+policy revision, approval, queue evidence and charged work are rechecked.
+Changes require review. A failed apply can be reviewed again. A committed
+maintenance apply records only the normal intake pause. Follow the
+maintenance controls for drain, registration removal, handoff and verified
+return. Even an expired window cannot automatically resume a server.
+
+An optional short-window route requires an independently verified operator
+signature on the grant. In the private operator signing environment sign
+compact UTF-8 JSON of the array
+`["team-short-window/v1",operatorLeaf,generation,requesterLeaf,repository,expiresUnix,priorityCeiling]`
+with the actual values, numeric fields as numbers, no trailing newline.
+Use Ed25519, ECDSA with SHA-256 or RSA PKCS#1 v1.5 with SHA-256 matching
+the operator certificate. Provide hex signature bytes in `signature_hex`
+and the positive `priority_ceiling`. A `priority` approval additionally
+requires at most one hour, observed demand, headroom, improved placement
+and no identified displacement. This route still requires a separate
+operator and explicit apply. No rule grants infrastructure authority.
+
+### Readback examples
+
+These sequences illustrate synthetic decisions. They are independent of
+any installed writer.
+
+| Event | Requester | Reviewer |
+| --- | --- | --- |
+| Submit A at 41, approve B at 42, apply C at 43 | See 2 → 3 until the stated end and the three operations | Check target, active charges, wait coverage, one additional fit and approval digest |
+| Reply for C lost | Refresh and find C at 43 | Identical retry returns success for C with no second application |
+| Saved policy edited at 44 | Conflict, temporary authority withdrawn | Read saved limit and current revision. Resolve independently and record reconcile D |
+| Window ends without edits | Expired, previous cap applies | Confirm charges remain. Record reconciled separately |
+| Reject maintenance E | See reason and rejection sequence | No pause or maintenance record created |
+
+A temporary increase is an effective limit over the saved policy. The writer
+checks it during planning and inside the shared admission transaction.
+Expiry, a grant replacement, a generation change, a saved broker revision
+change or disabling team access stops its use. Even an unrelated policy edit
+requires fresh approval and is preserved. The requests worker journals expiry
+and conflicts separately. An unavailable worker cannot extend authority.
+Use `reconcile` after inspecting the resulting state. A maintenance plan still
+in progress prevents reconciliation of its applied request.

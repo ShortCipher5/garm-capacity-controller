@@ -98,6 +98,10 @@ func (store *SQLiteStore) readSharedAdmission(tx *sql.Tx, policy BrokerPolicy, a
 	if policy.Revision == 0 && len(policy.Repositories) == 0 {
 		return nil, nil
 	}
+	policy, e := store.effectiveRequestPolicy(tx, policy)
+	if e != nil {
+		return nil, e
+	}
 	ambiguous := map[string]bool{}
 	profiles, err := readBrokerPoolProfiles(tx, ambiguous)
 	if err != nil {
