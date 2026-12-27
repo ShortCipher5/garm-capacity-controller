@@ -300,6 +300,30 @@ func (s *SQLiteStore) ReadCapacityStates(ctx context.Context) (CapacityStateView
 				return ErrBrokerGrant
 			}
 		}
+		extra, err := supplementalCharges(tx)
+		if err != nil {
+			return err
+		}
+		lanes, err := readLanePlanningWork(tx)
+		if err != nil {
+			return err
+		}
+		for _, lane := range lanes {
+			if lane.charge.ID != "" {
+				extra = append(extra, OutstandingCharge{State: "reserved", Size: lane.charge.Resources})
+			}
+		}
+		byState := map[string]Resources{}
+		for _, c := range extra {
+			size := byState[c.State]
+			if !accumulate(&size, c.Size) || !accumulate(&out.Total, c.Size) {
+				return ErrDenied
+			}
+			byState[c.State] = size
+		}
+		for state, size := range byState {
+			out.Rows = append(out.Rows, CapacityStateRow{State: state, Resources: size})
+		}
 		sort.Slice(out.Rows, func(i, j int) bool { return out.Rows[i].State < out.Rows[j].State })
 		if out.Total != allocations.Global {
 			return errors.New("capacity state accounting mismatch")

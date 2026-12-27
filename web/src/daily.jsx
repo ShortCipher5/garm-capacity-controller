@@ -120,7 +120,7 @@ function ServerMetrics({data,hosts,options,read,percent,interrupted,cycle}){
     {!hosts.length&&<a href="#servers">Inspect your first server</a>}
     <div id="daily-held"><strong>Held allocations</strong>
       {hosts.map(h=><p key={h.id}>{h.id} · {completeRunnerStates(h)?h.runner_states.held:"Unknown"} held</p>)}
-      <a href="#lifecycle">Inspect original claims</a> · <a href="#daily">Back to fleet counts</a>
+      <a href="#outstanding">Search all allocations</a> · <a href="#lifecycle">Inspect original claims</a> · <a href="#daily">Back to fleet counts</a>
     </div>
     <p>Measured Linux usage · — means unavailable. Charged slots include holds.</p>
     {hosts.length>0&&<>
