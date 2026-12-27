@@ -1,3 +1,4 @@
+import {Find} from "./find.jsx";
 import {TeamWaiting} from "./diagnosis.jsx";
 import Requests from "./requests.jsx";
 import React,{useEffect,useRef,useState} from "react";
@@ -102,6 +103,7 @@ export default function Team(){
     {retry&&<button disabled={busy} onClick={()=>run(retry)}>Retry exact reviewed operation</button>}
     {v&&<fieldset disabled={busy}>
       <legend>{v.role} · {v.scope} · revision {v.revision}</legend>
+      {v.role!=="fleet_admin"&&!draft&&<Find key={v.generation+v.scope+v.revision} team/>}
       <h2>Usage on commissioned pools</h2>
       <p>{v.charged.runners} charged slots · {v.charged.cpu_millis} mCPU · {v.charged.ram_mib} MiB memory · {v.charged.disk_mib||0} MiB disk</p>
       {v.pools.map(p=><p key={p.pool}>{p.pool} · {p.charged.runners} slots · {p.held} unresolved or retiring records</p>)}

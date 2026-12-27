@@ -92,6 +92,7 @@ func (h *Handler) Capabilities(ctx context.Context, team *admission.TeamView, op
 	}
 	now := time.Now().UTC()
 	c := newCatalogue(act.Spec.LineageID, role, auth.Generation, now)
+	c.feature("search", "Authorized fleet or scoped objects", true)
 	if team != nil {
 		if team.Generation != c.Generation || team.Expires <= now.Unix() {
 			return Catalogue{}, ErrConfiguration

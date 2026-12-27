@@ -44,7 +44,7 @@ function Case({r,v,review,now}){
   function button(action,label,disabled=false){
     return <button disabled={disabled||!reason.trim()} onClick={()=>review({request:{action,id:r.id,sequence:step.sequence,reason,evidence_sha256:r.impact?.evidence_sha256}})}>{label}</button>
   }
-  return <article className="card">
+  return <article className="card" id={"request-"+r.id} tabIndex={-1}>
     <h3>{r.kind} · {r.state} · {r.scope}</h3>
     <p>{r.justification||"Original proposal needs a window and justification."}</p>
     {r.kind==="capacity"&&<p>Requested change from {r.current_cap} to {r.requested_cap} runners</p>}

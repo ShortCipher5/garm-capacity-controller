@@ -288,3 +288,30 @@ func (a *controlAccess) waiting(h *adminview.Handler) controlAction {
 		_, _ = w.Write(raw)
 	}
 }
+
+const teamSearchPath = "/admin/api/v1/team-search"
+
+func (a *controlAccess) teamSearch(h *adminview.Handler) controlAction {
+	return func(w http.ResponseWriter, r *http.Request, leaf string) {
+		var q adminview.SearchQuery
+		if r.Method != http.MethodPost || gatewayrpc.Decode(http.MaxBytesReader(w, r.Body, 4096), &q) != nil {
+			w.WriteHeader(400)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		store := a.srv.Store()
+		team, e := store.TeamRead(ctx, a.generation, leaf, a.srv.TeamRoutes(), a.inputs())
+		if e != nil || team.Role == "fleet_admin" {
+			w.WriteHeader(403)
+			return
+		}
+		result, e := h.Search(ctx, q, &team)
+		raw, err := json.Marshal(result)
+		if e != nil || err != nil || len(raw) > 1<<20 || !store.TeamCurrent(ctx, team, leaf) || !a.current(ctx) || !time.Now().Before(r.TLS.PeerCertificates[0].NotAfter) {
+			w.WriteHeader(403)
+			return
+		}
+		_, _ = w.Write(raw)
+	}
+}
