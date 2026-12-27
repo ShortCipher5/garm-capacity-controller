@@ -278,21 +278,11 @@ func hostReviews(p admission.DIRRenewalPlan) (map[string]hostReview, error) {
 	out := map[string]hostReview{}
 	for _, b := range p.Next.BirthScopes {
 		id := b.Scope.PoolID
-		old, ok := p.Original.Spec.PendingBirthScope(id)
-		if !ok {
-			return nil, admission.ErrRenewal
-		}
-		r := dircustody.HostCommissionRenewal{
-			PlanSHA256: p.Digest(), Lineage: p.Next.LineageID, Generation: p.NextGeneration, WriterLeaf: p.Next.WriterAuthorityID,
-			Previous: dircustody.InitialHostCommission{Scope: old.Scope, BootID: old.BootID, ServerSPKI: old.CommissionerSPKI},
-			Next:     dircustody.InitialHostCommission{Scope: b.Scope, BootID: b.BootID, ServerSPKI: b.CommissionerSPKI},
-		}
-		for _, pin := range p.Pins {
-			if pin.Role == "observer/"+id {
-				r.Previous.ObserverLeaf, r.Next.ObserverLeaf = pin.Previous, pin.Installed
-			}
-		}
+		r := p.HostReview(id, b)
 		digest := r.Digest()
+		if p.Reboot != nil {
+			digest = r.RebootDigest()
+		}
 		if digest == "" {
 			return nil, admission.ErrRenewal
 		}

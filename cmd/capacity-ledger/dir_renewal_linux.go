@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/certhealth"
 	"io"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -23,6 +24,7 @@ import (
 )
 
 type renewalConfig struct {
+	Reboot       *admission.RebootInput         `json:"reboot,omitempty"`
 	Certificates []admission.RenewalCertificate `json:"certificates"`
 	Recipe       dormantBirthGroupConfig        `json:"recipe"`
 	// Exact private snapshots returned by each independently managed role.
@@ -43,7 +45,7 @@ func renewalHash(v any) string {
 }
 
 func (c renewalConfig) request() (admission.DIRRenewalRequest, error) {
-	req := admission.DIRRenewalRequest{Certificates: c.Certificates, RecipeSHA: renewalHash(c.Recipe)}
+	req := admission.DIRRenewalRequest{Reboot: c.Reboot, Certificates: c.Certificates, RecipeSHA: renewalHash(c.Recipe)}
 	req.StockBinary = c.Recipe.StockGarm022SHA256
 	req.Readers = map[string]admission.RenewalInventoryPin{}
 	for _, l := range c.Recipe.Lanes {
@@ -75,11 +77,11 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 	f.SetOutput(io.Discard)
 	source := f.String("source", "", "active ledger")
 	id := f.String("identity-file", "", "independent identity")
-	mode := f.String("mode", "", "draft, plan, apply or readback")
+	mode := f.String("mode", "", "draft, plan, apply, readback or reboot-{preflight,draft,plan,fence,apply}")
 	config := f.String("config", "", "private role and observation config")
 	witness := f.String("witness", "", "signed current fence and empty queue")
 	if f.Parse(args) != nil || f.NArg() != 0 || *source == "" || *id == "" ||
-		!slices.Contains([]string{"draft", "plan", "apply", "readback"}, *mode) || (*mode == "apply") != (*witness != "") || (*mode == "readback") != (*config == "") {
+		!slices.Contains([]string{"draft", "plan", "apply", "readback", "reboot-preflight", "reboot-draft", "reboot-plan", "reboot-fence", "reboot-apply"}, *mode) || (*mode == "apply" || *mode == "reboot-apply" || *mode == "reboot-fence") != (*witness != "") || (*mode == "readback") != (*config == "") {
 		fmt.Fprintln(diagnostics, "invalid dir-renewal arguments, see --help")
 		return 2
 	}
@@ -92,13 +94,21 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 		return fail("ledger or lineage")
 	}
 	defer store.Close()
-	if *mode != "readback" {
+	action, reboot := strings.CutPrefix(*mode, "reboot-")
+	if action != "readback" {
 		var cfg renewalConfig
-		if !privateJSON(*config, &cfg) {
+		if !privateJSON(*config, &cfg) || reboot != (cfg.Reboot != nil) {
 			return fail("private configuration")
 		}
+		if action == "preflight" {
+			v, e := store.RebootPreflight(ctx, *cfg.Reboot)
+			if e != nil || json.NewEncoder(out).Encode(v) != nil || len(v.Refusals) > 0 {
+				return fail("offline classification")
+			}
+			return 0
+		}
 		var draft map[string]any
-		if *mode == "draft" {
+		if action == "draft" {
 			// Use the old files for both reads. Never emit an authorizable plan
 			// before the operator has staged and reviewed the actual new files.
 			draft = map[string]any{}
@@ -111,7 +121,21 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 		if err != nil {
 			return fail("role configuration set")
 		}
-		plan, err := store.PlanDormantRenewal(ctx, req)
+		build := store.PlanDormantRenewal
+		if reboot {
+			build = store.PlanReboot
+			if action == "apply" {
+				if receipt, e := store.ReadDormantRenewal(ctx); e == nil {
+					var proof admission.DIRRenewalWitness
+					p := receipt.Plan
+					if p.Reboot == nil || renewalHash(req.Reboot) != p.Reboot.Input || req.RecipeSHA != p.RecipeSHA || req.InstallationSHA != p.InstallationSHA || !privateJSON(*witness, &proof) || renewalHash(proof) != renewalHash(receipt.Witness) || cfg.checkFiles(p, nil) != nil {
+						return fail("conflicting replay")
+					}
+					return printRenewal(ctx, store, out, fail)
+				}
+			}
+		}
+		plan, err := build(ctx, req)
 		if err != nil {
 			return fail("dormant state, certificates or generation")
 		}
@@ -130,7 +154,7 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 			}
 			seen[sc.PoolID] = true
 		}
-		if *mode == "draft" {
+		if action == "draft" {
 			if json.NewEncoder(out).Encode(draft) != nil {
 				return fail("private drafts")
 			}
@@ -140,7 +164,7 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 		if err != nil {
 			return fail("host reviews")
 		}
-		if *mode == "plan" {
+		if action == "plan" {
 			if json.NewEncoder(out).Encode(struct {
 				Reviews map[string]hostReview    `json:"host_reviews"`
 				Plan    admission.DIRRenewalPlan `json:"plan"`
@@ -151,10 +175,51 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 			return 0
 		}
 		var proof admission.DIRRenewalWitness
-		if !privateJSON(*witness, &proof) || plan.Authorize(proof) != nil {
+		if action == "fence" {
+			if !privateJSON(*witness, &proof) || store.FenceReboot(ctx, req, proof) != nil {
+				return fail("durable fence")
+			}
+			v, e := store.RebootPreflight(ctx, *cfg.Reboot)
+			if e != nil || v.Route != "fenced_installation" || json.NewEncoder(out).Encode(v) != nil {
+				return fail("fence readback")
+			}
+			return 0
+		}
+		deadline := time.Now().Add(30 * time.Second)
+		apply := store.ApplyDormantRenewal
+		if reboot {
+			apply = store.ApplyRebootRenewal
+			if _, e := os.Lstat(*witness); !os.IsNotExist(e) {
+				return fail("new post-barrier witness path required")
+			}
+			barrier, e := store.BeginReboot(ctx, req)
+			if e != nil || json.NewEncoder(out).Encode(barrier) != nil {
+				return fail("fresh barrier")
+			}
+			deadline = barrier.Began.Add(30 * time.Second)
+			for {
+				if _, e := os.Lstat(*witness); !os.IsNotExist(e) {
+					break
+				}
+				if !time.Now().Before(deadline) {
+					return fail("post-barrier evidence timeout")
+				}
+				select {
+				case <-ctx.Done():
+					return fail("interrupted")
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
+			if !privateJSON(*witness, &proof) || proof.Post == nil || proof.Post.Barrier != barrier {
+				return fail("post-barrier evidence")
+			}
+		} else if !privateJSON(*witness, &proof) {
+			return fail("witness")
+		}
+		if plan.Authorize(proof) != nil {
 			return fail("independent authorization")
 		}
-		read, cancel := context.WithTimeout(ctx, 30*time.Second)
+		read, cancel := context.WithDeadline(ctx, deadline)
 		defer cancel()
 		lanes, stock, step := observeDormantPair(read, cfg.Recipe)
 		if step != "" {
@@ -164,10 +229,13 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 		if err != nil || req.InstallationSHA != plan.InstallationSHA || cfg.checkFiles(plan, nil) != nil {
 			return fail("installation changed")
 		}
-		if err := store.ApplyDormantRenewal(read, req, proof, lanes, stock); err != nil {
+		if err := apply(read, req, proof, lanes, stock); err != nil {
 			return fail("atomic generation change")
 		}
 	}
+	return printRenewal(ctx, store, out, fail)
+}
+func printRenewal(ctx context.Context, store *admission.SQLiteStore, out io.Writer, fail func(string) int) int {
 	receipt, err := store.ReadDormantRenewal(ctx)
 	if err != nil {
 		return fail("authenticated readback")

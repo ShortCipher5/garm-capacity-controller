@@ -94,7 +94,8 @@ func runBirth(ctx context.Context, mode, path, reviewPath string) error {
 	if mode == "inventory" || mode == "inventory-check" {
 		return runInventory(ctx, mode, path)
 	}
-	renew := mode == "renew-commission" || mode == "renew-commission-apply"
+	reboot := mode == "reboot-commission" || mode == "reboot-commission-apply"
+	renew := reboot || mode == "renew-commission" || mode == "renew-commission-apply"
 	if renew != (reviewPath != "") || !renew && mode != "check" && mode != "serve" && mode != "commission" {
 		return errors.New("usage: capacity-dir-lane-birth check|serve|commission|inventory-discover|inventory-check|inventory CONFIG")
 	}
@@ -227,14 +228,18 @@ func runBirth(ctx context.Context, mode, path, reviewPath string) error {
 			return lanebirth.ErrHeld
 		}
 		claim := dircustody.InitialHostCommission{Scope: scope, BootID: boot, ServerSPKI: commission.serverSPKI, ObserverLeaf: c.Commissioning.ObserverLeaf}
-		installed, err := dircustody.RenewHostCommission(ctx, c.StateDirectory, c.Storage.ReservationDir, c.HandoffDirectory, onboard, claim, review, mode == "renew-commission-apply")
+		renewHost, digest := dircustody.RenewHostCommission, review.Digest()
+		if reboot {
+			renewHost, digest = dircustody.RebootHostCommission, review.RebootDigest()
+		}
+		installed, err := renewHost(ctx, c.StateDirectory, c.Storage.ReservationDir, c.HandoffDirectory, onboard, claim, review, mode == "renew-commission-apply" || mode == "reboot-commission-apply")
 		if err != nil {
 			return lanebirth.ErrHeld
 		}
 		return json.NewEncoder(os.Stdout).Encode(struct {
 			Digest    string `json:"review_sha256"`
 			Installed bool   `json:"installed"`
-		}{review.Digest(), installed})
+		}{digest, installed})
 	}
 	if !live {
 		return nil
@@ -280,10 +285,10 @@ func runBirth(ctx context.Context, mode, path, reviewPath string) error {
 
 func main() {
 	var reviewPath string
-	if len(os.Args) == 4 && (os.Args[1] == "renew-commission" || os.Args[1] == "renew-commission-apply") && os.Args[3] != "" {
+	if len(os.Args) == 4 && (os.Args[1] == "reboot-commission" || os.Args[1] == "reboot-commission-apply" || os.Args[1] == "renew-commission" || os.Args[1] == "renew-commission-apply") && os.Args[3] != "" {
 		reviewPath = os.Args[3]
 	} else if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr, "usage: capacity-dir-lane-birth renew-commission|renew-commission-apply CONFIG REVIEW")
+		fmt.Fprintln(os.Stderr, "usage: capacity-dir-lane-birth renew-commission|renew-commission-apply|reboot-commission|reboot-commission-apply CONFIG REVIEW")
 		fmt.Fprintln(os.Stderr, "usage: capacity-dir-lane-birth check|serve|commission|inventory-discover|inventory-check|inventory CONFIG")
 		os.Exit(2)
 	}

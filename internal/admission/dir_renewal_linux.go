@@ -67,6 +67,7 @@ type DIRRenewalPlan struct {
 	Pins            []RenewalPin                   `json:"pins"`
 	Next            Tier1ActivationSpec            `json:"next"`
 	NextGeneration  uint64                         `json:"next_generation"`
+	Reboot          *RebootReview                  `json:"reboot,omitempty"`
 }
 
 func (p DIRRenewalPlan) Digest() string {
@@ -78,12 +79,13 @@ func (p DIRRenewalPlan) Digest() string {
 }
 
 type DIRRenewalWitness struct {
-	Plan      string `json:"plan_sha256"`
-	Fence     string `json:"fence_receipt_sha256"`
-	Queue     string `json:"empty_queue_receipt_sha256"`
-	Installed string `json:"verified_installation_sha256"`
-	Observed  int64  `json:"observed_unix"`
-	Signature string `json:"signature_hex"`
+	Plan      string          `json:"plan_sha256"`
+	Fence     string          `json:"fence_receipt_sha256"`
+	Queue     string          `json:"empty_queue_receipt_sha256"`
+	Installed string          `json:"verified_installation_sha256"`
+	Observed  int64           `json:"observed_unix"`
+	Signature string          `json:"signature_hex"`
+	Post      *RebootEvidence `json:"post_barrier,omitempty"`
 }
 
 type DIRRenewalReceipt struct {
@@ -138,6 +140,9 @@ func renewalFenceKey() (ed25519.PublicKey, string, error) {
 }
 
 func (w DIRRenewalWitness) verify(plan DIRRenewalPlan, now time.Time, historical bool) error {
+	if w.Post != nil && !w.validHistory(plan) {
+		return ErrRenewal
+	}
 	if w.Plan != plan.Digest() || !nonZeroDigest(w.Plan) || !nonZeroDigest(w.Fence) || !nonZeroDigest(w.Queue) || w.Fence == w.Queue ||
 		w.Installed != plan.InstallationSHA || !freshBirth(now, time.Unix(w.Observed, 0)) {
 		return ErrRenewal
@@ -182,7 +187,20 @@ func readRenewal(tx *sql.Tx) (DIRRenewalReceipt, bool, error) {
 	}
 	canonical, e := json.Marshal(r)
 	p := r.Plan
-	if e != nil || string(canonical) != raw || p.LastAudit+1 != seq || p.Authority.Generation != 1 || p.NextGeneration != 2 ||
+	expected := p.LastAudit + 1
+	stage, exists, err := rebootRecord(tx)
+	if err != nil || exists != (p.Reboot != nil) {
+		return r, false, ErrRenewal
+	}
+	if exists {
+		if stage.Plan.Digest() != p.Digest() || !r.Witness.validHistory(p) || !stage.accepts(r.Witness) {
+			return r, false, ErrRenewal
+		}
+		expected = r.Witness.Post.Barrier.Head + 1
+	} else if r.Witness.Post != nil {
+		return r, false, ErrRenewal
+	}
+	if e != nil || string(canonical) != raw || expected != seq || p.Authority.Generation != 1 || p.NextGeneration != 2 ||
 		p.Authority.AuthorityID != p.Original.Spec.WriterAuthorityID || p.Next.WriterAuthorityID == p.Authority.AuthorityID ||
 		r.Witness.Plan != p.Digest() {
 		return r, false, ErrRenewal
@@ -210,7 +228,7 @@ func applyEnrolledScopes(tx *sql.Tx, spec *Tier1ActivationSpec) error {
 		if err != nil || e != nil || original != reviewed || hash != r.Plan.Original.PayloadHash {
 			return ErrRenewal
 		}
-		next, err := renewSpec(*spec, r.Plan.Pins)
+		next, err := r.Plan.successor()
 		actual, _, a := canonicalTier1ActivationPayload(next)
 		approved, _, b := canonicalTier1ActivationPayload(r.Plan.Next)
 		if err != nil || a != nil || b != nil || actual != approved {
@@ -229,6 +247,10 @@ func checkRenewalFloor(tx *sql.Tx, lineage string, serving bool) error {
 		return err
 	}
 	r, ok, err := readRenewal(tx)
+	stage, exists, stageErr := rebootRecord(tx)
+	if stageErr != nil || exists && (!ok || stage.Permit.verify(stage.Plan, stage.At, true) != nil) {
+		return ErrRenewal
+	}
 	seal, e := renewalSeal(lineage)
 	if err != nil || e != nil || ok != (anchor != "") || ok && (anchor != r.Witness.Plan || r.Witness.verify(r.Plan, r.Applied, true) != nil) ||
 		(seal != "" && (!ok || seal != r.Digest())) || (serving && ok && seal == "") {
@@ -238,6 +260,7 @@ func checkRenewalFloor(tx *sql.Tx, lineage string, serving bool) error {
 }
 
 type DIRRenewalRequest struct {
+	Reboot          *RebootInput                   `json:"reboot,omitempty"`
 	Certificates    []RenewalCertificate           `json:"certificates"`
 	Readers         map[string]RenewalInventoryPin `json:"physical_readers"`
 	StockBinary     string                         `json:"stock_binary_sha256"`
@@ -267,22 +290,46 @@ func (s *SQLiteStore) renewalPlan(tx *sql.Tx, req DIRRenewalRequest) (DIRRenewal
 		return p, ErrRenewal
 	}
 	c, ready, epoch, nonce, err := sqliteMetadata(tx)
-	if err != nil || ready || epoch != 0 || nonce != "" {
-		return p, ErrRenewal
-	}
-	wanted, err := dormantTwoLanePolicy(c, act.Spec.BirthScopes)
 	if err != nil {
-		return p, err
+		return p, ErrRenewal
 	}
 	policy, err := sqliteBrokerPolicy(tx)
-	if err != nil || policy.Revision != 1 {
+	if err != nil {
 		return p, ErrRenewal
 	}
-	wanted.Revision = policy.Revision
 	a, err := json.Marshal(policy)
-	b, e := json.Marshal(wanted)
-	if err != nil || e != nil || !bytes.Equal(a, b) {
+	if err != nil {
 		return p, ErrRenewal
+	}
+	p.Original, p.Authority, p.PolicySHA = act, auth, evidenceDigest(a)
+	p.StockBinary, p.Readers = req.StockBinary, req.Readers
+	stage, exists, err := rebootRecord(tx)
+	if err != nil {
+		return p, ErrRenewal
+	}
+	if req.Reboot == nil {
+		if exists || ready || epoch != 0 || nonce != "" || policy.Revision != 1 {
+			return p, ErrRenewal
+		}
+		wanted, e := dormantTwoLanePolicy(c, act.Spec.BirthScopes)
+		if e != nil {
+			return p, e
+		}
+		wanted.Revision = policy.Revision
+		b, e := json.Marshal(wanted)
+		if e != nil || !bytes.Equal(a, b) {
+			return p, ErrRenewal
+		}
+	} else {
+		originalEpoch, e := rebootBaseline(tx, &p, epoch)
+		if e != nil {
+			return p, e
+		}
+		r := classifyReboot(tx, p, *req.Reboot, c, policy, originalEpoch)
+		if len(r.Refusals) != 0 {
+			return p, ErrRenewal
+		}
+		p.Reboot = &r.Review
 	}
 	for _, b := range act.Spec.BirthScopes {
 		reader := req.Readers[b.Scope.PoolID]
@@ -290,8 +337,7 @@ func (s *SQLiteStore) renewalPlan(tx *sql.Tx, req DIRRenewalRequest) (DIRRenewal
 			return p, ErrRenewal
 		}
 	}
-	p.StockBinary, p.Readers = req.StockBinary, req.Readers
-	p.Original, p.Authority, p.PolicySHA = act, auth, evidenceDigest(a)
+
 	p.NextGeneration, p.RecipeSHA, p.InstallationSHA = 2, req.RecipeSHA, req.InstallationSHA
 	certs := slices.Clone(req.Certificates)
 	if len(certs) < len(renewalRoles(&act.Spec)) || len(certs) > 256 {
@@ -311,8 +357,8 @@ func (s *SQLiteStore) renewalPlan(tx *sql.Tx, req DIRRenewalRequest) (DIRRenewal
 	if err != nil || !separateRenewalKeys(p.Pins, fence) {
 		return p, ErrRenewal
 	}
-	p.Next, err = renewSpec(act.Spec, p.Pins)
-	if err != nil || p.Next.WriterAuthorityID == auth.AuthorityID {
+	p.Next, err = p.successor()
+	if err != nil || exists && stage.Plan.Digest() != p.Digest() || p.Next.WriterAuthorityID == auth.AuthorityID {
 		return p, ErrRenewal
 	}
 	return p, nil
@@ -320,6 +366,9 @@ func (s *SQLiteStore) renewalPlan(tx *sql.Tx, req DIRRenewalRequest) (DIRRenewal
 
 func (s *SQLiteStore) PlanDormantRenewal(ctx context.Context, req DIRRenewalRequest) (DIRRenewalPlan, error) {
 	var p DIRRenewalPlan
+	if req.Reboot != nil {
+		return p, ErrRenewal
+	}
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		var err error
 		p, err = s.renewalPlan(tx, req)
@@ -393,6 +442,20 @@ func (r DIRRenewalReceipt) Digest() string {
 // ApplyDormantRenewal re-derives the reviewed plan inside BEGIN IMMEDIATE.
 // No RPC runs while the writer transaction is held.
 func (s *SQLiteStore) ApplyDormantRenewal(ctx context.Context, req DIRRenewalRequest, w DIRRenewalWitness, lanes []DormantBirthLaneEvidence, stock stockidentity.EmptyManagedInventory) error {
+	if req.Reboot != nil {
+		return ErrRenewal
+	}
+	return s.applyRenewal(ctx, req, w, lanes, stock)
+}
+
+func (s *SQLiteStore) ApplyRebootRenewal(ctx context.Context, req DIRRenewalRequest, w DIRRenewalWitness, lanes []DormantBirthLaneEvidence, stock stockidentity.EmptyManagedInventory) error {
+	if req.Reboot == nil || w.Post == nil {
+		return ErrRenewal
+	}
+	return s.applyRenewal(ctx, req, w, lanes, stock)
+}
+
+func (s *SQLiteStore) applyRenewal(ctx context.Context, req DIRRenewalRequest, w DIRRenewalWitness, lanes []DormantBirthLaneEvidence, stock stockidentity.EmptyManagedInventory) error {
 	if s.writerAuthorityID != "" {
 		return ErrRenewal
 	}
@@ -405,13 +468,23 @@ func (s *SQLiteStore) ApplyDormantRenewal(ctx context.Context, req DIRRenewalReq
 		if p.Authorize(w) != nil || p.verifyEmpty(lanes, stock, now) != nil {
 			return ErrRenewal
 		}
+		if verifyPost(tx, p, w, lanes, stock, now) != nil {
+			return ErrRenewal
+		}
+		expected, status := p.LastAudit+1, p.Authority.Status
+		if p.Reboot != nil {
+			expected, status = w.Post.Barrier.Head+1, "fenced"
+			if stopRebootIntake(tx) != nil {
+				return ErrRenewal
+			}
+		}
 		raw, err := json.Marshal(DIRRenewalReceipt{p, w, now})
 		if err != nil {
 			return err
 		}
 		digest := evidenceDigest(raw)
 		seq, err := nativeAuditSequence(tx, renewalAudit, digest, now)
-		if err != nil || seq != p.LastAudit+1 {
+		if err != nil || seq != expected {
 			return ErrRenewal
 		}
 		if _, err = renewalCatalog.check(tx, true); err != nil {
@@ -427,7 +500,7 @@ func (s *SQLiteStore) ApplyDormantRenewal(ctx context.Context, req DIRRenewalReq
 		if _, err = tx.Exec(`INSERT INTO tier1_writer_handovers(next_generation,request_id,from_generation,from_authority_id,to_authority_id,state,created_at,committed_at) VALUES(2,?,1,?,?,'committed',?,?)`, w.Plan, p.Authority.AuthorityID, p.Next.WriterAuthorityID, stamp, stamp); err != nil {
 			return err
 		}
-		res, err := tx.Exec(`UPDATE tier1_writer_authority SET generation=2,authority_id=?,status='active',grants_paused=1,last_operation_seq=?,updated_at=? WHERE id=1 AND generation=1 AND authority_id=? AND status=?`, p.Next.WriterAuthorityID, seq, stamp, p.Authority.AuthorityID, p.Authority.Status)
+		res, err := tx.Exec(`UPDATE tier1_writer_authority SET generation=2,authority_id=?,status='active',grants_paused=1,last_operation_seq=?,updated_at=? WHERE id=1 AND generation=1 AND authority_id=? AND status=?`, p.Next.WriterAuthorityID, seq, stamp, p.Authority.AuthorityID, status)
 		if err != nil {
 			return err
 		}
@@ -444,7 +517,7 @@ func (s *SQLiteStore) ApplyDormantRenewal(ctx context.Context, req DIRRenewalReq
 				return ErrRenewal
 			}
 		}
-		if p.Authorize(w) != nil {
+		if p.Authorize(w) != nil || w.Post != nil && !freshBirth(now, w.Post.Barrier.Began) {
 			return ErrRenewal
 		}
 		return p.verifyEmpty(lanes, stock, now)
