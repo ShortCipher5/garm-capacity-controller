@@ -13,6 +13,7 @@ import (
 )
 
 func main() {
+	cpu := flag.Bool("cpu-study", false, "read a synthetic CPU allowance and load segments from stdin and model a placement across a disposable ledger restart")
 	study := flag.Bool("queue-study", false, "read offline scheduling scenarios from stdin and compare queue ranks before and after reopening a disposable ledger")
 	bursts := flag.Int("turnover-bursts", 0, "write an offline one-slot turnover CSV for 1 to 100 bursts of ten synthetic jobs")
 	seed := flag.Uint64("turnover-seed", 1, "seed for duplicate arrival selection")
@@ -24,6 +25,17 @@ func main() {
 	pool := flag.String("pool", "example/app", "synthetic pool")
 	host := flag.String("host", "host-a", "synthetic host")
 	flag.Parse()
+	if *cpu {
+		if flag.NArg() != 0 || flag.NFlag() != 1 {
+			fmt.Fprintln(os.Stderr, "Use --cpu-study alone.")
+			os.Exit(1)
+		}
+		if err := cpuReport(os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "Synthetic CPU study unavailable.", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *study {
 		if flag.NArg() != 0 || flag.NFlag() != 1 {
 			fmt.Fprintln(os.Stderr, "Use --queue-study alone.")
