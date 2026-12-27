@@ -124,6 +124,7 @@ type Handler struct {
 	previews                    []diagnosticPreview
 	readerEvidence              func() admission.ReaderEvidence
 	reviewScope                 string
+	database                    atomic.Pointer[databaseHistory]
 	backups                     *recoveryset.Service
 	workers                     *Workers
 	features                    *FleetFeatures
@@ -322,6 +323,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/admin/api/v1/readiness" && h.features != nil {
 		h.serveReport(w, r, h.readiness)
+		return
+	}
+	if r.URL.Path == "/admin/api/v1/database-health" && h.workers != nil {
+		h.serveReport(w, r, h.databaseHealth)
 		return
 	}
 	if r.URL.Path == "/admin/api/v1/backups" && h.workers != nil {

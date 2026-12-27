@@ -368,7 +368,7 @@ type Status struct {
 	Drift        *int64 `json:"audit_delta,omitempty"`
 }
 
-func (s *Service) Status(ctx context.Context, now time.Time) Status {
+func (s *Service) LocalStatus(now time.Time) Status {
 	if s == nil {
 		return Status{}
 	}
@@ -390,6 +390,14 @@ func (s *Service) Status(ctx context.Context, now time.Time) Status {
 	}
 	v.Age = int64(now.Sub(m.Verified) / time.Second)
 	v.Exposed = int64((now.Sub(m.Start) + time.Second - 1) / time.Second)
+	return v
+}
+func (s *Service) Status(ctx context.Context, now time.Time) Status {
+	v := s.LocalStatus(now)
+	if v.Last == nil {
+		return v
+	}
+	m := v.Last.Manifest
 	if n, e := s.store.RecoveryHead(ctx); e == nil && n >= m.Ledger.Point.Sequence {
 		delta := n - m.Ledger.Point.Sequence
 		v.Drift = &delta

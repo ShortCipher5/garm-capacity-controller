@@ -307,3 +307,58 @@ an independently durable post-snapshot operation log, proven revocation of
 all old writers and credentials, a complete identity-preserving replay
 contract and an approved failover drill. No existing CLI flag supplies that
 authority. An empty replacement ledger cannot inherit charged capacity.
+
+## SQLite pressure and maintenance review
+
+Open **Database health** on the authenticated fleet reader or GET
+`/admin/api/v1/database-health`. The console and metrics read memory only.
+Every 30 seconds the supervised sampler spends up to 250 ms of context
+per SQLite connection on page metadata, journal mode and optional frame
+progress. It uses three file stats and a filesystem capacity query per
+database, one indexed archive settings row and cached backup metadata.
+Overall worker timeout is three seconds. Kernel I/O and native lock waits
+can overrun cancellation. There are no table scans or forced checkpoints.
+Only a verified SQLite NOOP instruction is eligible for progress sampling.
+The archive uses its read handle. Read-only engines can refuse WAL progress.
+Absent sidecars count as zero bytes. Unknown readings stay unavailable.
+These asynchronous observations cannot prove integrity or safe release.
+
+Optional fleet dashboard field with defaults (zero selects the default)
+
+```json
+{"database_health":{"min_available_bytes":1073741824,"growth_bytes_per_second":1048576,
+"pending_frames":4096,"mean_wait_us":50000,"mean_duration_us":250000,
+"reader_seconds":60,"busy_events":1,"samples":3}}
+```
+
+Use 2–30 consecutive samples. The last 30 samples and cumulative counters
+reset on process restart. A gap above 75 seconds or clock regression breaks
+the streak. The metrics timestamp lets consumers reject stale data.
+Growth uses the combined footprint change divided by elapsed seconds.
+Transaction waits include local connection acquisition and retries.
+Durations cover completed transaction lifetimes including rollback.
+Busy counts include observed SQLite lock errors, excluding internal waits
+that the driver resolves. Reader counts cover this process's instrumented
+read paths only. Continuous activity can include several overlapping reads.
+An external reader may be invisible. No archive producer means no writer
+timings there. Backup age uses verification time and the warning compares
+exposure since snapshot start against the configured loss objective.
+
+| Synthetic observation | Review |
+| --- | --- |
+| Reader activity 120 s, WAL frames 5100 → 6400, copied fixed at 400 | Compare reader overlap with backup and report windows. Stagger optional exports. A large reused WAL alone proves nothing. |
+| Four lock errors per interval, acquisition 95 ms and duration 8 ms | Check concurrent writers and storage contention before changing any workload. |
+| Disk reserve 240 MiB and falling | Escalate to storage immediately. Inspect archive retention independently. Arrange capacity and preserve the ledger. |
+| Missing copied frames or a stalled worker | Treat checkpoint status as unknown. Check engine support, sampler freshness and access. Never probe with a passive checkpoint. |
+
+Before disruptive work name a storage owner and independent reviewer,
+record the sample timeline and affected service, secure a verified consistent
+recovery point in separate custody and review rollback compatibility.
+Obtain separate change approval. Fence old writers and provisioning, account
+for idle runners still able to take work, and reconcile against fresh
+post-barrier evidence. Stop for missing custody, low recovery space,
+unresolved inventory, uncertain writers, incompatible restore or stale evidence.
+Preserve the complete database and sidecars. Never truncate a WAL, remove a
+sidecar or reclaim charges to relieve pressure. Confirm a disabled restore,
+compare the audit head and recheck disk and reader evidence before a
+separate resumption decision. The dashboard provides no maintenance command.

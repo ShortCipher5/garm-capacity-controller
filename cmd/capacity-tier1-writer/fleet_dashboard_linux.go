@@ -27,6 +27,7 @@ import (
 )
 
 type writerFleetDashboardConfig struct {
+	DatabaseHealth             adminview.DatabaseLimits       `json:"database_health,omitempty"`
 	Backups                    *recoveryset.Config            `json:"backups,omitempty"`
 	RightSizing                *admission.SizingConfig        `json:"right_sizing,omitempty"`
 	Maintenance                bool                           `json:"maintenance,omitempty"`
@@ -234,6 +235,14 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		}
 		handler.SetIncidents(monitor)
 		handler.SetObservations(archive)
+		var producer *observations.Archive
+		if capture != nil {
+			producer = capture.archive
+		}
+		sampler, ok := handler.DatabaseWorker(d.DatabaseHealth, producer)
+		if !ok {
+			return nil, errConfig
+		}
 		handler.SetJobRepository(func(source, repository string) string {
 			reader := jobs.HistoryReader()
 			if reader == nil || !reader.LifetimeActive() || reader.SourceID() != source {
@@ -265,7 +274,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			return false
 		})
 		workers = handler.ConfigureWorkers(authority.Generation, current,
-			handler.BackupWorker(backups, authority.Generation, current),
+			sampler, handler.BackupWorker(backups, authority.Generation, current),
 			adminview.WorkerSpec{Name: "requests", Owner: "Team request expiry", Enabled: d.TeamAccess, Interval: 10, Timeout: 8, Run: func(c context.Context) adminview.WorkerOutcome {
 				if store.ExpireRequests(c, authority.Generation) != nil {
 					return adminview.WorkerOutcome{Failure: "inspect_request_journal"}
