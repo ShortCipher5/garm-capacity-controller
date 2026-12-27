@@ -234,7 +234,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// History and selected stock-pool GET handlers validate their exact query parameters.
 	// Credentials are never accepted in URLs.
 	stockPoolRecipe := strings.HasPrefix(r.URL.Path, "/admin/api/v1/garm/repository-lifecycle/") && strings.HasPrefix(r.URL.RawQuery, "pool_recipe_id=")
-	if r.URL.RawQuery != "" && !((r.URL.Path == outstandingPath || usagePath || fleetHistoryPath || stockPoolRecipe || r.URL.Path == observationPath) && r.Method == http.MethodGet) {
+	if r.URL.RawQuery != "" && !((r.URL.Path == timelinePath || r.URL.Path == outstandingPath || usagePath || fleetHistoryPath || stockPoolRecipe || r.URL.Path == observationPath) && r.Method == http.MethodGet) {
 		fail(http.StatusBadRequest)
 		return
 	}
@@ -315,6 +315,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return h.certificates.Read(now), nil
 		})
+		return
+	}
+	if r.URL.Path == timelinePath {
+		h.serveTimeline(w, r)
 		return
 	}
 	if r.URL.Path == outstandingPath {
