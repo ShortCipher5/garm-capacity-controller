@@ -1,5 +1,5 @@
 import React,{useEffect,useRef,useState} from "react";
-import {control,operationID} from "./control.js";
+import {discover,control,operationID} from "./control.js";
 
 export function OperatorConsole({title,path,children}){
   const token=useRef(null),pending=useRef(null);
@@ -18,12 +18,14 @@ export function OperatorConsole({title,path,children}){
     const body=action&&{generation:result.view.generation,operation:operationID(),...action};
     wait(true);status("");
     try{
+      const cap=!body&&await discover(token.current.value,c.signal,path);
       const v=await control(path,token.current.value,body,c.signal);
+      if(cap&&(cap.generation!==v.view.generation||Date.now()>=Date.parse(cap.valid_until)))throw Error();
       if(!c.signal.aborted){set(v);status("Read at "+new Date().toLocaleTimeString())}
-    }catch{
+    }catch(error){
       if(!c.signal.aborted){
         set(null);
-        status(body?"No confirmation. Check current authority and history for operation "+body.operation+" before retrying.":"Unavailable. Verify your certificate, management access and writer status.");
+        status(body?"No confirmation. Check current authority and history for operation "+body.operation+" before retrying.":error.reason||"Unavailable. Verify your certificate, management access and writer status.");
       }
     }finally{if(pending.current===c)wait(false)}
   }

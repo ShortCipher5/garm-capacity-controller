@@ -195,6 +195,8 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		if err := handler.SetFleetConsole(cfg.FleetDashboard.CommissioningConsoleOrigin); err != nil {
 			return nil, err
 		}
+		d := cfg.FleetDashboard
+		handler.SetFleetFeatures(adminview.FleetFeatures{Management: writeSecret != "", Team: d.TeamAccess, Maintenance: d.Maintenance, Recovery: d.RunnerRecovery, Documents: d.PolicyDocuments, Sizing: d.RightSizing != nil, Enrollment: d.EnrollmentDir != "", Inventory: reconciler != nil})
 		handler.SetWriterRollout(func(ctx context.Context) map[string]string {
 			if !current(ctx) {
 				return nil
@@ -285,6 +287,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		}
 		mux := http.NewServeMux()
 		access := &controlAccess{srv: srv, generation: authority.Generation, operator: writer.operatorLeaf, writeHash: writer.tokenHash, current: current, slots: make(chan struct{}, 4)}
+		mux.HandleFunc(controlCapabilitiesPath, access.protect(controlCapabilitiesPath, d.TeamAccess, access.catalogue(handler)))
 		if cfg.FleetDashboard.TeamAccess {
 			mux.HandleFunc(teamPath, access.protect(teamPath, true, access.team))
 		}
@@ -310,7 +313,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				// A delegated connection cannot mix the legacy fleet bearer with
 				// its scoped certificate to select a different report or export.
-				if strings.HasPrefix(r.URL.Path, "/admin/") && r.URL.Path != teamPath && r.TLS != nil && len(r.TLS.PeerCertificates) > 0 && tier1writer.LeafFingerprint(r.TLS.PeerCertificates[0]) != access.operator {
+				if strings.HasPrefix(r.URL.Path, "/admin/") && r.URL.Path != teamPath && r.URL.Path != controlCapabilitiesPath && r.TLS != nil && len(r.TLS.PeerCertificates) > 0 && tier1writer.LeafFingerprint(r.TLS.PeerCertificates[0]) != access.operator {
 					w.Header().Set("Cache-Control", "no-store")
 					w.WriteHeader(http.StatusForbidden)
 					return

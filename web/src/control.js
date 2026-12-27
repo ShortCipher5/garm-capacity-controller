@@ -17,3 +17,17 @@ export function downloadJSON(name,data){
   a.href=url;a.download=name+".json";a.click();
   setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
+
+export async function discover(token,signal,feature){
+  const v=await control("control-capabilities",token,null,signal);
+  if(v?.version!==1||!v.generation||!v.revision||!Array.isArray(v.items)||
+      !(Date.parse(v.observed_at)<=Date.now()&&Date.now()<Date.parse(v.valid_until)))throw Error();
+  if(feature){
+    const id=feature==="runner-recovery"?"recovery-plan":feature;
+    const item=v.items.find(r=>r.id===id);
+    if(item?.state!=="ready"||!(Date.now()<Date.parse(item.valid_until))){
+      throw Object.assign(Error(),{reason:item?item.state+" · "+item.reason+". "+item.action:"Feature unavailable for this session."});
+    }
+  }
+  return v;
+}

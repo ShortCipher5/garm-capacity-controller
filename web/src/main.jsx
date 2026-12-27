@@ -44,6 +44,7 @@ const CIHealthPanel=panel(()=>import("./ci-health.jsx"),"CIHealthPanel","Jobs an
 const CISizingPanel=panel(()=>import("./ci-health-sizing.jsx"),"CISizingPanel","Runner sizing",["ci-health-sizing", "ci-sizing-*"]);
 const Timeline=panel(()=>import("./timeline.jsx"),"Timeline","Operation timeline",["timeline"]);
 const Outstanding=panel(()=>import("./outstanding.jsx"),"Outstanding","Outstanding allocations",["outstanding"]);
+const Capabilities=panel(()=>import("./capabilities.jsx"),"Capabilities","Feature availability",["capabilities"]);
 const Reporting=panel(()=>import("./reporting.jsx"),"Reporting","Report history",["reports"]);
 const CertificateHealth=panel(()=>import("./certificate-health.jsx"),"CertificateHealth","Certificate health",["trust"]);
 
@@ -116,7 +117,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
       <RepositorySelection enabled={showRepositoryCatalog}>
       <aside className="sidebar">
         <Brand />
-        <FleetNavigation observations={Boolean(data.observations_available)} incidents={Boolean(data.incidents)} catalog={showRepositoryCatalog} history={showCIHealth} sizing={showCISizing} managesRepos={data.garm_management_available || data.stock_repository_handoff_id || data.stock_repository_handoff_ids?.length || data.fleet_console || data.fleet_policy_generation} />
+        <FleetNavigation fleet={Boolean(data.fleet_console)} observations={Boolean(data.observations_available)} incidents={Boolean(data.incidents)} catalog={showRepositoryCatalog} history={showCIHealth} sizing={showCISizing} managesRepos={data.garm_management_available || data.stock_repository_handoff_id || data.stock_repository_handoff_ids?.length || data.fleet_console || data.fleet_policy_generation} />
         <div className="sidebar-bottom">
           <span className="pill amber">Experimental ledger</span>
           <p>
@@ -209,6 +210,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         {showCIHealth && <ReplayHosts.Provider value={monitor.hosts}><CIHealthPanel activate={cycle>0} cycle={cycle} enabled={ciHealthAvailable} read={readCIHealth} onActivity={setActivity} /></ReplayHosts.Provider>}
         </div>
         {showCISizing && <CISizingPanel enabled={ciHealthSizingAvailable} read={readCISizing} />}
+        {readReport && data.fleet_console && <Capabilities read={readReport} scope={JSON.stringify([data.fleet_policy_generation,data.policy_revision,data.epoch])}/>}
         {readReport && <Reporting read={readReport}/>}
         {readReport && <CertificateHealth read={readReport}/>}
         {readReport && <Outstanding read={readReport} hosts={data.hosts}/>}
@@ -543,11 +545,7 @@ export function App() {
         <Brand />
         <div className="eyebrow login-eyebrow">READ-ONLY MANAGEMENT</div>
         <h1>Connect to your ledger</h1>
-        <a href="/#sizing" onClick={()=>setTimeout(()=>window.location.reload(),0)}>Profile trials</a>
-        <a href="/#maintenance" onClick={()=>setTimeout(()=>window.location.reload(),0)}>Server maintenance</a>
-        <a href="/#recovery" onClick={()=>setTimeout(()=>window.location.reload(),0)}>Runner recovery</a>
-        <a href="/#fleet-document" onClick={()=>setTimeout(()=>window.location.reload(),0)}>Fleet policy as code</a>
-        <a href="/#team" onClick={()=>setTimeout(()=>window.location.reload(),0)}>Team certificate access</a>
+        <a href="/#operator" onClick={()=>setTimeout(()=>window.location.reload(),0)}>Check certificate access and available controls</a>
         <p className="subtitle">
           Use the read token issued by your local admin service. No provider or
           Incus credentials belong here.
@@ -599,7 +597,10 @@ export function App() {
 }
 if (typeof document !== "undefined") {
   const root=createRoot(document.getElementById("root"));
-  if(window.location.hash==="#sizing"){
+  if(window.location.hash==="#operator"){
+    const Discovery=React.lazy(()=>import("./capabilities.jsx"));
+    root.render(<React.Suspense fallback="Opening discovery…"><Discovery/></React.Suspense>);
+  }else if(window.location.hash==="#sizing"){
     const Sizing=React.lazy(()=>import("./sizing.jsx"));
     root.render(<React.Suspense fallback="Opening profile trials…"><Sizing/></React.Suspense>);
   }else if(window.location.hash==="#maintenance"){
