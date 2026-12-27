@@ -25,23 +25,26 @@ type ForecastLedger struct {
 func (s *SQLiteStore) ReadForecastLedger(ctx context.Context) (ForecastLedger, error) {
 	var v ForecastLedger
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		if e := s.forecastLedgerTx(ctx, tx, &v); e != nil {
-			return e
-		}
-		if !s.teamEnabled.Load() {
-			return nil
-		}
-		next, e := s.effectiveRequestPolicy(tx, v.Policy)
-		if e != nil {
-			return e
-		}
-		v.Policy = next
-		for i, row := range v.Scopes.Scopes {
-			v.Scopes.Scopes[i].RepositoryLimit = (RequestCase{Scope: "repository/" + row.RepositoryID}).cap(next)
-		}
-		return nil
+		return s.effectiveForecastTx(ctx, tx, &v)
 	})
 	return v, err
+}
+func (s *SQLiteStore) effectiveForecastTx(ctx context.Context, tx *sql.Tx, v *ForecastLedger) error {
+	if e := s.forecastLedgerTx(ctx, tx, v); e != nil {
+		return e
+	}
+	if !s.teamEnabled.Load() {
+		return nil
+	}
+	next, e := s.effectiveRequestPolicy(tx, v.Policy)
+	if e != nil {
+		return e
+	}
+	v.Policy = next
+	for i, row := range v.Scopes.Scopes {
+		v.Scopes.Scopes[i].RepositoryLimit = (RequestCase{Scope: "repository/" + row.RepositoryID}).cap(next)
+	}
+	return nil
 }
 func (s *SQLiteStore) forecastLedgerTx(ctx context.Context, tx *sql.Tx, v *ForecastLedger) error {
 	act, auth, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, true)

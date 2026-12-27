@@ -26,15 +26,18 @@ type FleetDocument struct {
 	Alerts    *AlertThresholds             `json:"alerts,omitempty"`
 }
 type FleetEdit struct {
-	Generation uint64 `json:"generation"`
-	Site       string `json:"site"`
-	Revision   string `json:"revision"`
-	Operation  string `json:"operation"`
-	Previous   string `json:"rollback_before,omitempty"`
-	Document   string `json:"document,omitempty"`
-	Review     string `json:"review,omitempty"`
+	Impact     *ImpactPin `json:"impact,omitempty"`
+	Scenario   *Scenario  `json:"scenario,omitempty"`
+	Generation uint64     `json:"generation"`
+	Site       string     `json:"site"`
+	Revision   string     `json:"revision"`
+	Operation  string     `json:"operation"`
+	Previous   string     `json:"rollback_before,omitempty"`
+	Document   string     `json:"document,omitempty"`
+	Review     string     `json:"review,omitempty"`
 }
 type FleetDiff struct {
+	Impact  *ImpactPin    `json:"impact,omitempty"`
 	Before  FleetDocument `json:"before"`
 	After   FleetDocument `json:"after"`
 	Changes []string      `json:"changes"`
@@ -417,7 +420,7 @@ var errDocumentPreview = errors.New("fleet preview rollback")
 
 func (s *SQLiteStore) ReviewFleet(ctx context.Context, leaf string, edit FleetEdit, desired FleetDocument, routes TeamRoutes, monitor bool) (FleetDiff, error) {
 	var diff FleetDiff
-	if !nonZeroDigest(edit.Operation) || (edit.Document == "") == (edit.Previous == "") || edit.Previous != "" && !nonZeroDigest(edit.Previous) {
+	if edit.Review != "" && (edit.Impact == nil || edit.Scenario != nil) || !nonZeroDigest(edit.Operation) || (edit.Document == "") == (edit.Previous == "") || edit.Previous != "" && !nonZeroDigest(edit.Previous) {
 		return diff, ErrDenied
 	}
 	env := Tier1WriterEnvelope{Generation: edit.Generation, OperationID: edit.Operation, Role: Tier1RoleOperator, CallerFingerprint: leaf, OpKind: "fleet_document", RequestDigest: fleetHash([]any{edit, desired})}
@@ -439,6 +442,12 @@ func (s *SQLiteStore) ReviewFleet(ctx context.Context, leaf string, edit FleetEd
 		}
 		diff = FleetDiff{Before: v.Current, After: desired, Changes: fleetChanges(v.Current, desired)}
 		diff.Review = fleetHash([]any{"fleet-review/v1", leaf, v.Site, v.Revision, edit.Operation, edit.Previous, diff})
+		if edit.Impact != nil {
+			if !s.checkImpact(ctx, tx, *edit.Impact) {
+				return nil, ErrBrokerConflict
+			}
+			diff.BindImpact(*edit.Impact)
+		}
 		if edit.Review != "" && (edit.Review != diff.Review || len(diff.Changes) == 0) {
 			return nil, ErrBrokerConflict
 		}

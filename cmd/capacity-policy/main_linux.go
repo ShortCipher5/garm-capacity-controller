@@ -25,8 +25,9 @@ import (
 var invalid = errors.New("invalid options, credentials or document")
 
 type reviewFile struct {
-	Edit admission.FleetEdit `json:"edit"`
-	Diff admission.FleetDiff `json:"diff"`
+	Impact admission.Impact    `json:"impact"`
+	Edit   admission.FleetEdit `json:"edit"`
+	Diff   admission.FleetDiff `json:"diff"`
 }
 
 func main() {
@@ -42,6 +43,7 @@ func run() error {
 	cert := flag.String("cert", "", "operator certificate file")
 	key := flag.String("key", "", "operator key file")
 	file := flag.String("file", "", "private JSON document or reviewed plan")
+	scenario := flag.String("scenario", "", "private simulation input for diff only")
 	previous := flag.String("before", "", "operation whose previous configuration to review")
 	flag.Parse()
 	if flag.NArg() != 1 {
@@ -119,6 +121,17 @@ func run() error {
 		return enc.Encode(v)
 	}
 	var plan reviewFile
+	if *scenario != "" {
+		if mode != "diff" {
+			return invalid
+		}
+		raw, err := securefiles.Read(*scenario, 128<<10)
+		sc := new(admission.Scenario)
+		if err != nil || gatewayrpc.Decode(bytes.NewReader(raw), sc) != nil {
+			return invalid
+		}
+		plan.Edit.Scenario = sc
+	}
 	if mode == "apply" {
 		raw, e := securefiles.Read(*file, 2<<20)
 		if e != nil || gatewayrpc.Decode(bytes.NewReader(raw), &plan) != nil || plan.Edit.Review == "" || plan.Edit.Review != plan.Diff.Review || *previous != "" {
@@ -171,6 +184,7 @@ func run() error {
 		plan.Edit.Operation = hex.EncodeToString(id)
 	}
 	var reply struct {
+		Impact    admission.Impact    `json:"impact"`
 		Diff      admission.FleetDiff `json:"diff"`
 		Operation string              `json:"operation"`
 		Committed bool                `json:"committed"`
@@ -185,7 +199,9 @@ func run() error {
 		}
 		a, _ := json.Marshal(reply.Diff)
 		b, _ := json.Marshal(plan.Diff)
-		if !bytes.Equal(a, b) || reply.Operation != check.Operation || reply.Committed {
+		left, _ := json.Marshal(reply.Impact)
+		right, _ := json.Marshal(plan.Impact)
+		if !bytes.Equal(left, right) || !bytes.Equal(a, b) || reply.Operation != check.Operation || reply.Committed {
 			return errors.New("review no longer matches")
 		}
 	}
@@ -201,10 +217,12 @@ func run() error {
 	case "validate":
 		return enc.Encode(map[string]any{"valid": true, "changes": reply.Diff.Changes})
 	case "diff":
-		return enc.Encode(reply.Diff)
+		return enc.Encode(map[string]any{"diff": reply.Diff, "impact": reply.Impact})
 	}
 	plan.Edit.Document = ""
 	plan.Edit.Review = reply.Diff.Review
+	plan.Edit.Impact = reply.Diff.Impact
+	plan.Impact = reply.Impact
 	plan.Diff = reply.Diff
 	return enc.Encode(plan)
 }
