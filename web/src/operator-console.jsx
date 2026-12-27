@@ -21,7 +21,7 @@ export function OperatorConsole({title,path,children}){
       const cap=!body&&await discover(token.current.value,c.signal,path);
       const v=await control(path,token.current.value,body,c.signal);
       if(cap&&(cap.generation!==v.view.generation||Date.now()>=Date.parse(cap.valid_until)))throw Error();
-      if(!c.signal.aborted){set(v);status("Read at "+new Date().toLocaleTimeString())}
+      if(!c.signal.aborted){set(v);status("Read at "+new Date().toLocaleTimeString());return v}
     }catch(error){
       if(!c.signal.aborted){
         set(null);

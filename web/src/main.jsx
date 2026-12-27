@@ -603,7 +603,10 @@ export function App() {
 }
 if (typeof document !== "undefined") {
   const root=createRoot(document.getElementById("root"));
-  if(window.location.hash==="#worker-control"){
+  if(window.location.hash==="#diagnostics"){
+    const Diagnostics=React.lazy(()=>import("./diagnostics.jsx"));
+    root.render(<React.Suspense fallback="Opening diagnostics…"><Diagnostics/></React.Suspense>);
+  }else if(window.location.hash==="#worker-control"){
     const Manage=React.lazy(()=>import("./workers.jsx"));
     root.render(<React.Suspense fallback="Opening workers…"><Manage/></React.Suspense>);
   }else if(window.location.hash==="#operator"){
