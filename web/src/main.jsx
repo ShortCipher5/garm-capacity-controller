@@ -13,6 +13,7 @@ import {MixPrefillProvider} from "./mix-prefill-context.jsx";
 import { PoolMappings } from "./broker-profiles.jsx";
 import { AllocatorStatus } from "./allocator-status.jsx";
 import { StockApplyControllerView } from "./stock-apply-view.jsx";
+import { CertificateHealth } from "./certificate-health.jsx";
 import { Outstanding } from "./outstanding.jsx";
 import { Lifecycle } from "./lifecycle.jsx";
 import { CapacityStates } from "./capacity-states.jsx";
@@ -199,6 +200,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         {showCIHealth && <ReplayHosts.Provider value={monitor.hosts}><CIHealthPanel cycle={cycle} enabled={ciHealthAvailable} read={readCIHealth} onActivity={setActivity} /></ReplayHosts.Provider>}
         </div>
         {showCISizing && <CISizingPanel enabled={ciHealthSizingAvailable} read={readCISizing} />}
+        {readReport && <CertificateHealth read={readReport}/>}
         {readReport && <Outstanding read={readReport} hosts={data.hosts}/>}
         <Lifecycle data={{...data, hosts:monitor.hosts}} readRetirementStatus={data.fleet_console ? undefined : readRetirementStatus} />
         {(data.garm_management_available || data.stock_repository_handoff_id || data.stock_repository_handoff_ids?.length || data.fleet_console || data.fleet_policy_generation) && <GarmManagement onReadback={view => setScopeObservation({overview:data,view})} refresh={refresh} readFleetScopes={readFleetScopes} fleetConsole={data.fleet_console} fleetGeneration={data.fleet_policy_generation} readBrokerPolicy={readBrokerPolicy} readPoolMappings={readPoolMappings} readProfiles={readProfiles} read={readGarm} readRepositoryPreactivation={readRepositoryPreactivation} readDisabledPoolStage={readDisabledPoolStage} readRepositoryLifecycle={readRepositoryLifecycle} stockRepositoryID={data.stock_repository_handoff_id} stockRepositoryIDs={data.stock_repository_handoff_ids} {...entityReaders} />}

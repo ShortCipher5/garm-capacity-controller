@@ -238,3 +238,46 @@ No installed result is claimed. Keep [#907](https://github.com/ShortCipher5/garm
 and [#948](https://github.com/ShortCipher5/garm-capacity-controller/issues/948)
 scaling held. [#53](https://github.com/ShortCipher5/garm-capacity-controller/issues/53)
 retains production and recovery approval.
+
+## Optional signed certificate coverage
+
+The original timer and CLI continue to accept unsigned PEM maps. The console
+treats those arrays as unsigned and cannot use them to establish coverage.
+To opt in, run the same timer with
+`capacity-ledger tls-expiry --signed --config PRIVATE_REPORT_CONFIG --warn-before 720h`.
+Grant the timer write access only to a dedicated owner-only report directory
+using its service sandbox. No service is started by this change.
+
+The private producer JSON has four keys.
+
+* `inventory` contains `source` and an array `required`. Each entry has
+  `name`, `service` and `issuer`. Use approved opaque aliases of up to
+  48 lowercase letters, digits, underscores or hyphens beginning with a letter.
+  Include every issuer by name. A root names itself. List each intermediate
+  separately. Use up to 512 roles and 16 issuer links.
+* `files` maps each role name to its owner-only public PEM file. Split bundles
+  into one certificate per role. Missing entries remain visible.
+* `seed_file` is the absolute owner-only file for a dedicated hex-encoded
+  32-byte Ed25519 report seed, supplied separately by the custodian.
+* `directory` is the absolute private directory for atomic publication of
+  `certificate-health.v1.json`. The prior signed file suppresses repeated
+  local warnings. New warnings exit 1, publication failures exit 2 and
+  successful publication without changed warnings exits 0. Unchanged risks
+  remain visible. An invalid prior report, changed signer or future record
+  requires independent review. Use a fresh directory for an approved rotation.
+
+Set `certificate_health` under the fleet dashboard or gateway admin configuration.
+Give the reader its own approved `inventory`, the report `directory`, a pinned
+`public_key_hex` and positive `max_age_seconds` (at most seven days) and
+`warn_seconds` (at most 365 days). Both thresholds are whole seconds.
+For a daily timer allow for jitter, for example 129600 seconds of freshness.
+The dashboard needs only the report and public configuration. Keep the signing
+seed and PEM inputs outside its custody. If accounts differ, the custodian
+must deliver the signed file atomically to the reader's owner-only directory.
+
+Use **Certificates** or the authenticated GET `/admin/api/v1/certificate-health`.
+Review the signature, observation age, required roles and affected issuers.
+Issuer checks verify the configured signing relationship. Check service trust,
+pinning and generation independently. Follow the renewal procedure above.
+To disable, remove the optional reader configuration and restore the original
+timer invocation. No renewal, deployment or ledger change occurs in this flow.

@@ -33,7 +33,7 @@ const usage = `Usage:
   capacity-ledger tier1-status --source EXISTING_OFFLINE_LEDGER
   capacity-ledger migrate-tier1-active --source EXISTING_ACTIVE_LEDGER --identity-file PRIVATE_IDENTITY
   capacity-ledger dir-renewal --mode plan|apply|readback --source ACTIVE_LEDGER --identity-file PRIVATE_IDENTITY [--config PRIVATE_RENEWAL_JSON] [--witness SIGNED_WITNESS]
-  capacity-ledger tls-expiry --config PRIVATE_CERTIFICATE_LIST [--warn-before 720h]
+  capacity-ledger tls-expiry [--signed] --config PRIVATE_CERTIFICATE_LIST [--warn-before 720h]
   capacity-ledger activate-tier1-active --source MIGRATED_ACTIVE_LEDGER --identity-file PRIVATE_IDENTITY --activation PRIVATE_ACTIVATION_JSON
   capacity-ledger compact-grants --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY [--limit 20]
   capacity-ledger backup --source EXISTING_LEDGER --destination NEW_BACKUP

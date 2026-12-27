@@ -837,7 +837,7 @@ export class ReadSession {
     return this.#hostHistory("usage", validateUsageHistory, host, options);
   }
   report(route, params, options) {
-    if (!["outstanding"].includes(route)) throw new Error("Unknown report.");
+    if (!["outstanding","certificate-health"].includes(route)) throw new Error("Unknown report.");
     return this.#hostHistory(route, body => body, "", {signal:options.signal}, new URLSearchParams(params));
   }
   observations(params, options) {
