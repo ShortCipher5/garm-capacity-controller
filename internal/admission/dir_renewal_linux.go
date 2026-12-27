@@ -114,7 +114,28 @@ func readRenewalMarker(prefix, lineage string) (string, error) {
 	return id, nil
 }
 
-func (w DIRRenewalWitness) verify(plan DIRRenewalPlan, now time.Time) error {
+// The platform may enroll the verifier after a draft. An absent verifier
+// permits planning only. A malformed or unreadable record always blocks.
+func renewalFenceKey() (ed25519.PublicKey, string, error) {
+	raw, err := securefiles.ReadRootPublicRecord("/etc/garm-tier1-fence-ed25519")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, "", nil
+	}
+	if err != nil {
+		return nil, "", ErrRenewal
+	}
+	key, err := hex.DecodeString(strings.TrimSuffix(string(raw), "\n"))
+	if err != nil || len(key) != ed25519.PublicKeySize {
+		return nil, "", ErrRenewal
+	}
+	id := renewalKeyDigest(ed25519.PublicKey(key))
+	if !nonZeroDigest(id) {
+		return nil, "", ErrRenewal
+	}
+	return key, id, nil
+}
+
+func (w DIRRenewalWitness) verify(plan DIRRenewalPlan, now time.Time, historical bool) error {
 	if w.Plan != plan.Digest() || !nonZeroDigest(w.Plan) || !nonZeroDigest(w.Fence) || !nonZeroDigest(w.Queue) || w.Fence == w.Queue ||
 		w.Installed != plan.InstallationSHA || !freshBirth(now, time.Unix(w.Observed, 0)) {
 		return ErrRenewal
@@ -123,13 +144,18 @@ func (w DIRRenewalWitness) verify(plan DIRRenewalPlan, now time.Time) error {
 	if err != nil || anchor != w.Plan {
 		return ErrRenewal
 	}
-	raw, err := securefiles.ReadRootPublicRecord("/etc/garm-tier1-fence-ed25519")
-	if err != nil {
+	key, fence, err := renewalFenceKey()
+	if err != nil || key == nil {
 		return ErrRenewal
 	}
-	key, err := hex.DecodeString(strings.TrimSuffix(string(raw), "\n"))
-	if err != nil || len(key) != ed25519.PublicKeySize {
-		return ErrRenewal
+	// An earlier sealed receipt can be read in its exact original form.
+	// A new authorization always requires the complete key inventory.
+	if !historical || slices.ContainsFunc(plan.Pins, func(p RenewalPin) bool {
+		return p.LeafKey != "" || p.PreviousCAKey != "" || p.InstalledCAKey != ""
+	}) {
+		if !separateRenewalKeys(plan.Pins, fence) {
+			return ErrRenewal
+		}
 	}
 	sig, err := hex.DecodeString(w.Signature)
 	w.Signature = ""
@@ -202,7 +228,7 @@ func checkRenewalFloor(tx *sql.Tx, lineage string, serving bool) error {
 	}
 	r, ok, err := readRenewal(tx)
 	seal, e := renewalSeal(lineage)
-	if err != nil || e != nil || ok != (anchor != "") || ok && (anchor != r.Witness.Plan || r.Witness.verify(r.Plan, r.Applied) != nil) ||
+	if err != nil || e != nil || ok != (anchor != "") || ok && (anchor != r.Witness.Plan || r.Witness.verify(r.Plan, r.Applied, true) != nil) ||
 		(seal != "" && (!ok || seal != r.Digest())) || (serving && ok && seal == "") {
 		return ErrRenewal
 	}
@@ -270,16 +296,18 @@ func (s *SQLiteStore) renewalPlan(tx *sql.Tx, req DIRRenewalRequest) (DIRRenewal
 		return p, ErrRenewal
 	}
 	slices.SortFunc(certs, func(a, b RenewalCertificate) int { return strings.Compare(a.Role, b.Role) })
-	keys := map[string]bool{}
 	now := s.now().UTC()
 	for _, cert := range certs {
 		server := cert.Role == "writer" || strings.HasPrefix(cert.Role, "external-server/") || strings.HasPrefix(cert.Role, "owner-server/") || strings.HasPrefix(cert.Role, "custody/") || strings.HasPrefix(cert.Role, "guardian/")
-		pin, key, err := cert.inspect(now, server)
-		if err != nil || keys[key] {
+		pin, err := cert.inspect(now, server)
+		if err != nil {
 			return p, ErrRenewal
 		}
-		keys[key] = true
 		p.Pins = append(p.Pins, pin)
+	}
+	_, fence, err := renewalFenceKey()
+	if err != nil || !separateRenewalKeys(p.Pins, fence) {
+		return p, ErrRenewal
 	}
 	p.Next, err = renewSpec(act.Spec, p.Pins)
 	if err != nil || p.Next.WriterAuthorityID == auth.AuthorityID {
@@ -349,7 +377,7 @@ func (p DIRRenewalPlan) Authorize(w DIRRenewalWitness) error {
 	if seal, err := renewalSeal(p.Next.LineageID); err != nil || seal != "" {
 		return ErrRenewal
 	}
-	return w.verify(p, time.Now().UTC())
+	return w.verify(p, time.Now().UTC(), false)
 }
 
 func (r DIRRenewalReceipt) Digest() string {

@@ -59,9 +59,13 @@ run the check daily after separate installation. Monitor failed units locally.
    a separate replacement role CA. Preserve subject, issuer, constraints,
    usage and extensions, including SANs. The supported chains have one leaf
    and one direct self-signed CA, each in its own PEM. No intermediate or
-   dual-purpose EKU. Keep a one-to-one issuer mapping. Independent reviewers
-   must also check that keys are distinct across trust domains. A key match
-   alone never authorizes replacement.
+   dual-purpose EKU. Keep a one-to-one issuer mapping. The plan records
+   SHA-256 fingerprints of canonical SPKI for each service key and both
+   issuer keys alongside the exact DER pins. The same CA may still serve
+   multiple leaves in its original domain. Neither its old key nor its new
+   key may cross domains or double as a service key. When the issuer key
+   stays unchanged, retain its key identifiers exactly. A key match alone
+   never authorizes replacement.
 3. Create a private JSON package with the following fields. Files must be
    regular, owner-only and readable by the ledger operator. Transfer public
    certificate and configuration snapshots through the approved private
@@ -130,10 +134,18 @@ from the writer, outside its snapshot and restore domain. Use regular root-owned
 file. Provision them durably with no overwrite. The ledger service has no
 permission to create or replace them.
 
-1. Enroll the independent fence authority's raw Ed25519 public key at
-   `/etc/garm-tier1-fence-ed25519` from established independent custody.
-   Retain this verification key for readback. Never accept a key from the
-   request. The offline reviewer publishes the approved `plan_sha256` at
+1. Enroll the independent fence authority's raw Ed25519 public key as
+   lowercase hex at `/etc/garm-tier1-fence-ed25519` from established
+   independent custody. Retain this verification key for readback. Never
+   accept a key from the request. **Repeat plan mode with the verifier in
+   place before publishing approval.** Drafts and plans can be prepared
+   before enrollment. Once present, the verifier must be distinct from
+   every leaf and issuer key in both generations. Authorization always
+   requires it. Compare the plan digest and both host reviews again.
+   Earlier plans without the SPKI inventory require fresh review before
+   approval. If a different digest is already published, stop and retain
+   the fence. Never replace a permanent approval to force a match.
+   The offline reviewer publishes the approved `plan_sha256` at
    `/etc/garm-tier1-renewal-LINEAGE`, substituting the exact ledger lineage.
    This blocks ordinary startup even from a pre-renewal snapshot on this
    platform. Keep the old binary and all other restore domains fenced.
@@ -217,7 +229,9 @@ capacity-ledger dir-renewal --mode readback --source "$LEDGER" \
 Under separate [site authority](https://github.com/ShortCipher5/garm-capacity-controller/issues/904),
 activate a disposable pair with short-lived credentials, allow real expiry and
 show same-key and replaced-issuer renewals. Observe old peer refusal and new
-peer success on restart. Record wrong scope, issuer, time, stale witness,
+peer success on restart. Include attempted issuer key reuse across roles,
+reuse of a previous CA key in another domain and overlap with the fence key.
+Record wrong scope, issuer, time, stale witness,
 missing approval, outstanding work, partial installation, interrupted commit,
 rollback and replay refusals. Verify continuous history and paused intake.
 No installed result is claimed. Keep [#907](https://github.com/ShortCipher5/garm-capacity-controller/issues/907)
