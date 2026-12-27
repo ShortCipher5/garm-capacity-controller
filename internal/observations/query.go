@@ -8,6 +8,7 @@ import (
 )
 
 type Filter struct {
+	Timeline   bool
 	Accounting bool
 	// WorkloadWindow is internal to background comparisons. Remove unrelated
 	// host telemetry before pagination so collector cadence cannot displace jobs.
@@ -87,6 +88,9 @@ func (a *Archive) Query(ctx context.Context, f Filter) (Page, error) {
 		args = append(args, filter.value)
 	}
 
+	if f.Timeline {
+		query += " AND kind!='sample'"
+	}
 	if f.WorkloadWindow {
 		if f.Until.IsZero() || f.Accounting || f.IncidentWindow || f.Coverage {
 			return Page{}, ErrInvalid

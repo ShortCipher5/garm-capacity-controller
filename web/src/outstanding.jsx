@@ -1,3 +1,4 @@
+import {TraceLink} from "./trace-link.jsx";
 import React, {useEffect, useRef, useState} from "react";
 import {ReportChanged} from "./client.js";
 import {downloadHistory} from "./comparisons.js";
@@ -49,6 +50,7 @@ function Charge({row:c,now}) {
     {l && <p>Repository {l.repository_id} · Workflow {l.workflow_id} · Job {l.job_id} · {l.attempt ?
       "Run "+l.run_id+" attempt "+l.attempt+" · runner "+l.runner_id : "Attempt unconfirmed"}{l.cancelled && " · cancelled, still charged"}</p>}
     <p><strong>{c.owner}</strong> · {c.evidence}</p>
+    {(l?.request_key || c.kind==="reservation") && <TraceLink query={{request:l?.request_key||c.request}}/>}
     <details><summary>Original identifiers · {c.id.slice(0,12)}</summary>
       {Object.entries(refs).map(([key,value])=>value && <p key={key}>{key} <code style={{overflowWrap:"anywhere"}}>{value}</code></p>)}
     </details>

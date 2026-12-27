@@ -63,7 +63,7 @@ func captureID(e observations.Event) string {
 }
 func captureIdentity(key cihealth.JobKey) observations.Event {
 	a := key.Attempt
-	return observations.Event{Repository: captureNumber(a.RepositoryID), Workflow: captureNumber(a.WorkflowID), JobID: captureNumber(key.JobID), RunID: captureNumber(a.RunID), Attempt: a.Attempt}
+	return observations.Event{AttemptSource: a.Source, Repository: captureNumber(a.RepositoryID), Workflow: captureNumber(a.WorkflowID), JobID: captureNumber(key.JobID), RunID: captureNumber(a.RunID), Attempt: a.Attempt}
 }
 func appendPoint(out []observations.Event, e observations.Event, kind string, at, seen time.Time) []observations.Event {
 	if at.IsZero() || seen.IsZero() || at.After(seen) {
@@ -72,6 +72,10 @@ func appendPoint(out []observations.Event, e observations.Event, kind string, at
 	e.Kind = kind
 	e.OccurredAt, e.ObservedAt = at.UTC(), seen.UTC()
 	e.EventID = captureID(e)
+	if e.AttemptSource != "" {
+		e.LegacyCaptureID = e.EventID
+		e.EventID = fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%q", []string{e.LegacyCaptureID, e.AttemptSource, e.Workflow, e.RunID, captureNumber(e.Attempt)}))))
+	}
 	return append(out, e)
 }
 

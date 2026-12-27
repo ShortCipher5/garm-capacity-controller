@@ -1,6 +1,7 @@
 import {PersonalView} from "./personal-view.jsx";
 import {activeRows} from "./operations.js";
 import {Comparisons} from "./comparisons.jsx";
+import {TraceLink} from "./trace-link.jsx";
 import React, {useEffect, useId, useRef, useState} from "react";
 import {ciAttemptKey, ciHealthExpiry, ciHealthLease, ciHealthLeaseRemaining, ciHistoryLease, ciRetainedUsageLease, ciUsageLease, ciUsageExpiry, ciJobKey, ciStepKey, qualifiedCIJobURL, qualifiedCIRunURL, validateCIHealthSnapshot} from "./ci-health-client.js";
 import {ciHealthWorkflowCounts, ciWorkflowKey} from "./ci-health-counts.js";
@@ -85,6 +86,7 @@ function JobRow({attempt, job, jobId, stepId, openJob, showUsage, retained}) {
     <li id={jobId(ciJobKey(attempt, job.id))} data-ci-job-row="" tabIndex={-1}>
       <div className="ci-health-row-head">
         <strong>Job <code>{job.id}</code></strong> <Phase status={job.status} />
+        <TraceLink query={{source:attempt.source,repository:attempt.repository_id,workflow:attempt.workflow_id,run:attempt.run_id,attempt:attempt.attempt,job:job.id}}/>
         {job.job_link_handle && openJob && <button type="button" onClick={() => openJob(attempt, job)}>Open exact job on GitHub</button>}
       </div>
       <dl className="ci-health-facts">

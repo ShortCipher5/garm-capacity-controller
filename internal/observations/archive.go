@@ -178,6 +178,29 @@ func (a *Archive) appendBatch(ctx context.Context, events []Event, current func(
 		if err != nil || len(payload) > MaxEventBytes {
 			return 0, ErrInvalid
 		}
+		// A pre-source observation remains historical context. Skip an
+		// exact legacy replay without attaching today's source to the past.
+		if current != nil && e.LegacyCaptureID != "" {
+			var raw []byte
+			err := tx.QueryRowContext(ctx, "SELECT payload FROM events WHERE source=? AND event_id=?", e.Source, e.LegacyCaptureID).Scan(&raw)
+			if err == nil {
+				var old Event
+				if json.Unmarshal(raw, &old) != nil {
+					return 0, ErrArchive
+				}
+				legacy := e
+				legacy.AttemptSource, legacy.EventID, legacy.ObservedAt = "", e.LegacyCaptureID, old.ObservedAt
+				b, err := json.Marshal(legacy)
+				if err != nil {
+					return 0, err
+				}
+				if bytes.Equal(raw, b) {
+					continue
+				}
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return 0, err
+			}
+		}
 		var same bool
 		err = tx.QueryRowContext(ctx, "SELECT payload=? FROM events WHERE source=? AND event_id=?", payload, e.Source, e.EventID).Scan(&same)
 		if err == nil {

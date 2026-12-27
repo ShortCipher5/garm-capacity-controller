@@ -14,6 +14,8 @@ import { PoolMappings } from "./broker-profiles.jsx";
 import { AllocatorStatus } from "./allocator-status.jsx";
 import { StockApplyControllerView } from "./stock-apply-view.jsx";
 import { CertificateHealth } from "./certificate-health.jsx";
+import {Timeline} from "./timeline.jsx";
+import {TraceContext} from "./trace-link.jsx";
 import { Outstanding } from "./outstanding.jsx";
 import { Lifecycle } from "./lifecycle.jsx";
 import { CapacityStates } from "./capacity-states.jsx";
@@ -75,6 +77,7 @@ function Notice() {
 export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, readFleetScopes, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle, readScalingSummary, readRepositoryCatalog, readOnboarding, readHostLifecycle, readEntityInventory, readProfiles, readMix, readUsage, readFleetHistory, readBrokerPolicy, readReport, readCapacityStates, readPoolMappings, readAllocatorStatus, readDemandObserverStatus, readAllocatorPlan, readOverheadRefresh, readNativeEnrollment, readRetirementStatus, ciHealthAvailable, readCIHealth, ciHealthSizingAvailable, readCISizing }) {
   const entityReaders = useMemo(() => typeof readEntityInventory === "function" ? createEntityInventoryReader(readEntityInventory) : {}, [readEntityInventory]);
   const [settings, setSettings] = useWarningPreferences();
+  const [trace,setTrace]=useState(null);
   const [handoff, setHandoff]=useState(null);
   const [activity, setActivity] = useState(null);
   const [scopeObservation,setScopeObservation] = useState(null);
@@ -118,6 +121,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         </div>
       </aside>
       <WorkflowReview revision={data.policy_revision}>
+      <TraceContext.Provider value={readReport ? (query,origin)=>setTrace({query,origin}) : null}>
       <main id="overview">
         <div className="topline">
           <span>
@@ -202,6 +206,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         {showCISizing && <CISizingPanel enabled={ciHealthSizingAvailable} read={readCISizing} />}
         {readReport && <CertificateHealth read={readReport}/>}
         {readReport && <Outstanding read={readReport} hosts={data.hosts}/>}
+        {readReport && <Timeline read={readReport} selection={trace}/>}
         <Lifecycle data={{...data, hosts:monitor.hosts}} readRetirementStatus={data.fleet_console ? undefined : readRetirementStatus} />
         {(data.garm_management_available || data.stock_repository_handoff_id || data.stock_repository_handoff_ids?.length || data.fleet_console || data.fleet_policy_generation) && <GarmManagement onReadback={view => setScopeObservation({overview:data,view})} refresh={refresh} readFleetScopes={readFleetScopes} fleetConsole={data.fleet_console} fleetGeneration={data.fleet_policy_generation} readBrokerPolicy={readBrokerPolicy} readPoolMappings={readPoolMappings} readProfiles={readProfiles} read={readGarm} readRepositoryPreactivation={readRepositoryPreactivation} readDisabledPoolStage={readDisabledPoolStage} readRepositoryLifecycle={readRepositoryLifecycle} stockRepositoryID={data.stock_repository_handoff_id} stockRepositoryIDs={data.stock_repository_handoff_ids} {...entityReaders} />}
         {typeof readScalingSummary === "function" && <ScalingLimitsSummary reader={summaryReader} onStatus={setSummaryStatus} overview={data} follow={monitor.enabled && !monitor.interrupted} read={readScalingSummary} onObservation={summary => setGroupObservation({ overview: data, summary })} />}
@@ -334,6 +339,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
           Inspect the original receipt in lifecycle and audit history when a change has an uncertain outcome.
         </footer>
       </main>
+      </TraceContext.Provider>
       </WorkflowReview>
       </RepositorySelection>
     </MixPrefillProvider>

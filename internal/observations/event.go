@@ -18,6 +18,8 @@ var ErrConflict = errors.New("observation identity already has different evidenc
 // EventID is stable at the producer within Source. The archive assigns Sequence
 // in ingestion order. OccurredAt, not Sequence or ObservedAt, orders a timeline.
 type Event struct {
+	LegacyCaptureID string     `json:"-"`
+	AttemptSource   string     `json:"attempt_source,omitempty"`
 	Sequence        int64      `json:"sequence,omitempty"`
 	EventID         string     `json:"event_id"`
 	Source          string     `json:"source"`
@@ -205,7 +207,7 @@ func (e Event) validate(now time.Time) error {
 	if e.Kind == "cleanup_verified" && (e.RequestID == "" || e.Repository == "" || e.Server == "" || e.Pool == "" || e.Confidence != "provider") {
 		return ErrInvalid
 	}
-	for _, s := range []string{e.EventID, e.Source, e.Repository, e.Workflow, e.Revision, e.RunID, e.JobID, e.LogicalJob, e.Matrix, e.RunnerID, e.Profile, e.ProfileRevision, e.Group, e.Server, e.Pool, e.RequestID, e.Result} {
+	for _, s := range []string{e.EventID, e.Source, e.AttemptSource, e.Repository, e.Workflow, e.Revision, e.RunID, e.JobID, e.LogicalJob, e.Matrix, e.RunnerID, e.Profile, e.ProfileRevision, e.Group, e.Server, e.Pool, e.RequestID, e.Result} {
 		if !validText(s) {
 			return ErrInvalid
 		}
