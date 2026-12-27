@@ -336,20 +336,6 @@ func hostSample(host string, p admission.FleetObservation) []observations.Event 
 	return out
 }
 
-func (c *fleetCapture) watchHosts(ctx context.Context) {
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
-	for ctx.Err() == nil {
-		if err := c.collectHosts(ctx); err != nil && ctx.Err() == nil {
-			log.Print("fleet OS archive capture incomplete")
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
-}
 func (c *fleetCapture) collectHosts(parent context.Context) error {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()

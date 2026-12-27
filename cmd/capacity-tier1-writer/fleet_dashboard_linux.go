@@ -142,7 +142,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 	}
 	// Compare roles against the actual credentials loaded for each listener.
 	var monitor *adminview.IncidentMonitor
-	var dashboard *adminview.Handler
+	var workers *adminview.Workers
 	if c := cfg.FleetDashboard.Incidents; c != nil {
 		monitor, err = adminview.OpenIncidents(*c, activation.Spec.LineageID)
 		if err != nil {
@@ -208,7 +208,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 				return nil, err
 			}
 		}
-		dashboard = handler
+
 		stopReports, err := handler.ConfigureReports(cfg.FleetDashboard.Reporting, activation.Spec.LineageID)
 		if err != nil {
 			return nil, err
@@ -233,6 +233,26 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			}
 			return false
 		})
+		workers = handler.ConfigureWorkers(authority.Generation, current,
+			adminview.WorkerSpec{Name: "recovery", Owner: "Original runner owner", Enabled: d.RunnerRecovery, Interval: 15, Timeout: 75, Run: func(c context.Context) adminview.WorkerOutcome {
+				if srv.CheckRecovery(c, authority.Generation, reconciler) != nil {
+					return adminview.WorkerOutcome{Failure: "inspect_recovery_journal"}
+				}
+				return adminview.WorkerOutcome{}
+			}},
+			adminview.WorkerSpec{Name: "sizing", Owner: "Profile trial supervisor", Enabled: d.RightSizing != nil, Interval: 30, Timeout: 15, Run: func(c context.Context) adminview.WorkerOutcome {
+				if store.MonitorSizing(c, sizingInput(srv, jobs, *d.RightSizing, authority.Generation, activation.Spec.OperatorClientLeaf), "") != nil {
+					return adminview.WorkerOutcome{Failure: "trial_unavailable"}
+				}
+				return adminview.WorkerOutcome{}
+			}},
+			adminview.WorkerSpec{Name: "host-archive", Owner: "Observation publisher", Enabled: capture != nil && capture.config.HostOS, Manual: true, Interval: 60, Timeout: 5, Run: func(c context.Context) adminview.WorkerOutcome {
+				if capture.collectHosts(c) != nil {
+					return adminview.WorkerOutcome{Failure: "archive_incomplete"}
+				}
+				return adminview.WorkerOutcome{}
+			}},
+		)
 		read := readOnlyFleetDashboard(handler, token, current)
 		if writeSecret == "" {
 			return read, nil
@@ -287,6 +307,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		}
 		mux := http.NewServeMux()
 		access := &controlAccess{srv: srv, generation: authority.Generation, operator: writer.operatorLeaf, writeHash: writer.tokenHash, current: current, slots: make(chan struct{}, 4)}
+		mux.HandleFunc(workerPath, access.protect(workerPath, false, access.workerControl(workers)))
 		mux.HandleFunc(controlCapabilitiesPath, access.protect(controlCapabilitiesPath, d.TeamAccess, access.catalogue(handler)))
 		if cfg.FleetDashboard.TeamAccess {
 			mux.HandleFunc(teamPath, access.protect(teamPath, true, access.team))
@@ -347,33 +368,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 	}
 	monitorCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		if monitor != nil {
-			dashboard.WatchIncidents(monitorCtx, current)
-		}
-	}()
-	sizingDone := make(chan struct{})
-	go func() {
-		defer close(sizingDone)
-		watchSizing(monitorCtx, srv, jobs, cfg.FleetDashboard.RightSizing, authority.Generation, activation.Spec.OperatorClientLeaf, current)
-	}()
-	recoveryDone := make(chan struct{})
-	go func() {
-		defer close(recoveryDone)
-		if cfg.FleetDashboard.RunnerRecovery {
-			srv.WatchRecovery(monitorCtx, authority.Generation, reconciler)
-		}
-	}()
-	reportDone := make(chan struct{})
-	go func() { defer close(reportDone); dashboard.WatchReports(monitorCtx, current) }()
-	hostCaptureDone := make(chan struct{})
-	go func() {
-		defer close(hostCaptureDone)
-		if capture != nil && capture.config.HostOS {
-			capture.watchHosts(monitorCtx)
-		}
-	}()
+	go func() { defer close(done); workers.Run(monitorCtx) }()
 	started = true
 	return func() {
 		if archive != nil {
@@ -385,10 +380,6 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		store.EnableTeamPreferences(false)
 		cancel()
 		<-done
-		<-hostCaptureDone
-		<-reportDone
-		<-sizingDone
-		<-recoveryDone
 		closeReports()
 		stop()
 		stopFleetHistory()

@@ -158,3 +158,23 @@ func (a *controlAccess) catalogue(h *adminview.Handler) controlAction {
 		_ = json.NewEncoder(w).Encode(c)
 	}
 }
+
+const workerPath = "/admin/api/v1/worker-control"
+
+func (a *controlAccess) workerControl(workers *adminview.Workers) controlAction {
+	return func(w http.ResponseWriter, r *http.Request, leaf string) {
+		if r.Method == http.MethodPost {
+			var c adminview.WorkerChange
+			if gatewayrpc.Decode(http.MaxBytesReader(w, r.Body, 4096), &c) != nil || !a.current(r.Context()) || !workers.Change(c) {
+				w.WriteHeader(409)
+				return
+			}
+		}
+		v := workers.View(true)
+		if !a.current(r.Context()) {
+			w.WriteHeader(503)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"view": v})
+	}
+}

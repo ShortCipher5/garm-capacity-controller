@@ -1,11 +1,8 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
-	"log"
 	"net/http"
-	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
@@ -61,28 +58,5 @@ func (a *controlAccess) sizing(jobs *demandobserver.FleetJobSources, c admission
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"view": v})
-	}
-}
-
-func watchSizing(ctx context.Context, s *tier1writer.Server, jobs *demandobserver.FleetJobSources, c *admission.SizingConfig, gen uint64, leaf string, current func(context.Context) bool) {
-	if c == nil {
-		return
-	}
-	timer := time.NewTimer(0)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-timer.C:
-			call, cancel := context.WithTimeout(ctx, 15*time.Second)
-			if current(call) {
-				if e := s.Store().MonitorSizing(call, sizingInput(s, jobs, *c, gen, leaf), ""); e != nil {
-					log.Print("Profile trial supervision unavailable. Check operator authority and sizing evidence.")
-				}
-			}
-			cancel()
-			timer.Reset(30 * time.Second)
-		}
 	}
 }

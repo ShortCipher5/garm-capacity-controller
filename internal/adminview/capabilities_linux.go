@@ -111,6 +111,10 @@ func (h *Handler) Capabilities(ctx context.Context, team *admission.TeamView, op
 		return c, nil
 	}
 	f := h.features
+	c.feature("workers", "Fleet supervision", h.workers != nil)
+	if operator {
+		c.feature("worker-control", "Approved background tasks", h.workers != nil)
+	}
 	c.feature("outstanding", "Ledger access", true)
 	c.feature("timeline", "Ledger access", true)
 	c.feature("observation-review", "Archive", h.observations != nil)
@@ -201,7 +205,7 @@ func (h *Handler) Capabilities(ctx context.Context, team *admission.TeamView, op
 		c.add("reports", "Recent successful publication", "Fleet operator", state, reason, action, v.Attempt, expiry)
 	}
 	if !v.Enabled {
-		c.feature("metrics", "Reporting enabled", false)
+		c.feature("metrics", "Worker telemetry", h.workers != nil)
 	} else {
 		c.add("metrics", "Fresh report", "Fleet operator", state, reason, action, v.Attempt, c.Until)
 	}
