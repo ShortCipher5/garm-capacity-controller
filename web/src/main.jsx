@@ -543,6 +543,7 @@ export function App() {
         <Brand />
         <div className="eyebrow login-eyebrow">READ-ONLY MANAGEMENT</div>
         <h1>Connect to your ledger</h1>
+        <a href="/#team" onClick={()=>setTimeout(()=>window.location.reload(),0)}>Team certificate access</a>
         <p className="subtitle">
           Use the read token issued by your local admin service. No provider or
           Incus credentials belong here.
@@ -593,5 +594,9 @@ export function App() {
   );
 }
 if (typeof document !== "undefined") {
-  createRoot(document.getElementById("root")).render(<App />);
+  const root=createRoot(document.getElementById("root"));
+  if(window.location.hash==="#team"){
+    const Team=React.lazy(()=>import("./team.jsx"));
+    root.render(<React.Suspense fallback="Opening team access…"><Team/></React.Suspense>);
+  }else root.render(<App />);
 }

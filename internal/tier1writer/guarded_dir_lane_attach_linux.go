@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -466,4 +467,22 @@ func (s *Server) ForecastRoute(host, pool string, repo, workflow int64) bool {
 	t, ok := s.dirLaneTemplates[laneTemplateKey{host, pool}]
 	return ok && !t.RetainedOnly && t.RepositoryNumericID == repo && slices.Contains(t.AllowedWorkflowIDs, workflow) &&
 		t.Rollout != nil && t.Rollout.AuthorizeAdmission(host, repo, t.AllowedWorkflowIDs) == nil
+}
+
+// TeamRoutes exposes only currently approved workflow identifiers. No
+// registration or activation material is copied into the delegated view.
+func (s *Server) TeamRoutes() admission.TeamRoutes {
+	suspended := s.SuspendedDirPools()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := admission.TeamRoutes{}
+	for k, t := range s.dirLaneTemplates {
+		if suspended[k.pool] || t.RetainedOnly || t.Rollout == nil || t.Rollout.AuthorizeAdmission(k.host, t.RepositoryNumericID, t.AllowedWorkflowIDs) != nil {
+			continue
+		}
+		for _, id := range t.AllowedWorkflowIDs {
+			out[k.pool] = append(out[k.pool], strconv.FormatInt(id, 10))
+		}
+	}
+	return out
 }

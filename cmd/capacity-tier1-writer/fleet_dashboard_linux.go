@@ -26,6 +26,7 @@ import (
 )
 
 type writerFleetDashboardConfig struct {
+	TeamAccess                 bool                           `json:"team_access,omitempty"`
 	Reporting                  *adminview.ReportingConfig     `json:"reporting,omitempty"`
 	CertificateHealth          *certhealth.Reader             `json:"certificate_health,omitempty"`
 	Capture                    *fleetCaptureConfig            `json:"capture_observations,omitempty"`
@@ -97,6 +98,9 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		}
 		defer clear(jobToken)
 		snapshot = usage.snapshot
+	}
+	if cfg.FleetDashboard.TeamAccess && cfg.FleetDashboard.WriteToken == "" {
+		return nil, errConfig
 	}
 	if cfg.FleetDashboard.WriteToken != "" {
 		if !filepath.IsAbs(cfg.FleetDashboard.WriteToken) {
@@ -270,6 +274,10 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			stopEnrollment = manager.Close
 		}
 		mux := http.NewServeMux()
+		access := &controlAccess{srv: srv, generation: authority.Generation, operator: writer.operatorLeaf, writeHash: writer.tokenHash, current: current, slots: make(chan struct{}, 4)}
+		if cfg.FleetDashboard.TeamAccess {
+			mux.HandleFunc(teamPath, access.protect(teamPath, true, access.team))
+		}
 		mux.Handle("/admin/api/v1/fleet-policy", writer)
 		mux.Handle("/admin/api/v1/fleet-policy/receipts/", writer)
 		if monitor != nil {
@@ -278,6 +286,18 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			mux.Handle("/admin/api/v1/incident-action", writer)
 		}
 		mux.Handle("/", read)
+		if cfg.FleetDashboard.TeamAccess {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// A delegated connection cannot mix the legacy fleet bearer with
+				// its scoped certificate to select a different report or export.
+				if strings.HasPrefix(r.URL.Path, "/admin/") && r.URL.Path != teamPath && r.TLS != nil && len(r.TLS.PeerCertificates) > 0 && tier1writer.LeafFingerprint(r.TLS.PeerCertificates[0]) != access.operator {
+					w.Header().Set("Cache-Control", "no-store")
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				mux.ServeHTTP(w, r)
+			}), nil
+		}
 		return mux, nil
 	}
 	commissioned := cfg.GuardedDirRollout != nil && cfg.GuardedDirRollout.CommissionedLiveReady()
@@ -293,6 +313,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		stopHistory()
 		return nil, err
 	}
+	store.EnableTeamPreferences(cfg.FleetDashboard.TeamAccess)
 	close(historyReady)
 	stopFleetHistory, err := hostmetrics.StartFleetObservationsWithRoster(ctx, cfg.FleetDashboard.HostObservations, store, authority.Generation, func(event string) { log.Print(event) }, cfg.FleetDashboard.hostRoster(authority.Generation))
 	if err != nil {
@@ -326,6 +347,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		if capture != nil {
 			defer capture.archive.Close()
 		}
+		store.EnableTeamPreferences(false)
 		cancel()
 		<-done
 		<-hostCaptureDone

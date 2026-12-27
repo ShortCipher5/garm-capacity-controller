@@ -99,6 +99,21 @@ func SelectReviewedLane(view tier1writer.PlanningStateResponse, obs garmapi.Dema
 			pool.MaxRunners = min(pool.MaxRunners, ceiling)
 		}
 	}
+	if len(state.WorkflowChoices) > 0 {
+		byWorkflow := map[[2]string]string{}
+		for _, m := range state.WorkflowChoices {
+			if m.Until > now.Unix() {
+				byWorkflow[[2]string{m.Repository, m.Workflow}] = m.Pool
+			}
+		}
+		opt.Preferred = map[string]string{}
+		for _, j := range obs.Jobs {
+			id := queuedKey(j)
+			if pool := byWorkflow[[2]string{j.RepositoryID, strconv.FormatInt(definitions[id], 10)}]; pool != "" && slices.Contains(j.CandidatePoolIDs, pool) {
+				opt.Preferred[id] = pool
+			}
+		}
+	}
 	if targets := policy.Targets; targets != nil && targets.Promote {
 		opt.Service = map[[2]string]capacitybroker.ServiceRank{}
 		edges := 0
