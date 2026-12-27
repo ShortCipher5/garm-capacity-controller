@@ -468,3 +468,31 @@ func (s *SQLiteStore) ReviewFleet(ctx context.Context, leaf string, edit FleetEd
 	}
 	return diff, nil
 }
+
+// SearchReviewedPolicies projects revision identifiers only. Private policy
+// documents and operator fingerprints stay on the management surface.
+func (s *SQLiteStore) SearchReviewedPolicies(ctx context.Context) ([]FleetVersion, error) {
+	var versions []FleetVersion
+	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+		if _, _, e := s.loadActiveTier1ActivationAndAuthorityTx(tx, true); e != nil {
+			return e
+		}
+		if exists, e := operatorJournal.check(tx, false); e != nil || !exists {
+			return e
+		}
+		rows, e := tx.QueryContext(ctx, "SELECT operation,recorded_at,subject FROM operator_journal JOIN audit ON sequence=seq WHERE operator_journal.kind='fleet_document' AND audit.kind=operator_journal.kind AND request_key=operation ORDER BY seq DESC LIMIT 501")
+		if e != nil {
+			return e
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var v FleetVersion
+			if rows.Scan(&v.Operation, &v.At, &v.Review) != nil || !nonZeroDigest(v.Review) {
+				return ErrDenied
+			}
+			versions = append(versions, v)
+		}
+		return rows.Err()
+	})
+	return versions, err
+}

@@ -1,0 +1,10 @@
+.palette{width:min(44rem,92vw);max-height:90dvh;overflow:auto;border:1px solid #64748b;border-radius:1rem;background:Canvas;color:CanvasText;overflow-wrap:anywhere;padding:1rem;box-sizing:border-box}
+.palette::backdrop{background:#0f172a88}
+.palette header,.palette footer{display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap}
+.palette input{width:100%;box-sizing:border-box}
+.palette [role=listbox]{max-height:35dvh;overflow:auto;margin-block:.75rem}
+.palette [role=option],.palette article{padding:.75rem;border-block-end:1px solid #64748b55}
+.palette [role=option]{cursor:pointer}
+.palette [aria-selected=true]{outline:2px solid #3985dc;outline-offset:-2px;background:#3985dc22}
+.palette [role=option]:hover{background:#64748b22}
+.palette button,.palette select{min-height:44px}

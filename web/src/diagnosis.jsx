@@ -78,6 +78,11 @@ export function TeamWaiting({role}){
       status("");
     }catch{if(!c.signal.aborted){show(null);status("Queue unavailable. Refresh access and job evidence.")}}
   }
+  useEffect(()=>{
+    const jump=e=>{origin.current=e.detail.origin;load(e.detail.key)};
+    window.addEventListener("team-job",jump);
+    return ()=>window.removeEventListener("team-job",jump)
+  },[]);
   if(!["developer","repository_admin"].includes(role))return null;
   return <section><h2>Waiting jobs</h2>
     <button onClick={()=>load()}>Read repository queue</button>

@@ -1,3 +1,4 @@
+import {Find} from "./find.jsx";
 import {WorkflowReview} from "./workflow-review.jsx";
 import {Triage} from "./shift.jsx";
 import {FairStatus} from "./fair-use.jsx";
@@ -136,6 +137,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
           <span>
             Fleet <b>/</b> Capacity and activity
           </span>
+          {readReport&&data.fleet_console&&!monitor.interrupted&&<Find key={data.fleet_policy_generation} read={readReport}/>}
           <button className="quiet" onClick={disconnect}>
             Disconnect
           </button>
