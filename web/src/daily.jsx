@@ -7,6 +7,7 @@ import {FleetViews,matchesRoute} from "./fleet-views.jsx";
 import {PrivatePlan} from "./private-plan.jsx";
 import {Incidents,Pressure,JobEvidenceLink} from "./operations.jsx";
 import React,{useEffect,useRef,useState} from "react";
+import {JobForecast,ForecastReview} from "./forecast.jsx";
 import {elapsed,forecast,matchWait,readings,routes} from "./operations.js";
 import {hostPauseReasons} from "./lifecycle.js";
 import {describeWait} from "./operator-overview.jsx";
@@ -260,10 +261,12 @@ export function Daily({scopes,onHandoff,readRepositoryLifecycle,readHostLifecycl
       <article className="daily-card" id="daily-jobs" tabIndex={-1}>
         <div className="daily-title"><h2>{phase==="queued"?"Waiting for runners":"Running jobs"}</h2>
           <select aria-label="Job phase" value={phase} onChange={e=>setPhase(e.target.value)}><option value="queued">Queued</option><option value="running">Running</option></select></div>
+        {phase==="queued"&&<ForecastReview/>}
         {!shown.length&&<p>{activity?"None reported in this observation. Other jobs may exist.":"No current job observation."} <a href="#jobs">Inspect job timing</a></p>}
         <div className="job-list">{shown.map(j=>{
           const decisions=matchWait(j,waits,jobs);
           return <div key={JSON.stringify(jobKey(j))}><strong>Job {j.job} · {elapsed(j.span)}</strong><small>{j.source} · repo {j.repo} / workflow {j.workflow} · run {j.run} #{j.attempt}</small>
+            {phase==="queued"&&<JobForecast identity={j}/>}
             {phase==="queued"&&review&&<button type="button" className="quiet" onClick={e=>review.investigate(j,e.currentTarget)}>Investigate job {j.job}</button>}
             {phase==="queued"&&data.observations_available&&<a href="#observation-review" onClick={()=>window.dispatchEvent(new CustomEvent("review-observations",{detail:{repository:j.repo,job_id:j.job,workflow:j.workflow,run_id:j.run,attempt:j.attempt}}))}>Review scheduling evidence for job {j.job}</a>}
             {phase==="queued"&&(!decisions.length?<p>Cause unverified. <a href="#scaling-limits">Check workflow authorization, pool availability and priority.</a></p>:

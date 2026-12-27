@@ -13,3 +13,13 @@ Use the authenticated operator TLS listener for GET `/admin/api/v1/reports` (JSO
 * `waiting_jobs` and `queue_partial` are gauges for the observed subset. A missing or expired reading yields `queue_available 0` and suppresses these gauges. No zero sample is synthesized.
 
 The worker never provisions, drains or releases anything. Its history is disposable for control-plane recovery. Do not use a report as a ledger backup or evidence of resource absence.
+
+## Queue start windows
+
+Enable reporting alongside the approved DIR job history reader and the stock lane decision archive. A 30 second interval is useful when decisions have short leases. Read job timing in **Queue**. Open **Start estimates and accuracy** to refresh the published view, also available at authenticated GET `/admin/api/v1/forecasts`. Individual queued job details show the same estimate. The job-only listener cannot read fleet reports.
+
+The range is additional seconds at the stated observation time. An observed lower bound on elapsed waiting remains a lower bound. One commissioned, unsuspended host and pool must match a current stock decision, approved source, repository, workflow and ledger policy. Unknown route evidence, inventory, retirement, competing work or incomplete history can withhold an estimate. New placements still need full live revalidation and atomic admission.
+
+The worker models two schedules with empirical low and high durations. It uses at least three distinct successful run attempts on the same host, workflow and profile revision with a known lane reservation, execution and release. Higher confidence requires ten and at least 80 percent coverage. The range is descriptive and has no guaranteed coverage. Running jobs consume capacity until their projected remaining runtime and retirement elapse. Overdue or unmatched originals stay charged. An outstanding preparation uses its own observed duration history. Jobs aged at least 30 minutes take precedence, followed by priority and weighted runner share. The model applies fleet, host, group, profile, repository, pool and lane limits, with a 24 hour horizon. The two schedules are detached copies.
+
+The first supported forecast per exact attempt and job is retained in the private `forecasts.v1.json` file, up to 4096 pairs and 4 MiB. Accuracy groups by source, repository, workflow, profile and revision. The numerator counts actual starts inside the interval. Mean absolute error compares the interval midpoint to the observed start. Skipped, cancelled without an observed start, inconsistent or still unobserved after a day count as censored. Late verified starts can resolve censored records. Pending and censored observations stay out of completed accuracy.

@@ -35,9 +35,10 @@ type reportHistory struct {
 	Samples []reportSample `json:"samples"`
 }
 type reportStatus struct {
-	Attempt time.Time     `json:"attempt,omitzero"`
-	Error   string        `json:"error,omitempty"`
-	History reportHistory `json:"-"`
+	Forecasts forecastView
+	Attempt   time.Time     `json:"attempt,omitzero"`
+	Error     string        `json:"error,omitempty"`
+	History   reportHistory `json:"-"`
 }
 type reportWorker struct {
 	config ReportingConfig
@@ -188,6 +189,7 @@ func (h *Handler) runReport(ctx context.Context, current func(context.Context) b
 		return
 	}
 	next.History, next.Error = retained, ""
+	next.Forecasts = h.buildForecasts(ctx, feed, current)
 }
 
 // Run one bounded analysis at a time. Missed intervals are coalesced and

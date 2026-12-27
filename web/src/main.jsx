@@ -12,6 +12,7 @@ import {MixPrefillProvider} from "./mix-prefill-context.jsx";
 import { PoolMappings } from "./broker-profiles.jsx";
 import { AllocatorStatus } from "./allocator-status.jsx";
 import { StockApplyControllerView } from "./stock-apply-view.jsx";
+import {ForecastProvider} from "./forecast.jsx";
 import {TraceContext} from "./trace-link.jsx";
 import { Lifecycle } from "./lifecycle.jsx";
 import { CapacityStates } from "./capacity-states.jsx";
@@ -124,6 +125,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         </div>
       </aside>
       <WorkflowReview revision={data.policy_revision}>
+      <ForecastProvider read={readReport} observed={currentActivity?.observed_at} revision={data.policy_revision}>
       <TraceContext.Provider value={readReport ? (query,origin)=>setTrace({query,origin}) : null}>
       <main id="overview">
         <div className="topline">
@@ -344,6 +346,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         </footer>
       </main>
       </TraceContext.Provider>
+      </ForecastProvider>
       </WorkflowReview>
       </RepositorySelection>
     </MixPrefillProvider>

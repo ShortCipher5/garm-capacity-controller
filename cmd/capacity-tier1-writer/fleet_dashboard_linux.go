@@ -12,6 +12,7 @@ import (
 	"log"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
@@ -202,6 +203,20 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		}
 		handler.SetIncidents(monitor)
 		handler.SetObservations(archive)
+		handler.SetForecastRoute(func(source, repository, workflow string, scope admission.FleetScopeRow) bool {
+			reader := jobs.HistoryReader()
+			if reader == nil || !reader.LifetimeActive() || reader.SourceID() != source {
+				return false
+			}
+			repo, _ := strconv.ParseInt(repository, 10, 64)
+			wf, _ := strconv.ParseInt(workflow, 10, 64)
+			for _, r := range reader.Repositories() {
+				if r.GitHubID == repo && r.GarmID == scope.RepositoryID {
+					return srv.ForecastRoute(scope.Host, scope.PoolID, repo, wf)
+				}
+			}
+			return false
+		})
 		read := readOnlyFleetDashboard(handler, token, current)
 		if writeSecret == "" {
 			return read, nil

@@ -1,6 +1,7 @@
 import {PersonalView} from "./personal-view.jsx";
 import {activeRows} from "./operations.js";
 import {Comparisons} from "./comparisons.jsx";
+import {JobForecast} from "./forecast.jsx";
 import {TraceLink} from "./trace-link.jsx";
 import React, {useEffect, useId, useRef, useState} from "react";
 import {ciAttemptKey, ciHealthExpiry, ciHealthLease, ciHealthLeaseRemaining, ciHistoryLease, ciRetainedUsageLease, ciUsageLease, ciUsageExpiry, ciJobKey, ciStepKey, qualifiedCIJobURL, qualifiedCIRunURL, validateCIHealthSnapshot} from "./ci-health-client.js";
@@ -89,6 +90,7 @@ function JobRow({attempt, job, jobId, stepId, openJob, showUsage, retained}) {
         <TraceLink query={{source:attempt.source,repository:attempt.repository_id,workflow:attempt.workflow_id,run:attempt.run_id,attempt:attempt.attempt,job:job.id}}/>
         {job.job_link_handle && openJob && <button type="button" onClick={() => openJob(attempt, job)}>Open exact job on GitHub</button>}
       </div>
+      {job.status==="queued"&&<JobForecast identity={{source:attempt.source,repo:attempt.repository_id,workflow:attempt.workflow_id,run:attempt.run_id,attempt:attempt.attempt,job:job.id}}/>}
       <dl className="ci-health-facts">
         <StatusObserved at={job.status_observed_at} />
         <div><dt>Result</dt><dd><Result conclusion={job.conclusion} /></dd></div>
