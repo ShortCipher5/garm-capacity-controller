@@ -4,7 +4,8 @@
 
 This is the source reconciliation for #993 and the operator readback for
 #950 and #994. The earlier fixture results below belong to the cited
-revisions. No new test, host observation or hosted result is claimed.
+revisions. The [paired writer and console observations](writer-reconnect.md)
+use a single later build. No installed host or hosted result is claimed.
 
 | Revision | Evidence examined | What it establishes |
 | --- | --- | --- |
@@ -101,12 +102,10 @@ current view only. Changed version hashes across the upgrade require
 review even if the underlying runner did not change. A missing request
 from either window remains unresolved.
 
-**Still open under #950 and #994.** These display observations are separate
-from the historical writer exercise. Pair the writer journal, charged totals,
-queue and console on the same build immediately before and after each actual
-restart. Record the host allocation count, physical starts, seal, single
-release and first permitted reuse. The automated writer fixture was skipped.
-No installed run or new writer replay is claimed.
+The [subsequent manual walkthrough](writer-reconnect.md) pairs the writer
+journal, charged totals, queue and console across fresh writer processes.
+It records allocation and start evidence, the journal seal, single release
+and first permitted reuse for #950 and #994.
 
 ## Quiet periods and retries
 
