@@ -1,3 +1,4 @@
+import {PlanningReport} from "./planning-report.jsx";
 import {TargetReport} from "./queue-targets.jsx";
 import React,{useEffect,useRef,useState} from "react";
 
@@ -30,6 +31,7 @@ export function Reporting({read}){
       <p>At read time · {report.fresh?"fresh":"stale or unavailable"} · last attempt {stamp(report.attempt)} ·
         lag {report.lag_seconds==null?"unknown":report.lag_seconds+" s"} · interval {report.interval_seconds} s</p>
       {report.error&&<p role="alert">Last attempt failed · {report.error.replaceAll("_"," ")}</p>}
+      <PlanningReport history={report.planning} error={report.planning_error}/>
       <p>History shows recorded samples. Admitted counts durable lane reservations. Refusals cover up to 128 distinct retained requests in the previous day. Queue counts cover the approved observation subset. A dash means unavailable.</p>
       <div className="table-wrap"><table>
         <thead><tr><th>Sample</th><th>Admitted to date</th><th>Refused</th><th>Charged slots</th><th>Held</th><th>Recovery candidates</th><th>Waiting</th><th>Queue read</th></tr></thead>

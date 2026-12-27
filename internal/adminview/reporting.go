@@ -18,10 +18,11 @@ import (
 )
 
 type ReportingConfig struct {
-	Directory string `json:"directory"`
-	Interval  int    `json:"interval_seconds"`
-	Timeout   int    `json:"timeout_seconds"`
-	Retain    int    `json:"retain"`
+	Planning  *PlanningConfig `json:"planning,omitempty"`
+	Directory string          `json:"directory"`
+	Interval  int             `json:"interval_seconds"`
+	Timeout   int             `json:"timeout_seconds"`
+	Retain    int             `json:"retain"`
 }
 type reportSample struct {
 	Ledger  admission.ReportingSample `json:"ledger"`
@@ -35,11 +36,14 @@ type reportHistory struct {
 	Samples []reportSample `json:"samples"`
 }
 type reportStatus struct {
-	Targets   targetView
-	Forecasts forecastView
-	Attempt   time.Time     `json:"attempt,omitzero"`
-	Error     string        `json:"error,omitempty"`
-	History   reportHistory `json:"-"`
+	Arrivals      []planningArrival
+	Planning      []investmentReport
+	PlanningError string
+	Targets       targetView
+	Forecasts     forecastView
+	Attempt       time.Time     `json:"attempt,omitzero"`
+	Error         string        `json:"error,omitempty"`
+	History       reportHistory `json:"-"`
 }
 type reportWorker struct {
 	config ReportingConfig
@@ -47,13 +51,15 @@ type reportWorker struct {
 	dir    *os.File
 }
 type reportView struct {
-	Enabled  bool           `json:"enabled"`
-	Attempt  time.Time      `json:"attempt,omitzero"`
-	Error    string         `json:"error,omitempty"`
-	Fresh    bool           `json:"fresh"`
-	Interval int            `json:"interval_seconds"`
-	Lag      *int64         `json:"lag_seconds,omitempty"`
-	History  []reportSample `json:"history"`
+	Planning      []investmentReport `json:"planning,omitempty"`
+	PlanningError string             `json:"planning_error,omitempty"`
+	Enabled       bool               `json:"enabled"`
+	Attempt       time.Time          `json:"attempt,omitzero"`
+	Error         string             `json:"error,omitempty"`
+	Fresh         bool               `json:"fresh"`
+	Interval      int                `json:"interval_seconds"`
+	Lag           *int64             `json:"lag_seconds,omitempty"`
+	History       []reportSample     `json:"history"`
 }
 type reportTiming struct {
 	State    string            `json:"state"`
@@ -70,7 +76,7 @@ func (h *Handler) ConfigureReports(c *ReportingConfig, lineage string) (func(), 
 	if c == nil {
 		return noop, nil
 	}
-	if h.reports != nil || !filepath.IsAbs(c.Directory) || filepath.Clean(c.Directory) != c.Directory || lineage == "" || c.Interval < 30 || c.Interval > 86400 || c.Timeout < 1 || c.Timeout >= c.Interval || c.Timeout > 60 || c.Retain < 1 || c.Retain > 512 {
+	if !c.Planning.valid() || h.reports != nil || !filepath.IsAbs(c.Directory) || filepath.Clean(c.Directory) != c.Directory || lineage == "" || c.Interval < 30 || c.Interval > 86400 || c.Timeout < 1 || c.Timeout >= c.Interval || c.Timeout > 60 || c.Retain < 1 || c.Retain > 512 {
 		return noop, ErrConfiguration
 	}
 	info, err := os.Lstat(c.Directory)
@@ -108,6 +114,16 @@ func (h *Handler) ConfigureReports(c *ReportingConfig, lineage string) (func(), 
 		state.Error = "awaiting_refresh"
 	}
 	worker := &reportWorker{config: *c, dir: dir}
+	if c.Planning != nil {
+		book, e := worker.loadInvestments(site)
+		if e != nil {
+			closeDir()
+			return noop, e
+		}
+		state.Arrivals = book.Arrivals
+		state.Planning = book.Reports
+		state.PlanningError = "Awaiting planning refresh"
+	}
 	worker.state.Store(&state)
 	h.reports = worker
 	return closeDir, nil
@@ -192,6 +208,7 @@ func (h *Handler) runReport(ctx context.Context, current func(context.Context) b
 	next.History, next.Error = retained, ""
 	next.Targets = targetView{}
 	next.Forecasts = h.buildForecasts(ctx, feed, current, &next.Targets)
+	h.runInvestment(ctx, feed, current, &next)
 }
 
 // Run one bounded analysis at a time. Missed intervals are coalesced and
@@ -223,7 +240,7 @@ func (h *Handler) reportingView(now time.Time) reportView {
 		return reportView{History: []reportSample{}}
 	}
 	state := w.state.Load()
-	v := reportView{Enabled: true, Attempt: state.Attempt, Interval: w.config.Interval, Error: state.Error, History: state.History.Samples}
+	v := reportView{Planning: state.Planning, PlanningError: state.PlanningError, Enabled: true, Attempt: state.Attempt, Interval: w.config.Interval, Error: state.Error, History: state.History.Samples}
 	if len(v.History) > 0 {
 		age := now.Sub(v.History[len(v.History)-1].Ledger.At)
 		if age >= 0 {
@@ -232,6 +249,13 @@ func (h *Handler) reportingView(now time.Time) reportView {
 			v.Fresh = v.Error == "" && age < time.Duration(w.config.Interval+w.config.Timeout)*time.Second
 		} else {
 			v.Error = "clock_regressed"
+		}
+	}
+	if len(v.Planning) > 0 {
+		v.Planning = append([]investmentReport(nil), v.Planning...)
+		last := &v.Planning[len(v.Planning)-1]
+		if !v.Fresh || v.PlanningError != "" || !last.Inputs.Expires.After(now) || now.Sub(last.At) > time.Duration(w.config.Interval+w.config.Timeout)*time.Second {
+			last.Decision = "Historical report only. Refresh demand and price evidence before making decisions."
 		}
 	}
 	return v
