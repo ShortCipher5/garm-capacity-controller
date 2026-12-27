@@ -21,6 +21,22 @@ The guarded candidate targets stock GARM v0.2.2, Debian 13 / Linux 6.12 and Incu
 - [Fleet console and disposable installation, upgrade and rollback](deploy/guarded-dir/OPERATOR_RUNBOOK.md#fleet-console-and-disposable-upgrade)
 - [Product acceptance checklist](https://github.com/ShortCipher5/garm-capacity-controller/issues/919)
 
+## Fleet operator guides
+
+| Task | Guide |
+| --- | --- |
+| Investigate retained capacity or trace a job | [Outstanding allocations and operation history](docs/outstanding-allocations.md) |
+| Check role coverage and renewal readiness | [Signed certificate coverage](docs/dormant-dir-renewal.md#optional-signed-certificate-coverage) |
+| Review start windows, pressure and investment scenarios | [Scheduled reports and operational metrics](docs/operational-reporting.md) |
+| Evaluate scheduling changes | [Placement comparisons](docs/placement-strategies.md) and [queue service targets](docs/queue-targets.md) |
+| Review and authorize changes | [Scoped team access](docs/team-access.md) and [fleet policy as code](docs/fleet-documents.md) |
+| Resume an interrupted retirement | [Original runner recovery](docs/runner-recovery.md) |
+| Compare smaller runner sizes | [Bounded profile trials](docs/profile-trials.md) |
+| Prepare a host for maintenance | [Drain, verify and return](docs/maintenance.md) |
+| Understand refresh and stale data | [Console loading and refresh](docs/console-loading.md) |
+
+The [fleet upgrade tracker](https://github.com/ShortCipher5/garm-capacity-controller/issues/1037) records implementation status. Maintenance can remain blocked on an idle registration. The supported stock interface cannot prove that the runner is still idle at removal time. Admission stays paused until a separately authorized change.
+
 ## Why this is needed
 
 Repository pools can each have a sensible `max_runners` while their combined demand exceeds the CPU, RAM or runner budget of a shared host. Updating maxima periodically is not atomic enforcement: two pools can provision between updates, and existing idle runners can accept jobs without provisioning anything new.
