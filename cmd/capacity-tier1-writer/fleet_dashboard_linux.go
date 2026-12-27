@@ -382,7 +382,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		}
 		mux.HandleFunc(recoveryPath, access.protect(recoveryPath, false, access.recovery(cfg.FleetDashboard.RunnerRecovery)))
 		if cfg.FleetDashboard.PolicyDocuments {
-			mux.HandleFunc(documentPath, access.protect(documentPath, false, access.documents(monitor != nil)))
+			mux.HandleFunc(documentPath, access.protect(documentPath, false, access.documents(monitor != nil, handler)))
 		}
 		mux.Handle("/admin/api/v1/fleet-policy", writer)
 		mux.Handle("/admin/api/v1/fleet-policy/receipts/", writer)

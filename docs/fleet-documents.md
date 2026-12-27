@@ -27,3 +27,69 @@ Build `./cmd/capacity-policy` with the same toolchain as the writer. Use an owne
 4. To roll back, run `-before OPERATION rollback` to generate a new plan for the configuration immediately preceding that operation. Review all intervening changes. Apply the new plan normally. No ledger state, charges or credentials are restored.
 
 Dry runs execute validation and the proposed writes in an immediate transaction that always rolls back. Apply commits the document history, audit and management changes together after exact readback. A rejected change leaves no partial ledger edits. If a response is lost, inspect status for the original operation before attempting another change. Startup and subsequent reads use the committed journal. Out-of-band changes appear as drift and require a new comparison. Never reapply automatically after an uncertain outcome.
+
+## Workload impact
+
+Use **Validate and compare** or `capacity-policy diff` with the private
+options above. The response contains `diff` and `impact`. The latter
+has an input digest, ledger fingerprint, result digest, site revision,
+observation and expiry times. Save a dry run for application. Send the
+returned `diff.impact` pin with the review digest. The CLI compares the
+entire impact as well as the canonical document. The writer recomputes
+the comparison, then checks the ledger fingerprint and expiry under the
+immediate transaction. A changed charge, authority, policy, eligibility,
+feed or elapsed review window requires review again. Old unpinned reviews
+must be regenerated. The maximum window is two minutes and earlier source
+or model expiry wins. No preview creates a reservation. Normal admission
+checks remain independent.
+
+The recorded model replays up to 64 unique attempts, with a seven-day
+arrival horizon. Job keys are truncated digests. Current workload rights
+and exact host and pool routes constrain the history. Jobs without usable
+times, mappings or observed releases cannot contribute invented durations.
+Live queued and incomplete observations stay censored. Unknown, cancelled,
+unserved, ineligible and omitted work stay separate. Each displayed row
+contributes exactly once to each side. Lower bounds remain visible and
+do not enter exact percentiles. Compare served counts on the same trace,
+maximum wait misses and individual waits over the p95 target. The latter
+is a tail count, not proof of a percentile breach. Cost uses unexpired
+placement estimates in millionths and is withheld for an incomplete priced
+set. Reverse view exchanges the two projections, preserving both sets of
+displacements. To revert a committed document create a new rollback review.
+
+This is a conservative queue model. Existing charges stay fixed even if a
+recorded job has since finished. Only modelled arrivals retire in simulated
+time. Runtime, setup and cleanup are held constant. A different profile
+can change eligibility and fit. It does not predict faster execution.
+Group and repository shares, starvation, service promotion, route preference
+and host fit are evaluated on the frozen eligibility set. Sole-fit
+preservation approximates loss by counting competing single-route jobs on
+the destination host. There is no prediction of future inventory, external
+runner acquisition, idle supply, preemption or team preference changes.
+A broker revision may invalidate temporary caps. An unavailable feed
+means unknown workload impact even if configuration validation succeeds.
+
+### Detached scenarios
+
+Use `-scenario` with `diff` only or enter a scenario in the document
+editor. The optional `profile_by_pool` map assigns existing pool IDs to
+desired catalogue names for simulation only. Omit jobs to retain recorded
+arrivals. Supplying jobs replaces that entire trace and marks it synthetic.
+Each entry needs a unique key, repository, workflow, profile, allowed
+pool IDs in routes, arrival, setup and duration in seconds and a status of
+ready, cancelled, censored, unknown or unserved. Use lower_bound for
+observed minima. Only commissioned pool ownership is accepted. Synthetic
+eligibility is an assumption, never permission. Clear the scenario and
+review again for application.
+
+For a synthetic trace take two repositories A and B with one equivalent
+lane each on one host with a single free slot. Both arrive at second zero,
+with zero setup and 60 seconds duration. A wins the initial tie. Add a
+cancelled and a censored observation. With equal service priority and
+group, raising B's repository priority moves B from 60 to zero seconds
+and displaces A by 60. Raising A's cap alone leaves the host bottleneck
+unchanged. Remapping A's only lane to an incompatible profile leaves
+A ineligible and B served. The first two passes count two served, one
+cancelled and one censored. The last counts one served, one ineligible,
+one cancelled and one censored. Changing a real charge after review
+invalidates the pin. None of these examples represents an installed run.

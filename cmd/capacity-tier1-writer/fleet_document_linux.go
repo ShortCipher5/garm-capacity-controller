@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
 	"net/http"
 	"strings"
 
@@ -12,7 +13,7 @@ import (
 
 const documentPath = "/admin/api/v1/fleet-document"
 
-func (a *controlAccess) documents(monitor bool) controlAction {
+func (a *controlAccess) documents(monitor bool, h *adminview.Handler) controlAction {
 	return func(w http.ResponseWriter, r *http.Request, leaf string) {
 		store := a.srv.Store()
 		if r.Method == http.MethodGet {
@@ -30,7 +31,27 @@ func (a *controlAccess) documents(monitor bool) controlAction {
 			w.WriteHeader(400)
 			return
 		}
-		diff, err := store.ReviewFleet(r.Context(), leaf, edit, desired, a.srv.TeamRoutes(), monitor)
+		preview := edit
+		preview.Impact = nil
+		preview.Review = ""
+		diff, err := store.ReviewFleet(r.Context(), leaf, preview, desired, a.srv.TeamRoutes(), monitor)
+		var impact admission.Impact
+		if err == nil {
+			impact, err = h.CompareFleet(r.Context(), edit, diff)
+			if err == nil {
+				diff.BindImpact(impact.Pin)
+				if !a.current(r.Context()) {
+					err = admission.ErrBrokerConflict
+				}
+				if edit.Review != "" && err == nil {
+					if edit.Review != diff.Review || edit.Impact == nil || edit.Scenario != nil {
+						err = admission.ErrBrokerConflict
+					} else {
+						diff, err = store.ReviewFleet(r.Context(), leaf, edit, desired, a.srv.TeamRoutes(), monitor)
+					}
+				}
+			}
+		}
 		if err != nil {
 			switch {
 			case errors.Is(err, admission.ErrUncertain):
@@ -42,6 +63,6 @@ func (a *controlAccess) documents(monitor bool) controlAction {
 			}
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"diff": diff, "committed": edit.Review != "", "operation": edit.Operation})
+		_ = json.NewEncoder(w).Encode(map[string]any{"impact": impact, "diff": diff, "committed": edit.Review != "", "operation": edit.Operation})
 	}
 }
