@@ -172,6 +172,10 @@ func (s *SQLiteStore) replaceBrokerPolicy(ctx context.Context, p BrokerPolicy, c
 }
 
 func (s *SQLiteStore) replaceBrokerPolicyTx(ctx context.Context, tx *sql.Tx, p BrokerPolicy, commissionedRepos []string, management bool, activation *Tier1ActivationSpec) error {
+	return s.replaceBrokerDocumentTx(ctx, tx, p, commissionedRepos, management, activation, false)
+}
+
+func (s *SQLiteStore) replaceBrokerDocumentTx(ctx context.Context, tx *sql.Tx, p BrokerPolicy, commissionedRepos []string, management bool, activation *Tier1ActivationSpec, complete bool) error {
 	if p.Revision >= 9007199254740990 {
 		return ErrDenied
 	}
@@ -185,10 +189,10 @@ func (s *SQLiteStore) replaceBrokerPolicyTx(ctx context.Context, tx *sql.Tx, p B
 	if p.Placement == "" {
 		p.Placement = old.Placement
 	}
-	if p.Targets == nil {
+	if p.Targets == nil && !complete {
 		p.Targets = old.Targets
 	}
-	if p.Model == nil {
+	if p.Model == nil && !complete {
 		p.Model = old.Model
 	}
 	// Legacy clients omit groups; they cannot silently clear group constraints.
@@ -203,7 +207,7 @@ func (s *SQLiteStore) replaceBrokerPolicyTx(ctx context.Context, tx *sql.Tx, p B
 		}
 		groups := slices.Clone(p.Groups)
 		for i := range groups {
-			if groups[i].ProfileLimits == nil {
+			if groups[i].ProfileLimits == nil && !complete {
 				groups[i].ProfileLimits = previousLimits[groups[i].ID]
 			}
 		}

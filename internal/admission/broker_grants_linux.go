@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
+	"slices"
 	"time"
 )
 
@@ -401,6 +403,19 @@ func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Prof
 					v.WorkflowChoices, err = policy.mappings(tx, act.Spec, auth.Generation, s.now())
 					if err != nil {
 						return err
+					}
+				}
+			}
+			if s.ActiveTier1WriterBound() {
+				document, _, err := fleetRecord(tx, "")
+				if err != nil {
+					return err
+				}
+				// Explicit operator policy wins over a delegated tie-break.
+				for _, repo := range slices.Sorted(maps.Keys(document.After.Workflows)) {
+					routes := document.After.Workflows[repo]
+					for _, wf := range slices.Sorted(maps.Keys(routes)) {
+						v.WorkflowChoices = append(v.WorkflowChoices, WorkflowChoice{Repository: repo, Workflow: wf, Pool: routes[wf]})
 					}
 				}
 			}

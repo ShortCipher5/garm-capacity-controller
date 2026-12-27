@@ -102,7 +102,7 @@ func SelectReviewedLane(view tier1writer.PlanningStateResponse, obs garmapi.Dema
 	if len(state.WorkflowChoices) > 0 {
 		byWorkflow := map[[2]string]string{}
 		for _, m := range state.WorkflowChoices {
-			if m.Until > now.Unix() {
+			if m.Until == 0 || m.Until > now.Unix() {
 				byWorkflow[[2]string{m.Repository, m.Workflow}] = m.Pool
 			}
 		}
