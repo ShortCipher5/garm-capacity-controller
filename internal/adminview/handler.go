@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/certhealth"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/delivery"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeassembly"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeassettransfer"
@@ -120,6 +121,7 @@ type Overview struct {
 	Events                       []Event                 `json:"events"`
 }
 type Handler struct {
+	delivery                    *delivery.Service
 	diagnosticMu                sync.Mutex
 	previews                    []diagnosticPreview
 	readerEvidence              func() admission.ReaderEvidence

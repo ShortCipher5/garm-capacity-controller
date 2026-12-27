@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/delivery"
 	"mime"
 	"net/http"
 	"time"
@@ -313,5 +314,25 @@ func (a *controlAccess) teamSearch(h *adminview.Handler) controlAction {
 			return
 		}
 		_, _ = w.Write(raw)
+	}
+}
+
+const deliveryPath = "/admin/api/v1/delivery-control"
+
+func (a *controlAccess) deliveryControl(box *delivery.Service) controlAction {
+	return func(w http.ResponseWriter, r *http.Request, leaf string) {
+		if r.Method == http.MethodPost {
+			var review delivery.Review
+			if gatewayrpc.Decode(http.MaxBytesReader(w, r.Body, 2048), &review) != nil || !a.current(r.Context()) || !box.Review(review, leaf) {
+				w.WriteHeader(409)
+				return
+			}
+		}
+		v := box.View()
+		if !a.current(r.Context()) {
+			w.WriteHeader(503)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"view": v})
 	}
 }
