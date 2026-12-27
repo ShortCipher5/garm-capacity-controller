@@ -238,6 +238,7 @@ func (h *Handler) Capabilities(ctx context.Context, team *admission.TeamView, op
 		c.feature("maintenance", "Physical and stock readers", f.Maintenance)
 		c.feature("recovery-plan", "Management authority", true)
 		c.feature("recovery", "Original-owner verification", f.Recovery)
+		c.feature("recommendations", "Policy worklist", f.Documents)
 		c.feature("fleet-document", "Reviewed policy documents", f.Documents)
 		c.feature("sizing", "Approved pool pair and evidence", f.Sizing)
 		c.feature("enrollment", "Commissioning templates", f.Enrollment)

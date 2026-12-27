@@ -70,7 +70,7 @@ func InspectSetLedger(ctx context.Context, path string) (SetEvidence, []byte, er
 			return e
 		}
 		var required int
-		if tx.QueryRow("SELECT count(*) FROM audit WHERE kind IN ('runner_recovery','maintenance','team_request','team_case','team_mapping','team_policy','sizing','fleet_document','diagnostic_export')").Scan(&required) != nil {
+		if tx.QueryRow("SELECT count(*) FROM audit WHERE kind IN ('runner_recovery','maintenance','team_request','team_case','team_mapping','team_policy','sizing','fleet_document','diagnostic_export','advice')").Scan(&required) != nil {
 			return ErrConflict
 		}
 		if required > 0 && !exists {

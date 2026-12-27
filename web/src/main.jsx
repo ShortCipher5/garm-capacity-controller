@@ -613,6 +613,9 @@ if (typeof document !== "undefined") {
   }else if(window.location.hash==="#delivery-control"){
     const Delivery=React.lazy(()=>import("./delivery.jsx"));
     root.render(<React.Suspense fallback="Opening outbox…"><Delivery/></React.Suspense>);
+  }else if(window.location.hash==="#recommendations"){
+    const Manage=React.lazy(()=>import("./recommendations.jsx"));
+    root.render(<React.Suspense fallback="Opening recommendations…"><Manage/></React.Suspense>);
   }else if(window.location.hash==="#worker-control"){
     const Manage=React.lazy(()=>import("./workers.jsx"));
     root.render(<React.Suspense fallback="Opening workers…"><Manage/></React.Suspense>);
