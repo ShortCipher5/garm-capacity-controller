@@ -33,6 +33,41 @@ type RenewalPin struct {
 	Installed   string    `json:"installed_sha256"`
 	InstalledCA string    `json:"installed_ca_sha256"`
 	ValidUntil  time.Time `json:"valid_until"`
+	// Omit absent fields to preserve the signed encoding of earlier receipts.
+	LeafKey        string `json:"leaf_spki_sha256,omitempty"`
+	PreviousCAKey  string `json:"previous_ca_spki_sha256,omitempty"`
+	InstalledCAKey string `json:"installed_ca_spki_sha256,omitempty"`
+}
+
+// Compare normalized public keys independently of the DER identities used
+// for authorization. A reissued CA certificate may still use another role's key.
+func renewalKeyDigest(key any) string {
+	der, err := x509.MarshalPKIXPublicKey(key)
+	if err != nil {
+		return ""
+	}
+	return evidenceDigest(der)
+}
+
+// A service key belongs to one role. Both CA keys belong to the original
+// issuer domain, which can cover several leaves. Check both generations
+// together so that moving a retired key between domains is also refused.
+func separateRenewalKeys(pins []RenewalPin, fence string) bool {
+	owners := map[string]string{}
+	claim := func(key, owner string) bool {
+		if !nonZeroDigest(key) || key == fence || owners[key] != "" && owners[key] != owner {
+			return false
+		}
+		owners[key] = owner
+		return true
+	}
+	for _, p := range pins {
+		if !claim(p.LeafKey, "leaf/"+p.Role) || !claim(p.PreviousCAKey, "issuer/"+p.PreviousCA) ||
+			!claim(p.InstalledCAKey, "issuer/"+p.PreviousCA) {
+			return false
+		}
+	}
+	return len(pins) != 0
 }
 
 func readRenewalCertificate(path string) (*x509.Certificate, error) {
@@ -49,7 +84,7 @@ func readRenewalCertificate(path string) (*x509.Certificate, error) {
 
 // Compare encoded extensions, including unknown ones. Only key identifiers
 // may change with the issuer key. Extension ordering has no significance.
-func sameRenewalScope(old, next *x509.Certificate, issuer bool) bool {
+func sameRenewalScope(old, next *x509.Certificate, issuer, issuerChanged bool) bool {
 	if !bytes.Equal(old.RawSubject, next.RawSubject) || !bytes.Equal(old.RawIssuer, next.RawIssuer) ||
 		old.IsCA != issuer || next.IsCA != issuer || (!issuer && !bytes.Equal(old.RawSubjectPublicKeyInfo, next.RawSubjectPublicKeyInfo)) ||
 		len(old.Extensions) != len(next.Extensions) {
@@ -61,7 +96,7 @@ func sameRenewalScope(old, next *x509.Certificate, issuer bool) bool {
 			if !e.Id.Equal(n.Id) || e.Critical != n.Critical {
 				continue
 			}
-			matched = bytes.Equal(e.Value, n.Value) || (!e.Critical && (e.Id.String() == "2.5.29.35" || issuer && e.Id.String() == "2.5.29.14"))
+			matched = bytes.Equal(e.Value, n.Value) || (issuerChanged && !e.Critical && (e.Id.String() == "2.5.29.35" || issuer && e.Id.String() == "2.5.29.14"))
 			break
 		}
 		if !matched {
@@ -71,50 +106,55 @@ func sameRenewalScope(old, next *x509.Certificate, issuer bool) bool {
 	return true
 }
 
-func (r RenewalCertificate) inspect(now time.Time, server bool) (RenewalPin, string, error) {
+func (r RenewalCertificate) inspect(now time.Time, server bool) (RenewalPin, error) {
 	var p RenewalPin
 	old, err := readRenewalCertificate(r.Previous)
 	if err != nil {
-		return p, "", ErrRenewal
+		return p, ErrRenewal
 	}
 	ca, err := readRenewalCertificate(r.PreviousCA)
 	if err != nil {
-		return p, "", ErrRenewal
+		return p, ErrRenewal
 	}
 	leaf, err := readRenewalCertificate(r.Installed)
 	if err != nil {
-		return p, "", ErrRenewal
+		return p, ErrRenewal
 	}
 	root, err := readRenewalCertificate(r.InstalledCA)
 	if err != nil {
-		return p, "", ErrRenewal
+		return p, ErrRenewal
 	}
 	usage := x509.ExtKeyUsageClientAuth
 	if server {
 		usage = x509.ExtKeyUsageServerAuth
 	}
-	if !sameRenewalScope(old, leaf, false) || !sameRenewalScope(ca, root, true) ||
+	oldKey, newKey := renewalKeyDigest(ca.PublicKey), renewalKeyDigest(root.PublicKey)
+	if !sameRenewalScope(old, leaf, false, oldKey != newKey) || !sameRenewalScope(ca, root, true, oldKey != newKey) ||
 		!bytes.Equal(old.RawIssuer, ca.RawSubject) || !bytes.Equal(ca.RawIssuer, ca.RawSubject) ||
 		old.CheckSignatureFrom(ca) != nil || ca.CheckSignatureFrom(ca) != nil || root.CheckSignatureFrom(root) != nil ||
 		!slices.Equal(leaf.ExtKeyUsage, []x509.ExtKeyUsage{usage}) || len(leaf.UnknownExtKeyUsage) != 0 ||
 		len(leaf.AuthorityKeyId) > 0 && !bytes.Equal(leaf.AuthorityKeyId, root.SubjectKeyId) ||
 		bytes.Equal(leaf.RawSubjectPublicKeyInfo, root.RawSubjectPublicKeyInfo) {
-		return p, "", ErrRenewal
+		return p, ErrRenewal
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(root)
 	chains, err := leaf.Verify(x509.VerifyOptions{CurrentTime: now, Roots: roots, KeyUsages: []x509.ExtKeyUsage{usage}})
 	if err != nil || len(chains) != 1 || len(chains[0]) != 2 || !chains[0][1].Equal(root) {
-		return p, "", ErrRenewal
+		return p, ErrRenewal
 	}
 	end := leaf.NotAfter
 	if root.NotAfter.Before(end) {
 		end = root.NotAfter
 	}
 	if !now.Before(end) {
-		return p, "", ErrRenewal
+		return p, ErrRenewal
 	}
-	return RenewalPin{r.Role, evidenceDigest(old.Raw), evidenceDigest(ca.Raw), evidenceDigest(leaf.Raw), evidenceDigest(root.Raw), end.UTC()}, evidenceDigest(leaf.RawSubjectPublicKeyInfo), nil
+	return RenewalPin{
+		Role: r.Role, Previous: evidenceDigest(old.Raw), PreviousCA: evidenceDigest(ca.Raw),
+		Installed: evidenceDigest(leaf.Raw), InstalledCA: evidenceDigest(root.Raw), ValidUntil: end.UTC(),
+		LeafKey: renewalKeyDigest(leaf.PublicKey), PreviousCAKey: oldKey, InstalledCAKey: newKey,
+	}, nil
 }
 
 // Returning pointers keeps the set of editable fields explicit. Everything
