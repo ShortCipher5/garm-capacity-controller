@@ -33,7 +33,7 @@ func (s *SQLiteStore) effectiveForecastTx(ctx context.Context, tx *sql.Tx, v *Fo
 	if e := s.forecastLedgerTx(ctx, tx, v); e != nil {
 		return e
 	}
-	if !s.teamEnabled.Load() {
+	if !s.teamEnabled.Load() && s.trial.Load() == nil {
 		return nil
 	}
 	next, e := s.effectiveRequestPolicy(tx, v.Policy)

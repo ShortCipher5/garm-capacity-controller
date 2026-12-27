@@ -321,6 +321,9 @@ func (s *SQLiteStore) ApproveSizing(ctx context.Context, in SizingInput, op, rev
 	env := Tier1WriterEnvelope{Role: Tier1RoleOperator, CallerFingerprint: in.Actor, Generation: in.Generation, OperationID: op, OpKind: "sizing_trial", RequestDigest: review, ExpectedSequence: v.head, RequireSequence: true}
 	_, _, _, e = s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState) ([]byte, error) {
 		p, e := sqliteBrokerPolicy(tx)
+		if prior, err := latestTrial(tx); err != nil || prior.Open() {
+			return nil, ErrDenied
+		}
 		if e != nil || p.Revision != v.Proposal.Policy {
 			return nil, ErrDenied
 		}

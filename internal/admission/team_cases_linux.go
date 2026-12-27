@@ -163,6 +163,13 @@ func recordCase(tx *sql.Tx, r *RequestCase, gen uint64, actor, op, command, stat
 // The saved policy remains the rollback point. Only the effective repository
 // ceiling changes. The same check runs during planning and inside admission.
 func (s *SQLiteStore) effectiveRequestPolicy(tx *sql.Tx, p BrokerPolicy) (BrokerPolicy, error) {
+	if s.ActiveTier1WriterBound() && s.trial.Load() != nil {
+		var err error
+		p, err = s.trialPolicy(tx, p)
+		if err != nil {
+			return p, err
+		}
+	}
 	if !s.ActiveTier1WriterBound() || !s.teamEnabled.Load() {
 		return p, nil
 	}
@@ -469,6 +476,9 @@ func (s *SQLiteStore) requestChange(ctx context.Context, leaf string, c TeamChan
 				state = "approved"
 			} else {
 				if r.State != "approved" || r.Reviewer != leaf {
+					return ErrDenied
+				}
+				if t, err := latestTrial(tx); err != nil || t.Open() {
 					return ErrDenied
 				}
 				state = "applied"
