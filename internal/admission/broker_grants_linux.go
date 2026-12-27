@@ -77,6 +77,7 @@ func (v BrokerGrantState) PoolBinding(pool, host string) (HostBinding, bool) {
 }
 
 type BrokerGrantState struct {
+	Sizing          *SizingRoute          `json:"sizing,omitempty"`
 	WorkflowChoices []WorkflowChoice      `json:"workflow_choices,omitempty"`
 	FairUse         map[string]FairStatus `json:"fair_use,omitempty"`
 	// ReadyDirCharges are frozen reservations discounted only in the
@@ -425,6 +426,11 @@ func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Prof
 		}
 		if v.Policy, e = sqliteBrokerPolicy(tx); e != nil {
 			return e
+		}
+		if laneWork != nil && s.ActiveTier1WriterBound() && s.sizingLease.Load() != nil {
+			if v.Sizing, e = s.planningSizing(tx, v); e != nil {
+				return e
+			}
 		}
 		if v.Reservations, e = sqliteReservations(tx); e != nil {
 			return e

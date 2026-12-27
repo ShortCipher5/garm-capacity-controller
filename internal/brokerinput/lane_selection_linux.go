@@ -114,6 +114,15 @@ func SelectReviewedLane(view tier1writer.PlanningStateResponse, obs garmapi.Dema
 			}
 		}
 	}
+	if t := state.Sizing; t != nil && t.Until > now.Unix() {
+		opt.Trials = map[string][2]string{}
+		for _, job := range obs.Jobs {
+			id := queuedKey(job)
+			if job.RepositoryID == t.Repository && strconv.FormatInt(definitions[id], 10) == t.Workflow && opt.Preferred[id] == "" && slices.Contains(job.CandidatePoolIDs, t.From) && slices.Contains(job.CandidatePoolIDs, t.To) {
+				opt.Trials[id] = [2]string{t.From, t.To}
+			}
+		}
+	}
 	if targets := policy.Targets; targets != nil && targets.Promote {
 		opt.Service = map[[2]string]capacitybroker.ServiceRank{}
 		edges := 0
