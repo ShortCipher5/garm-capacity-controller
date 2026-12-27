@@ -6,7 +6,9 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -33,10 +35,11 @@ func (k EvidenceKeys) Valid() bool {
 }
 
 type BulkTemplate struct {
-	Field     string
-	Value     uint32
-	Overrides map[string]uint32
-	OwnerStep bool
+	TargetType string `json:",omitempty"`
+	Field      string
+	Value      uint32
+	Overrides  map[string]uint32
+	OwnerStep  bool
 }
 type BulkCommand struct {
 	Generation                                    uint64 `json:"generation"`
@@ -51,6 +54,7 @@ type BulkCommand struct {
 type BulkTarget struct {
 	ID               string
 	Weight, Priority uint32
+	RunnerLimit      uint32 `json:",omitempty"`
 	Hosts, Pools     []string
 	Allocated        int64
 	Reason           string
@@ -172,6 +176,66 @@ func (s *SQLiteStore) bulkSnapshot(ctx context.Context, tx *sql.Tx, gen uint64, 
 		slices.Sort(x.Hosts)
 		v.Targets = append(v.Targets, x)
 	}
+	// Preserve the bare UUIDs of previously journalled repository plans.
+	// Group IDs can coincide with repository IDs, so tag both new namespaces.
+	index, e := indexGroups(f.Current.Policy)
+	if e != nil {
+		return v, doc, e
+	}
+	for _, g := range f.Current.Policy.Groups {
+		x := BulkTarget{ID: "group/" + g.ID, Weight: g.Weight, Priority: g.Priority, Hosts: slices.Clone(g.Hosts)}
+		for pool, group := range index.byPool {
+			if group == g.ID {
+				x.Pools = append(x.Pools, pool)
+			}
+		}
+		slices.Sort(x.Pools)
+		for _, charge := range ledger.Charges {
+			if index.byPool[charge.Pool] == g.ID {
+				x.Allocated += charge.Size.Runners
+			}
+		}
+		if g.ParentID != "" {
+			x.Reason = "subdivision_inherits_ranking"
+		}
+		for _, host := range g.Hosts {
+			if !act.Spec.canEditHost(host) {
+				x.Reason = "outside_authority"
+			}
+			if m.active() && slices.Contains(m.Hosts, host) {
+				x.Reason = "maintenance_lock"
+				break
+			}
+		}
+		v.Targets = append(v.Targets, x)
+	}
+	for _, id := range slices.Sorted(maps.Keys(f.Current.Servers)) {
+		b := f.Current.Servers[id]
+		x := BulkTarget{ID: "host/" + id, Hosts: []string{id}}
+		for pool, entry := range ledger.Config.Pools {
+			if slices.Contains(entry.Hosts, id) {
+				x.Pools = append(x.Pools, pool)
+			}
+		}
+		slices.Sort(x.Pools)
+		for _, charge := range ledger.Charges {
+			if charge.Host == id {
+				x.Allocated += charge.Size.Runners
+			}
+		}
+		if b.Runners > 0 && b.Runners <= 1000000 {
+			x.RunnerLimit = uint32(b.Runners)
+		}
+		switch {
+		case !act.Spec.canEditHost(id):
+			x.Reason = "outside_authority"
+		case m.active() && slices.Contains(m.Hosts, id):
+			x.Reason = "maintenance_lock"
+		case x.RunnerLimit == 0:
+			x.Reason = "unsupported_runner_limit"
+		}
+		v.Targets = append(v.Targets, x)
+	}
 	return v, f.Current, nil
 }
 func (v *BulkView) prepare(c BulkCommand, doc FleetDocument) (FleetDiff, error) {
@@ -202,7 +266,7 @@ func (v *BulkView) prepare(c BulkCommand, doc FleetDocument) (FleetDiff, error) 
 	} else if c.Action != "apply" {
 		return diff, ErrDenied
 	}
-	if len(ids) == 0 || len(ids) > 32 || t.Field != "weight" && t.Field != "priority" {
+	if len(ids) == 0 || len(ids) > 32 || t.Field != "weight" && t.Field != "priority" && t.Field != "runners" {
 		return diff, ErrDenied
 	}
 	for id := range t.Overrides {
@@ -212,21 +276,40 @@ func (v *BulkView) prepare(c BulkCommand, doc FleetDocument) (FleetDiff, error) 
 	}
 	next := doc
 	next.Policy.Repositories = slices.Clone(doc.Policy.Repositories)
+	next.Policy.Groups = slices.Clone(doc.Policy.Groups)
+	next.Servers = maps.Clone(doc.Servers)
+	// Existing clients omit the type. Never let a legacy repository
+	// template change a group that happens to have the same UUID.
+	if c.Action == "rollback" {
+		switch {
+		case strings.HasPrefix(ids[0], "host/"):
+			t.TargetType = "hosts"
+		case strings.HasPrefix(ids[0], "group/"):
+			t.TargetType = "groups"
+		}
+	}
+	if t.TargetType == "" {
+		t.TargetType = "repositories"
+	}
 	for i, id := range ids {
-		if !routeUUID(id) || slices.Contains(ids[:i], id) {
+		group, isGroup := strings.CutPrefix(id, "group/")
+		host, isHost := strings.CutPrefix(id, "host/")
+		valid := t.TargetType == "repositories" && routeUUID(id) ||
+			t.TargetType == "groups" && isGroup && routeUUID(group) ||
+			t.TargetType == "hosts" && isHost && validHostID(host)
+		if slices.Contains(ids[:i], id) || !valid || isHost != (t.Field == "runners") || (isHost || isGroup) && t.OwnerStep {
 			return diff, ErrDenied
 		}
 		x := BulkItem{BulkTarget: BulkTarget{ID: id, Reason: "outside_authority"}, Ledger: "excluded", Owner: "none", Operation: fleetHash([]any{c.Plan, v.Site, v.Generation, id})}
-		for j, r := range next.Policy.Repositories {
-			if r.ID != id {
-				continue
-			}
+		j := slices.IndexFunc(v.Targets, func(y BulkTarget) bool { return y.ID == id })
+		if j >= 0 {
 			x.BulkTarget = v.Targets[j]
-			value := &next.Policy.Repositories[j].Weight
-			if t.Field == "priority" {
-				value = &next.Policy.Repositories[j].Priority
+			x.Before = x.Weight
+			if isHost {
+				x.Before = x.RunnerLimit
+			} else if t.Field == "priority" {
+				x.Before = x.Priority
 			}
-			x.Before = *value
 			x.After = t.Value
 			if n, ok := t.Overrides[id]; ok {
 				x.After = n
@@ -241,17 +324,47 @@ func (v *BulkView) prepare(c BulkCommand, doc FleetDocument) (FleetDiff, error) 
 				x.Reason = "no_owner_authority"
 			case x.After == x.Before:
 				x.Reason = "unchanged"
-			case x.After > 1000000 && (!rollback || t.Field != "weight") || t.Field == "weight" && x.After == 0:
+			case x.After > 1000000 && (!rollback || t.Field != "weight") || !isGroup && t.Field != "priority" && x.After == 0:
 				x.Reason = "invalid_value"
+			case isHost && x.After > x.Before && !rollback:
+				x.Reason = "increase_requires_full_document"
+			case isHost && int64(x.After) < x.Allocated:
+				x.Reason = "below_retained_charges"
 			default:
-				*value = x.After
+				switch {
+				case isHost:
+					b := next.Servers[host]
+					b.Runners = int64(x.After)
+					next.Servers[host] = b
+				case isGroup:
+					k := slices.IndexFunc(next.Policy.Groups, func(g ServerGroup) bool { return g.ID == group })
+					if k < 0 {
+						return diff, ErrDenied
+					}
+					g := &next.Policy.Groups[k]
+					if t.Field == "weight" {
+						g.Weight = x.After
+					} else {
+						g.Priority = x.After
+					}
+				default:
+					k := slices.IndexFunc(next.Policy.Repositories, func(r BrokerRepositoryPolicy) bool { return r.ID == id })
+					if k < 0 {
+						return diff, ErrDenied
+					}
+					r := &next.Policy.Repositories[k]
+					if t.Field == "weight" {
+						r.Weight = x.After
+					} else {
+						r.Priority = x.After
+					}
+				}
 				x.Ledger = "proposed"
 				v.Eligible++
 				if owner {
 					x.Owner = "pending"
 				}
 			}
-			break
 		}
 		p.Items = append(p.Items, x)
 	}

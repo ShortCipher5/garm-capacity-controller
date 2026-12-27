@@ -1,8 +1,16 @@
 # Batch scheduling preferences
 
-Enable policy documents on the active management listener. Use **Batch scheduling preferences** with the fleet operator certificate and management token. The surface supports a single owned repository field per plan, weight (1 through 1000000) or priority (0 through 1000000). No server lifecycle, activation, credentials, destructive operations or budget changes are offered.
+Enable policy documents on the active management listener. Use **Batch scheduling preferences** with the fleet operator certificate and management token. Choose one target type and field for up to 32 items per review. Changing the type clears the selection and template. No server lifecycle, activation, credentials or destructive operations are offered.
 
-Filter by pool, host or repository, select up to 32 distinct repository IDs and review mixed values. Paste a previously exported template or edit the JSON. For example, apply a weight of two with one override.
+| Type and override ID | Fields and exclusions |
+| --- | --- |
+| Repository UUID | Weight (1 through 1000000) or priority (0 through 1000000). Optional separate owner handoff. |
+| `group/<uuid>` | Outer group weight or priority (0 through 1000000). Zero restores the scheduling default for that field. Subdivisions inherit ranking. Every member host must be within authority and free of maintenance locks. |
+| `host/<id>` | Lower the server budget's runner count with `runners`. Use a positive value up to 1000000 that covers all retained charges. Locked hosts and increases are excluded. Forward rollback can restore the previous value under the same commissioning checks. Use the full document review for any other increase. |
+
+Set `TargetType` to `groups`, `hosts` or `repositories`. Omission selects repositories for compatibility. For example, a host template `{"TargetType":"hosts","Field":"runners","Value":3,"Overrides":{"host/fixture":2},"OwnerStep":false}` reduces selected four-slot hosts to three except fixture. If fixture retains three charges, it is excluded. A group weight review of two outer groups excludes one containing a maintenance-locked host. Review the other group's pools and charged work before applying. Host and group changes are ledger-only. A subsequent manual change to that same field excludes the target from forward rollback.
+
+Filter by pool, host or target ID, select distinct rows and review mixed values. Paste a previously exported template or edit the JSON. For example, apply a weight of two with one override.
 
 ```json
 {"Field":"weight","Value":2,"Overrides":{"11111111-1111-4111-8111-111111111111":3},"OwnerStep":false}
