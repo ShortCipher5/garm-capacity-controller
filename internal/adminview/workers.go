@@ -108,6 +108,9 @@ func (h *Handler) ConfigureWorkers(gen uint64, current func(context.Context) boo
 			if st.PlanningError != "" {
 				out.Failure = "planning_incomplete"
 			}
+			if st.Playback == nil {
+				out.Failure = "playback_unavailable"
+			}
 			if st.Pressure.Version == 0 {
 				out.Failure = "pressure_unavailable"
 			}

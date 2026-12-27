@@ -118,6 +118,7 @@ func (h *Handler) Capabilities(ctx context.Context, team *admission.TeamView, op
 		return c, nil
 	}
 	f := h.features
+	c.feature("playback", "Trusted report checkpoints", h.reports != nil)
 	c.feature("host-forecasts", "Periodic host pressure estimates", h.reports != nil)
 	if h.backups == nil {
 		c.feature("backups", "Private custody directory", false)
