@@ -336,3 +336,39 @@ func (a *controlAccess) deliveryControl(box *delivery.Service) controlAction {
 		_ = json.NewEncoder(w).Encode(map[string]any{"view": v})
 	}
 }
+
+const workflowDetailPath = "/admin/api/v1/workflow-detail"
+
+// Re-check the grant after projection and serialization so a revoked
+// scope cannot return an in-flight report.
+func (a *controlAccess) repositoryReport(project func(*http.Request, *admission.TeamView) (any, error)) controlAction {
+	return func(w http.ResponseWriter, r *http.Request, leaf string) {
+		var team *admission.TeamView
+		store := a.srv.Store()
+		if leaf != a.operator {
+			t, e := store.TeamRead(r.Context(), a.generation, leaf, a.srv.TeamRoutes(), a.inputs())
+			if e != nil || t.Role != "developer" && t.Role != "repository_admin" {
+				w.WriteHeader(403)
+				return
+			}
+			team = &t
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 4096)
+		v, e := project(r, team)
+		b, err := json.Marshal(v)
+		if e != nil || err != nil || len(b) > 2<<20 || team != nil && !store.TeamCurrent(r.Context(), *team, leaf) || !a.current(r.Context()) || !time.Now().Before(r.TLS.PeerCertificates[0].NotAfter) {
+			w.WriteHeader(403)
+			return
+		}
+		_, _ = w.Write(b)
+	}
+}
+func (a *controlAccess) workflowDetail(h *adminview.Handler) controlAction {
+	return a.repositoryReport(func(r *http.Request, team *admission.TeamView) (any, error) {
+		var q adminview.WorkflowQuery
+		if r.Method == http.MethodPost && gatewayrpc.Decode(r.Body, &q) != nil {
+			return nil, admission.ErrDenied
+		}
+		return h.WorkflowDetail(r.Context(), q, team)
+	})
+}

@@ -355,6 +355,7 @@ export function Triage({ data, hosts, activity, summary, interrupted }) {
                 {chosen.source} · repository {chosen.repo} · workflow {chosen.workflow} · run {chosen.run} · job{" "}
                 {chosen.job} · attempt {chosen.attempt} · {chosen.state} · read only
               </p>
+              <a href={"/#workflow-detail?"+new URLSearchParams({source:chosen.source,repository:chosen.repo,workflow:chosen.workflow})} target="_blank" rel="noreferrer">Compare this workflow</a>
               <p>Workflow read {activity.observed_at || "unavailable"} · ledger read {data.observed_at || "unavailable"}.
                 {(!fresh(activity.observed_at) || !fresh(data.observed_at)) && " Refresh stale or missing observations before acting."}</p>
               {chosen.state === "queued" ? (
