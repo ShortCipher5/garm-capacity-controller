@@ -54,7 +54,7 @@ export function FleetAttention({ data, hosts = data.hosts, scaling, settings, se
     if (settings.health && host.backend_binding_status !== "bound_observation") alerts.push([host.id, "Connection unverified. Inspect enrollment before enabling placement.", target]);
     else if (settings.health && !host.observation_fresh) alerts.push([host.id, "Observation stale or unavailable. Check the server connection.", target]);
     else if (settings.health && !host.last_observed_healthy) alerts.push([host.id, "Last observation reported unhealthy. Inspect server health.", target]);
-    if (settings.held && completeRunnerStates(host) && host.runner_states.held > 0) alerts.push([host.id, `${host.runner_states.held} held. Inspect the original allocation before returning capacity.`, "lifecycle"]);
+    if (settings.held && completeRunnerStates(host) && host.runner_states.held > 0) alerts.push([host.id, `${host.runner_states.held} held. Inspect the original allocation before returning capacity.`, "outstanding"]);
   }
   for (const group of scaling?.groups ?? []) {
     const zero = resources.filter(([key]) => key !== "disk_mib" && group.limit?.[key] === 0).map(([,label]) => label);
@@ -106,7 +106,7 @@ export function FleetNavigation({ observations=false, incidents, catalog, histor
   const links = [
     ["overview", "Overview"], ["servers", "Servers"], [managesRepos ? "garm-management" : catalog ? "catalog-start" : "pools", "Repositories"],
     ["broker-policy", "Scaling groups"], ["profiles", "Runner profiles"],
-    ["jobs", "Jobs"], ["daily-jobs","Queue"], ["lifecycle","Runner lifecycle"], ["analytics", "Analytics"], ...(observations?[["observation-review","Job archive"]]:[]),
+    ["jobs", "Jobs"], ["daily-jobs","Queue"], ["outstanding","Reconciliation"], ["lifecycle","Runner lifecycle"], ["analytics", "Analytics"], ...(observations?[["observation-review","Job archive"]]:[]),
     ["withdrawal","Maintenance"], [incidents?"incidents":"incident-history", "Incidents"], ["notification-settings", "Settings"],
     ["commissioning", "Commissioning"], ["continuity","Continuity"],
     ...(history ? [["ci-health", "CI Health"]] : []), ...(sizing ? [["ci-health-sizing", "Runner sizing"]] : []),

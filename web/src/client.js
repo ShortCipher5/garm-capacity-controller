@@ -836,6 +836,10 @@ export class ReadSession {
   usageHistory(host, options) {
     return this.#hostHistory("usage", validateUsageHistory, host, options);
   }
+  report(route, params, options) {
+    if (!["outstanding"].includes(route)) throw new Error("Unknown report.");
+    return this.#hostHistory(route, body => body, "", {signal:options.signal}, new URLSearchParams(params));
+  }
   observations(params, options) {
     const query = new URLSearchParams(params);
     return this.#hostHistory("observations", body => {
@@ -870,9 +874,10 @@ export class ReadSession {
     if (order !== undefined) query.set("order", order);
     const suffix = query.size ? `?${query}` : "";
     try {
-      const response = await this.fetcher(`/admin/api/v1/${route}${route==="observations"?"":"/"+encodeURIComponent(host)}${suffix}`, { method: "GET", headers: { Authorization: `Bearer ${this.#token}`, Accept: "application/json" }, credentials: "omit", cache: "no-store", redirect: "error", signal: controller.signal });
+      const response = await this.fetcher(`/admin/api/v1/${route}${!host?"":"/"+encodeURIComponent(host)}${suffix}`, { method: "GET", headers: { Authorization: `Bearer ${this.#token}`, Accept: "application/json" }, credentials: "omit", cache: "no-store", redirect: "error", signal: controller.signal });
       if (controller.signal.aborted) throw new SessionEnded();
       if (response.status === 401) { this.disconnect(); throw new SessionEnded("Read authorization ended. Reconnect to the admin service."); }
+      if (response.status === 409 && !host) throw new ReportChanged();
       if (!response.ok) throw new Error("Usage history is unavailable. No automatic retry was made.");
       const body = await response.json();
       if (controller.signal.aborted) throw new SessionEnded();
@@ -883,7 +888,7 @@ export class ReadSession {
       if (deadlineExpired && !signal?.aborted && this.#usageInFlight.has(controller)) {
         throw new Error("Usage history read timed out. Refresh to retry.");
       }
-      if (error instanceof SessionEnded) throw error;
+      if (error instanceof SessionEnded || error instanceof ReportChanged) throw error;
       if (controller.signal.aborted) throw new SessionEnded();
       throw new Error("Usage history could not be read. Refresh before reviewing measured utilization.");
     } finally { clearTimeout(timeout); signal?.removeEventListener("abort", abort); this.#usageInFlight.delete(controller); }
@@ -1002,3 +1007,5 @@ export async function fetchHostLifecycle(token, hostID, /** @type {FetchOptions}
   if (!response.ok) throw new Error("Server lifecycle details are unavailable.");
   return response.json();
 }
+
+export class ReportChanged extends Error {}
