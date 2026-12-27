@@ -9,6 +9,7 @@ import (
 	"crypto/subtle"
 	"crypto/x509"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/certhealth"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/recoveryset"
 	"log"
 	"net/http"
 	"path/filepath"
@@ -26,6 +27,7 @@ import (
 )
 
 type writerFleetDashboardConfig struct {
+	Backups                    *recoveryset.Config            `json:"backups,omitempty"`
 	RightSizing                *admission.SizingConfig        `json:"right_sizing,omitempty"`
 	Maintenance                bool                           `json:"maintenance,omitempty"`
 	RunnerRecovery             bool                           `json:"runner_recovery,omitempty"`
@@ -182,6 +184,18 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			}
 		}()
 	}
+	var backups *recoveryset.Service
+	if c := cfg.FleetDashboard.Backups; c != nil {
+		backups, err = recoveryset.Open(*c, store, activation.Spec.LineageID, cfg.FleetDashboard.ObservationsDirectory)
+		if err != nil {
+			return nil, errConfig
+		}
+		defer func() {
+			if !started {
+				backups.Close()
+			}
+		}()
+	}
 	closeReports := func() {}
 	defer func() {
 		if !started {
@@ -234,6 +248,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			return false
 		})
 		workers = handler.ConfigureWorkers(authority.Generation, current,
+			handler.BackupWorker(backups, authority.Generation, current),
 			adminview.WorkerSpec{Name: "recovery", Owner: "Original runner owner", Enabled: d.RunnerRecovery, Interval: 15, Timeout: 75, Run: func(c context.Context) adminview.WorkerOutcome {
 				if srv.CheckRecovery(c, authority.Generation, reconciler) != nil {
 					return adminview.WorkerOutcome{Failure: "inspect_recovery_journal"}
@@ -380,6 +395,9 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		store.EnableTeamPreferences(false)
 		cancel()
 		<-done
+		if backups != nil {
+			backups.Close()
+		}
 		closeReports()
 		stop()
 		stopFleetHistory()

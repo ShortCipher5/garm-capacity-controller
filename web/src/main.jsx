@@ -45,6 +45,7 @@ const CISizingPanel=panel(()=>import("./ci-health-sizing.jsx"),"CISizingPanel","
 const Timeline=panel(()=>import("./timeline.jsx"),"Timeline","Operation timeline",["timeline"]);
 const Outstanding=panel(()=>import("./outstanding.jsx"),"Outstanding","Outstanding allocations",["outstanding"]);
 const Workers=panel(()=>import("./workers.jsx"),"Workers","Background jobs",["workers"]);
+const Backups=panel(()=>import("./backups.jsx"),"Backups","Backup and recovery",["backups"]);
 const Capabilities=panel(()=>import("./capabilities.jsx"),"Capabilities","Feature availability",["capabilities"]);
 const Reporting=panel(()=>import("./reporting.jsx"),"Reporting","Report history",["reports"]);
 const CertificateHealth=panel(()=>import("./certificate-health.jsx"),"CertificateHealth","Certificate health",["trust"]);
@@ -212,6 +213,7 @@ export function Dashboard({ data, busy, refresh, poll, disconnect, readGarm, rea
         </div>
         {showCISizing && <CISizingPanel enabled={ciHealthSizingAvailable} read={readCISizing} />}
         {readReport && data.fleet_console && <Workers read={readReport} scope={JSON.stringify([data.fleet_policy_generation,data.policy_revision,data.epoch])}/>}
+        {readReport && data.fleet_console && <Backups read={readReport} scope={JSON.stringify([data.fleet_policy_generation,data.policy_revision,data.epoch])}/>}
         {readReport && data.fleet_console && <Capabilities read={readReport} scope={JSON.stringify([data.fleet_policy_generation,data.policy_revision,data.epoch])}/>}
         {readReport && <Reporting read={readReport}/>}
         {readReport && <CertificateHealth read={readReport}/>}

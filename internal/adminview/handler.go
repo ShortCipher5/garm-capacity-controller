@@ -15,6 +15,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeassembly"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeassettransfer"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontroller"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/recoveryset"
 	"io"
 	"mime"
 	"net/http"
@@ -119,6 +120,7 @@ type Overview struct {
 	Events                       []Event                 `json:"events"`
 }
 type Handler struct {
+	backups                     *recoveryset.Service
 	workers                     *Workers
 	features                    *FleetFeatures
 	forecastRoute               ForecastRoute
@@ -311,6 +313,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(view)
+		return
+	}
+	if r.URL.Path == "/admin/api/v1/backups" && h.workers != nil {
+		h.serveReport(w, r, h.backupView)
 		return
 	}
 	if r.URL.Path == "/admin/api/v1/workers" && h.workers != nil {

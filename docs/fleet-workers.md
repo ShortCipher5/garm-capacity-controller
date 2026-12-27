@@ -5,12 +5,13 @@ Open Background jobs or GET `/admin/api/v1/workers` with the fleet reader. The t
 | Job | Schedule and retry | Evidence |
 | --- | --- | --- |
 | reports | Configured interval and timeout. Resume from last durable sample. | Ledger publication with optional queue observation. A planning error marks an incomplete pass. |
+| backups | Configured interval and deadline, initial scan on start | Verified copy with a separate loss window. See [recovery points](recovery-points.md). |
 | host-archive | 60 seconds, 5 second timeout | Bounded history replay using original timestamps and identities. |
 | incidents | Configured interval, 10 second timeout | Oldest available host observation if complete. Mute count covers open handoffs and maintenance windows. |
 | sizing | Wait 30 seconds after a pass, 15 second timeout | Expiring trial lease. A failed refresh cannot extend a preference. |
 | recovery | Wait 15 seconds after a scan, 75 second timeout | Inspect the recovery journal for the selected original, attempts and canonical release. |
 
-Only the pinned operator with a management bearer can open Background job controls or GET and POST `/admin/api/v1/worker-control`. Submit the displayed name, revision, generation, action and a fresh 32-byte hex operation ID. Each accepted process-local transition consumes the revision under the scheduler lock. Read back after an uncertain response. Only reports and host archiving offer pause, resume and run. Pausing affects future runs. Manual runs need an idle worker outside its 15-second cooldown and failure backoff. Failure delays automatic retries by two and then four intervals. Resume respects outstanding backoff. Restart restores configured schedules and invalidates every old revision.
+Only the pinned operator with a management bearer can open Background job controls or GET and POST `/admin/api/v1/worker-control`. Submit the displayed name, revision, generation, action and a fresh 32-byte hex operation ID. Each accepted process-local transition consumes the revision under the scheduler lock. Read back after an uncertain response. Only reports, scheduled backups and host archiving offer pause, resume and run. Pausing affects future runs. Manual runs need an idle worker outside its 15-second cooldown and failure backoff. Failure delays automatic retries by two and then four intervals. Resume respects outstanding backoff. Restart restores configured schedules and invalidates every old revision.
 
 ## Review cases
 

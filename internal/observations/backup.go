@@ -24,11 +24,20 @@ func Verify(ctx context.Context, directory, lineage string) error {
 // Backup asks SQLite for a consistent snapshot. The destination must be a
 // separate private directory. Never replace an existing copy.
 func Backup(ctx context.Context, directory, lineage, destination string) error {
+	return BackupLimited(ctx, directory, lineage, destination, 0)
+}
+func BackupLimited(ctx context.Context, directory, lineage, destination string, limit int64) error {
 	a, err := Open(directory, lineage, true)
 	if err != nil {
 		return err
 	}
 	defer a.Close()
+	if limit > 0 {
+		var bytes int64
+		if a.db.QueryRowContext(ctx, "SELECT page_count*page_size FROM pragma_page_count,pragma_page_size").Scan(&bytes) != nil || bytes < 1 || bytes > limit {
+			return ErrArchive
+		}
+	}
 	path, err := databasePath(destination)
 	if err != nil {
 		return err
