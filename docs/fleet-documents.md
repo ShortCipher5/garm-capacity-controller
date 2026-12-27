@@ -93,3 +93,55 @@ A ineligible and B served. The first two passes count two served, one
 cancelled and one censored. The last counts one served, one ineligible,
 one cancelled and one censored. Changing a real charge after review
 invalidates the pin. None of these examples represents an installed run.
+
+## Capacity recommendations
+
+With policy documents enabled, open `#recommendations` as the independent
+operator. The corresponding management route is
+`/admin/api/v1/recommendations`. No decision on this surface changes a
+policy or places an order. It groups competing changes into one ranking
+per repository, with the slowest workflow as a starting point. Review
+the eligible and omitted counts. The comparison uses the first 16
+represented repositories and the same bounded arrival trace as document
+review. Incomplete timing and approximate queue starts cannot establish
+the observed p95. The worklist expires within a minute.
+
+A repository needs three exact samples and misses on two UTC days against
+its effective p95 objective (300 seconds without a rule), or at least
+three observed smaller fits. Compare no change against a single runner
+of additional quota, one weight unit, one placement tie-break and an
+equivalent workflow preference. Smaller profile sensitivity uses measured
+headroom and unchanged runtime. Preparation subtracts up to the measured
+upper preparation time from setup for matching arrivals. These last two
+need separate review. Neither sensitivity establishes operational savings.
+The displayed range spans no improvement to model gain. Negative means a
+regression. Costs require matched, current prices. Check displaced jobs,
+neighbouring tails, protected work, coverage and missed maxima. A positive
+tail gain alone cannot justify displacement of a neighbour.
+
+Host alternatives reuse the investment comparison only for matching
+ledger, policy, feed and planning inputs. Purchase advice additionally
+requires representative observations, adequate independent days and
+completions, current cost attribution and a stressed budget, outage and
+slower-runtime comparison. Missing evidence withholds that decision.
+
+POST actions use generation, evidence digest, key, latest prior operation
+(or empty string), validity deadline and a fresh operation ID. Available
+actions are assign (owner slug), snooze (24 hours), dismiss (reason),
+revisit, review, track and outcome. The operator journal retains decisions.
+Unchanged dismissals stay hidden across refresh and restart. A changed
+revision or evidence produces a new review. **Open change review** performs
+a validation-only transaction and returns the document and queue effects.
+Export the draft for separate policy review. Record the baseline before
+making any change, then record later eligible outcomes. A matching change
+uses only subsequent arrivals. Check the reported confounders, intervening
+changes and sample counts. The worklist cannot establish causality.
+
+For example, two eligible lanes with a one-runner repository cap can
+reduce model p95 from 120 to 60 seconds after a one-unit increase. A
+one-slot host still produces 120 seconds and withholds the proposal.
+If the feed expires before approval, the view withdraws the proposal and
+the writer requires a new read. An observed baseline of 130 seconds on
+20 arrivals followed by 85 on 12 later arrivals gives 45 seconds of
+observed improvement against 60 predicted. The smaller sample is flagged
+and the result remains observational.

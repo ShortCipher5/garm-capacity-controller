@@ -63,6 +63,7 @@ type investmentBook struct {
 	Reports  []investmentReport `json:"reports"`
 }
 type investmentReport struct {
+	Ledger           string             `json:"ledger,omitempty"`
 	At               time.Time          `json:"at"`
 	Feed             time.Time          `json:"feed,omitzero"`
 	Policy           int64              `json:"policy_revision"`
@@ -489,7 +490,7 @@ func (h *Handler) investment(ctx context.Context, feed reportTiming, c PlanningC
 	if e != nil {
 		return investmentReport{}, e
 	}
-	r := investmentReport{At: v.At, Feed: feed.At, Inputs: c, Policy: v.Policy.Revision, Decision: "Defer purchasing until evidence gaps are resolved."}
+	r := investmentReport{Ledger: v.ImpactState(), At: v.At, Feed: feed.At, Inputs: c, Policy: v.Policy.Revision, Decision: "Defer purchasing until evidence gaps are resolved."}
 	gap := func(reason string) { r.Gaps = append(r.Gaps, reason) }
 	if !v.Ready || len(v.Charges) > 256 || len(v.Config.Hosts) > 64 || len(v.Scopes.Scopes) > 64 {
 		gap("Inventory unavailable or replay bounds exceeded")

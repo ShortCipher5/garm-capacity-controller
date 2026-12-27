@@ -66,3 +66,24 @@ func (a *controlAccess) documents(monitor bool, h *adminview.Handler) controlAct
 		_ = json.NewEncoder(w).Encode(map[string]any{"impact": impact, "diff": diff, "committed": edit.Review != "", "operation": edit.Operation})
 	}
 }
+
+const advicePath = "/admin/api/v1/recommendations"
+
+func (a *controlAccess) advice(h *adminview.Handler) controlAction {
+	return func(w http.ResponseWriter, r *http.Request, leaf string) {
+		var c *adminview.AdviceCommand
+		if r.Method == http.MethodPost {
+			c = new(adminview.AdviceCommand)
+			if gatewayrpc.Decode(http.MaxBytesReader(w, r.Body, 4096), c) != nil || !a.current(r.Context()) {
+				w.WriteHeader(400)
+				return
+			}
+		}
+		v, err := h.Advice(r.Context(), a.generation, leaf, a.srv.TeamRoutes(), c)
+		if err != nil || !a.current(r.Context()) {
+			w.WriteHeader(409)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"view": v})
+	}
+}
