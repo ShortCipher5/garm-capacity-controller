@@ -14,6 +14,7 @@ import (
 // Only non-secret feature switches belong in discovery. A capability never
 // grants authority and is never consulted to authorize a mutation.
 type FleetFeatures struct {
+	Prediction                                                                        bool
 	Management, Team, Maintenance, Recovery, Documents, Sizing, Enrollment, Inventory bool
 }
 type Capability struct {
@@ -239,6 +240,7 @@ func (h *Handler) Capabilities(ctx context.Context, team *admission.TeamView, op
 		c.feature("recovery-plan", "Management authority", true)
 		c.feature("recovery", "Original-owner verification", f.Recovery)
 		c.feature("recommendations", "Policy worklist", f.Documents)
+		c.feature("prediction", "Preparation window", f.Prediction)
 		c.feature("fleet-document", "Reviewed policy documents", f.Documents)
 		c.feature("sizing", "Approved pool pair and evidence", f.Sizing)
 		c.feature("enrollment", "Commissioning templates", f.Enrollment)

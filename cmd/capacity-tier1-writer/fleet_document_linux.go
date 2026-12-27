@@ -87,3 +87,23 @@ func (a *controlAccess) advice(h *adminview.Handler) controlAction {
 		_ = json.NewEncoder(w).Encode(map[string]any{"view": v})
 	}
 }
+
+const predictionPath = "/admin/api/v1/prediction"
+
+func (a *controlAccess) prediction(h *adminview.Handler, c adminview.PredictionConfig) controlAction {
+	return func(w http.ResponseWriter, r *http.Request, leaf string) {
+		if r.Method == http.MethodPost {
+			var req admission.PredictionVote
+			if gatewayrpc.Decode(http.MaxBytesReader(w, r.Body, 4096), &req) != nil || !a.current(r.Context()) || h.PredictionAction(r.Context(), leaf, a.generation, c, req) != nil {
+				w.WriteHeader(409)
+				return
+			}
+		}
+		v, err := h.Prediction(r.Context(), a.generation, c)
+		if err != nil || !a.current(r.Context()) {
+			w.WriteHeader(409)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"view": v})
+	}
+}

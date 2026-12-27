@@ -79,6 +79,7 @@ func (s *Server) servePreparation(w http.ResponseWriter, r *http.Request, role a
 					return
 				}
 			}
+			fence.PreparationWorkflows = tpl.AllowedWorkflowIDs
 			fence.PendingOwnership, err = tpl.ObservePool(ctx, b.Authority)
 			if err != nil {
 				fail()
