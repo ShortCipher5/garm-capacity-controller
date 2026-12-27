@@ -319,6 +319,9 @@ if (typeof document !== "undefined") {
   }else if(window.location.hash==="#bulk"){
     const Manage=React.lazy(()=>import("./bulk.jsx"));
     root.render(<React.Suspense fallback="Opening batch configuration…"><Manage/></React.Suspense>);
+  }else if(window.location.hash==="#upgrade"){
+    const Manage=React.lazy(()=>import("./upgrade.jsx"));
+    root.render(<React.Suspense fallback="Opening release review…"><Manage/></React.Suspense>);
   }else if(window.location.hash==="#worker-control"){
     const Manage=React.lazy(()=>import("./workers.jsx"));
     root.render(<RouteError><React.Suspense fallback="Opening workers…"><Manage/></React.Suspense></RouteError>);

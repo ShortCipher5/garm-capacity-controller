@@ -401,6 +401,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		if cfg.FleetDashboard.Maintenance {
 			mux.HandleFunc(maintenancePath, access.protect(maintenancePath, false, access.maintenance(reconciler)))
 		}
+		mux.HandleFunc(upgradePath, access.protect(upgradePath, false, access.upgrade(handler, d.EvidenceKeys)))
 		mux.HandleFunc(retentionPath, access.protect(retentionPath, false, access.retention(handler)))
 		mux.HandleFunc(recoveryPath, access.protect(recoveryPath, false, access.recovery(cfg.FleetDashboard.RunnerRecovery)))
 		if cfg.FleetDashboard.PolicyDocuments {
