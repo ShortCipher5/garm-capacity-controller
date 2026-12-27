@@ -106,7 +106,7 @@ export function FleetNavigation({ observations=false, incidents, catalog, histor
   const links = [
     ["overview", "Overview"], ["servers", "Servers"], [managesRepos ? "garm-management" : catalog ? "catalog-start" : "pools", "Repositories"],
     ["broker-policy", "Scaling groups"], ["profiles", "Runner profiles"],
-    ["jobs", "Jobs"], ["daily-jobs","Queue"], ["outstanding","Reconciliation"], ["timeline","Timeline"], ["trust","Certificates"], ["lifecycle","Runner lifecycle"], ["analytics", "Analytics"], ...(observations?[["observation-review","Job archive"]]:[]),
+    ["jobs", "Jobs"], ["daily-jobs","Queue"], ["outstanding","Reconciliation"], ["timeline","Timeline"], ["trust","Certificates"], ["reports","Reports"], ["lifecycle","Runner lifecycle"], ["analytics", "Analytics"], ...(observations?[["observation-review","Job archive"]]:[]),
     ["withdrawal","Maintenance"], [incidents?"incidents":"incident-history", "Incidents"], ["notification-settings", "Settings"],
     ["commissioning", "Commissioning"], ["continuity","Continuity"],
     ...(history ? [["ci-health", "CI Health"]] : []), ...(sizing ? [["ci-health-sizing", "Runner sizing"]] : []),
