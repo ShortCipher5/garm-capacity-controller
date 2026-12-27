@@ -59,5 +59,5 @@ func (h *Handler) deliverySources() []delivery.Notice {
 			notices = append(notices, delivery.Notice{Key: notify.Hash([]any{state.History.Site, revision, sample}), Kind: "report", Recipient: "operators", Audience: "fleet", Revision: revision, Summary: "Operations report available", At: sample.Ledger.At, Until: sample.Ledger.At.Add(time.Duration(w.config.Interval) * time.Second)})
 		}
 	}
-	return notices
+	return append(notices, h.periodNotices(now)...)
 }

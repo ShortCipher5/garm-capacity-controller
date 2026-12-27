@@ -151,6 +151,9 @@ func (s *Service) reviewed(d Destination) bool {
 }
 
 func (s *Service) payload(kind, summary string) Payload {
+	if kind == "report" && summary != "Operations report available" {
+		return Payload{1, kind, summary, ""}
+	}
 	fragment := "#incidents"
 	if kind == "report" {
 		fragment = "#reports"

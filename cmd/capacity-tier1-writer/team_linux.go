@@ -411,3 +411,15 @@ func (a *controlAccess) chargeback() controlAction {
 		return v, e
 	})
 }
+
+const summaryPath = "/admin/api/v1/summaries"
+
+func (a *controlAccess) summaries(h *adminview.Handler) controlAction {
+	return a.repositoryReport(func(r *http.Request, team *admission.TeamView) (any, error) {
+		var q struct{}
+		if r.Method == http.MethodPost && gatewayrpc.Decode(r.Body, &q) != nil {
+			return nil, admission.ErrDenied
+		}
+		return h.Periods(r.Context(), team)
+	})
+}

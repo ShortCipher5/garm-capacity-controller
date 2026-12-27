@@ -638,6 +638,9 @@ if (typeof document !== "undefined") {
   }else if(window.location.hash==="#chargeback"){
     const Manage=React.lazy(()=>import("./chargeback.jsx"));
     root.render(<React.Suspense fallback="Opening monthly charges…"><Manage/></React.Suspense>);
+  }else if(window.location.hash==="#summaries"){
+    const Manage=React.lazy(()=>import("./summaries.jsx"));
+    root.render(<React.Suspense fallback="Opening scheduled summaries…"><Manage/></React.Suspense>);
   }else if(window.location.hash==="#worker-control"){
     const Manage=React.lazy(()=>import("./workers.jsx"));
     root.render(<React.Suspense fallback="Opening workers…"><Manage/></React.Suspense>);
