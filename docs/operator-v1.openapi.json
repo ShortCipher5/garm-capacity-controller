@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Garm capacity operator and team HTTP API",
-    "version": "1.0.0",
-    "description": "Source release 89e7562e. Select the TLS listener by tag. Availability varies by installed capabilities. See operator-api.md for scope, examples, exclusions and recovery."
+    "version": "1.1.0",
+    "description": "Base inventory 89e7562e plus typed host and group batches. Select the TLS listener by tag. Availability varies by installed capabilities. See operator-api.md for scope, examples, exclusions and recovery."
   },
   "tags": [
     {
@@ -3398,7 +3398,7 @@
             }
           }
         ],
-        "description": "Review then apply with plan operation. Read Current before further handoffs.",
+        "description": "Use one target type per batch of up to 32. Review then apply with plan operation. Read Current before further handoffs.",
         "x-limits": "4 shared control slots, 15 s, request ≤ 65536 bytes",
         "requestBody": {
           "required": true,
@@ -15684,7 +15684,9 @@
             "type": [
               "array",
               "null"
-            ]
+            ],
+            "maxItems": 32,
+            "uniqueItems": true
           },
           "Template": {
             "$ref": "#/components/schemas/admission.BulkTemplate"
@@ -15843,6 +15845,10 @@
           "Reason": {
             "type": "string"
           },
+          "RunnerLimit": {
+            "type": "integer",
+            "description": "Current runner budget for a supported host target."
+          },
           "Weight": {
             "type": "integer"
           }
@@ -15853,7 +15859,12 @@
       "admission.BulkTemplate": {
         "properties": {
           "Field": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "weight",
+              "priority",
+              "runners"
+            ]
           },
           "Overrides": {
             "additionalProperties": {
@@ -15866,6 +15877,16 @@
           },
           "OwnerStep": {
             "type": "boolean"
+          },
+          "TargetType": {
+            "type": "string",
+            "enum": [
+              "repositories",
+              "groups",
+              "hosts"
+            ],
+            "default": "repositories",
+            "description": "Bare repository UUIDs, group/<uuid> for outer groups or host/<id> for runner limit reductions. OwnerStep is repository-only."
           },
           "Value": {
             "type": "integer"

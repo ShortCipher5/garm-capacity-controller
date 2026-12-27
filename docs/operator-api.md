@@ -1,6 +1,6 @@
 # Operator and team HTTP API v1
 
-Use the [OpenAPI 3.1 contract](operator-v1.openapi.json) for field names, types, parameters, response variants and authorization alternatives. The [route table](#route-coverage) maps all 157 method and path combinations to console tasks. This edition covers source [89e7562e](https://github.com/ShortCipher5/garm-capacity-controller/tree/89e7562eff54840af2dd203e31739202f85fdd33). Contract version 1.0.0 is independent of the installed build. Paths below are relative to `/admin/api/v1/`. Examples use fictional records, omit authentication material and make no requests.
+Use the [OpenAPI 3.1 contract](operator-v1.openapi.json) for field names, types, parameters, response variants and authorization alternatives. The [route table](#route-coverage) maps all 157 method and path combinations to console tasks. The original inventory covers source [89e7562e](https://github.com/ShortCipher5/garm-capacity-controller/tree/89e7562eff54840af2dd203e31739202f85fdd33). Contract 1.1.0 adds [typed host and group batches](bulk-preferences.md) to that inventory. Its version is independent of the installed build. Paths below are relative to `/admin/api/v1/`. Examples use fictional records, omit authentication material and make no requests.
 
 ## Choose the listener and principal
 
@@ -218,7 +218,7 @@ All rows below share the v1 prefix. A configured route can still be disabled or 
 |GET `policy-trial`|M|Policy trials|4 shared control slots, 15 s|Read current scope|
 |POST `policy-trial`|M|Policy trials|4 shared control slots, 15 s, request ≤ 4096 bytes|Check current trial, approval expiry and history.|
 |GET `bulk`|M|Batch preferences|4 shared control slots, 15 s|Read current scope|
-|POST `bulk`|M|Batch preferences|4 shared control slots, 15 s, request ≤ 65536 bytes|Review then apply with plan operation. Read Current before further handoffs.|
+|POST `bulk`|M|Batch preferences|4 shared control slots, 15 s, request ≤ 65536 bytes|Use one target type per batch of up to 32. Review then apply with plan operation. Read Current before further handoffs.|
 |GET `budget-settings`|M|Budget settings|4 shared control slots, 15 s|Read current scope|
 |POST `budget-settings`|M|Budget settings|4 shared control slots, 15 s, request ≤ 131072 bytes|Review current rate version and history after a conflict.|
 |GET `upgrade`|M|Upgrade planning|4 shared control slots, 15 s|Read current scope|
