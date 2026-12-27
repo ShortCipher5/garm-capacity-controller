@@ -258,10 +258,29 @@ func rawStockBootRuleset(ctx context.Context, c StockEgressConfig, o Observation
 		return nil, ErrBoundary
 	}
 	raw, e := readStockNamespaceCommand(ctx, o, "/usr/sbin/nft", "-j", "-n", "-y", "-s", "list", "ruleset")
-	if e != nil || !stockBootRulesetSafe(raw) {
+	if e != nil {
 		return nil, ErrBoundary
 	}
-	return raw, nil
+	if stockBootRulesetSafe(raw) {
+		return raw, nil
+	}
+	// nft exposes some Docker iptables-nft translations as opaque xt targets.
+	// Bind an exact complete second view and require nft to be unchanged around
+	// it. Invoke only the fixed root-owned multiplexer, not a PATH/symlink alias.
+	saved, e := readStockNamespaceCommand(ctx, o, "/usr/sbin/xtables-nft-multi", "iptables-nft-save", "-t", "nat")
+	if e != nil {
+		return nil, ErrBoundary
+	}
+	normalized, ok := stockBootXTRuleset(raw, saved)
+	if !ok {
+		return nil, ErrBoundary
+	}
+	after, e := readStockNamespaceCommand(ctx, o, "/usr/sbin/nft", "-j", "-n", "-y", "-s", "list", "ruleset")
+	if e != nil || !bytes.Equal(raw, after) {
+		return nil, ErrBoundary
+	}
+	// Length-delimited framing eliminates ambiguities in the review fingerprint.
+	return json.Marshal(struct{ NFT, Saved []byte }{raw, normalized})
 }
 func ObserveStockEgressBootRuleset(ctx context.Context, c StockEgressFirewallCommissioning) (string, error) {
 	if ctx == nil || c.Config.validate() != nil || c.Config.ExpectedGeneration != "" || c.ExpectedBootRulesetSHA256 != "" {
@@ -318,7 +337,7 @@ func CommissionStockEgressFirewall(ctx context.Context, c StockEgressFirewallCom
 		return ErrBoundary
 	}
 	defer f.Close()
-	actual, e := readStockNamespaceCommand(ctx, after, "/usr/sbin/nft", "-j", "-n", "-y", "-s", "list", "ruleset")
+	actual, e := rawStockBootRuleset(ctx, c.Config, after)
 	if e != nil || !bytes.Equal(raw, actual) {
 		return ErrBoundary
 	}
