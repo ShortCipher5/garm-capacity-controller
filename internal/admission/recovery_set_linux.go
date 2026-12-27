@@ -65,6 +65,9 @@ func InspectSetLedger(ctx context.Context, path string) (SetEvidence, []byte, er
 		if json.Unmarshal([]byte(payload), &act) != nil || act.LineageID != h.lineage || applyEnrolledScopes(tx, &act) != nil || applyBirthPromotions(tx, &act) != nil {
 			return ErrDenied
 		}
+		if _, e := billingVersions(tx); e != nil {
+			return e
+		}
 		if _, e := loanCatalog(tx); e != nil {
 			return e
 		}
@@ -73,7 +76,7 @@ func InspectSetLedger(ctx context.Context, path string) (SetEvidence, []byte, er
 			return e
 		}
 		var required int
-		if tx.QueryRow("SELECT count(*) FROM audit WHERE kind IN ('runner_recovery','maintenance','team_request','team_case','team_mapping','team_policy','sizing','fleet_document','diagnostic_export','advice','prediction','policy_trial')").Scan(&required) != nil {
+		if tx.QueryRow("SELECT count(*) FROM audit WHERE kind IN ('runner_recovery','maintenance','team_request','team_case','team_mapping','team_policy','sizing','fleet_document','diagnostic_export','advice','prediction','policy_trial','slot_budget')").Scan(&required) != nil {
 			return ErrConflict
 		}
 		if required > 0 && !exists {

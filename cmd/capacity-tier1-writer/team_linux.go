@@ -372,3 +372,42 @@ func (a *controlAccess) workflowDetail(h *adminview.Handler) controlAction {
 		return h.WorkflowDetail(r.Context(), q, team)
 	})
 }
+
+const budgetPath = "/admin/api/v1/budget-settings"
+const chargebackPath = "/admin/api/v1/chargeback"
+
+func (a *controlAccess) budgets(w http.ResponseWriter, r *http.Request, leaf string) {
+	var edit *admission.BudgetEdit
+	if r.Method == http.MethodPost {
+		edit = new(admission.BudgetEdit)
+		if gatewayrpc.Decode(http.MaxBytesReader(w, r.Body, 128<<10), edit) != nil {
+			w.WriteHeader(400)
+			return
+		}
+	}
+	v, e := a.srv.Store().BudgetSettings(r.Context(), a.generation, leaf, edit)
+	if e != nil || !a.current(r.Context()) {
+		w.WriteHeader(409)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"view": v})
+}
+func (a *controlAccess) chargeback() controlAction {
+	return a.repositoryReport(func(r *http.Request, team *admission.TeamView) (any, error) {
+		var q struct {
+			Month string `json:"month"`
+		}
+		if r.Method == http.MethodPost && gatewayrpc.Decode(r.Body, &q) != nil {
+			return nil, admission.ErrDenied
+		}
+		scope := ""
+		if team != nil {
+			scope = team.Scope
+		}
+		v, e := a.srv.Store().Chargeback(r.Context(), scope, q.Month)
+		if team != nil && time.Unix(team.Expires, 0).Before(v.Until) {
+			v.Until = time.Unix(team.Expires, 0).UTC()
+		}
+		return v, e
+	})
+}

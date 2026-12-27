@@ -693,7 +693,7 @@ func beginSQLiteWrite(ctx context.Context, attempts int, begin func() (*sql.Tx, 
 	}
 }
 
-func (s *SQLiteStore) runTransaction(ctx context.Context, fn func(*sql.Tx) error, observation bool, attempts int) error {
+func (s *SQLiteStore) runTransaction(ctx context.Context, fn func(*sql.Tx) error, observation bool, attempts int, final ...func() error) error {
 	started := time.Now()
 	tx, err := beginSQLiteWrite(ctx, attempts, func() (*sql.Tx, error) {
 		if err := s.runtimePathCheck(); err != nil {
@@ -729,9 +729,30 @@ func (s *SQLiteStore) runTransaction(ctx context.Context, fn func(*sql.Tx) error
 			return err
 		}
 	}
+	meter := s.ActiveTier1WriterBound() && !observation
+	var changes int64
+	if meter && tx.QueryRow("SELECT total_changes()").Scan(&changes) != nil {
+		return ErrDenied
+	}
 	if err := fn(tx); err != nil {
 		s.timings.Error(err)
 		return err
+	}
+	if meter {
+		var changed bool
+		if tx.QueryRow("SELECT total_changes()!=?", changes).Scan(&changed) != nil {
+			return ErrDenied
+		}
+		if changed {
+			if err := s.syncCosts(tx); err != nil {
+				return err
+			}
+		}
+	}
+	for _, check := range final {
+		if err := check(); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		s.timings.Error(err)
