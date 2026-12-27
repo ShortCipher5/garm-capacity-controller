@@ -15,20 +15,51 @@ import {
 } from "./continuity.js";
 
 test("lost withdrawal read retains each original, including a release on a sibling server", () => {
+  const hash = (char) => char.repeat(64);
   const a = {
     host: "one",
     pool: "p",
-    request_key: "a",
+    repository_id: "3",
+    request_key: hash("a"),
     job_id: "1",
     workflow_id: "9",
+    lane_epoch: "1",
+    reservation_operation: hash("1"),
+    allocation_sha256: hash("2"),
+    stock_request_key: hash("3"),
+    original_sha256: hash("4"),
+    run_id: "10",
+    attempt: "1",
+    runner_id: "101",
+    observed_stage: "completed",
     state: "consumed",
   };
-  const b = { ...a, host: "two", request_key: "b", job_id: "2" };
+  const b = {
+    ...a,
+    host: "two",
+    request_key: hash("b"),
+    job_id: "2",
+    reservation_operation: hash("5"),
+    allocation_sha256: hash("6"),
+    stock_request_key: hash("7"),
+    original_sha256: hash("8"),
+    run_id: "11",
+    runner_id: "102",
+  };
   const saved = [a, b].map((l) => ({
     ...l,
     originals: originalsFor(l, [a, b]),
   }));
-  const now = [{ ...b, state: "released", release: { release_id: "matched" } }];
+  const release = {
+    release_id: hash("c"),
+    receipt_sha256: hash("d"),
+    checkpoint_sha256: hash("e"),
+    stock_request_key: b.stock_request_key,
+    original_sha256: b.original_sha256,
+    allocation_sha256: b.allocation_sha256,
+    released_at: "2026-12-05T03:00:00Z",
+  };
+  const now = [{ ...b, state: "released", release }];
   assert.equal(compareOriginals(saved[0], now)[0].state, "unresolved");
   const renewed = retainRoutes(saved, [b], now);
   assert.equal(renewed.length, 2);
@@ -37,15 +68,26 @@ test("lost withdrawal read retains each original, including a release on a sibli
     retainRoutes(saved, [a], [])[0].originals,
     saved[0].originals,
   );
-  assert.equal(compareOriginals(saved[1], now)[0].release, "matched");
+  assert.equal(compareOriginals(saved[1], now)[0].release, release.release_id);
+  assert.equal(compareOriginals(saved[1], now)[0].state, "released");
   assert.equal(compareOriginals(saved[1], null)[0].release, null);
+  for (const invalid of [
+    { release_id: "matched" },
+    { ...release, allocation_sha256: a.allocation_sha256 },
+    { ...release, stock_request_key: a.stock_request_key },
+    { ...release, original_sha256: a.original_sha256 },
+  ]) {
+    const row = compareOriginals(saved[1], [{ ...now[0], release: invalid }])[0];
+    assert.equal(row.release, null);
+    assert.equal(row.state, "unresolved");
+  }
   assert.equal(
     compareOriginals(saved[1], [{ ...now[0], workflow_id: "10" }])[0].release,
     null,
   );
   assert.equal(compareOriginals(saved[1], [...now, ...now])[0].release, null);
   assert.equal(
-    compareOriginals(saved[0], [{ ...a, request_key: "c" }])[1].added,
+    compareOriginals(saved[0], [{ ...a, request_key: hash("f") }])[1].added,
     true,
   );
 });
