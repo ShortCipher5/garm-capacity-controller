@@ -1,3 +1,4 @@
+import Requests from "./requests.jsx";
 import React,{useEffect,useRef,useState} from "react";
 import {discover,operationID,control,downloadJSON} from "./control.js";
 
@@ -11,13 +12,17 @@ function Grants({policy,review}){
       const axis=g.role==="server_operator"||g.role==="auditor"&&g.host!==undefined?"host":"repository";
       return <fieldset key={i}><legend>Grant {i+1}</legend>
         <label>Verified client leaf SHA-256<input value={g.leaf_sha256} onChange={e=>patch({leaf_sha256:e.target.value})}/></label>
-        <label>Role<select value={g.role} onChange={e=>patch({role:e.target.value,repository:undefined,host:undefined})}>
+        <label>Role<select value={g.role} onChange={e=>patch({role:e.target.value,priority_ceiling:undefined,signature_hex:undefined,repository:undefined,host:undefined})}>
           {["repository_admin","server_operator","developer","auditor"].map(r=><option key={r}>{r}</option>)}
         </select></label>
         {g.role==="auditor"&&<label>Scope<select value={axis} onChange={e=>patch({host:undefined,repository:undefined,[e.target.value]:""})}><option>repository</option><option>host</option></select></label>}
         <label>{axis==="host"?"Server ID":"GARM repository UUID"}<input value={g[axis]||""} onChange={e=>patch({[axis]:e.target.value})}/></label>
         <label>Expires at Unix second<input type="number" value={g.expires_unix||""} onChange={e=>patch({expires_unix:Number(e.target.value)})}/></label>
         {g.expires_unix>0&&<p>{new Date(g.expires_unix*1000).toLocaleString()}</p>}
+        {g.role==="repository_admin"&&<>
+          <label>Optional signed short-window cap<input type="number" min="0" max="1000000" value={g.priority_ceiling||""} onChange={e=>patch({priority_ceiling:Number(e.target.value),signature_hex:""})}/></label>
+          {g.priority_ceiling>0&&<label>Operator ceiling signature in hex<input value={g.signature_hex||""} onChange={e=>patch({signature_hex:e.target.value})}/></label>}
+        </>}
         <button onClick={()=>set(grants.filter((_,n)=>i!==n))}>Remove grant from draft</button>
       </fieldset>
     })}
@@ -27,13 +32,11 @@ function Grants({policy,review}){
 }
 
 function Actions({v,review}){
-  const [slots,set]=useState(1);
+
   if(v.role==="fleet_admin")return <Grants policy={v.policy} review={review}/>;
-  if(v.role==="server_operator")return <button onClick={()=>review({action:{kind:"maintenance"}})}>Request maintenance</button>;
+
   if(v.role!=="repository_admin")return null;
   return <section><h2>Repository requests</h2>
-    <label>Requested runner cap<input type="number" min="1" max="1000000" value={slots} onChange={e=>set(Number(e.target.value))}/></label>
-    <button onClick={()=>review({action:{kind:"capacity",runners:slots}})}>Review capacity request</button>
     <p>Capacity requests require independent fleet management action. A preferred pool only breaks ties between approved equivalent routes.</p>
     {v.pools.flatMap(p=>p.workflows?.map(workflow=>{
       const chosen=v.mappings.some(m=>m.pool===p.pool&&m.workflow===workflow);
@@ -44,9 +47,10 @@ function Actions({v,review}){
 
 export default function Team(){
   const token=useRef(null), pending=useRef(null);
+  const [retry,remember]=useState(null);
   const [v,show]=useState(null),[draft,stage]=useState(null),[msg,status]=useState(""),[busy,setBusy]=useState(false);
   function reset(){
-    pending.current?.abort();stage(null);show(null);setBusy(false);status("");
+    pending.current?.abort();remember(null);stage(null);show(null);setBusy(false);status("");
   }
   useEffect(()=>{
     const hide=()=>{if(document.hidden){reset();if(token.current)token.current.value=""}};
@@ -76,11 +80,12 @@ export default function Team(){
         stage({...body,review:result.review});
       }else{
         if(!result.committed||result.operation!==body.operation)throw Error();
-        reset();status("Recorded "+result.operation+". Read current access to confirm.");
+        remember(null);reset();status("Recorded "+result.operation+". Read current access to confirm.");
       }
     }catch(error){
       if(!c.signal.aborted){
         reset();
+        if(body?.review&&body.request)remember(body);
         status(body?.review?"Outcome unconfirmed. Check history for "+body.operation+" before any new submission.":error.reason||"Unavailable. Check access, draft, expiry and revision.");
       }
     }finally{if(pending.current===c)setBusy(false)}
@@ -93,6 +98,7 @@ export default function Team(){
     <button disabled={busy} onClick={()=>run()}>Read current access</button>
     <button onClick={()=>{reset();token.current.value=""}}>Disconnect</button>
     <p role="status">{msg}</p>
+    {retry&&<button disabled={busy} onClick={()=>run(retry)}>Retry exact reviewed operation</button>}
     {v&&<fieldset disabled={busy}>
       <legend>{v.role} · {v.scope} · revision {v.revision}</legend>
       <h2>Usage on commissioned pools</h2>
@@ -103,7 +109,7 @@ export default function Team(){
         <pre>{JSON.stringify(draft,null,2)}</pre>
         <button onClick={()=>run(draft)}>Confirm reviewed change</button>
         <button onClick={()=>stage(null)}>Discard draft</button>
-      </section>:<Actions key={v.revision} v={v} review={review}/>}
+      </section>:<><Requests v={v} review={review}/><Actions key={v.revision} v={v} review={review}/></>}
       <h2>Recent scope history</h2>
       {v.history.map(r=><details key={r.operation}><summary>{r.at} · {r.action?.kind||r.kind} · {r.scope}</summary><pre>{JSON.stringify(r,null,2)}</pre></details>)}
     </fieldset>}

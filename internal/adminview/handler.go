@@ -128,6 +128,7 @@ type Handler struct {
 	workers                     *Workers
 	features                    *FleetFeatures
 	forecastRoute               ForecastRoute
+	jobRepository               func(string, string) string
 	reports                     *reportWorker
 	overviewScope               string
 	certificates                *certhealth.Reader

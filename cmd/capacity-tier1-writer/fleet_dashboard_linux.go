@@ -234,6 +234,22 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		}
 		handler.SetIncidents(monitor)
 		handler.SetObservations(archive)
+		handler.SetJobRepository(func(source, repository string) string {
+			reader := jobs.HistoryReader()
+			if reader == nil || !reader.LifetimeActive() || reader.SourceID() != source {
+				return ""
+			}
+			result := ""
+			for _, r := range reader.Repositories() {
+				if strconv.FormatInt(r.GitHubID, 10) == repository {
+					if result != "" {
+						return ""
+					}
+					result = r.GarmID
+				}
+			}
+			return result
+		})
 		handler.SetForecastRoute(func(source, repository, workflow string, scope admission.FleetScopeRow) bool {
 			reader := jobs.HistoryReader()
 			if reader == nil || !reader.LifetimeActive() || reader.SourceID() != source {
@@ -250,6 +266,12 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		})
 		workers = handler.ConfigureWorkers(authority.Generation, current,
 			handler.BackupWorker(backups, authority.Generation, current),
+			adminview.WorkerSpec{Name: "requests", Owner: "Team request expiry", Enabled: d.TeamAccess, Interval: 10, Timeout: 8, Run: func(c context.Context) adminview.WorkerOutcome {
+				if store.ExpireRequests(c, authority.Generation) != nil {
+					return adminview.WorkerOutcome{Failure: "inspect_request_journal"}
+				}
+				return adminview.WorkerOutcome{}
+			}},
 			adminview.WorkerSpec{Name: "recovery", Owner: "Original runner owner", Enabled: d.RunnerRecovery, Interval: 15, Timeout: 75, Run: func(c context.Context) adminview.WorkerOutcome {
 				if srv.CheckRecovery(c, authority.Generation, reconciler) != nil {
 					return adminview.WorkerOutcome{Failure: "inspect_recovery_journal"}
@@ -322,7 +344,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			stopEnrollment = manager.Close
 		}
 		mux := http.NewServeMux()
-		access := &controlAccess{srv: srv, generation: authority.Generation, operator: writer.operatorLeaf, writeHash: writer.tokenHash, current: current, slots: make(chan struct{}, 4)}
+		access := &controlAccess{inputs: func() admission.TeamInputs { return handler.RequestInputs(srv.TeamRoutes(), d.Maintenance) }, srv: srv, generation: authority.Generation, operator: writer.operatorLeaf, writeHash: writer.tokenHash, current: current, slots: make(chan struct{}, 4)}
 		mux.HandleFunc(diagnosticPath, access.protect(diagnosticPath, false, access.diagnostics(handler)))
 		mux.HandleFunc(workerPath, access.protect(workerPath, false, access.workerControl(workers)))
 		mux.HandleFunc(controlCapabilitiesPath, access.protect(controlCapabilitiesPath, d.TeamAccess, access.catalogue(handler)))

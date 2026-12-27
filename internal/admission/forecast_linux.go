@@ -25,7 +25,21 @@ type ForecastLedger struct {
 func (s *SQLiteStore) ReadForecastLedger(ctx context.Context) (ForecastLedger, error) {
 	var v ForecastLedger
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		return s.forecastLedgerTx(ctx, tx, &v)
+		if e := s.forecastLedgerTx(ctx, tx, &v); e != nil {
+			return e
+		}
+		if !s.teamEnabled.Load() {
+			return nil
+		}
+		next, e := s.effectiveRequestPolicy(tx, v.Policy)
+		if e != nil {
+			return e
+		}
+		v.Policy = next
+		for i, row := range v.Scopes.Scopes {
+			v.Scopes.Scopes[i].RepositoryLimit = (RequestCase{Scope: "repository/" + row.RepositoryID}).cap(next)
+		}
+		return nil
 	})
 	return v, err
 }

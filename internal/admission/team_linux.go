@@ -12,11 +12,13 @@ import (
 func (s *SQLiteStore) EnableTeamPreferences(enabled bool) { s.teamEnabled.Store(enabled) }
 
 type TeamGrant struct {
-	Leaf       string `json:"leaf_sha256"`
-	Role       string `json:"role"`
-	Repository string `json:"repository,omitempty"`
-	Host       string `json:"host,omitempty"`
-	Expires    int64  `json:"expires_unix"`
+	PriorityCeiling int64  `json:"priority_ceiling,omitempty"`
+	Signature       string `json:"signature_hex,omitempty"`
+	Leaf            string `json:"leaf_sha256"`
+	Role            string `json:"role"`
+	Repository      string `json:"repository,omitempty"`
+	Host            string `json:"host,omitempty"`
+	Expires         int64  `json:"expires_unix"`
 }
 type TeamPolicy struct {
 	Version int         `json:"version"`
@@ -29,13 +31,14 @@ type TeamAction struct {
 	Runners  int64  `json:"runners,omitempty"`
 }
 type TeamChange struct {
-	Generation     uint64      `json:"generation"`
-	Revision       int64       `json:"revision"`
-	PolicyRevision int64       `json:"policy_revision"`
-	Operation      string      `json:"operation"`
-	Policy         *TeamPolicy `json:"policy,omitempty"`
-	Action         *TeamAction `json:"action,omitempty"`
-	Review         string      `json:"review,omitempty"`
+	Request        *TeamRequest `json:"request,omitempty"`
+	Generation     uint64       `json:"generation"`
+	Revision       int64        `json:"revision"`
+	PolicyRevision int64        `json:"policy_revision"`
+	Operation      string       `json:"operation"`
+	Policy         *TeamPolicy  `json:"policy,omitempty"`
+	Action         *TeamAction  `json:"action,omitempty"`
+	Review         string       `json:"review,omitempty"`
 }
 type TeamRecord struct {
 	At        string      `json:"at"`
@@ -52,6 +55,8 @@ type TeamUsage struct {
 	Workflows []string  `json:"workflows,omitempty"`
 }
 type TeamView struct {
+	Requests       []RequestCase    `json:"requests,omitempty"`
+	CurrentCap     int64            `json:"saved_cap"`
 	Generation     uint64           `json:"generation"`
 	Revision       int64            `json:"revision"`
 	PolicyRevision int64            `json:"policy_revision"`
@@ -87,6 +92,9 @@ func (g TeamGrant) permits(r FleetScopeRow) bool {
 	return g.Role == "fleet_admin" || (g.Host != "" && r.Host == g.Host) || (g.Repository != "" && r.RepositoryID == g.Repository)
 }
 func (g TeamGrant) valid(act Tier1ActivationSpec, now time.Time) bool {
+	if g.PriorityCeiling < 0 || g.PriorityCeiling > 1000000 || (g.PriorityCeiling > 0) != (g.Signature != "") || g.PriorityCeiling > 0 && g.Role != "repository_admin" {
+		return false
+	}
 	if !nonZeroDigest(g.Leaf) || g.Expires <= now.Unix() || g.Expires > now.Add(366*24*time.Hour).Unix() || (g.Host == "") == (g.Repository == "") {
 		return false
 	}
@@ -202,7 +210,7 @@ func (s teamPolicyState) mappings(tx *sql.Tx, act Tier1ActivationSpec, generatio
 	return out, rows.Err()
 }
 
-func (s *SQLiteStore) TeamRead(ctx context.Context, generation uint64, leaf string, routes TeamRoutes) (TeamView, error) {
+func (s *SQLiteStore) TeamRead(ctx context.Context, generation uint64, leaf string, routes TeamRoutes, inputs ...TeamInputs) (TeamView, error) {
 	var v TeamView
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		act, auth, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, true)
@@ -279,6 +287,12 @@ func (s *SQLiteStore) TeamRead(ctx context.Context, generation uint64, leaf stri
 				v.Mappings = append(v.Mappings, m)
 			}
 		}
+		if len(inputs) == 1 {
+			v.CurrentCap = (RequestCase{Scope: v.Scope}).cap(p)
+			if err = s.requestInbox(ctx, tx, &v, t, grant, act, auth, inputs[0]); err != nil {
+				return err
+			}
+		}
 		if t.revision == 0 {
 			return nil
 		}
@@ -348,7 +362,13 @@ func teamReview(act Tier1ActivationSpec, actor string, c TeamChange) string {
 
 // Review and commit take the same path through the grant and membership
 // checks. A delegated action can only record a request or a soft preference.
-func (s *SQLiteStore) TeamChange(ctx context.Context, leaf string, c TeamChange, routes TeamRoutes) (string, error) {
+func (s *SQLiteStore) TeamChange(ctx context.Context, leaf string, c TeamChange, routes TeamRoutes, inputs ...TeamInputs) (string, error) {
+	if c.Request != nil {
+		if len(inputs) != 1 || !s.teamEnabled.Load() {
+			return "", ErrDenied
+		}
+		return s.requestChange(ctx, leaf, c, inputs[0])
+	}
 	if !s.ActiveTier1WriterBound() || !nonZeroDigest(c.Operation) || (c.Policy == nil) == (c.Action == nil) {
 		return "", ErrDenied
 	}
