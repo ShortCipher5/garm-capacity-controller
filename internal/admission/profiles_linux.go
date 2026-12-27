@@ -337,7 +337,11 @@ func (s *SQLiteStore) RecordUsageSample(ctx context.Context, host string, at tim
 		return ErrDenied
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		_, err := tx.Exec("INSERT OR IGNORE INTO usage_samples(host,sampled_at,cpu_used_millis,ram_used_mib,disk_used_mib,source) VALUES(?,?,?,?,?,?)", host, at.UTC().Format(time.RFC3339Nano), cpuUsedMillis, ramUsedMiB, diskUsedMiB, source)
+		state, _, err := historyState(tx, false)
+		if err != nil || at.UTC().Format(time.DateOnly) < state.Watermark["raw"] {
+			return ErrDenied
+		}
+		_, err = tx.Exec("INSERT OR IGNORE INTO usage_samples(host,sampled_at,cpu_used_millis,ram_used_mib,disk_used_mib,source) VALUES(?,?,?,?,?,?)", host, at.UTC().Format(time.RFC3339Nano), cpuUsedMillis, ramUsedMiB, diskUsedMiB, source)
 		return err
 	})
 }

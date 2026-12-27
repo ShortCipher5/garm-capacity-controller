@@ -641,6 +641,9 @@ if (typeof document !== "undefined") {
   }else if(window.location.hash==="#summaries"){
     const Manage=React.lazy(()=>import("./summaries.jsx"));
     root.render(<React.Suspense fallback="Opening scheduled summaries…"><Manage/></React.Suspense>);
+  }else if(window.location.hash==="#retention"){
+    const Manage=React.lazy(()=>import("./retention.jsx"));
+    root.render(<React.Suspense fallback="Opening retention review…"><Manage/></React.Suspense>);
   }else if(window.location.hash==="#worker-control"){
     const Manage=React.lazy(()=>import("./workers.jsx"));
     root.render(<React.Suspense fallback="Opening workers…"><Manage/></React.Suspense>);

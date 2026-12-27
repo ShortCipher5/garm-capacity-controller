@@ -114,6 +114,9 @@ func (h *Handler) ConfigureWorkers(gen uint64, current func(context.Context) boo
 			if st.SummaryError != "" {
 				out.Failure = st.SummaryError
 			}
+			if st.RetentionError != "" {
+				out.Failure = st.RetentionError
+			}
 			if st.Pressure.Version == 0 {
 				out.Failure = "pressure_unavailable"
 			}

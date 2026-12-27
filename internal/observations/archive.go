@@ -242,30 +242,10 @@ func (a *Archive) appendBatch(ctx context.Context, events []Event, current func(
 		}
 		inserted++
 	}
-	// Retain the latest occurrence times, including on delayed delivery. A
-	// monotonic sequence keeps older pages stable as new observations arrive.
-	var removed int64
-	for _, stmt := range []struct {
-		q string
-		n int64
-	}{
-		{"DELETE FROM events WHERE occurred<?", cutoff.UnixNano()},
-		{"DELETE FROM events WHERE seq IN (SELECT seq FROM events ORDER BY occurred,seq LIMIT max(0,(SELECT count(*) FROM events)-?))", int64(capacity)},
-	} {
-		result, err := tx.ExecContext(ctx, stmt.q, stmt.n)
-		if err != nil {
-			return 0, err
-		}
-		count, err := result.RowsAffected()
-		if err != nil {
-			return 0, err
-		}
-		removed += count
-	}
-	if removed > 0 {
-		if _, err := tx.ExecContext(ctx, "UPDATE settings SET removed=removed+?", removed); err != nil {
-			return 0, err
-		}
+	// The immutable archive quota still applies. Compact only one bounded
+	// page per import, oldest first, including any capacity excess.
+	if err := expirePage(ctx, tx, cutoff, capacity); err != nil {
+		return 0, err
 	}
 	if current != nil && !current() {
 		return 0, ErrArchive
@@ -288,4 +268,67 @@ func (a *Archive) DatabaseHealth(ctx context.Context, producer *Archive) dbhealt
 		v["removed_total"] = removed
 	}
 	return v
+}
+
+const expiredDDL = `CREATE TABLE expired_counts(month TEXT NOT NULL,kind TEXT NOT NULL,confidence TEXT NOT NULL,synthetic INTEGER NOT NULL,n INTEGER NOT NULL,PRIMARY KEY(month,kind,confidence,synthetic)) STRICT`
+
+func expirePage(ctx context.Context, tx *sql.Tx, cutoff time.Time, capacity int) error {
+	var expire, excess int
+	if tx.QueryRowContext(ctx, "SELECT count(*) FILTER(WHERE occurred<?),count(*)-? FROM events", cutoff.UnixNano(), capacity).Scan(&expire, &excess) != nil {
+		return ErrArchive
+	}
+	n := min(max(expire, excess), 2*MaxBatch)
+	if n == 0 {
+		return nil
+	}
+	if excess > n {
+		return ErrArchive
+	}
+	var ddl string
+	err := tx.QueryRowContext(ctx, "SELECT sql FROM sqlite_schema WHERE name='expired_counts'").Scan(&ddl)
+	if err == sql.ErrNoRows {
+		if _, err = tx.ExecContext(ctx, expiredDDL); err != nil {
+			return err
+		}
+	} else if err != nil || ddl != expiredDDL {
+		return ErrArchive
+	}
+	var triggers int
+	if tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ('events','expired_counts','settings')").Scan(&triggers) != nil || triggers != 0 {
+		return ErrArchive
+	}
+	var old, after int64
+	if tx.QueryRowContext(ctx, "SELECT coalesce(sum(n),0) FROM expired_counts").Scan(&old) != nil {
+		return ErrArchive
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO expired_counts SELECT strftime('%Y-%m',occurred/1000000000,'unixepoch'),kind,confidence,synthetic,count(*) FROM (SELECT * FROM events ORDER BY occurred,seq LIMIT ?) GROUP BY 1,2,3,4 ON CONFLICT DO UPDATE SET n=n+excluded.n`, n); err != nil {
+		return err
+	}
+	if tx.QueryRowContext(ctx, "SELECT coalesce(sum(n),0) FROM expired_counts").Scan(&after) != nil || after-old != int64(n) {
+		return ErrArchive
+	}
+	result, err := tx.ExecContext(ctx, "DELETE FROM events WHERE seq IN (SELECT seq FROM events ORDER BY occurred,seq LIMIT ?)", n)
+	if err != nil {
+		return err
+	}
+	if count, e := result.RowsAffected(); e != nil || count != int64(n) {
+		return ErrArchive
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE settings SET removed=removed+?", n)
+	return err
+}
+
+func (a *Archive) Retention(ctx context.Context) (map[string]any, error) {
+	var days, capacity, count, expired, removed, size int64
+	var oldest, newest sql.NullInt64
+	e := a.db.QueryRowContext(ctx, `SELECT retention,max_events,removed,count(seq),coalesce(sum(length(payload)),0),min(occurred),max(occurred),count(seq) FILTER(WHERE occurred<?-retention*86400000000000) FROM settings LEFT JOIN events ON 1 WHERE id=1 AND version=1 AND lineage=? GROUP BY id`, time.Now().UnixNano(), a.site).Scan(&days, &capacity, &removed, &count, &size, &oldest, &newest, &expired)
+	if e != nil {
+		return nil, ErrArchive
+	}
+	v := map[string]any{"days": days, "max_events": capacity, "removed": removed, "rows": count, "expired": expired, "payload_bytes": size, "mode": "immutable · migrate by approved replay"}
+	if oldest.Valid {
+		v["first"] = time.Unix(0, oldest.Int64).UTC()
+		v["last"] = time.Unix(0, newest.Int64).UTC()
+	}
+	return v, nil
 }
