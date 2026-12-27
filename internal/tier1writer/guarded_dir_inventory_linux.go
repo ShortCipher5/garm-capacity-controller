@@ -27,8 +27,9 @@ type GuardedDirInventoryReconciler struct {
 	Stock       GuardedDirStockInventory
 	StockSource func(context.Context) (GuardedDirStockInventory, error)
 
-	mu    sync.RWMutex
-	Hosts map[string]GuardedDirHostInventory
+	collect sync.Mutex
+	mu      sync.RWMutex
+	Hosts   map[string]GuardedDirHostInventory
 }
 
 func (c *GuardedDirInventoryReconciler) RegisterHost(host string, source GuardedDirHostInventory) error {
@@ -68,11 +69,8 @@ func (c *GuardedDirInventoryReconciler) Refresh(ctx context.Context) error {
 	if c == nil || c.Store == nil || !c.Store.ActiveTier1WriterBound() {
 		return ErrUnavailable
 	}
-	fence, err := c.Store.BeginReconciliation(ctx)
-	if err != nil {
-		return err
-	}
-	return c.refresh(ctx, fence)
+	_, err := c.RefreshEpoch(ctx)
+	return err
 }
 
 func (c *GuardedDirInventoryReconciler) refresh(ctx context.Context, fence admission.Fence) error {
@@ -189,9 +187,11 @@ func (c *GuardedDirInventoryReconciler) Start(ctx context.Context) (func(), erro
 		cancel()
 		return nil, admission.ErrReconciliation
 	}
+	c.collect.Lock()
 	go func() {
 		defer close(done)
 		_ = c.refresh(run, fence)
+		c.collect.Unlock()
 		// Give readers a planning window even after a slow collection.
 		// Never queue another barrier while the current one is in flight.
 		timer := time.NewTimer(interval)
