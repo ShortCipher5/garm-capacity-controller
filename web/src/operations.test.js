@@ -59,27 +59,48 @@ test("three-way review only reapplies selected scalars to surviving identities",
   const {policy}=fixture();
   const draft=structuredClone(policy),current=structuredClone(policy);
   draft.groups[0].limit.runners=3;
+  draft.groups[0].limit.cpu_millis=10000;
+  draft.groups[0].limit.ram_mib=16000;
   draft.repositories[1].pools[0].max_runners=2;
   current.groups[0].limit.runners=1;
   current.repositories[1].pools=[];current.revision++;
   const rows=differences(policy,draft,current);
-  const next=reapply(current,rows.filter(r=>r.canApply));
-  assert.equal(next.groups[0].limit.runners,3);
+  const conflict=rows.find(r=>r.field==="runners");
+  const removed=rows.find(r=>r.field==="max_runners");
+  const selected=rows.find(r=>r.field==="cpu_millis");
+  const unselected=rows.find(r=>r.field==="ram_mib");
+  assert.equal(conflict.canApply,false);
+  assert.equal(removed.canApply,false);
+  assert.equal(selected.canApply,true);
+  assert.equal(unselected.canApply,true);
+  assert.throws(()=>reapply(current,[conflict]),/Review removed or new resources separately/);
+  assert.throws(()=>reapply(current,[removed]),/Review removed or new resources separately/);
+  const next=reapply(current,[selected]);
+  // Concurrent edits are read-only; only chosen, non-conflicting fields survive.
+  assert.equal(next.groups[0].limit.runners,1);
+  assert.equal(next.groups[0].limit.cpu_millis,10000);
+  assert.equal(next.groups[0].limit.ram_mib,current.groups[0].limit.ram_mib);
   assert.equal(next.revision,2);
   assert.equal(next.repositories[1].pools.length,0);
   assert.equal(current.groups[0].limit.runners,1);
+  assert.equal(current.groups[0].limit.cpu_millis,12000);
 });
 
 test("three independent failures, missing first birth and changed observations",()=>{
   const data={pools:[{id:"p"}],observed_at:new Date().toISOString(),admission_ready:false};
-  const a=checks(data,[{id:"a"},{id:"b"}],null,null);
+  const hosts=[{id:"a"},{id:"b"}];
+  const key=(scope,...identity)=>JSON.stringify([scope,...identity]);
+  const missing=checks(data,hosts,null,null);
+  assert.equal(missing.find(x=>x.key===key("First allocation")).state,"dependent");
+  const observed={...data,fleet_summary:{recent_lanes:[]}};
+  const a=checks(observed,hosts,null,null);
   assert.equal(a.filter(x=>x.state==="blocked").length,3);
-  assert.equal(a.find(x=>x.key==="birth").state,"unobserved");
-  const b=checks({...data,admission_ready:true},[{id:"b",runner_states:{held:1}}],null,null);
+  assert.equal(a.find(x=>x.key===key("First allocation")).state,"unobserved");
+  const b=checks({...observed,admission_ready:true},[{id:"b",runner_states:{held:1}}],null,null);
   const diff=changes(a,b);
-  assert.equal(diff.find(r=>r.key==="ha").state,"unconfirmed");
-  assert.equal(diff.find(r=>r.key==="heldb").change,"new");
-  assert.equal(diff.find(r=>r.key==="site").change,"observed after blocked");
+  assert.equal(diff.find(r=>r.key===key("Server","a")).state,"unconfirmed");
+  assert.equal(diff.find(r=>r.key===key("Retained capacity","b")).change,"new");
+  assert.equal(diff.find(r=>r.key===key("Site")).change,"observed after blocked");
 });
 
 test("no host slots or incomplete physical evidence never gives an available route",()=>{
