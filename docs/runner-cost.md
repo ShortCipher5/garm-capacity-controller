@@ -54,3 +54,82 @@ is unobserved and actual unallocated spend is unknown. Treat it as
 unallocated only with independent confirmation of complete history.
 Compare [demand coverage](demand-coverage.md) for the same window before
 drawing conclusions about capacity.
+
+## Monthly writer chargeback
+
+The worksheet above remains a separate retrospective calculation. With
+policy documents enabled, a fleet operator can open `#budget-settings`
+and review an estimated price book. Management authentication, a pinned
+writer generation and a second request containing the returned review
+digest are required. New versions apply from the commit onward. The first
+approval starts coverage. Use a public source label without secrets.
+
+```json
+{
+  "version": 1,
+  "price_source": "example-rate-card",
+  "currency": "USD",
+  "utc_offset_minutes": 0,
+  "allocation": "slot_hour",
+  "price_valid_until": "2027-01-31T00:00:00Z",
+  "host_micros_per_slot_hour": {"example-a": 2000000},
+  "monthly_micros": {"group/builders": 3000000000},
+  "warning_percent": 80,
+  "enforce": false,
+  "unknown_price": "report"
+}
+```
+
+Replace example identifiers, dates and rates with reviewed values. The
+currency and fixed UTC offset cannot change. Each currency unit contains
+one million micros. Limits use repository/ID or group/ID for outer groups.
+Missing and expired rates produce unknown amounts. Correct a superseded
+version by copying it, setting correct_version to its operation ID and
+changing only price source and rates. Every correction is append-only.
+The latest correction for a period restates that period on the next read.
+The price history and report revision let readers distinguish revisions.
+
+The writer meters only occupied runner slots. Free or uncommissioned
+slots carry no rate in this method. A prepared standby or registered idle
+runner still occupies a slot. The open interval is also its financial
+reservation. Charges follow the same deduplicated physical accounting
+through preparation, transfer, grants and placement. Changes of owner,
+phase or group close the old interval and start another in the same
+transaction. A late immutable completion can restate execution portions
+of the timeline. A failed retry appears once. Successful runs count
+distinct observed run identities with a successful latest observed
+attempt in the period. Unknown or conflicting job facts cannot produce
+a successful outcome. Charges without workflow identity remain visible.
+
+Use `#chargeback` or POST `/admin/api/v1/chargeback` with an optional
+month in YYYY-MM form. Delegated repository owners and developers receive
+only their own lines and budget, with host aliases. Group and repository
+totals overlap. Sum only the individual lines. JSON includes the
+rounding difference between line floors and a single upward rounding.
+CSV uses the same lines in micros and quotes spreadsheet-active cells.
+Monthly projections extrapolate the two observed half-period rates after
+one full day of priced coverage from the month boundary. Unknown
+exposure or a missing denominator suppresses the corresponding estimate.
+
+Enforcement requires explicit review of enforce=true and
+unknown_price=deny_growth, at least one limit and reliable rates covering
+every host through month end. The active writer reserves remaining
+slot-hours to the month boundary before commit and repeats freshness
+checks afterward. Spend and outstanding exposure are rounded upward per
+budget. An affected budget that cannot cover growth denies the whole
+transaction. Continuing charges become exposure in the next month.
+An external discovery is recorded even if over budget. No financial
+decision authorizes retirement or stops existing work. No money is sent.
+
+### Synthetic reconciliation
+
+A slot at 2 units/hour runs from 23:30 to 00:30 across a month boundary.
+The first month receives 1 unit. A group transfer at 00:15 assigns 0.50
+to each group in month two. A failed 15-minute retry adds 0.50 and a
+successful 30-minute retry adds 1. An unresolved half-hour hold adds 1
+through the read instant. The repository lines total 3.50 for month two,
+exactly the same as the fleet view filtered to that repository. If another
+host has no price, its slot time remains unpriced and outside this subtotal.
+A correction to 2.40 for the superseded rate restates the 1.75 hours
+to 4.20. With one successful observed run that is 4.20 per success.
+The hold remains charged and its future exposure is separate.

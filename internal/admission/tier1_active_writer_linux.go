@@ -146,7 +146,7 @@ func (s *SQLiteStore) ExecuteActiveTier1Mutation(
 		return nil, false, 0, err
 	}
 
-	err = s.transaction(ctx, func(tx *sql.Tx) error {
+	err = s.runTransaction(ctx, func(tx *sql.Tx) error {
 		act, auth, loadErr := s.loadActiveTier1ActivationAndAuthorityTx(tx, false)
 		if loadErr != nil {
 			return loadErr
@@ -257,6 +257,14 @@ func (s *SQLiteStore) ExecuteActiveTier1Mutation(
 		); err != nil {
 			return err
 		}
+		respJSON = outBytes
+		replayed = false
+		auditSeq = newSeq
+		return nil
+	}, false, 1, func() error {
+		if replayed {
+			return nil
+		}
 		// Only fresh local mutations reach this point. Exact replay above
 		// must never depend on a new observation or lease.
 		for _, check := range beforeFreshCommit {
@@ -266,9 +274,6 @@ func (s *SQLiteStore) ExecuteActiveTier1Mutation(
 				}
 			}
 		}
-		respJSON = outBytes
-		replayed = false
-		auditSeq = newSeq
 		return nil
 	})
 	if err != nil {

@@ -95,6 +95,7 @@ func (h *Handler) Capabilities(ctx context.Context, team *admission.TeamView, op
 	now := time.Now().UTC()
 	c := newCatalogue(act.Spec.LineageID, role, auth.Generation, now)
 	if operator || team != nil && (team.Role == "developer" || team.Role == "repository_admin") {
+		c.feature("chargeback", "Operator price book", h.store.BillingEnabled(ctx))
 		c.feature("workflow-detail", "Recorded workflow performance", h.ciHealth.Load() != nil)
 	}
 	c.feature("search", "Authorized fleet or scoped objects", true)
@@ -244,6 +245,7 @@ func (h *Handler) Capabilities(ctx context.Context, team *admission.TeamView, op
 		c.feature("maintenance", "Physical and stock readers", f.Maintenance)
 		c.feature("recovery-plan", "Management authority", true)
 		c.feature("recovery", "Original-owner verification", f.Recovery)
+		c.feature("budget-settings", "Review slot prices and budget limits", f.Documents)
 		c.feature("sharing", "Reviewed scheduling shares", f.Documents)
 		c.feature("recommendations", "Policy worklist", f.Documents)
 		c.feature("policy-trial", "Supervised policy trial", f.Trial)
