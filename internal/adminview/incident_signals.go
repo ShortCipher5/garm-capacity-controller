@@ -188,6 +188,7 @@ func (r *IncidentReport) nativeFailures(now time.Time, events []Event, out map[s
 }
 
 func (h *Handler) monitorSignals(ctx context.Context, now time.Time, view Overview, s admission.SQLiteSnapshot, out map[signal]bool, evidence map[signal]string) {
+	h.pressureWarnings(ctx, out, evidence)
 	out[signal{"Fleet", "Inconsistent inventory"}] = s.GuardedInventoryHold != ""
 	out[signal{"Fleet", "Capacity saturated"}] = saturated(view.Global.Allocated, view.Global.Budget)
 	if s.GuardedInventoryHold != "" {

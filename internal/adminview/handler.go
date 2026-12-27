@@ -357,6 +357,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveReport(w, r, h.readTargets)
 		return
 	}
+	if r.URL.Path == "/admin/api/v1/host-forecasts" {
+		h.serveReport(w, r, h.readPressure)
+		return
+	}
 	if r.URL.Path == "/admin/api/v1/forecasts" {
 		h.serveReport(w, r, h.readForecasts)
 		return
