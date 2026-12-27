@@ -123,11 +123,35 @@ func (s *Session) check(ctx context.Context) (Observation, error) {
 func dialNamespace(ctx context.Context, namespace *os.File) (net.Conn, error) {
 	return dialNamespaceAddress(ctx, namespace, "127.0.0.1:9998")
 }
+
+const stockIngressNamespaceTarget = "127.0.0.1:8443"
+
+// Keep the preexisting stock/gateway dial authority unchanged. Only the
+// explicitly separate ingress transport may use the fixed ingress endpoint.
+func namespaceDialAllowed(address string, ingressOnly bool) bool {
+	if ingressOnly {
+		return address == stockIngressNamespaceTarget
+	}
+	return address == "127.0.0.1:9998" || address == "127.0.0.1:9443" || address == "127.0.0.1:9445"
+}
+
 func dialNamespaceAddress(ctx context.Context, namespace *os.File, address string) (net.Conn, error) {
-	if address != "127.0.0.1:9998" && address != "127.0.0.1:9443" && address != "127.0.0.1:9445" {
+	return dialScopedNamespaceAddress(ctx, namespace, address, false, dialNamespaceOnThread)
+}
+func dialStockIngressNamespace(ctx context.Context, namespace *os.File) (net.Conn, error) {
+	return dialScopedNamespaceAddress(ctx, namespace, stockIngressNamespaceTarget, true, dialNamespaceOnThread)
+}
+
+// Shared dispatch gate; the old route and ingress route never acquire one
+// another's authority. The actual transport remains the locked-thread dial.
+func dialScopedNamespaceAddress(ctx context.Context, namespace *os.File, address string, ingressOnly bool, dispatch func(context.Context, *os.File, string) (net.Conn, error)) (net.Conn, error) {
+	if ctx == nil || namespace == nil || dispatch == nil || !namespaceDialAllowed(address, ingressOnly) {
 		return nil, ErrBoundary
 	}
+	return dispatch(ctx, namespace, address)
+}
 
+func dialNamespaceOnThread(ctx context.Context, namespace *os.File, address string) (net.Conn, error) {
 	type result struct {
 		connection net.Conn
 		err        error

@@ -35,6 +35,21 @@ func stockInspectionExecutable(path string) bool {
 	return ok && st.Uid == 0
 }
 
+// Debian's usrmerge iproute2 package may place the regular executable in
+// /usr/bin and leave /usr/sbin/ip as a symlink. Choose only a fixed, directly
+// validated executable; never follow the alias or search PATH.
+func stockIPInspectionPath(valid func(string) bool) string {
+	if valid == nil {
+		return ""
+	}
+	for _, path := range []string{"/usr/sbin/ip", "/usr/bin/ip"} {
+		if valid(path) {
+			return path
+		}
+	}
+	return ""
+}
+
 type stockLimitedOutput struct{ b bytes.Buffer }
 
 func (w *stockLimitedOutput) Write(p []byte) (int, error) {
@@ -285,7 +300,11 @@ func observeStockEgressPolicy(ctx context.Context, c StockEgressConfig, o Observ
 	if e != nil {
 		return "", ErrBoundary
 	}
-	raw, e := readStockNamespaceCommand(ctx, o, "/usr/sbin/ip", "-j", "-4", "address", "show")
+	ipPath := stockIPInspectionPath(stockInspectionExecutable)
+	if ipPath == "" {
+		return "", ErrBoundary
+	}
+	raw, e := readStockNamespaceCommand(ctx, o, ipPath, "-j", "-4", "address", "show")
 	if e != nil {
 		return "", ErrBoundary
 	}
