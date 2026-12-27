@@ -60,6 +60,9 @@ func RestoreSQLite(ctx context.Context, backup, destination string) error {
 }
 
 func sqliteExportFile(ctx context.Context, input, destination, auditKind string) error {
+	return sqliteExportFileLimited(ctx, input, destination, auditKind, 0)
+}
+func sqliteExportFileLimited(ctx context.Context, input, destination, auditKind string, maxBytes int64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -79,7 +82,15 @@ func sqliteExportFile(ctx context.Context, input, destination, auditKind string)
 	if err != nil {
 		return err
 	}
-	return sqliteExport(ctx, db, version, destination, auditKind, func() error { return nil })
+	var pages int64
+	if maxBytes > 0 {
+		var size int64
+		if version != sqliteTier1ActiveVersion || db.QueryRowContext(ctx, "PRAGMA page_size").Scan(&size) != nil || size <= 0 || maxBytes < size {
+			return ErrDenied
+		}
+		pages = maxBytes / size
+	}
+	return sqliteExportBounded(ctx, db, version, destination, auditKind, func() error { return nil }, pages)
 }
 
 // The immediate parent and source file must be private and owned by the
@@ -128,6 +139,9 @@ func sqlitePrivatePathWith(path string, exists bool, uid uint32, lstat func(stri
 }
 
 func sqliteExport(ctx context.Context, source *sql.DB, version int, destination, auditKind string, sourceOK func() error) error {
+	return sqliteExportBounded(ctx, source, version, destination, auditKind, sourceOK, 0)
+}
+func sqliteExportBounded(ctx context.Context, source *sql.DB, version int, destination, auditKind string, sourceOK func() error, maxPages int64) error {
 	// Busy sources and continuously changing large databases must not wait forever.
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -157,7 +171,7 @@ func sqliteExport(ctx context.Context, source *sql.DB, version int, destination,
 		return err
 	}
 	target.SetMaxOpenConns(1)
-	err = sqliteOnlineCopy(ctx, source, target)
+	err = sqliteOnlineCopyBounded(ctx, source, target, maxPages)
 	if err == nil {
 		var copied int
 		copied, err = sqliteExportVersion(ctx, target)
@@ -263,6 +277,9 @@ WHERE l.id=1 AND l.runtime_kind=? AND m.ready=0 AND m.nonce='' AND m.began_at=''
 }
 
 func sqliteOnlineCopy(ctx context.Context, source, target *sql.DB) error {
+	return sqliteOnlineCopyBounded(ctx, source, target, 0)
+}
+func sqliteOnlineCopyBounded(ctx context.Context, source, target *sql.DB, maxPages int64) error {
 	src, err := source.Conn(ctx)
 	if err != nil {
 		return err
@@ -299,6 +316,9 @@ func sqliteOnlineCopy(ctx context.Context, source, target *sql.DB) error {
 				done, err := backup.Step(128)
 				if err != nil {
 					return err
+				}
+				if maxPages > 0 && int64(backup.PageCount()) > maxPages {
+					return ErrDenied
 				}
 				if done {
 					return nil

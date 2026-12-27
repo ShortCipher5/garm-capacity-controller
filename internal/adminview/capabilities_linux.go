@@ -111,6 +111,24 @@ func (h *Handler) Capabilities(ctx context.Context, team *admission.TeamView, op
 		return c, nil
 	}
 	f := h.features
+	if h.backups == nil {
+		c.feature("backups", "Private custody directory", false)
+	} else {
+		v := h.backups.Status(ctx, now)
+		state, reason, action := "unavailable", "no_verified_copy", "Check backup worker and custody."
+		var at, until time.Time
+		if v.Last != nil {
+			at = v.Last.Manifest.Verified
+			until = v.Last.Manifest.Start.Add(time.Duration(v.LossGoal) * time.Second)
+			state, reason, action = "ready", "verified_snapshot", "Review newer operations and independent custody."
+			if !now.Before(until) {
+				state, reason = "stale", "outside_loss_goal"
+			} else if v.Warning != "" || v.Last.Manifest.Ledger.Generation != c.Generation {
+				state, reason = "degraded", "backup_review"
+			}
+		}
+		c.add("backups", "Verified disabled copy", "Recovery custodian", state, reason, action, at, until)
+	}
 	c.feature("workers", "Fleet supervision", h.workers != nil)
 	if operator {
 		c.feature("worker-control", "Approved background tasks", h.workers != nil)

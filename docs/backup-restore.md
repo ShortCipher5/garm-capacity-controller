@@ -2,6 +2,8 @@
 
 # Consistent SQLite backup and fail-closed restore
 
+For scheduled active v33 exports see [recovery points](recovery-points.md). The CLI primitives below remain separate.
+
 This is a **local offline recovery primitive**, not a live production recovery
 workflow or a backup service. It does not connect to Garm or Incus, stop old
 writers, schedule backups, manage encryption keys, or resume a gateway. No live
