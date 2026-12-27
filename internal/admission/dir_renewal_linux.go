@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/ed25519key"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedsource"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
@@ -124,8 +125,9 @@ func renewalFenceKey() (ed25519.PublicKey, string, error) {
 	if err != nil {
 		return nil, "", ErrRenewal
 	}
-	key, err := hex.DecodeString(strings.TrimSuffix(string(raw), "\n"))
-	if err != nil || len(key) != ed25519.PublicKeySize {
+	encoded := strings.TrimSuffix(string(raw), "\n")
+	key, err := hex.DecodeString(encoded)
+	if err != nil || hex.EncodeToString(key) != encoded || !ed25519key.ValidPublicKey(key) {
 		return nil, "", ErrRenewal
 	}
 	id := renewalKeyDigest(ed25519.PublicKey(key))

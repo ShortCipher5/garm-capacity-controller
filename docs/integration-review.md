@@ -33,6 +33,8 @@ The final #982 head `09fd555b` includes the #1029 dashboard change `d1fec642`. T
 
 Follow-up work in `43fd5b02` adds [private draft generation and host commissioning renewal](dormant-dir-renewal.md#authorize-and-commit) to #1033. Both hosts require independent approval before writer recovery. The [queue study for #941 and #954](queue-study/README.md) in `4b1d04fc` covers priority aging, sibling limits, fragmentation and policy readback across a SQLite restart.
 
+Renewal plans from `ef82a7ce` onward bind both issuer keys and each service key. Repeat planning with the independently enrolled fence verifier before publishing an approval. Its record must contain a valid Ed25519 public key in lowercase hex. Hold any earlier plan with a different approved digest and preserve the original fence.
+
 The [timed operator review](console-review/interactive.md) in `47e46d30` covers #987, #991, #1008 and #1018–1020. It uses isolated components, including 200% CSS page magnification, and records the limits of accessibility and timing observations.
 
 The [repository interruption review](repository-review.md#browser-interruption-review) in `4078258b` covers four changed or retained repositories. The [runner readback](original-runner-review.md#operator-readback-of-interrupted-work) in `f0ecf413` separates observed cancellation, an uncertain charge and matched physical retirement. The latter uses synthetic console inputs. It does not establish the writer's behavior across a new restart.
