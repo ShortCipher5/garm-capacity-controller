@@ -19,7 +19,7 @@ func (h *Handler) SetSourceInspector(leaf string) error {
 	}
 	v := [32]byte{}
 	copy(v[:], raw)
-	if _, exists := h.guardians[v]; exists || h.planners[v] {
+	if _, exists := h.guardians[v]; exists || h.planners[v] || (h.gatewayAllocator != nil && h.gatewayAllocator.leaf == v) {
 		return managedgarm.ErrBoundary
 	}
 	h.inspector = &v
