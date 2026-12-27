@@ -120,6 +120,8 @@ type Overview struct {
 	Events                       []Event                 `json:"events"`
 }
 type Handler struct {
+	diagnosticMu                sync.Mutex
+	previews                    []diagnosticPreview
 	readerEvidence              func() admission.ReaderEvidence
 	reviewScope                 string
 	backups                     *recoveryset.Service

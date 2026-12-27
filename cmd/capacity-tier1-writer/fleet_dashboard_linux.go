@@ -323,6 +323,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		}
 		mux := http.NewServeMux()
 		access := &controlAccess{srv: srv, generation: authority.Generation, operator: writer.operatorLeaf, writeHash: writer.tokenHash, current: current, slots: make(chan struct{}, 4)}
+		mux.HandleFunc(diagnosticPath, access.protect(diagnosticPath, false, access.diagnostics(handler)))
 		mux.HandleFunc(workerPath, access.protect(workerPath, false, access.workerControl(workers)))
 		mux.HandleFunc(controlCapabilitiesPath, access.protect(controlCapabilitiesPath, d.TeamAccess, access.catalogue(handler)))
 		if cfg.FleetDashboard.TeamAccess {

@@ -132,6 +132,7 @@ func (h *Handler) Capabilities(ctx context.Context, team *admission.TeamView, op
 	c.feature("readiness", "Fleet evidence", h.readerEvidence != nil)
 	c.feature("workers", "Fleet supervision", h.workers != nil)
 	if operator {
+		c.feature("diagnostics", "Redacted local review", h.readerEvidence != nil)
 		c.feature("worker-control", "Approved background tasks", h.workers != nil)
 	}
 	c.feature("outstanding", "Ledger access", true)

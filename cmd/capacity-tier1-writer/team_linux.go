@@ -178,3 +178,56 @@ func (a *controlAccess) workerControl(workers *adminview.Workers) controlAction 
 		_ = json.NewEncoder(w).Encode(map[string]any{"view": v})
 	}
 }
+
+const diagnosticPath = "/admin/api/v1/diagnostics"
+
+func (a *controlAccess) diagnostics(h *adminview.Handler) controlAction {
+	return func(w http.ResponseWriter, r *http.Request, leaf string) {
+		result := map[string]any{"generation": a.generation}
+		ctx := r.Context()
+		if r.Method == http.MethodPost {
+			var c adminview.DiagnosticCommand
+			if gatewayrpc.Decode(http.MaxBytesReader(w, r.Body, 4096), &c) != nil || c.Generation != a.generation {
+				w.WriteHeader(400)
+				return
+			}
+			switch c.Action {
+			case "preview":
+				v, e := h.PreviewDiagnostic(ctx, leaf, c)
+				if e != nil {
+					w.WriteHeader(409)
+					return
+				}
+				result["preview"] = v
+			case "export":
+				if !a.current(ctx) {
+					w.WriteHeader(403)
+					return
+				}
+				b, e := h.ExportDiagnostic(ctx, leaf, c)
+				if e != nil {
+					w.WriteHeader(409)
+					return
+				}
+				result["download"] = b
+			default:
+				w.WriteHeader(400)
+				return
+			}
+		}
+		encoded, e := json.Marshal(map[string]any{"view": result})
+		if e != nil || !a.current(ctx) || ctx.Err() != nil {
+			w.WriteHeader(403)
+			return
+		}
+		for _, chain := range r.TLS.VerifiedChains {
+			for _, cert := range chain {
+				if !time.Now().Before(cert.NotAfter) {
+					w.WriteHeader(403)
+					return
+				}
+			}
+		}
+		_, _ = w.Write(encoded)
+	}
+}
