@@ -622,6 +622,9 @@ if (typeof document !== "undefined") {
   }else if(window.location.hash==="#sharing"){
     const Manage=React.lazy(()=>import("./sharing.jsx"));
     root.render(<React.Suspense fallback="Opening repository sharing…"><Manage/></React.Suspense>);
+  }else if(window.location.hash==="#policy-trial"){
+    const Manage=React.lazy(()=>import("./policy-trial.jsx"));
+    root.render(<React.Suspense fallback="Opening policy trial…"><Manage/></React.Suspense>);
   }else if(window.location.hash==="#worker-control"){
     const Manage=React.lazy(()=>import("./workers.jsx"));
     root.render(<React.Suspense fallback="Opening workers…"><Manage/></React.Suspense>);

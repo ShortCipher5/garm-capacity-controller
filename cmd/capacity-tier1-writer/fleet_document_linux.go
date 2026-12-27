@@ -124,3 +124,24 @@ func (a *controlAccess) sharing(h *adminview.Handler) controlAction {
 		_ = json.NewEncoder(w).Encode(map[string]any{"view": map[string]any{"generation": a.generation, "sharing": v}})
 	}
 }
+
+const trialPath = "/admin/api/v1/policy-trial"
+
+func (a *controlAccess) trial(h *adminview.Handler, rules *admission.TrialRules) controlAction {
+	return func(w http.ResponseWriter, r *http.Request, leaf string) {
+		var c *adminview.TrialAction
+		if r.Method == http.MethodPost {
+			c = new(adminview.TrialAction)
+			if gatewayrpc.Decode(http.MaxBytesReader(w, r.Body, 4096), c) != nil || !a.current(r.Context()) {
+				w.WriteHeader(400)
+				return
+			}
+		}
+		v, err := h.Trial(r.Context(), a.generation, leaf, rules, c)
+		if err != nil || !a.current(r.Context()) {
+			w.WriteHeader(409)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"view": v})
+	}
+}

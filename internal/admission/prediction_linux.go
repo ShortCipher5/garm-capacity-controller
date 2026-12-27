@@ -62,6 +62,11 @@ func (s *SQLiteStore) VotePrediction(ctx context.Context, leaf string, head int6
 	env := Tier1WriterEnvelope{Role: Tier1RoleOperator, Generation: v.Generation, OperationID: v.Operation, OpKind: "prediction", RequestDigest: fleetHash(v), CallerFingerprint: leaf, RequireSequence: true, ExpectedSequence: head}
 	_, _, _, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, a Tier1ActivationRecord, auth Tier1WriterAuthorityState) ([]byte, error) {
 		now := s.now().UTC()
+		if v.Action == "approve" {
+			if t, err := latestTrial(tx); err != nil || t.Open() {
+				return nil, ErrDenied
+			}
+		}
 		if v.Action != "stop" && (v.Action != "approve" || !nonZeroDigest(v.Binding) || !now.Before(v.Until) || v.Until.After(now.Add(7*24*time.Hour))) {
 			return nil, ErrDenied
 		}

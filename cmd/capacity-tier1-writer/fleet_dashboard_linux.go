@@ -28,6 +28,7 @@ import (
 )
 
 type writerFleetDashboardConfig struct {
+	Trial                      *admission.TrialRules          `json:"policy_trial,omitempty"`
 	Prediction                 *adminview.PredictionConfig    `json:"prediction,omitempty"`
 	Delivery                   *delivery.Config               `json:"delivery,omitempty"`
 	DatabaseHealth             adminview.DatabaseLimits       `json:"database_health,omitempty"`
@@ -214,7 +215,12 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			return nil, err
 		}
 		d := cfg.FleetDashboard
-		handler.SetFleetFeatures(adminview.FleetFeatures{Management: writeSecret != "", Prediction: d.Prediction != nil, Team: d.TeamAccess, Maintenance: d.Maintenance, Recovery: d.RunnerRecovery, Documents: d.PolicyDocuments, Sizing: d.RightSizing != nil, Enrollment: d.EnrollmentDir != "", Inventory: reconciler != nil})
+		priorTrial, trialErr := store.PolicyTrial(ctx)
+		if trialErr != nil || d.Trial != nil && (!d.Trial.Valid(activation.Spec.LineageID, activation.Spec.OperatorClientLeaf) || writeSecret == "" || !d.PolicyDocuments) {
+			return nil, errConfig
+		}
+		trialEnabled := d.Trial != nil || priorTrial.Open()
+		handler.SetFleetFeatures(adminview.FleetFeatures{Trial: trialEnabled, Management: writeSecret != "", Prediction: d.Prediction != nil, Team: d.TeamAccess, Maintenance: d.Maintenance, Recovery: d.RunnerRecovery, Documents: d.PolicyDocuments, Sizing: d.RightSizing != nil, Enrollment: d.EnrollmentDir != "", Inventory: reconciler != nil})
 		handler.SetReaderEvidence(reconciler.ReaderEvidence)
 		handler.SetWriterRollout(func(ctx context.Context) map[string]string {
 			if !current(ctx) {
@@ -287,7 +293,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		if !valid || d.Prediction != nil && writeSecret == "" {
 			return nil, errConfig
 		}
-		workers = handler.ConfigureWorkers(authority.Generation, current, predictor, sender,
+		workers = handler.ConfigureWorkers(authority.Generation, current, handler.TrialWorker(trialEnabled, authority.Generation, activation.Spec.OperatorClientLeaf, d.Trial, current), predictor, sender,
 			sampler, handler.BackupWorker(backups, authority.Generation, current),
 			adminview.WorkerSpec{Name: "requests", Owner: "Team request expiry", Enabled: d.TeamAccess, Interval: 10, Timeout: 8, Run: func(c context.Context) adminview.WorkerOutcome {
 				if store.ExpireRequests(c, authority.Generation) != nil {
@@ -371,6 +377,9 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 		mux.HandleFunc(diagnosticPath, access.protect(diagnosticPath, false, access.diagnostics(handler)))
 		if box := handler.Delivery(); box != nil {
 			mux.HandleFunc(deliveryPath, access.protect(deliveryPath, false, access.deliveryControl(box)))
+		}
+		if trialEnabled {
+			mux.HandleFunc(trialPath, access.protect(trialPath, false, access.trial(handler, d.Trial)))
 		}
 		if d.Prediction != nil {
 			mux.HandleFunc(predictionPath, access.protect(predictionPath, false, access.prediction(handler, *d.Prediction)))
