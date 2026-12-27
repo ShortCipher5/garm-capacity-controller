@@ -27,7 +27,10 @@ import (
 )
 
 // ProviderPathPins are independently approved executable digests, not evidence.
-type ProviderPathPins struct{ GarmSHA256, BridgeSHA256 string }
+type ProviderPathPins struct {
+	GarmSHA256, BridgeSHA256 string
+	StockEgress              *StockEgressBinding `json:"stock_egress,omitempty"`
+}
 type ProviderPathObservation struct {
 	at          time.Time
 	fingerprint string
@@ -58,6 +61,10 @@ func NewProviderPathObserver(ctx context.Context, s *Session, source ProviderPro
 		return nil, err
 	}
 	origin := *source.Origin
+	if pins.StockEgress != nil {
+		binding := *pins.StockEgress
+		pins.StockEgress = &binding
+	}
 	o := &ProviderPathObserver{session: s, profiles: profiles, pins: pins, origin: &origin}
 	if _, err := o.Check(ctx); err != nil {
 		return nil, err
@@ -111,7 +118,7 @@ func (o *ProviderPathObserver) Check(ctx context.Context) (ProviderPathObservati
 	}
 	defer root.Close()
 	config, _, err := providerFile(root, "etc/garm/garm.toml", 1<<20, 65530, false)
-	if err != nil || validateProviderTOML(config, names) != nil {
+	if err != nil || validateProviderTOMLForEgress(ctx, config, names, o.pins, topology) != nil {
 		return fail()
 	}
 	actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", topology.garmPID))

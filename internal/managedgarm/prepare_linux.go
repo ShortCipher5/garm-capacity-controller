@@ -2,9 +2,12 @@ package managedgarm
 
 import (
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedlaunch"
+	"golang.org/x/sys/unix"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,12 +17,60 @@ import (
 
 type Preparation struct {
 	Directory, GarmImage, ControllerImage, IngressImage string
-	OmitIngressPublication                              bool `json:"omit_ingress_publication,omitempty"`
-	GuardedDirStagedGateway                             bool `json:"guarded_dir_staged_gateway,omitempty"`
+	OmitIngressPublication                              bool                            `json:"omit_ingress_publication,omitempty"`
+	GuardedDirStagedGateway                             bool                            `json:"guarded_dir_staged_gateway,omitempty"`
+	InitialStockNetwork                                 *InitialStockNetworkPreparation `json:"initial_stock_network,omitempty"`
 }
+
+// InitialStockNetworkPreparation pins the operator-precreated dedicated network.
+// This is preparation intent only; preflight-network must read the actual Docker
+// network and stopped stock container independently before first boot.
+type InitialStockNetworkPreparation struct {
+	Name        string `json:"name"`
+	NetworkID   string `json:"network_id"`
+	BridgeCIDR  string `json:"bridge_cidr"`
+	GatewayIPv4 string `json:"gateway_ipv4"`
+	PeerIPv4    string `json:"peer_ipv4"`
+}
+
+func validInitialStockNetworkPreparation(n *InitialStockNetworkPreparation) bool {
+	if n == nil || !initialNetworkName.MatchString(n.Name) || !digest.MatchString(n.NetworkID) {
+		return false
+	}
+	p, err := netip.ParsePrefix(n.BridgeCIDR)
+	gateway, gerr := netip.ParseAddr(n.GatewayIPv4)
+	peer, perr := netip.ParseAddr(n.PeerIPv4)
+	if err != nil || gerr != nil || perr != nil || p.String() != n.BridgeCIDR || p != p.Masked() || !p.Addr().Is4() || !p.Addr().IsPrivate() || p.Bits() < 24 || p.Bits() > 30 || !gateway.Is4() || !peer.Is4() || gateway.String() != n.GatewayIPv4 || peer.String() != n.PeerIPv4 || !gateway.IsPrivate() || !peer.IsPrivate() || gateway == peer || !p.Contains(gateway) || !p.Contains(peer) || gateway == p.Addr() || peer == p.Addr() {
+		return false
+	}
+	addr := p.Addr().As4()
+	broadcast := binary.BigEndian.Uint32(addr[:]) | (^uint32(0) >> p.Bits())
+	g := gateway.As4()
+	q := peer.As4()
+	return binary.BigEndian.Uint32(g[:]) != broadcast && binary.BigEndian.Uint32(q[:]) != broadcast
+}
+func initialPreparationMount(parent string) bool {
+	info, err := os.Stat(parent)
+	if err != nil || !privateDeploymentParent(info) {
+		return false
+	}
+	above, err := os.Stat(filepath.Dir(parent))
+	if err != nil {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	other, ok2 := above.Sys().(*syscall.Stat_t)
+	if !ok || !ok2 || st.Dev == other.Dev {
+		return false
+	}
+	var fs unix.Statfs_t
+	return unix.Statfs(parent, &fs) == nil && fs.Type == unix.EXT4_SUPER_MAGIC
+}
+
 type prepared struct {
-	OmitIngressPublication                   bool `json:"omit_ingress_publication,omitempty"`
-	GuardedDirStagedGateway                  bool `json:"guarded_dir_staged_gateway,omitempty"`
+	OmitIngressPublication                   bool                            `json:"omit_ingress_publication,omitempty"`
+	GuardedDirStagedGateway                  bool                            `json:"guarded_dir_staged_gateway,omitempty"`
+	InitialStockNetwork                      *InitialStockNetworkPreparation `json:"initial_stock_network,omitempty"`
 	GarmServerFingerprint                    string
 	Version, Deployment, State               string
 	GarmImage, ControllerImage, IngressImage string
@@ -58,6 +109,9 @@ func exclusiveFile(path string, b []byte, uid int) error {
 // Existing directories are never adopted, cleared or overwritten.
 func Prepare(p Preparation) error {
 	if p.GuardedDirStagedGateway && !p.OmitIngressPublication || os.Geteuid() != 0 || !filepath.IsAbs(p.Directory) || filepath.Clean(p.Directory) != p.Directory || p.Directory == "/" {
+		return ErrBoundary
+	}
+	if p.InitialStockNetwork != nil && (!p.OmitIngressPublication || !p.GuardedDirStagedGateway || !validInitialStockNetworkPreparation(p.InitialStockNetwork) || !initialPreparationMount(filepath.Dir(p.Directory))) {
 		return ErrBoundary
 	}
 	for _, v := range []string{p.GarmImage, p.ControllerImage, p.IngressImage} {
@@ -149,7 +203,7 @@ func Prepare(p Preparation) error {
 
 // preparationMetadata records intent only; no runtime verifier consumes this field.
 func preparationMetadata(p Preparation, id, serverPin string) prepared {
-	return prepared{OmitIngressPublication: p.OmitIngressPublication, GuardedDirStagedGateway: p.GuardedDirStagedGateway, GarmServerFingerprint: serverPin, Version: "managed-garm/v1", Deployment: id, State: "prepared_not_initialized", GarmImage: p.GarmImage, ControllerImage: p.ControllerImage, IngressImage: p.IngressImage}
+	return prepared{OmitIngressPublication: p.OmitIngressPublication, GuardedDirStagedGateway: p.GuardedDirStagedGateway, InitialStockNetwork: p.InitialStockNetwork, GarmServerFingerprint: serverPin, Version: "managed-garm/v1", Deployment: id, State: "prepared_not_initialized", GarmImage: p.GarmImage, ControllerImage: p.ControllerImage, IngressImage: p.IngressImage}
 }
 
 // managedStockCommand names the stock v0.2.2 amd64 executable and the prepared
@@ -179,5 +233,12 @@ func composeDocument(p Preparation, id string) map[string]any {
 	ingress["network_mode"] = "service:garm"
 	ingress["command"] = []string{"/usr/local/bin/capacity-stock-ingress", "/run/controlplane/ingress/ingress.json"}
 	ingress["volumes"] = []any{mount("ingress", "/run/controlplane/ingress", true)}
-	return map[string]any{"services": map[string]any{"garm": garm, "controller": controller, "ingress": ingress}}
+	doc := map[string]any{"services": map[string]any{"garm": garm, "controller": controller, "ingress": ingress}}
+	if p.InitialStockNetwork != nil {
+		n := p.InitialStockNetwork
+		garm["dns"] = []string{"127.0.0.1"}
+		garm["networks"] = map[string]any{"stock_pilot": map[string]any{"ipv4_address": n.PeerIPv4}}
+		doc["networks"] = map[string]any{"stock_pilot": map[string]any{"external": true, "name": n.Name}}
+	}
+	return doc
 }

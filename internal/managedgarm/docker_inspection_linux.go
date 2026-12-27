@@ -78,7 +78,12 @@ func (d *dockerInspectionReader) running(ctx context.Context) ([]runningContaine
 }
 func (d *dockerInspectionReader) get(ctx context.Context, path string, out any) error {
 	// Even internal misuse cannot select a mutation or another daemon endpoint.
-	if path != "/containers/json" {
+	if strings.HasPrefix(path, "/networks/") {
+		id := strings.TrimPrefix(path, "/networks/")
+		if !digest.MatchString(id) {
+			return ErrBoundary
+		}
+	} else if path != "/containers/json" {
 		id := strings.TrimSuffix(strings.TrimPrefix(path, "/containers/"), "/json")
 		if !digest.MatchString(id) || path != "/containers/"+id+"/json" {
 			return ErrBoundary

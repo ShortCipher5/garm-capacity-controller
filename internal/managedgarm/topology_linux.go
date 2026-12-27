@@ -58,9 +58,15 @@ type container struct {
 		PortBindings                  map[string][]struct{ HostIP, HostPort string }
 		PublishAllPorts               *bool
 		Devices                       []json.RawMessage
+		Dns, DnsSearch, DnsOptions    []string
 	}
 	NetworkSettings *struct {
-		Ports map[string][]struct{ HostIP, HostPort string }
+		Ports    map[string][]struct{ HostIP, HostPort string }
+		Networks map[string]struct {
+			NetworkID, IPAddress, Gateway string
+			IPPrefixLen                   int
+			IPAMConfig                    *struct{ IPv4Address, IPv6Address string }
+		}
 	}
 	Mounts []struct {
 		Source, Destination string

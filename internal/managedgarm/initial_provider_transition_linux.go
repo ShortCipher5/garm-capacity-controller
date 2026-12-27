@@ -184,6 +184,7 @@ type initialProviderJournal struct {
 	Operations []initialProviderOperation
 	Completed  int
 	Pending    bool
+	Stage      *initialProviderStageBinding
 }
 
 func newInitialProviderJournal(s Specification, stock initialStockZeroObservation) (initialProviderJournal, error) {
@@ -218,7 +219,7 @@ func initialProviderConfirmed(r initialProviderJournal, op initialProviderOperat
 // each subsequent dispatch/confirmation event into its own exclusive file in
 // the eventual concrete coordinator. This helper never performs an effect.
 func persistInitialProviderIntent(files *bootstrapFiles, r initialProviderJournal) error {
-	if files == nil || files.uid != 0 || os.Geteuid() != 0 {
+	if files == nil || files.uid != 0 || os.Geteuid() != 0 || r.Stage == nil || len(r.Stage.Names) != 2 || validateSealedConfigSet(r.Stage.Sealed, r.Stage.Names) != nil {
 		return ErrBoundary
 	}
 	return persistInitialProviderBoundFiles(files, r)

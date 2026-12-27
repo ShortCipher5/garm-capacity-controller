@@ -37,6 +37,22 @@ func run(args []string) error {
 			return managedgarm.ErrBoundary
 		}
 		return managedgarm.Bootstrap(context.Background(), p)
+	case "enroll-reviewed-credential":
+		return runCredentialEnrollment(b)
+	case "enroll-reviewed-repositories":
+		return runRepositoryEnrollment(b)
+	case "prepare-initial-provider-stage", "inspect-initial-provider-stage", "install-initial-providers":
+		var p managedgarm.InitialProviderTransitionConfig
+		if d.Decode(&p) != nil || d.Decode(new(any)) != io.EOF {
+			return managedgarm.ErrBoundary
+		}
+		if args[0] == "inspect-initial-provider-stage" {
+			return managedgarm.InspectInitialProviderStage(context.Background(), p)
+		}
+		if args[0] == "prepare-initial-provider-stage" {
+			return managedgarm.PrepareInitialProviderStage(context.Background(), p)
+		}
+		return managedgarm.InstallInitialProviders(context.Background(), p)
 	case "inspect-initial-stock":
 		var p managedgarm.Specification
 		if d.Decode(&p) != nil || d.Decode(new(any)) != io.EOF {
