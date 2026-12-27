@@ -38,8 +38,10 @@ export function GarmManagement({ onReadback, read, readEntities = undefined, rea
   const resolutionToken = useRef(null), originalRecoveryToken = useRef(null);
   const active = useRef(null), token = useRef(null), mounted = useRef(true), uncertain = useRef(false), readGeneration=useRef(0);
   useEffect(() => { mounted.current=true; return () => { mounted.current=false; readGeneration.current++; active.current?.abort(); if(resolutionToken.current) resolutionToken.current.value=""; if(originalRecoveryToken.current) originalRecoveryToken.current.value=""; if(token.current) token.current.value=""; }; }, []);
+  const loading=useRef(false);
   async function load(background=false) {
-    if(active.current || busy || (background && !snapshot)) return;
+    if(active.current || loading.current || busy || (background && !snapshot)) return;
+    loading.current=true;
     const generation=++readGeneration.current;setBusy(true);
     if(resolutionToken.current)resolutionToken.current.value="";
     if(originalRecoveryToken.current)originalRecoveryToken.current.value="";
@@ -71,7 +73,7 @@ export function GarmManagement({ onReadback, read, readEntities = undefined, rea
           setSnapshot(null);setReview(null);setMessage(error.message || "Garm settings unavailable.");
         }
       }
-    } finally {if(mounted.current && generation===readGeneration.current)setBusy(false);}
+    } finally {loading.current=false;if(mounted.current && generation===readGeneration.current)setBusy(false);}
   }
   latestLoad.current=load;
   useEffect(() => {

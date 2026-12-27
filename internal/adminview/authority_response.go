@@ -26,6 +26,9 @@ func (r *authorityResponse) WriteHeader(code int) {
 		r.held = true
 		r.Header().Del("Content-Length")
 		r.Header().Del("Location")
+		r.Header().Del("ETag")
+		r.Header().Del("X-Overview-Scope")
+		r.Header().Del("X-Overview-At")
 		code = http.StatusServiceUnavailable
 	}
 	r.ResponseWriter.WriteHeader(code)

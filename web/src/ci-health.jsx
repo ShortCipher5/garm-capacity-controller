@@ -403,11 +403,22 @@ export function CIHealthPanel({enabled, read, onActivity = undefined,cycle=0}) {
   const owner = useRef(null);
   const [jobStatus, setJobStatus] = useState("");
   const refreshGeneration = useRef(0);
-  const priorCycle=useRef(cycle);
+  const priorCycle=useRef(0);
+  useEffect(()=>{
+    const load=()=>document.getElementById("read-timing")?.click();
+    window.addEventListener("load-job-timing",load);
+    return ()=>window.removeEventListener("load-job-timing",load);
+  },[]);
   useEffect(()=>{
     if(priorCycle.current===cycle)return;
     priorCycle.current=cycle;
-    if(!request.current&&!jobRequest.current&&!runRequest.current)void refresh();
+    // Start after the prior source's cleanup when a policy change
+    // and a refresh land in the same render.
+    let cancelled=false;
+    queueMicrotask(()=>{
+      if(!cancelled && document.visibilityState==="visible"&&!request.current&&!jobRequest.current&&!runRequest.current)void refresh(true);
+    });
+    return ()=>{cancelled=true;};
   },[cycle]);
   const available = ciHealthNavigationAvailable(enabled, read);
   owner.current = available ? read : null;
@@ -523,7 +534,7 @@ export function CIHealthPanel({enabled, read, onActivity = undefined,cycle=0}) {
     }
   }
 
-  async function refresh() {
+  async function refresh(background=false) {
     if (!available) return;
     request.current?.abort();
     jobRequest.current?.abort();
@@ -532,6 +543,13 @@ export function CIHealthPanel({enabled, read, onActivity = undefined,cycle=0}) {
     const generation = ++refreshGeneration.current;
     const controller = new AbortController();
     request.current = controller;
+    const hidden=()=>{
+      if(document.hidden&&request.current===controller){
+        controller.abort();
+        setView({owner:read,state:"expired"});
+      }
+    };
+    if(background===true)document.addEventListener("visibilitychange",hidden);
     setView({owner: read, state: "loading"});
     try {
       const raw = await read({signal: controller.signal});
@@ -554,6 +572,7 @@ export function CIHealthPanel({enabled, read, onActivity = undefined,cycle=0}) {
     } catch {
       if (request.current === controller && !controller.signal.aborted) setView({owner: read, state: "unavailable"});
     } finally {
+      document.removeEventListener("visibilitychange",hidden);
       if (request.current === controller) request.current = null;
     }
   }
