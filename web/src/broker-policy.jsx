@@ -1,3 +1,4 @@
+import {PlacementModel} from "./placement-model.jsx";
 import {ReviewReturn} from "./workflow-review.jsx";
 import {checkListing,checkRegistration} from "./repository-journey.js";
 import {PolicyReceipt,pendingPolicyRequest,rememberPolicyRequest,newFleetOperationID} from "./policy-receipt.jsx";
@@ -189,9 +190,16 @@ export function BrokerPolicy({ readCatalog, scenario, fleetGeneration, fleetCons
           setView(v=>({...v,policy:{...v.policy,placement}}));
         }}>
           <option value="default">Default</option>
+          <option value="first_compatible">First compatible by server ID</option>
+          <option value="best_fit">Best fit · highest resulting utilization</option>
+          <option value="balanced">Balance · lowest resulting utilization</option>
+          <option value="shortest_completion">Shortest expected completion</option>
+          <option value="lowest_cost">Lowest execution cost</option>
           <option value="preserve_sole_fits">Preserve sole fits</option>
         </select>
       </label>
+      <PlacementModel policy={view.policy} update={placement_model=>setView(v=>({...v,policy:{...v.policy,placement_model}}))}/>
+      <p>Review shadow proposals in observation history. Select Default and save a new revision to revert. Host and pool IDs settle equal scores.</p>
       <p>Preserve sole fits prefers equivalent routes that leave more pools with a host for queued work. Priority, fair share and capacity limits still apply. Fixed-route scenarios cannot compare alternative hosts.</p>
       {commissioned
         ? <p>The active writer uses commissioned repository, pool and server assignments. You can edit priorities, weights, caps, shared group ceilings and per-size limits, and create, edit or remove scaling groups within commissioned groups. Membership changes require fresh inventory and zero retained charges on affected hosts and pools. To enroll an additional server, repository or pool, create a new outer group, or detach a drained scope, open <a href="#garm-management">Repositories → Commissioned pools</a>.</p>

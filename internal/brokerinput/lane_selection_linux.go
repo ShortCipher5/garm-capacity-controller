@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/capacitybroker"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
@@ -108,6 +109,24 @@ func SelectReviewedLane(view tier1writer.PlanningStateResponse, obs garmapi.Dema
 	}
 	if review != nil {
 		review.Transfers = transfers
+		// Shadow runs use exactly the filtered demand, charged capacity and
+		// prepared matches above. Only the original plan leaves this function.
+		opt.Review = nil
+		for _, strategy := range admission.PlacementStrategies() {
+			shadow := policy
+			shadow.Placement = strategy
+			trial, err := stockPlanWithClaims(snap, shadow, obs, opt, false, false, occupiedPools)
+			result := shadowRound{strategy: strategy, fallback: trial.PlacementFallback, assignments: map[string]capacitybroker.Assignment{}, failed: err != nil}
+			if err == nil {
+				for _, a := range transfers {
+					result.assignments[a.JobID] = a
+				}
+				for _, a := range trial.Assignments {
+					result.assignments[a.JobID] = a
+				}
+			}
+			review.rounds = append(review.rounds, result)
+		}
 	}
 	plan.Assignments = append(transfers, plan.Assignments...)
 	expires := plan.ObservedAt.Add(opt.MaxAge)
