@@ -674,6 +674,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return runObserveCapDenial(ctx, fs, args[1:], stdout)
 
 	case "status":
+		pilot := fs.Bool("pilot-observation", false, "emit timestamped status for isolated pilot review")
 		cfgPath := fs.String("config", "", "private operator client configuration file")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
@@ -686,9 +687,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		defer client.Close()
+		observed := time.Now().UTC()
 		st, err := client.InstalledStatus(ctx)
 		if err != nil {
 			return err
+		}
+		if *pilot {
+			return printJSON(stdout, admission.PilotWriterObservation{ObservedAt: observed, Status: st.Tier1ActiveStatusReport})
 		}
 		return printJSON(stdout, struct {
 			admission.Tier1ActiveStatusReport

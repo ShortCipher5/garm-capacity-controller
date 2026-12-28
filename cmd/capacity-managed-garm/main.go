@@ -39,6 +39,19 @@ func run(args []string) error {
 			return managedgarm.ErrBoundary
 		}
 		return managedgarm.Bootstrap(context.Background(), p)
+	case "inspect-enrolled-controller", "resume-enrolled-controller", "enable-enrolled-pools":
+		var plan managedgarm.EnrolledControllerPlan
+		inspect := args[0] == "inspect-enrolled-controller"
+		if gatewayrpc.Decode(bytes.NewReader(b), &plan) != nil || !inspect && plan.Enable != (args[0] == "enable-enrolled-pools") {
+			return managedgarm.ErrBoundary
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+		defer cancel()
+		raw, err := managedgarm.ContinueEnrolledController(ctx, plan, inspect)
+		if err == nil && inspect {
+			fmt.Println(string(raw))
+		}
+		return err
 	case "enroll-reviewed-disabled-pools", "enable-reviewed-pools":
 		var p managedgarm.PoolEnrollment
 		if gatewayrpc.Decode(bytes.NewReader(b), &p) != nil {
@@ -153,7 +166,7 @@ func main() {
 		os.Exit(1)
 	}
 	// Both generation reports are consumed as a single JSON document.
-	if os.Args[1] != "inspect-initial-controller-url-generation" && os.Args[1] != "inspect-current-controller-url-generation" {
+	if os.Args[1] != "inspect-enrolled-controller" && os.Args[1] != "inspect-initial-controller-url-generation" && os.Args[1] != "inspect-current-controller-url-generation" {
 		fmt.Println("managed boundary step completed; writer activation remains disabled")
 	}
 }

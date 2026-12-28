@@ -268,7 +268,8 @@ func pathOverlaps(a, b string) bool {
 	return strings.HasPrefix(ca, cb+"/") || strings.HasPrefix(cb, ca+"/")
 }
 
-func checkUnitOrdering(raw string, req UnitOrderRequirement) (bool, string) {
+// CheckUnitOrdering validates a rendered unit against the same requirements as host onboarding.
+func CheckUnitOrdering(raw string, req UnitOrderRequirement) (bool, string) {
 	after := map[string]bool{}
 	before := map[string]bool{}
 	requires := map[string]bool{}
@@ -472,7 +473,7 @@ func checkHostOnboarding(ctx context.Context, cfg OnboardingConfig, probe Onboar
 				"install reviewed systemd unit with verified mount/service ordering", "unit_ordering_missing:"+filepath.Base(u.UnitPath))
 			continue
 		}
-		ok, detail := checkUnitOrdering(string(raw), u)
+		ok, detail := CheckUnitOrdering(string(raw), u)
 		add("mount_and_service_ordering", "unit_order:"+filepath.Base(u.UnitPath), ok, detail,
 			"align After=/Requires=/Before= ordering in systemd unit", "unit_ordering_invalid:"+filepath.Base(u.UnitPath))
 	}

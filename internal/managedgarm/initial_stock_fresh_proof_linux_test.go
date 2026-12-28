@@ -55,6 +55,22 @@ func TestInitialFreshStockCountsReadOnlyConsistentSnapshotIncludingWAL(t *testin
 	if _, _, _, err := readInitialFreshStockCounts(context.Background(), path, controller); err == nil {
 		t.Fatal("committed WAL credential not observed")
 	}
+	if _, err := db.Exec("INSERT INTO pools VALUES(1),(2); INSERT INTO repositories VALUES(1),(2)"); err != nil {
+		t.Fatal(err)
+	}
+	enrolled := map[string]int64{"repositories": 2, "pools": 2, "github_credentials": 1}
+	if _, _, _, err := readStockCounts(context.Background(), path, controller, enrolled); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO workflow_jobs VALUES(1)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := readStockCounts(context.Background(), path, controller, enrolled); err == nil {
+		t.Fatal("enrolled site with job history accepted")
+	}
+	if _, err := db.Exec("DELETE FROM workflow_jobs; DELETE FROM pools; DELETE FROM repositories"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.Exec("DELETE FROM github_credentials; DROP TABLE scale_set_jobs"); err != nil {
 		t.Fatal(err)
 	}

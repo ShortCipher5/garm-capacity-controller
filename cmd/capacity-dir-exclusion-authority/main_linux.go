@@ -272,6 +272,16 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if err := load(configPath, &cfg); err != nil {
 		return err
 	}
+	if cfg.GenerationSource != nil && (sub == "preflight" || sub == "status") {
+		e, err := cfg.GenerationSource.Current(ctx)
+		if err != nil {
+			return err
+		}
+		cfg, err = resolveGeneration(cfg, e)
+		if err != nil {
+			return err
+		}
+	}
 	switch sub {
 	case "provision":
 		return dircustody.ProvisionExclusion(cfg.Journal, cfg.Enrollment)
@@ -285,12 +295,10 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return dircustody.ErrHeld
 		}
 		return cfg.GenerationSource.Run(ctx, func(ctx context.Context, e dircustody.HostGenerationEvidence) error {
-			next := cfg
-			next.Enrollment.Allocation = e.Result.Allocation
-			next.Enrollment.Paths = e.Result.Paths
-			next.Enrollment.PolicySHA256 = e.Result.ExclusionPolicySHA256
-			next.PlatformEnforcement = &e.Platform
-			var err error
+			next, err := resolveGeneration(cfg, e)
+			if err != nil {
+				return err
+			}
 			next.Journal, err = dircustody.EnsureFencedExclusionEnrollment(cfg.Journal, next.Enrollment)
 			if err != nil {
 				return err
@@ -298,6 +306,16 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return serve(ctx, next, true)
 		})
 	}
+}
+
+func resolveGeneration(cfg configuration, e dircustody.HostGenerationEvidence) (configuration, error) {
+	next := cfg
+	next.Enrollment.Allocation = e.Result.Allocation
+	next.Enrollment.Paths = e.Result.Paths
+	next.Enrollment.PolicySHA256 = e.Result.ExclusionPolicySHA256
+	next.PlatformEnforcement = &e.Platform
+
+	return next, nil
 }
 
 func main() {

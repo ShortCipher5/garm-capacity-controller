@@ -1,0 +1,94 @@
+package managedgarm
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/json"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
+)
+
+type pilotApproval struct {
+	Observation      enrolledObservation
+	WriterSHA256     string
+	WriterObservedAt time.Time
+}
+
+func checkPilotWriter(raw []byte, o enrolledObservation, now time.Time) (pilotApproval, error) {
+	var w admission.PilotWriterObservation
+	var compact bytes.Buffer
+	if gatewayrpc.Decode(bytes.NewReader(raw), &w) != nil || json.Compact(&compact, raw) != nil {
+		return pilotApproval{}, ErrBoundary
+	}
+	// Require the complete canonical exporter shape, including explicit zeros.
+	canonical, err := json.Marshal(w)
+	st := w.Status
+	if err != nil || !bytes.Equal(canonical, compact.Bytes()) || !digest.MatchString(o.PlanSHA256) || !digest.MatchString(o.LineageID) || st.LineageID != o.LineageID || w.ObservedAt.After(now) || now.Sub(w.ObservedAt) > 15*time.Minute || st.PendingOperationCount != 0 || st.UnresolvedCreateCount != 0 || st.UnresolvedDispatchCount != 0 || st.UnresolvedRetirementCount != 0 || st.HeldChargeCount != 0 || st.ActiveGrantCount != 0 || st.HandoverPending || st.Fenced || st.PendingHandover != nil {
+		return pilotApproval{}, ErrBoundary
+	}
+	if o.Enable {
+		if len(w.DormantPools) != 0 || st.State != "grants_paused" || !st.Activated || !st.GrantsPaused || st.Generation == 0 || st.ControllerID != o.Generation.ControllerUUID || len(st.GroupCharged) != 1 {
+			return pilotApproval{}, ErrBoundary
+		}
+		for _, n := range st.GroupCharged {
+			if n != 0 {
+				return pilotApproval{}, ErrBoundary
+			}
+		}
+	} else {
+		a, b := o.Pair.IDs[0], o.Pair.IDs[1]
+		if a > b {
+			a, b = b, a
+		}
+		if !stockUUID(a) || !stockUUID(b) || a == b || len(w.DormantPools) != 2 || w.DormantPools[0] != a || w.DormantPools[1] != b || st.State != "dormant" || st.Activated || st.Generation != 0 || st.ControllerID != "" {
+			return pilotApproval{}, ErrBoundary
+		}
+	}
+	return pilotApproval{o, hashBytes(raw), w.ObservedAt}, nil
+}
+
+// SignEnrolledReview is isolated reviewer code. The reviewer receives the
+// status directly from independent ledger custody, never through stock.
+func SignEnrolledReview(key ed25519.PrivateKey, report, writer []byte, evidence map[string][]byte, original, signature []byte) ([]byte, []byte, error) {
+	var o enrolledObservation
+	if gatewayrpc.Decode(bytes.NewReader(report), &o) != nil {
+		return nil, nil, ErrBoundary
+	}
+	approval, err := checkPilotWriter(writer, o, time.Now().UTC())
+	if err != nil {
+		return nil, nil, err
+	}
+	route, _ := json.Marshal(map[string]any{"generation": o.Generation, "initial_review_sha256": o.Initial})
+	raw, _, _, err := SignOfflineRouteReview(key, route, evidence, nil, nil, original, signature)
+	var current initialCurrentControllerRouteReview
+	if err != nil || json.Unmarshal(raw, &current) != nil {
+		return nil, nil, ErrBoundary
+	}
+	current.Pilot = &approval
+	current.ExpiresAt = approval.WriterObservedAt.Add(15 * time.Minute)
+	if !current.ExpiresAt.After(current.IssuedAt) {
+		return nil, nil, ErrBoundary
+	}
+	raw, err = json.Marshal(current)
+	if err != nil {
+		return nil, nil, ErrBoundary
+	}
+	return raw, ed25519.Sign(key, raw), nil
+}
+
+func (o enrolledObservation) reviewPrefix() string { return "pilot-" + o.PlanSHA256 + "-" }
+
+func enrolledApproval(f *bootstrapFiles, o enrolledObservation) (string, time.Time, error) {
+	var intent initialControllerURLIntent
+	if f.read("initial-controller-urls-intent.json", &intent) != nil || o.Initial != intent.ReviewSHA256 {
+		return "", time.Time{}, ErrBoundary
+	}
+	raw, _, err := providerFile(f.root, o.reviewPrefix()+"review.json", 16384, f.uid, false)
+	if err != nil {
+		return "", time.Time{}, ErrBoundary
+	}
+	end, err := currentReviewDeadline(f, intent, intent.Review, o.Generation, raw, &o)
+	return hashBytes(raw), end, err
+}

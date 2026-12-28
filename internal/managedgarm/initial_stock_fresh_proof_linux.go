@@ -92,6 +92,11 @@ func initialFreshProofDigest(proof initialFreshStockProof) (string, error) {
 // immutable=1: it can ignore an active WAL and hide committed stock rows.
 // One bounded read transaction observes a consistent snapshot of all counts.
 func readInitialFreshStockCounts(ctx context.Context, path, controller string) (map[string]int64, initialStockDBURLState, initialStockControllerInvariant, error) {
+	return readStockCounts(ctx, path, controller, nil)
+}
+
+// The post-enrollment profile is selected internally, never by a CLI count.
+func readStockCounts(ctx context.Context, path, controller string, expected map[string]int64) (map[string]int64, initialStockDBURLState, initialStockControllerInvariant, error) {
 	if ctx == nil || ctx.Err() != nil || !filepath.IsAbs(path) || filepath.Clean(path) != path || !stockUUID(controller) {
 		return nil, initialStockDBURLState{}, initialStockControllerInvariant{}, ErrBoundary
 	}
@@ -147,7 +152,7 @@ func readInitialFreshStockCounts(ctx context.Context, path, controller string) (
 			return nil, initialStockDBURLState{}, initialStockControllerInvariant{}, ErrBoundary
 		}
 		var found int64
-		if tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM \""+name+"\"").Scan(&found) != nil || found != 0 {
+		if tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM \""+name+"\"").Scan(&found) != nil || found != expected[name] {
 			return nil, initialStockDBURLState{}, initialStockControllerInvariant{}, ErrBoundary
 		}
 		counts[name] = found
