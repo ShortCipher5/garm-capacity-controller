@@ -59,7 +59,7 @@ func run(args []string) error {
 		return runCredentialEnrollment(b)
 	case "enroll-reviewed-repositories":
 		return runRepositoryEnrollment(b)
-	case "prepare-initial-provider-stage", "inspect-initial-provider-stage", "install-initial-providers":
+	case "prepare-initial-provider-stage", "inspect-initial-provider-stage", "install-initial-providers", "resume-initial-providers":
 		var p managedgarm.InitialProviderTransitionConfig
 		if d.Decode(&p) != nil || d.Decode(new(any)) != io.EOF {
 			return managedgarm.ErrBoundary
@@ -69,6 +69,9 @@ func run(args []string) error {
 		}
 		if args[0] == "prepare-initial-provider-stage" {
 			return managedgarm.PrepareInitialProviderStage(context.Background(), p)
+		}
+		if args[0] == "resume-initial-providers" {
+			return managedgarm.ResumeInitialProviders(context.Background(), p)
 		}
 		return managedgarm.InstallInitialProviders(context.Background(), p)
 	case "inspect-initial-controller-url-generation", "inspect-current-controller-url-generation":
@@ -139,9 +142,15 @@ func run(args []string) error {
 	}
 }
 func main() {
-	if run(os.Args[1:]) != nil {
+	if err := run(os.Args[1:]); err != nil {
+		if diagnostic := managedgarm.InitialProviderDiagnostic(err); diagnostic != "" {
+			fmt.Fprintln(os.Stderr, diagnostic)
+		}
 		fmt.Fprintln(os.Stderr, "managed boundary unavailable; no writer authorization issued")
 		os.Exit(1)
 	}
-	fmt.Println("managed boundary step completed; writer activation remains disabled")
+	// Both generation reports are consumed as a single JSON document.
+	if os.Args[1] != "inspect-initial-controller-url-generation" && os.Args[1] != "inspect-current-controller-url-generation" {
+		fmt.Println("managed boundary step completed; writer activation remains disabled")
+	}
 }

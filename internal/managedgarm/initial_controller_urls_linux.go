@@ -565,21 +565,29 @@ func initialControllerURLReceiptDeadline(ctx context.Context, s *Session, sameGe
 }
 
 func commissionedControllerGeneration(files *bootstrapFiles, spec Specification, sameGeneration bool, observe func(string) (initialControllerURLGeneration, error), read func() (initialControllerURLState, error)) (initialControllerURLIntent, initialControllerURLGeneration, error) {
+	intent, ca, err := commissionedControllerEvidence(files, spec)
+	if err != nil {
+		return initialControllerURLIntent{}, initialControllerURLGeneration{}, ErrBoundary
+	}
+	after, err := checkCommissionedController(intent.Review, ca, sameGeneration, observe, read)
+	return intent, after, err
+}
+
+func commissionedControllerEvidence(files *bootstrapFiles, spec Specification) (initialControllerURLIntent, []byte, error) {
 	var intent initialControllerURLIntent
 	var completion initialControllerURLCompletion
 	if files.read("initial-controller-urls-intent.json", &intent) != nil || files.read("initial-controller-urls-complete.json", &completion) != nil || intent.Version != "managed-initial-stock-controller-urls/v1" || completion.Generation != intent.Review.Generation || completion.CompletedAt.IsZero() || completion.CompletedAt.After(time.Now().UTC()) || !validInitialControllerURLReview(intent.Review, completion.CompletedAt) {
-		return initialControllerURLIntent{}, initialControllerURLGeneration{}, ErrBoundary
+		return initialControllerURLIntent{}, nil, ErrBoundary
 	}
 	raw, err := json.Marshal(intent)
 	if err != nil || completion.IntentSHA256 != hashBytes(raw) {
-		return initialControllerURLIntent{}, initialControllerURLGeneration{}, ErrBoundary
+		return initialControllerURLIntent{}, nil, ErrBoundary
 	}
 	review, ca, err := initialURLReviewFiles(files, InitialControllerURLCommissioning{Boundary: spec, ReviewSHA256: intent.ReviewSHA256, ReviewerSPKISHA256: intent.ReviewerSPKISHA256}, completion.CompletedAt)
 	if err != nil || !reflect.DeepEqual(review, intent.Review) {
-		return initialControllerURLIntent{}, initialControllerURLGeneration{}, ErrBoundary
+		return initialControllerURLIntent{}, nil, ErrBoundary
 	}
-	after, err := checkCommissionedController(review, ca, sameGeneration, observe, read)
-	return intent, after, err
+	return intent, ca, nil
 }
 
 func checkCommissionedController(review initialControllerURLReview, ca []byte, sameGeneration bool, observe func(string) (initialControllerURLGeneration, error), read func() (initialControllerURLState, error)) (initialControllerURLGeneration, error) {

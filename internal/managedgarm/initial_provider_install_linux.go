@@ -16,6 +16,8 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
+	"sort"
 	"syscall"
 	"time"
 	"unsafe"
@@ -493,15 +495,25 @@ func initialReadStage(p InitialProviderTransitionConfig, controller string) (ini
 	return initialProviderStageBinding{Names: append([]string(nil), p.Providers...), RoleLeafPins: p.RoleLeafPins, InternalNetworkID: p.InternalNetworkID, GatewayServerLeafSHA256: p.GatewayServerLeafSHA256, BridgeSHA256: p.BridgeSHA256, ApprovedStockProxy: p.ApprovedStockProxy, BaseDigest: baseDigest, Sealed: sealed}, nil
 }
 
-func initialDefinitionsEqual(a, b container) bool {
-	a.State.Running = false
-	a.State.Pid = 0
-	b.State.Running = false
-	b.State.Pid = 0
-	a.NetworkSettings = nil
-	b.NetworkSettings = nil
-	return reflect.DeepEqual(a, b)
+// Docker inspect enumerates a mount map. Only ordering is insignificant.
+// Sort a copy so a comparison cannot rewrite the original observation.
+func initialDefinitionHash(c container) string {
+	c.State = container{}.State
+	c.NetworkSettings = nil // checked separately at every step
+	c.Mounts = slices.Clone(c.Mounts)
+	sort.Slice(c.Mounts, func(i, j int) bool { return c.Mounts[i].Destination < c.Mounts[j].Destination })
+	for i := 1; i < len(c.Mounts); i++ {
+		if c.Mounts[i].Destination == c.Mounts[i-1].Destination {
+			return ""
+		}
+	}
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return ""
+	}
+	return hashBytes(raw)
 }
+
 func initialRunningAt(index int) ([3]bool, error) {
 	states := [][3]bool{{true, true, true}, {true, true, false}, {true, false, false}, {false, false, false}, {false, false, false}, {true, false, false}, {true, true, false}, {true, true, true}}
 	if index < 0 || index >= len(states) {
@@ -584,9 +596,10 @@ func initialInternalNetwork(ctx context.Context, daemon *restartDocker, p Initia
 }
 
 type initialRuntimeTracking struct {
-	Original    initialStockZeroObservation
-	FreshPIDs   [3]int
-	FreshStarts [3]uint64
+	Original        initialStockZeroObservation
+	OriginalStarted [3]string
+	FreshPIDs       [3]int
+	FreshStarts     [3]uint64
 }
 
 func (r *initialRuntimeTracking) check(i, index, pid int, start uint64) error {
@@ -612,27 +625,51 @@ func (r *initialRuntimeTracking) check(i, index, pid int, start uint64) error {
 	}
 	return nil
 }
-func initialInspectStep(ctx context.Context, daemon *restartDocker, p InitialProviderTransitionConfig, defs [3]container, index int, tracking *initialRuntimeTracking) error {
+func initialInspectStep(ctx context.Context, daemon *restartDocker, p InitialProviderTransitionConfig, defs [3]string, index int, tracking *initialRuntimeTracking) error {
 	want, err := initialRunningAt(index)
 	if err != nil {
-		return ErrBoundary
+		return providerFailure(index, "inspect", "step")
 	}
 	for i, id := range []string{p.Boundary.GarmID, p.Boundary.ControllerID, p.Boundary.IngressID} {
+		role := [3]string{"stock", "gateway", "ingress"}[i]
 		row, err := daemon.inspect(ctx, id)
-		if err != nil || row.State.Running != want[i] || !initialDefinitionsEqual(row, defs[i]) {
-			return ErrBoundary
+		if err != nil {
+			return providerFailure(index, "inspect", role+"-read")
+		}
+		if !digest.MatchString(defs[i]) || initialDefinitionHash(row) != defs[i] {
+			return providerFailure(index, "inspect", role+"-definition")
+		}
+		if row.State.Running != want[i] || row.State.Paused || row.State.Dead || row.State.Restarting ||
+			(want[i] && row.State.Status != "running") || (!want[i] && (row.State.Pid != 0 || row.State.Status != "exited")) {
+			return providerFailure(index, "inspect", role+"-state")
+		}
+		// Docker retains StartedAt on exit. Detect an intervening start/stop
+		// even when no PID is available to inspect at recovery.
+		if tracking == nil || row.State.StartedAt == "" || (index < 5+i && row.State.StartedAt != tracking.OriginalStarted[i]) {
+			return providerFailure(index, "inspect", role+"-start-time")
+		}
+		if row.NetworkSettings == nil {
+			return providerFailure(index, "inspect", role+"-network")
+		}
+		for _, bindings := range row.NetworkSettings.Ports {
+			if len(bindings) > 0 {
+				return providerFailure(index, "inspect", role+"-published")
+			}
 		}
 		if want[i] {
 			start, err := processStartTime(row.State.Pid)
 			if err != nil || tracking.check(i, index, row.State.Pid, start) != nil {
-				return ErrBoundary
+				return providerFailure(index, "inspect", role+"-generation")
 			}
 		}
 	}
 	if initialInternalNetwork(ctx, daemon, p, want[0]) != nil {
-		return ErrBoundary
+		return providerFailure(index, "inspect", "internal-network")
 	}
-	return initialGatewayAbsent(p.Boundary)
+	if initialGatewayAbsent(p.Boundary) != nil {
+		return providerFailure(index, "inspect", "gateway-absence")
+	}
+	return nil
 }
 func initialSwapStage(parent string) error {
 	d, err := os.OpenFile(parent, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
@@ -653,122 +690,164 @@ func initialSwapStage(parent string) error {
 // admission or writer activation. No failed or partial attempt may be retried.
 func InstallInitialProviders(ctx context.Context, p InitialProviderTransitionConfig) error {
 	if ctx == nil || ctx.Err() != nil || os.Geteuid() != 0 || !validInitialProviderRecipe(p) {
-		return ErrBoundary
+		return providerFailure(0, "preflight", "recipe")
 	}
 	s, err := OpenSession(ctx, p.Boundary)
 	if err != nil {
-		return ErrBoundary
+		return providerFailure(0, "preflight", "session")
 	}
 	defer s.Close()
 	if verifyInitialControllerURLReceipt(ctx, s, true) != nil {
-		return ErrBoundary
+		return providerFailure(0, "preflight", "commissioned-urls")
 	}
 	stock, err := s.observeInitialStockResources(ctx)
 	if err != nil || initialProviderExecutable(p.Boundary, p, stock) != nil || initialLoadedProviders(ctx, s, nil) != nil {
-		return ErrBoundary
+		return providerFailure(0, "preflight", "empty-stock")
 	}
 	stage, err := initialReadStage(p, stock.ControllerUUID)
 	if err != nil {
-		return ErrBoundary
+		return providerFailure(0, "preflight", "stage")
 	}
 	files, err := openBootstrapFiles(p.Boundary.AdminSecretDirectory, 0)
 	if err != nil {
-		return ErrBoundary
+		return providerFailure(0, "preflight", "admin-directory")
 	}
 	defer files.root.Close()
+	lock, err := lockProviderTransition(files)
+	if err != nil {
+		return providerFailure(0, "intent", "exclusive-lock")
+	}
+	defer lock.Close()
 	daemon, err := openRestartDocker(p.Boundary.DockerSocket)
 	if err != nil {
-		return ErrBoundary
+		return providerFailure(0, "preflight", "daemon")
 	}
 	defer daemon.transport.CloseIdleConnections()
 	var defs [3]container
 	for i, id := range []string{p.Boundary.GarmID, p.Boundary.ControllerID, p.Boundary.IngressID} {
 		defs[i], err = daemon.inspect(ctx, id)
 		if err != nil {
-			return ErrBoundary
+			return providerFailure(0, "preflight", "definition-read")
 		}
 	}
 	if validateContainers(p.Boundary, defs) != nil || initialInternalNetwork(ctx, daemon, p, true) != nil {
-		return ErrBoundary
+		return providerFailure(0, "preflight", "topology")
 	}
 	before, err := s.observeInitialStockResources(ctx)
 	if err != nil || before != stock {
-		return ErrBoundary
+		return providerFailure(0, "preflight", "stock-generation")
 	}
 	r, err := newInitialProviderJournal(p.Boundary, stock)
 	if err != nil {
-		return ErrBoundary
+		return providerFailure(0, "preflight", "journal")
 	}
 	r.Stage = &stage
-	index := 0
-	tracking := &initialRuntimeTracking{Original: stock}
-	parent := filepath.Dir(p.Boundary.AdminSecretDirectory)
-	check := func(ctx context.Context, op initialProviderOperation) error {
+	proof, err := observeInitialFreshStockProof(ctx, s, p.InternalNetworkID)
+	if err != nil {
+		return providerFailure(0, "preflight", "stock-proof")
+	}
+	proofHash, err := initialFreshProofDigest(proof)
+	urls, ca, reviewErr := commissionedControllerEvidence(files, p.Boundary)
+	if err != nil || reviewErr != nil || !proof.ControllerURLState.matches(urls.Review, ca) || proof.Generation != urls.Review.Generation || proof.Generation != providerOriginalGeneration(r) || proof.ProviderEmptyBaseSHA256 != stage.BaseDigest {
+		return providerFailure(0, "preflight", "proof-binding")
+	}
+	r.Version = providerTransitionV2
+	r.Evidence = &initialProviderEvidence{StockProofSHA256: proofHash, ReviewSHA256: urls.ReviewSHA256, ReviewerSPKISHA256: urls.ReviewerSPKISHA256}
+	for i, row := range defs {
+		r.Evidence.Definitions[i] = initialDefinitionHash(row)
+		r.Evidence.Started[i] = row.State.StartedAt
+	}
+	if persistInitialProviderIntent(files, r) != nil {
+		return providerFailure(0, "intent", "exclusive-write")
+	}
+	return continueProviderTransition(ctx, files, daemon, p, providerPrefix{Journal: r, Tracking: initialRuntimeTracking{Original: stock, OriginalStarted: r.Evidence.Started}})
+}
+
+func continueProviderTransition(ctx context.Context, files *bootstrapFiles, daemon *restartDocker, p InitialProviderTransitionConfig, prefix providerPrefix) error {
+	r, index := prefix.Journal, prefix.Cursor
+	stage, stock, tracking := *r.Stage, r.Stock, &prefix.Tracking
+	expected := InitialProviderTransitionConfig{Boundary: r.Spec, Providers: stage.Names, BridgeSHA256: stage.BridgeSHA256, ApprovedStockProxy: stage.ApprovedStockProxy, RoleLeafPins: stage.RoleLeafPins, InternalNetworkID: stage.InternalNetworkID, GatewayServerLeafSHA256: stage.GatewayServerLeafSHA256}
+	if !reflect.DeepEqual(p, expected) || validateSealedConfigSet(stage.Sealed, stage.Names) != nil {
+		return providerFailure(index, "precheck", "recipe-binding")
+	}
+	check := func(ctx context.Context, _ initialProviderOperation) error {
 		if index == 0 {
 			live, err := Observe(ctx, p.Boundary)
 			if err != nil || live.containerPIDs != stock.ContainerPIDs || live.containerStarts != stock.ContainerStarts || live.namespace != stock.Namespace {
-				return ErrBoundary
+				return providerFailure(index, "precheck", "original-generation")
 			}
 		}
-		if initialInspectStep(ctx, daemon, p, defs, index, tracking) != nil {
-			return ErrBoundary
+		if err := checkProviderSource(ctx, r, index); err != nil {
+			return err
 		}
-		if index <= 3 {
-			current, err := initialReadStage(p, stock.ControllerUUID)
-			if err != nil || !reflect.DeepEqual(stage, current) {
-				return ErrBoundary
-			}
-		} else {
-			live, err := measureStockConfiguration(p.Boundary)
-			if err != nil || !reflect.DeepEqual(stage.Sealed, live) {
-				return ErrBoundary
-			}
+		if err := checkProviderStage(p, r, index); err != nil {
+			return err
 		}
-		return nil
+		return initialInspectStep(ctx, daemon, p, r.Evidence.Definitions, index, tracking)
 	}
 	effect := func(ctx context.Context, op initialProviderOperation) error {
 		if op.Kind == "install-sealed-provider-config" {
-			if index != 3 || initialSwapStage(parent) != nil {
-				return ErrBoundary
+			if index != 3 || initialSwapStage(filepath.Dir(p.Boundary.AdminSecretDirectory)) != nil {
+				return providerFailure(index, "dispatch", "sealed-exchange")
 			}
 		} else if daemon.transition(ctx, restartStep{Container: op.Container, Action: op.Kind}) != nil {
-			return ErrBoundary
+			return providerFailure(index, "dispatch", "docker-transition")
 		}
 		index++
-		return initialInspectStep(ctx, daemon, p, defs, index, tracking)
+		if err := initialInspectStep(ctx, daemon, p, r.Evidence.Definitions, index, tracking); err != nil {
+			return providerPhase(index-1, "confirmation", err)
+		}
+		return nil
 	}
-	if executeInitialProviderOperations(ctx, files, r, check, effect) != nil {
-		return ErrBoundary
+	if index == len(r.Operations) {
+		if err := check(ctx, initialProviderOperation{}); err != nil {
+			return providerPhase(index, "precheck", err)
+		}
+	}
+	if !prefix.Returned {
+		if err := runInitialProviderSuffix(ctx, files, r, index, tracking, check, effect); err != nil {
+			return err
+		}
 	}
 	fresh, err := waitRestartSession(ctx, p.Boundary)
 	if err != nil {
-		return ErrBoundary
+		return providerFailure(7, "postflight", "session")
 	}
 	defer fresh.Close()
 	after, err := fresh.observeInitialStockResources(ctx)
 	if err != nil || after.StockID != stock.StockID || after.ControllerUUID != stock.ControllerUUID || initialProviderExecutable(p.Boundary, p, after) != nil || initialLoadedProviders(ctx, fresh, p.Providers) != nil {
-		return ErrBoundary
+		return providerFailure(7, "postflight", "loaded-stock")
 	}
 	for i := 0; i < 3; i++ {
 		if after.ContainerPIDs[i] == stock.ContainerPIDs[i] && after.ContainerStarts[i] == stock.ContainerStarts[i] {
-			return ErrBoundary
+			return providerFailure(7, "postflight", "process-generation")
 		}
 	}
 	live, err := measureStockConfiguration(p.Boundary)
 	if err != nil || !reflect.DeepEqual(stage.Sealed, live) {
-		return ErrBoundary
+		return providerFailure(7, "postflight", "host-seals")
 	}
 	mounted, err := measureSealedDirectory(fmt.Sprintf("/proc/%d/root/etc/garm", after.PID))
 	if err != nil || !reflect.DeepEqual(stage.Sealed, mounted) {
-		return ErrBoundary
+		return providerFailure(7, "postflight", "mounted-seals")
 	}
 	final, err := fresh.observeInitialStockResources(ctx)
 	if err != nil || final != after || final.ContainerPIDs != tracking.FreshPIDs || final.ContainerStarts != tracking.FreshStarts || initialInternalNetwork(ctx, daemon, p, true) != nil {
-		return ErrBoundary
+		return providerFailure(7, "postflight", "final-stock")
+	}
+	hostDB, _, err := initialStockFileInfo(filepath.Join(filepath.Dir(p.Boundary.AdminSecretDirectory), "garm-state", "garm.db"))
+	if err != nil || initialStockOpenDB(final.PID, hostDB) != nil {
+		return providerFailure(7, "postflight", "open-stock-database")
 	}
 	// Original data and config are retained in their private sibling path; no
 	// compensating action is attempted after an uncertain or failed operation.
-	return files.create("initial-provider-transition-complete.json", initialProviderTransitionReceipt{Stock: final, Stage: stage})
+	if err := check(ctx, initialProviderOperation{}); err != nil {
+		return providerPhase(7, "postflight", err)
+	}
+	if ctx.Err() != nil || files.create("initial-provider-transition-complete.json", initialProviderTransitionReceipt{Stock: final, Stage: stage}) != nil {
+		return providerFailure(7, "completion", "exclusive-write")
+	}
+	return nil
 }
 
 // initialProviderTransitionReceipt is private and records observations, not a
@@ -796,7 +875,13 @@ func readInitialProviderTransitionEvidence(files *bootstrapFiles, spec Specifica
 	for i, op := range intent.Operations {
 		expected := initialProviderJournalEvent{Intent: returned, Index: i, Operation: op}
 		var pending, confirmed initialProviderJournalEvent
-		if files.read(fmt.Sprintf("initial-provider-transition-%d-pending.json", i), &pending) != nil || files.read(fmt.Sprintf("initial-provider-transition-%d-confirmed.json", i), &confirmed) != nil || pending != expected || confirmed != expected {
+		if files.read(fmt.Sprintf("initial-provider-transition-%d-pending.json", i), &pending) != nil || files.read(fmt.Sprintf("initial-provider-transition-%d-confirmed.json", i), &confirmed) != nil || pending != expected {
+			return initialProviderTransitionReceipt{}, ErrBoundary
+		}
+		if intent.Evidence != nil && i >= 4 {
+			expected.PID, expected.Start = r.Stock.ContainerPIDs[i-4], r.Stock.ContainerStarts[i-4]
+		}
+		if confirmed != expected {
 			return initialProviderTransitionReceipt{}, ErrBoundary
 		}
 	}
