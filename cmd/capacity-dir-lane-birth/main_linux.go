@@ -91,13 +91,13 @@ func runBirth(ctx context.Context, mode, path, reviewPath string) error {
 	if mode == "inventory-discover" {
 		return discoverInventory(ctx, path)
 	}
-	if mode == "inventory" || mode == "inventory-check" {
+	if mode == "inventory" || mode == "inventory-check" || mode == "inventory-check-unborn" {
 		return runInventory(ctx, mode, path)
 	}
 	reboot := mode == "reboot-commission" || mode == "reboot-commission-apply"
 	renew := reboot || mode == "renew-commission" || mode == "renew-commission-apply"
 	if renew != (reviewPath != "") || !renew && mode != "check" && mode != "serve" && mode != "commission" {
-		return errors.New("usage: capacity-dir-lane-birth check|serve|commission|inventory-discover|inventory-check|inventory CONFIG")
+		return errors.New("usage: capacity-dir-lane-birth check|serve|commission|inventory-discover|inventory-check|inventory-check-unborn|inventory CONFIG")
 	}
 	live := mode != "check"
 	if live && (os.Geteuid() != 0 || managedgarm.ValidateSupervisorFilePath(path) != nil) {
@@ -123,7 +123,7 @@ func runBirth(ctx context.Context, mode, path, reviewPath string) error {
 	if err := load(c.OnboardingFile, &onboard); err != nil {
 		return err
 	}
-	if c.OnboardingDigest != onboard.Digest() || !onboard.CoversBacking(c.Storage) {
+	if onboard.CheckFixedMedia() != nil || c.OnboardingDigest != onboard.Digest() || !onboard.CoversBacking(c.Storage) {
 		return errors.New("host onboarding digest or scope unavailable")
 	}
 	pol, err := nativeapi.NewGuardedDirPolicy(c.Policy)
@@ -289,7 +289,7 @@ func main() {
 		reviewPath = os.Args[3]
 	} else if len(os.Args) != 3 {
 		fmt.Fprintln(os.Stderr, "usage: capacity-dir-lane-birth renew-commission|renew-commission-apply|reboot-commission|reboot-commission-apply CONFIG REVIEW")
-		fmt.Fprintln(os.Stderr, "usage: capacity-dir-lane-birth check|serve|commission|inventory-discover|inventory-check|inventory CONFIG")
+		fmt.Fprintln(os.Stderr, "usage: capacity-dir-lane-birth check|serve|commission|inventory-discover|inventory-check|inventory-check-unborn|inventory CONFIG")
 		os.Exit(2)
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)

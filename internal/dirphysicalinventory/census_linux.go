@@ -377,7 +377,32 @@ func noVirtualMachineFD(path string) error {
 	return nil
 }
 
-func verifyStorageCensus(active map[string]bool, backing map[string]bool, mounts map[string]bool) error {
+type allocationLoop struct {
+	index         uint32
+	device, inode uint64
+	mount         string
+	mapped        bool
+}
+
+// Bracket the content checks with complete loop and mount samples. Only
+// runner media count toward active, regardless of the host baseline.
+func (r Route) verifyStorageCensus(ctx context.Context, active map[string]allocationLoop, backing, mounts map[string]bool) error {
+	fixed := r.Onboard.FixedMedia
+	if len(fixed) > 0 {
+		if err := scanStorage(active, backing, mounts, fixed); err != nil {
+			return err
+		}
+		for _, m := range fixed {
+			if err := measureFixed(ctx, m, r.NativeSHA, r.StageSHA, r.LXCVersion); err != nil {
+				return err
+			}
+		}
+	}
+	return scanStorage(active, backing, mounts, fixed)
+}
+
+func scanStorage(active map[string]allocationLoop, backing map[string]bool, mounts map[string]bool, fixed []medium) error {
+	files := 0
 	// For every commissioned directory, identify every backing file. Device
 	// associations and mount IDs are re-probed separately against the original.
 	for root := range backing {
@@ -387,39 +412,75 @@ func verifyStorageCensus(active map[string]bool, backing map[string]bool, mounts
 		}
 		for _, item := range list {
 			path := filepath.Join(root, item.Name())
-			if !item.Type().IsRegular() || !active[path] {
+			files++
+			if _, ok := active[path]; !item.Type().IsRegular() || !ok {
 				return held
 			}
 		}
+	}
+	if files != len(active) {
+		return held
 	}
 	loops, e := items("/sys/block", 16384)
 	if e != nil {
 		return e
 	}
-	seenLoops := map[string]bool{}
+	seenLoops := map[string]string{}
 	for _, l := range loops {
 		if !strings.HasPrefix(l.Name(), "loop") {
 			continue
 		}
 		b, e := bounded("/sys/block/"+l.Name()+"/loop/backing_file", 4096)
 		if errors.Is(e, os.ErrNotExist) {
+			// A missing attribute is only expected on a zero-capacity unbound device.
+			size, err := bounded("/sys/block/"+l.Name()+"/size", 64)
+			if err != nil || string(size) != "0\n" {
+				return held
+			}
 			continue
 		}
 		if e != nil {
 			return e
 		}
-		path := strings.TrimSpace(string(b))
-		if !active[path] || seenLoops[path] {
+		path := strings.TrimSuffix(string(b), "\n")
+		if path == "" || seenLoops[path] != "" {
 			return held
 		}
-		seenLoops[path] = true
-	}
-	if len(seenLoops) != len(active) {
-		return held
+		seenLoops[path] = l.Name()
 	}
 	body, e := bounded("/proc/self/mountinfo", 8<<20)
 	if e != nil {
 		return e
+	}
+	return matchStorage(active, mounts, fixed, seenLoops, body)
+}
+
+func matchStorage(active map[string]allocationLoop, mounts map[string]bool, fixed []medium, seenLoops map[string]string, body []byte) error {
+	if len(seenLoops) != len(active)+len(fixed) {
+		return held
+	}
+	devices := map[string]string{}
+	for path, a := range active {
+		dev := fmt.Sprintf("7:%d", a.index)
+		if seenLoops[path] != fmt.Sprintf("loop%d", a.index) || devices[dev] != "" {
+			return held
+		}
+		devices[dev] = a.mount
+		if a.mapped {
+			devices[dev] = "-"
+		}
+	}
+	for _, m := range fixed {
+		dev := fmt.Sprintf("7:%d", m.Loop)
+		if seenLoops[m.Backing] != fmt.Sprintf("loop%d", m.Loop) || devices[dev] != "" {
+			return held
+		}
+		devices[dev] = m.Root.Path
+		for _, a := range active {
+			if a.device == m.Device && a.inode == m.Inode {
+				return held
+			}
+		}
 	}
 	s := bufio.NewScanner(bytes.NewReader(body))
 	s.Buffer(make([]byte, 65536), 1<<20)
@@ -428,6 +489,22 @@ func verifyStorageCensus(active map[string]bool, backing map[string]bool, mounts
 		f := strings.Fields(s.Text())
 		if len(f) < 10 {
 			return held
+		}
+		if strings.HasPrefix(f[2], "7:") && devices[f[2]] != f[4] {
+			return held
+		}
+		for _, m := range fixed {
+			root := m.Root.Path
+			if inGroup(f[4], m.Backing) || f[3] == m.Backing {
+				return held
+			}
+			if inGroup(f[4], root) {
+				n := len(f)
+				if f[4] != root || f[2] != fmt.Sprintf("7:%d", m.Loop) || f[3] != "/" || f[5] != m.Options || f[n-4] != "-" || f[n-3] != "ext4" || f[n-2] != fmt.Sprintf("/dev/loop%d", m.Loop) || f[n-1] != m.SuperOptions {
+					return held
+				}
+				count[root]++
+			}
 		}
 		for root := range mounts {
 			if inGroup(f[4], root) {
@@ -440,6 +517,11 @@ func verifyStorageCensus(active map[string]bool, backing map[string]bool, mounts
 	}
 	if s.Err() != nil {
 		return held
+	}
+	for _, m := range fixed {
+		if count[m.Root.Path] != 1 {
+			return held
+		}
 	}
 	for root, mounted := range mounts {
 		if mounted && count[root] != 1 {

@@ -23,6 +23,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirinventory"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirphysicalinventory"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 )
 
@@ -92,8 +93,12 @@ func runInventory(ctx context.Context, mode, path string) error {
 		if err := load(c.OnboardingFile, &onboard); err != nil {
 			return err
 		}
+		pol, err := nativeapi.NewGuardedDirPolicy(c.Policy)
+		if err != nil || pol.Digest() != c.Storage.PolicyDigest || pol.Host() != c.Storage.Host || pol.Controller() != c.Storage.Controller {
+			return dirinventory.ErrIncomplete
+		}
 		scope := firstScope(c)
-		if onboard.HostMode != dircustody.HostModeDedicated || !scope.Valid() || !onboard.CoversBacking(c.Storage) || scope.OnboardingSHA256 != onboard.Digest() {
+		if onboard.CheckFixedMedia() != nil || onboard.HostMode != dircustody.HostModeDedicated || !scope.Valid() || !onboard.CoversBacking(c.Storage) || scope.OnboardingSHA256 != onboard.Digest() {
 			return dirinventory.ErrIncomplete
 		}
 		public, err := securefiles.Read(c.Commissioning.TLS.Certificate, 1<<18)
@@ -124,7 +129,7 @@ func runInventory(ctx context.Context, mode, path string) error {
 		if slice == c.Platform.DaemonDevicePin.CgroupPath || filepath.Dir(slice) != "/" || !strings.HasSuffix(slice, ".slice") {
 			return dirinventory.ErrIncomplete
 		}
-		h := dirphysicalinventory.Route{Commission: dircustody.InitialHostCommission{Scope: scope, ServerSPKI: hex.EncodeToString(pin[:]), ObserverLeaf: c.Commissioning.ObserverLeaf}, Onboard: onboard, Root: c.StateDirectory, Storage: c.Storage.ReservationDir, Backing: c.Storage.BackingDirectory, Mount: c.Storage.SourceDirectory, Slice: slice, NativeSHA: c.Policy.NativeSHA256, LXCVersion: route.LXCVersion, Source: s, WriterKey: key}
+		h := dirphysicalinventory.Route{Commission: dircustody.InitialHostCommission{Scope: scope, ServerSPKI: hex.EncodeToString(pin[:]), ObserverLeaf: c.Commissioning.ObserverLeaf}, Onboard: onboard, Root: c.StateDirectory, Storage: c.Storage.ReservationDir, Backing: c.Storage.BackingDirectory, Mount: c.Storage.SourceDirectory, Slice: slice, NativeSHA: c.Policy.NativeSHA256, StageSHA: c.Policy.LauncherSHA256, LXCVersion: route.LXCVersion, Source: s, WriterKey: key}
 		h.OwnerPublic, err = hex.DecodeString(route.OwnerPublic)
 		if err != nil || len(h.OwnerPublic) != ed25519.PublicKeySize || !filepath.IsAbs(route.OwnerJournal) || filepath.Clean(route.OwnerJournal) != route.OwnerJournal {
 			return dirinventory.ErrIncomplete
@@ -151,8 +156,14 @@ func runInventory(ctx context.Context, mode, path string) error {
 	if err != nil {
 		return err
 	}
+	if mode == "inventory-check-unborn" {
+		if cfg.Enabled || managedgarm.ValidateSupervisorFilePath(path) != nil {
+			return dirinventory.ErrIncomplete
+		}
+		return host.CheckUnbornMedia(ctx)
+	}
 	if !live {
-		return nil
+		return host.CheckMediaRoutes()
 	}
 	trust.ClientCAs = trust.RootCAs
 	trust.ClientAuth = tls.RequireAndVerifyClientCert
