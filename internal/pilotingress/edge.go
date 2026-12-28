@@ -450,6 +450,15 @@ func decodeUnique(d *json.Decoder, depth int) (any, error) {
 func relay(w http.ResponseWriter, r *http.Request, body []byte, h http.Header, client *http.Client, target *url.URL, public bool) {
 	u := *target
 	u.Path = r.URL.Path
+	if public {
+		// The external handler already verified the exact controller suffix,
+		// repository identity, signature and event. Stock v0.2.2 accepts
+		// its native bare webhook route; that route also works through the
+		// immutable prebootstrap stock ingress, whose controller is blank.
+		// Never accept the bare route from a public caller or alter private
+		// metadata/callback paths.
+		u.Path = "/webhooks"
+	}
 	out, e := http.NewRequestWithContext(r.Context(), r.Method, u.String(), bytes.NewReader(body))
 	if e != nil {
 		http.Error(w, "upstream unavailable", http.StatusBadGateway)

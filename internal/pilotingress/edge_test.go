@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockingress"
 )
 
 const testController = "11111111-2222-3333-4444-555555555555"
@@ -95,10 +97,21 @@ func TestPublicPreservesOnlyExactSignedTwoRepos(t *testing.T) {
 			a.ServeHTTP(w, r)
 			if w.Code != 200 || w.Body.Len() != 0 || !bytes.Equal(f.body, body) ||
 				f.r.Header.Get("X-Hub-Signature-256") != wantSig || f.r.Header.Get("X-GitHub-Event") != e ||
-				f.r.URL.String() != "https://10.54.20.2:18443/webhooks/"+testController ||
+				f.r.URL.String() != "https://10.54.20.2:18443/webhooks" ||
 				f.r.Header.Get("X-Forwarded-For") != "" || f.r.Header.Get("X-HTTP-Method-Override") != "" ||
 				f.r.Header.Get("Cookie") != "" || w.Header().Get("Set-Cookie") != "" || w.Header().Get("Location") != "" {
 				t.Fatal("valid payload not preserved or extra data accepted")
+			}
+			// Reconstruct the exact origin-form request that reaches the
+			// immutable, prebootstrap inner ingress (Controller == "").
+			// Its real allowlist must accept the verified public relay.
+			inner := httptest.NewRequest(f.r.Method, f.r.URL.RequestURI(), bytes.NewReader(f.body))
+			if !stockingress.Allowed(inner, "") {
+				t.Fatal("verified delivery rejected by prebootstrap stock ingress")
+			}
+			original := httptest.NewRequest(r.Method, r.URL.RequestURI(), bytes.NewReader(body))
+			if stockingress.Allowed(original, "") {
+				t.Fatal("fixture does not reproduce controller-suffix rejection")
 			}
 		}
 	}
@@ -128,6 +141,8 @@ func TestPublicRejectsUnsignedUnknownScopeAndAmbiguousPayload(t *testing.T) {
 		"admin":               func(r *http.Request) { r.URL.Path = "/api/v1/pools"; r.RequestURI = r.URL.Path },
 		"private-callback":    func(r *http.Request) { r.URL.Path = "/api/v1/callbacks/status"; r.RequestURI = r.URL.Path },
 		"trailing":            func(r *http.Request) { r.URL.Path += "/"; r.RequestURI = r.URL.Path },
+		"bare-public":         func(r *http.Request) { r.URL.Path = "/webhooks"; r.RequestURI = r.URL.Path },
+		"unknown-path":        func(r *http.Request) { r.URL.Path = "/webhooks/other"; r.RequestURI = r.URL.Path },
 		"wrong-uuid": func(r *http.Request) {
 			r.URL.Path = "/webhooks/22222222-2222-2222-2222-222222222222"
 			r.RequestURI = r.URL.Path
@@ -216,7 +231,7 @@ func TestPrivateRequiresExactPeerNativeAuthAndRoutes(t *testing.T) {
 		}
 	}
 	base := f.calls
-	for _, q := range [][2]string{{"POST", "/webhooks/" + testController}, {"GET", "/api/v1/pools"}, {"POST", "/api/v1/first-run"}, {"POST", "/api/v1/metadata/runner-metadata"}, {"GET", "/api/v1/callbacks/status"}, {"GET", "/api/v1/metadata/runner-metadata/"}, {"GET", "/api/v1/metadata/runner-metadata?q=1"}, {"GET", "/api/v1/metadata/%72unner-metadata"}} {
+	for _, q := range [][2]string{{"POST", "/webhooks/" + testController}, {"POST", "/webhooks"}, {"GET", "/api/v1/pools"}, {"POST", "/api/v1/first-run"}, {"POST", "/api/v1/metadata/runner-metadata"}, {"GET", "/api/v1/callbacks/status"}, {"GET", "/api/v1/metadata/runner-metadata/"}, {"GET", "/api/v1/metadata/runner-metadata?q=1"}, {"GET", "/api/v1/metadata/%72unner-metadata"}} {
 		w := httptest.NewRecorder()
 		p.ServeHTTP(w, request(q[0], q[1]))
 		if w.Code != 404 {
