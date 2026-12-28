@@ -36,11 +36,15 @@ Configuration is one strict JSON object with these fields:
   Explicitly restart the disposable process with that exact reviewed config.
 - ExpiresAt: canonical UTC RFC3339 instant, at most 24 hours from startup.
 
-Public traffic permits only the exact stock webhook POST route, two pinned
-repository identities, the native repository target type/ID, and signed
-workflow_job/ping bodies (strict SHA256 HMAC, raw bytes preserved). No query,
-redirect, upgrade, arbitrary header or alternate path is forwarded. Public
-responses never expose the upstream body. Private traffic permits only the
+Public traffic permits only the exact controller-suffixed POST route
+`/webhooks/{Controller}`, two pinned repository identities, the native
+repository target type/ID, and signed workflow_job/ping bodies (strict SHA256
+HMAC, raw bytes preserved). Only after those checks, the edge relays to the
+fixed native stock route `/webhooks`, which stock v0.2.2 supports and its
+prebootstrap internal ingress permits without a controller ID. A public
+request to the bare path remains denied. No query, redirect, upgrade,
+arbitrary header or alternate path is forwarded. Public responses never
+expose the upstream body. Private traffic permits only the
 stock ingress metadata/callback routes, exact peer IP and native Bearer auth;
 stock verifies the native token itself. Both paths use the existing fixed
 stock ingress over the pinned TLS relay. No admin route is exposed.
