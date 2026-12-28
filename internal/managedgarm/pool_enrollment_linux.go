@@ -133,6 +133,24 @@ func matchesReviewedPool(raw []byte, s pilotPoolSpec, repo, id string, enabled b
 	return err == nil && enrollmentText(tag, "name", s.Tags[0])
 }
 
+// Verify both explicit native template selections before consuming the single
+// disabled-pair attempt. Stock GARM v0.2.2 rejects an unknown template or one
+// whose OS/forge differs from the repository pool. Its authenticated template
+// GET returns the ID, os_type, forge_type, and base64-encoded template data.
+func (p PoolEnrollment) preflightTemplates(ctx context.Context, x enrollmentExchange) error {
+	for _, pool := range p.Pools {
+		raw, err := x(ctx, http.MethodGet, "/api/v1/templates/"+strconv.FormatUint(pool.TemplateID, 10), nil, false)
+		fields, de := keyedJSONObject(raw, true)
+		var data []byte
+		if err != nil || de != nil || !enrollmentNumber(fields, "id", pool.TemplateID) ||
+			!enrollmentText(fields, "os_type", "linux") || !enrollmentText(fields, "forge_type", "github") ||
+			json.Unmarshal(fields["data"], &data) != nil || len(data) == 0 {
+			return ErrBoundary
+		}
+	}
+	return nil
+}
+
 // Recheck the entire expected prefix, including the other repository, after
 // each write. A list row can never substitute for an original acknowledgement.
 func (p PoolEnrollment) inventory(ctx context.Context, x enrollmentExchange, pair poolPair, enabled int) error {
@@ -235,7 +253,7 @@ func (p PoolEnrollment) run(ctx context.Context, f *bootstrapFiles, x enrollment
 	}
 	// A single exclusive, synced attempt covers both operations. Partial
 	// success requires operator reconciliation, never a retry or automatic undo.
-	if !check() || f.create(phase+"-attempt.json", pair) != nil {
+	if !check() || (!enable && p.preflightTemplates(ctx, x) != nil) || ctx.Err() != nil || f.create(phase+"-attempt.json", pair) != nil {
 		return none, ErrBoundary
 	}
 	for i, pool := range p.Pools {

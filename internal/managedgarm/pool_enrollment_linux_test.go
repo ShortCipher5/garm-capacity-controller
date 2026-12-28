@@ -3,13 +3,15 @@ package managedgarm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 )
 
 func TestPilotPools(t *testing.T) {
-	for _, mode := range []string{"success", "lost-before", "no-receipt", "lost-create", "lost-enable", "foreign", "wrong-tag", "drift", "instances", "changed-plan", "duplicate-provider", "bad-enable", "missing-ack"} {
+	for _, mode := range []string{"success", "lost-before", "no-receipt", "lost-create", "lost-enable", "foreign", "wrong-tag", "drift", "instances", "changed-plan", "duplicate-provider", "bad-enable", "missing-ack", "template-missing-second", "template-wrong-id", "template-wrong-os", "template-wrong-forge", "template-empty-data", "template-invalid-data", "template-null-data", "template-duplicate-id"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			e, f := enrollmentFixture(t)
@@ -31,10 +33,36 @@ func TestPilotPools(t *testing.T) {
 			}
 			rows := []map[string]any{}
 			writes := 0
+			templateReads := 0
 			encode := func(v any) ([]byte, error) { return json.Marshal(v) }
 			x := func(ctx context.Context, m, path string, body any, collection bool) ([]byte, error) {
 				if m == "GET" {
 					switch path {
+					case "/api/v1/templates/1", "/api/v1/templates/2":
+						templateReads++
+						id := 1
+						if path == "/api/v1/templates/2" {
+							id = 2
+							switch mode {
+							case "template-missing-second":
+								return nil, ErrBoundary
+							case "template-wrong-id":
+								return []byte(`{"id":1,"name":"github_linux","os_type":"linux","forge_type":"github","data":"dGVtcGxhdGU="}`), nil
+							case "template-wrong-os":
+								return []byte(`{"id":2,"os_type":"windows","forge_type":"github","data":"dGVtcGxhdGU="}`), nil
+							case "template-wrong-forge":
+								return []byte(`{"id":2,"os_type":"linux","forge_type":"gitea","data":"dGVtcGxhdGU="}`), nil
+							case "template-empty-data":
+								return []byte(`{"id":2,"os_type":"linux","forge_type":"github","data":""}`), nil
+							case "template-invalid-data":
+								return []byte(`{"id":2,"os_type":"linux","forge_type":"github","data":"not-base64!"}`), nil
+							case "template-null-data":
+								return []byte(`{"id":2,"os_type":"linux","forge_type":"github","data":null}`), nil
+							case "template-duplicate-id":
+								return []byte(`{"id":3,"id":2,"os_type":"linux","forge_type":"github","data":"dGVtcGxhdGU="}`), nil
+							}
+						}
+						return []byte(fmt.Sprintf(`{"id":%d,"name":"github_linux","os_type":"linux","forge_type":"github","data":"dGVtcGxhdGU="}`, id)), nil
 					case "/api/v1/providers":
 						return []byte(`[{"name":"host-a","type":"external"},{"name":"host-b","type":"external"}]`), nil
 					case "/api/v1/pools":
@@ -107,6 +135,20 @@ func TestPilotPools(t *testing.T) {
 				t.Fatal("premature activation")
 			}
 			ids, err := p.run(ctx, f, x, proof, false)
+			if strings.HasPrefix(mode, "template-") {
+				var marker poolPair
+				if err == nil || writes != 0 || templateReads != 2 || !errors.Is(f.read("native-pools-disabled-attempt.json", &marker), os.ErrNotExist) {
+					t.Fatal("invalid template consumed attempt or caused mutation", err, writes, templateReads)
+				}
+				// Correcting a read-only preflight failure remains safe, unlike
+				// a lost POST receipt. Both selections are checked again.
+				mode = "success"
+				if _, err := p.run(ctx, f, x, proof, false); err != nil || writes != 2 || templateReads != 4 {
+					t.Fatal("safe preflight correction did not proceed", err, writes, templateReads)
+				}
+				return
+			}
+
 			want := map[string]int{"lost-before": 1, "no-receipt": 0, "duplicate-provider": 0, "foreign": 0, "wrong-tag": 1, "drift": 1, "lost-create": 1, "instances": 2}
 			if n, held := want[mode]; held {
 				if err == nil || writes != n {
@@ -120,7 +162,7 @@ func TestPilotPools(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || writes != 2 || !strings.HasSuffix(ids[1], "2") {
+			if err != nil || writes != 2 || templateReads != 2 || !strings.HasSuffix(ids[1], "2") {
 				t.Fatal(err, writes)
 			}
 			if mode == "changed-plan" {
