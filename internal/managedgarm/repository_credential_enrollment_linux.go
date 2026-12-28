@@ -146,6 +146,13 @@ func enrollCredential(ctx context.Context, f *bootstrapFiles, p RepositoryEnroll
 	if !errors.Is(e, os.ErrNotExist) || verifyCredentialInventory(ctx, p, true, x) != nil {
 		return empty, ErrBoundary
 	}
+	// The native default endpoint name/authority must be independently read
+	// before spending the one-shot credential journal. A successful original
+	// receipt retains its existing readback semantics; a rejected preflight
+	// does not create or remove any journal file and cannot authorize replay.
+	if e := verifyCredentialEndpoint(ctx, p, x); e != nil {
+		return empty, e
+	}
 	// The exact same already SPKI-verified key is used for the GitHub App proof
 	// and for the native payload. Stock v0.2.2 specifically accepts PKCS#1 PEM.
 	req := credentialEnrollmentRequest{Name: p.CredentialName, Endpoint: p.ForgeEndpoint, AuthType: "app"}

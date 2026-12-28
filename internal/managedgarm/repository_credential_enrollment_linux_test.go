@@ -10,8 +10,10 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"testing"
 	"time"
 )
@@ -38,18 +40,57 @@ func TestReviewedCredentialOriginAndAmbiguousHold(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	for _, mode := range []string{"", "null-empty", "null-on-readback", "other-null", "lost-before", "lost-after", "wrong-ack", "extra-existing", "global-instance", "proof-rejected"} {
+	preflightFailures := map[string]string{
+		"endpoint-wrong-plan-name": "plan-name",
+		"endpoint-list-error":      "list-unavailable",
+		"endpoint-null":            "list-cardinality",
+		"endpoint-empty":           "list-cardinality",
+		"endpoint-ambiguous":       "list-cardinality",
+		"endpoint-list-name":       "list-identity",
+		"endpoint-list-type":       "list-identity",
+		"endpoint-list-base":       "list-identity",
+		"endpoint-list-api":        "list-identity",
+		"endpoint-list-duplicate":  "list-identity",
+		"endpoint-detail-error":    "detail-unavailable",
+		"endpoint-detail-type":     "detail-identity",
+		"endpoint-detail-base":     "detail-identity",
+		"endpoint-detail-api":      "detail-identity",
+		"endpoint-detail-name":     "detail-identity",
+		"endpoint-detail-drift":    "readback-drift",
+	}
+	modes := []string{"", "null-empty", "null-on-readback", "other-null", "lost-before", "lost-after", "wrong-ack", "extra-existing", "global-instance", "proof-rejected", "legacy-attempt"}
+	for mode := range preflightFailures {
+		modes = append(modes, mode)
+	}
+	for _, mode := range modes {
 		t.Run(mode, func(t *testing.T) {
 			p, f := credentialEnrollmentFixture(t, key)
-			endpoint := map[string]any{"name": p.ForgeEndpoint, "endpoint_type": "github", "base_url": "https://github.com", "api_base_url": "https://api.github.com"}
+			a, b := credentialEnrollmentPaths(p)
+			var heldBefore credentialEnrollmentAttempt
+			if mode == "endpoint-wrong-plan-name" {
+				p.ForgeEndpoint = "github"
+			}
+			if mode == "legacy-attempt" {
+				legacy := p
+				legacy.ForgeEndpoint = "github"
+				heldBefore = credentialAttemptBinding(legacy, fmt.Sprintf("%064x", 1))
+				if f.create(a, heldBefore) != nil {
+					t.Fatal("fixture: legacy one-shot journal")
+				}
+			}
+			endpoint := map[string]any{"name": "github.com", "endpoint_type": "github", "base_url": "https://github.com", "api_base_url": "https://api.github.com/"}
 			revision := time.Date(2026, 2, 2, 1, 1, 1, 0, time.UTC)
 			row := map[string]any{"id": 6, "name": p.CredentialName, "endpoint": endpoint, "forge_type": "github", "auth-type": "app", "updated_at": revision}
 			posts := 0
+			listReads, detailReads := 0, 0
 			stored := false
 			var payloadHash string
 			x := func(ctx context.Context, method, path string, body any, complete bool) ([]byte, error) {
 				if method == http.MethodPost {
 					posts++
+					if listReads != 1 || detailReads != 1 {
+						t.Fatal("credential create without both prior endpoint reads")
+					}
 					if path != "/api/v1/github/credentials" || complete || posts != 1 {
 						t.Fatal("unexpected create")
 					}
@@ -83,7 +124,56 @@ func TestReviewedCredentialOriginAndAmbiguousHold(t *testing.T) {
 					}
 					return json.Marshal(row)
 				}
+				if method != http.MethodGet || body != nil {
+					t.Fatal("unexpected native call")
+				}
 				switch path {
+				case "/api/v1/github/endpoints":
+					listReads++
+					if !complete {
+						t.Fatal("incomplete endpoint inventory")
+					}
+					switch mode {
+					case "endpoint-list-error":
+						return nil, errors.New("untrusted endpoint-list data")
+					case "endpoint-null":
+						return []byte("null"), nil
+					case "endpoint-empty":
+						return []byte("[]"), nil
+					case "endpoint-ambiguous":
+						return json.Marshal([]any{endpoint, endpoint})
+					case "endpoint-list-name":
+						return []byte(`[{"name":"github","endpoint_type":"github","base_url":"https://github.com","api_base_url":"https://api.github.com/"}]`), nil
+					case "endpoint-list-duplicate":
+						return []byte(`[{"name":"github.com","Name":"github.com","endpoint_type":"github","base_url":"https://github.com","api_base_url":"https://api.github.com/"}]`), nil
+					case "endpoint-list-type":
+						return []byte(`[{"name":"github.com","endpoint_type":"gitea","base_url":"https://github.com","api_base_url":"https://api.github.com/"}]`), nil
+					case "endpoint-list-base":
+						return []byte(`[{"name":"github.com","endpoint_type":"github","base_url":"https://github.com.evil.invalid","api_base_url":"https://api.github.com/"}]`), nil
+					case "endpoint-list-api":
+						return []byte(`[{"name":"github.com","endpoint_type":"github","base_url":"https://github.com","api_base_url":"https://api.github.com.evil.invalid/"}]`), nil
+					}
+					return json.Marshal([]any{endpoint})
+				case "/api/v1/github/endpoints/github.com":
+					detailReads++
+					if complete || listReads != detailReads {
+						t.Fatal("unexpected endpoint read ordering")
+					}
+					switch mode {
+					case "endpoint-detail-error":
+						return nil, errors.New("untrusted endpoint-detail data")
+					case "endpoint-detail-type":
+						return []byte(`{"name":"github.com","endpoint_type":"gitea","base_url":"https://github.com","api_base_url":"https://api.github.com/"}`), nil
+					case "endpoint-detail-base":
+						return []byte(`{"name":"github.com","endpoint_type":"github","base_url":"https://github.com.evil.invalid","api_base_url":"https://api.github.com/"}`), nil
+					case "endpoint-detail-api":
+						return []byte(`{"name":"github.com","endpoint_type":"github","base_url":"https://github.com","api_base_url":"https://api.github.com.evil.invalid/"}`), nil
+					case "endpoint-detail-name":
+						return []byte(`{"name":"github","endpoint_type":"github","base_url":"https://github.com","api_base_url":"https://api.github.com/"}`), nil
+					case "endpoint-detail-drift":
+						return []byte(`{"name":"github.com","endpoint_type":"github","base_url":"https://github.com/","api_base_url":"https://api.github.com"}`), nil
+					}
+					return json.Marshal(endpoint)
 				case "/api/v1/controller":
 					return json.Marshal(map[string]string{"controller_id": p.ControllerID, "version": "0.2.2"})
 				case "/api/v1/pools", "/api/v1/repositories", "/api/v1/scalesets", "/api/v1/instances":
@@ -149,9 +239,29 @@ func TestReviewedCredentialOriginAndAmbiguousHold(t *testing.T) {
 				} else if e == nil {
 					t.Fatal("bad receipt accepted")
 				}
+				if predicate, rejected := preflightFailures[mode]; rejected {
+					if !errors.Is(e, ErrBoundary) || CredentialEnrollmentDiagnostic(e) != "credential-enrollment phase=endpoint-preflight predicate="+predicate {
+						t.Fatal("endpoint failure did not return exact sanitized diagnostic", e)
+					}
+					var attempt credentialEnrollmentAttempt
+					var receipt CredentialEnrollmentReceipt
+					if !errors.Is(f.read(a, &attempt), os.ErrNotExist) || !errors.Is(f.read(b, &receipt), os.ErrNotExist) {
+						t.Fatal("endpoint rejection consumed a one-shot journal")
+					}
+				}
+			}
+			if mode == "legacy-attempt" {
+				var got credentialEnrollmentAttempt
+				var receipt CredentialEnrollmentReceipt
+				if f.read(a, &got) != nil || got != heldBefore || !errors.Is(f.read(b, &receipt), os.ErrNotExist) {
+					t.Fatal("legacy rejection journal was not preserved")
+				}
+			}
+			if mode == "endpoint-wrong-plan-name" && (listReads != 0 || detailReads != 0) {
+				t.Fatal("wrong plan endpoint name reached stock endpoint discovery")
 			}
 			want := 1
-			if mode == "extra-existing" || mode == "global-instance" || mode == "proof-rejected" || mode == "other-null" {
+			if _, rejected := preflightFailures[mode]; rejected || mode == "legacy-attempt" || mode == "extra-existing" || mode == "global-instance" || mode == "proof-rejected" || mode == "other-null" {
 				want = 0
 			}
 			if posts != want {

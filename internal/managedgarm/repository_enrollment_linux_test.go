@@ -23,7 +23,7 @@ func enrollmentFixture(t *testing.T) (RepositoryEnrollment, *bootstrapFiles) {
 	p := RepositoryEnrollment{
 		Boundary: testPassthroughSpec(), Generation: strings.Repeat("2", 64), ControllerID: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
 		AppID: 3, InstallationID: 4, OwnerID: 5, Owner: "example", OwnerType: "User", AppKeyFile: "/root/key", AppPublicKeySHA256: strings.Repeat("3", 64),
-		CredentialID: 6, CredentialName: "pilot-app", ForgeEndpoint: "github", CredentialUpdatedAt: time.Date(2026, 1, 1, 1, 1, 1, 0, time.UTC),
+		CredentialID: 6, CredentialName: "pilot-app", ForgeEndpoint: "github.com", CredentialUpdatedAt: time.Date(2026, 1, 1, 1, 1, 1, 0, time.UTC),
 		Repositories: []EnrollmentRepository{{7, "repo-a"}, {8, "repo-b"}},
 	}
 	f := &bootstrapFiles{root, uint32(os.Geteuid())}

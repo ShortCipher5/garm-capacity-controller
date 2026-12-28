@@ -120,5 +120,26 @@ Production still requires independent second-human review.
    before the signature does. For fresh observations use a new private
    directory with the original signed review. Outputs are never overwritten.
 
+### Native credential endpoint preflight
+
+Set `ForgeEndpoint` to the exact native endpoint name `github.com`, not the
+forge type `github`. Stock GARM v0.2.2 seeds that name. Before creating a
+credential attempt marker or issuing the one-shot credential POST, the
+supervisor reads the authenticated stock endpoint collection and the
+exact-name endpoint in the pinned local namespace. The fresh disposable
+pilot requires one endpoint only, of type `github`, with the approved
+`https://github.com` and `https://api.github.com/` origins and matching
+collection/detail identities. No endpoint is created or modified.
+
+A failed preflight reports only a fixed diagnostic predicate (plan-name,
+list-unavailable/cardinality/identity, detail-unavailable/identity, or
+readback-drift). Correct the input or independently inspect the stock route
+and inventory; a read-only rejection leaves no new attempt or completion.
+An older attempt marker without a receipt remains an unresolved one-shot
+mutation. Correcting the endpoint name does not authorize retrying, removing
+the marker, or constructing a receipt. Resolve the previous attempt through
+a separately reviewed recovery procedure; empty inventory alone is not
+proof of a definitive rejection.
+
 Continue with [the reviewed pilot pool sequence](managed-pilot-pools.md)
 only after credential and repository enrollment.
