@@ -48,8 +48,10 @@ type container struct {
 		Cmd        []string
 	}
 	State struct {
-		Running bool
-		Pid     int
+		Running                  bool
+		Pid                      int
+		Status, StartedAt        string
+		Paused, Restarting, Dead bool
 	}
 	HostConfig struct {
 		NetworkMode, PidMode, IpcMode string

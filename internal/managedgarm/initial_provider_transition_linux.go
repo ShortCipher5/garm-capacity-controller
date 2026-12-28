@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -196,6 +197,7 @@ type initialProviderJournal struct {
 	Completed  int
 	Pending    bool
 	Stage      *initialProviderStageBinding
+	Evidence   *initialProviderEvidence `json:",omitempty"`
 }
 
 func newInitialProviderJournal(s Specification, stock initialStockZeroObservation) (initialProviderJournal, error) {
@@ -207,6 +209,12 @@ func newInitialProviderJournal(s Specification, stock initialStockZeroObservatio
 }
 func validInitialProviderJournal(r initialProviderJournal) bool {
 	expected, err := newInitialProviderJournal(r.Spec, r.Stock)
+	if r.Evidence != nil {
+		expected.Version = providerTransitionV2
+		if !r.Evidence.valid() {
+			return false
+		}
+	}
 	return err == nil && r.Version == expected.Version && reflect.DeepEqual(r.Operations, expected.Operations) && r.Completed >= 0 && r.Completed <= len(r.Operations) && (!r.Pending || r.Completed < len(r.Operations))
 }
 func initialProviderPending(r initialProviderJournal, op initialProviderOperation) (initialProviderJournal, error) {
@@ -230,7 +238,11 @@ func initialProviderConfirmed(r initialProviderJournal, op initialProviderOperat
 // each subsequent dispatch/confirmation event into its own exclusive file in
 // the eventual concrete coordinator. This helper never performs an effect.
 func persistInitialProviderIntent(files *bootstrapFiles, r initialProviderJournal) error {
-	if files == nil || files.uid != 0 || os.Geteuid() != 0 || r.Stage == nil || len(r.Stage.Names) != 2 || validateSealedConfigSet(r.Stage.Sealed, r.Stage.Names) != nil {
+	if r.Evidence == nil || files == nil || files.uid != 0 || os.Geteuid() != 0 || r.Stage == nil || len(r.Stage.Names) != 2 || validateSealedConfigSet(r.Stage.Sealed, r.Stage.Names) != nil {
+		return ErrBoundary
+	}
+	raw, err := json.Marshal(r)
+	if err != nil || len(raw) > 16384 {
 		return ErrBoundary
 	}
 	return persistInitialProviderBoundFiles(files, r)
@@ -242,6 +254,12 @@ func persistInitialProviderBoundFiles(files *bootstrapFiles, r initialProviderJo
 	if files == nil || files.root.Name() != r.Spec.AdminSecretDirectory || !validInitialProviderJournal(r) || r.Completed != 0 || r.Pending {
 		return ErrBoundary
 	}
+	if verifyProviderBootstrap(files, r) != nil {
+		return ErrBoundary
+	}
+	return files.create("initial-provider-transition-intent.json", r)
+}
+func verifyProviderBootstrap(files *bootstrapFiles, r initialProviderJournal) error {
 	var actual bootstrapRecord
 	var attempted bootstrapAttempt
 	var c credential
@@ -251,9 +269,7 @@ func persistInitialProviderBoundFiles(files *bootstrapFiles, r initialProviderJo
 	if files.read("bootstrap-record.json", &actual) != nil || files.read("bootstrap-attempt.json", &attempted) != nil || actual.bootstrapAttempt != attempted || attempted.Version != "managed-garm-bootstrap/v1" || attempted.CredentialDigest != credentialHash(c) || actual.GarmID != r.Stock.StockID || actual.ControllerID != r.Stock.ControllerUUID {
 		return ErrBoundary
 	}
-	// The protected journal belongs to the same root-admin path and bootstrap;
-	// no attempt to reconstruct or adopt old stock state is authorized here.
-	return files.create("initial-provider-transition-intent.json", r)
+	return nil
 }
 
 // initialProviderJournalEvent binds every protected pending and confirmed file
@@ -263,14 +279,37 @@ type initialProviderJournalEvent struct {
 	Intent    string
 	Index     int
 	Operation initialProviderOperation
+	PID       int    `json:",omitempty"`
+	Start     uint64 `json:",omitempty"`
 }
 
-// executeInitialProviderOperations is a private coordinator seam. Production
-// must supply a concrete independently verified boundary+seal check and a
-// concrete effect primitive. It never treats a returned event as activation
-// evidence. No production call site exists until those adapters are reviewed.
-func executeInitialProviderOperations(ctx context.Context, files *bootstrapFiles, r initialProviderJournal, check func(context.Context, initialProviderOperation) error, effect func(context.Context, initialProviderOperation) error) error {
-	return executeInitialProviderFileProtocol(ctx, files, r, check, effect, persistInitialProviderIntent)
+// Only internal fixed labels reach the CLI. Never wrap a transport, file,
+// Docker or stock error containing untrusted data.
+type providerDiagnostic struct {
+	step             int
+	phase, predicate string
+}
+
+func (d providerDiagnostic) Error() string {
+	return fmt.Sprintf("initial-provider step=%d phase=%s predicate=%s", d.step, d.phase, d.predicate)
+}
+func (d providerDiagnostic) Unwrap() error { return ErrBoundary }
+func providerFailure(step int, phase, predicate string) error {
+	return providerDiagnostic{step, phase, predicate}
+}
+func providerPhase(step int, phase string, err error) error {
+	var d providerDiagnostic
+	if errors.As(err, &d) {
+		return providerFailure(step, phase, d.predicate)
+	}
+	return providerFailure(step, phase, "boundary")
+}
+func InitialProviderDiagnostic(err error) string {
+	var d providerDiagnostic
+	if errors.As(err, &d) {
+		return d.Error()
+	}
+	return ""
 }
 
 func executeInitialProviderFileProtocol(ctx context.Context, files *bootstrapFiles, r initialProviderJournal, check func(context.Context, initialProviderOperation) error, effect func(context.Context, initialProviderOperation) error, intentWrite func(*bootstrapFiles, initialProviderJournal) error) error {
@@ -278,44 +317,72 @@ func executeInitialProviderFileProtocol(ctx context.Context, files *bootstrapFil
 		return ErrBoundary
 	}
 	if intentWrite(files, r) != nil {
-		return ErrBoundary
+		return providerFailure(0, "intent", "exclusive-write")
 	}
+	return runInitialProviderSuffix(ctx, files, r, 0, nil, check, effect)
+}
+
+// Always hash the original, unadvanced intent. The cursor is reconstructed
+// only from a verified confirmed prefix, never from current Docker state.
+func runInitialProviderSuffix(ctx context.Context, files *bootstrapFiles, r initialProviderJournal, start int, tracking *initialRuntimeTracking, check, effect func(context.Context, initialProviderOperation) error) error {
 	raw, err := json.Marshal(r)
-	if err != nil {
-		return ErrBoundary
+	if err != nil || !validInitialProviderJournal(r) || r.Completed != 0 || r.Pending || start < 0 || start > len(r.Operations) || (r.Evidence != nil && tracking == nil) {
+		return providerFailure(start, "intent", "invalid")
 	}
 	intent := hashBytes(raw)
-	for _, op := range r.Operations {
-		if ctx.Err() != nil || check(ctx, op) != nil {
-			return ErrBoundary
-		}
+	r.Completed = start
+	for _, op := range r.Operations[start:] {
 		index := r.Completed
+		if ctx.Err() != nil {
+			return providerFailure(index, "precheck", "context")
+		}
+		if err := check(ctx, op); err != nil {
+			return providerPhase(index, "precheck", err)
+		}
 		pending, err := initialProviderPending(r, op)
-		if err != nil {
-			return ErrBoundary
+		if err != nil || ctx.Err() != nil {
+			return providerFailure(index, "pending", "cursor-or-context")
 		}
 		event := initialProviderJournalEvent{Intent: intent, Index: index, Operation: op}
-		if files.create(fmt.Sprintf("initial-provider-transition-%d-pending.json", index), event) != nil {
-			return ErrBoundary
+		if files.create(providerEventPath(index, "pending"), event) != nil {
+			return providerFailure(index, "pending", "exclusive-write")
 		}
-		if ctx.Err() != nil || effect(ctx, op) != nil {
-			return ErrBoundary
+		if ctx.Err() != nil {
+			return providerFailure(index, "dispatch", "context")
+		}
+		if err := effect(ctx, op); err != nil {
+			var d providerDiagnostic
+			if errors.As(err, &d) {
+				return d
+			}
+			return providerFailure(index, "dispatch", "effect")
 		}
 		confirmed, err := initialProviderConfirmed(pending, op)
 		if err != nil {
-			return ErrBoundary
+			return providerFailure(index, "confirmation", "cursor")
 		}
-		if files.create(fmt.Sprintf("initial-provider-transition-%d-confirmed.json", index), event) != nil {
-			return ErrBoundary
+		if r.Evidence != nil && index >= 4 {
+			event.PID, event.Start = tracking.FreshPIDs[index-4], tracking.FreshStarts[index-4]
+			if event.PID <= 1 || event.Start == 0 {
+				return providerFailure(index, "confirmation", "generation")
+			}
+		}
+		if files.create(providerEventPath(index, "confirmed"), event) != nil {
+			return providerFailure(index, "confirmation", "exclusive-write")
 		}
 		r = confirmed
 	}
 	if r.Pending || r.Completed != len(r.Operations) {
-		return ErrBoundary
+		return providerFailure(r.Completed, "effects", "cursor")
 	}
-	// Reaching the end of these local effects is not a complete loaded binding;
-	// a later independent postflight must still verify all actual observations.
-	return files.create("initial-provider-transition-effects-returned.json", intent)
+	if files.create("initial-provider-transition-effects-returned.json", intent) != nil {
+		return providerFailure(r.Completed, "effects", "exclusive-write")
+	}
+	return nil
+}
+
+func providerEventPath(i int, kind string) string {
+	return fmt.Sprintf("initial-provider-transition-%d-%s.json", i, kind)
 }
 
 // InspectInitialStock is a read-only root gate for a private staged deployment.
