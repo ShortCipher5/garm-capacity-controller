@@ -267,6 +267,13 @@ func initialControllerURLActualGeneration(ctx context.Context, s *Session, netwo
 	if s == nil || initialGatewayAbsent(s.spec) != nil {
 		return initialControllerURLGeneration{}, ErrBoundary
 	}
+	return measuredControllerGeneration(ctx, s, networkID)
+}
+
+func measuredControllerGeneration(ctx context.Context, s *Session, networkID string) (initialControllerURLGeneration, error) {
+	if s == nil {
+		return initialControllerURLGeneration{}, ErrBoundary
+	}
 	o, err := Observe(ctx, s.spec)
 	if err != nil {
 		return initialControllerURLGeneration{}, ErrBoundary
@@ -696,6 +703,7 @@ func InspectInitialControllerURLGeneration(ctx context.Context, p InitialControl
 // observed, freshly signed route/TLS review for this exact generation. The
 // supervisor still never makes direct external route probes itself.
 type initialCurrentControllerRouteReview struct {
+	Pilot               *pilotApproval                 `json:"pilot,omitempty"`
 	Version             string                         `json:"version"`
 	Generation          initialControllerURLGeneration `json:"generation"`
 	InitialReviewSHA256 string                         `json:"initial_review_sha256"`
@@ -736,25 +744,33 @@ func verifyCurrentInitialRouteMaterial(raw, pub, sig []byte, evidence map[string
 	return nil
 }
 func verifyCurrentInitialControllerRouteReviewDeadline(files *bootstrapFiles, intent initialControllerURLIntent, review initialControllerURLReview, generation initialControllerURLGeneration) (time.Time, error) {
-	read := func(name string, limit int64) ([]byte, error) {
-		raw, _, err := providerFile(files.root, name, limit, 0, false)
-		return raw, err
-	}
-	raw, err := read("controller-url-current-review.json", 16384)
+	raw, _, err := providerFile(files.root, "controller-url-current-review.json", 16384, 0, false)
 	if err != nil {
 		return time.Time{}, ErrBoundary
+	}
+	return currentReviewDeadline(files, intent, review, generation, raw, nil)
+}
+
+func currentReviewDeadline(files *bootstrapFiles, intent initialControllerURLIntent, review initialControllerURLReview, generation initialControllerURLGeneration, raw []byte, o *enrolledObservation) (time.Time, error) {
+	read := func(name string, limit int64) ([]byte, error) {
+		raw, _, err := providerFile(files.root, name, limit, files.uid, false)
+		return raw, err
 	}
 	pub, err := read("controller-url-review-public.pem", 4096)
 	if err != nil {
 		return time.Time{}, ErrBoundary
 	}
-	sig, err := read("controller-url-current-review.sig", ed25519.SignatureSize)
+	prefix := "controller-url-current-"
+	if o != nil {
+		prefix = o.reviewPrefix()
+	}
+	sig, err := read(prefix+"review.sig", ed25519.SignatureSize)
 	if err != nil {
 		return time.Time{}, ErrBoundary
 	}
 	evidence := map[string][]byte{}
 	for _, role := range []string{"metadata", "callback", "webhook"} {
-		value, err := read("controller-url-current-"+role+"-evidence.json", 16384)
+		value, err := read(prefix+role+"-evidence.json", 16384)
 		if err != nil {
 			return time.Time{}, ErrBoundary
 		}
@@ -766,6 +782,20 @@ func verifyCurrentInitialControllerRouteReviewDeadline(files *bootstrapFiles, in
 	var current initialCurrentControllerRouteReview
 	if gatewayrpc.Decode(bytes.NewReader(raw), &current) != nil || !time.Now().UTC().Before(current.ExpiresAt) {
 		return time.Time{}, ErrBoundary
+	}
+	if o == nil {
+		if current.Pilot != nil {
+			return time.Time{}, ErrBoundary
+		}
+	} else {
+		writer, err := read(prefix+"writer.json", 1<<20)
+		if err != nil {
+			return time.Time{}, ErrBoundary
+		}
+		approval, err := checkPilotWriter(writer, *o, current.IssuedAt)
+		if err != nil || current.Pilot == nil || *current.Pilot != approval || current.ExpiresAt.After(approval.WriterObservedAt.Add(15*time.Minute)) {
+			return time.Time{}, ErrBoundary
+		}
 	}
 	return current.ExpiresAt, nil
 }

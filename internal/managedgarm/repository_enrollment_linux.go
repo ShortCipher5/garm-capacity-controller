@@ -315,6 +315,11 @@ func withEnrollmentSession(ctx context.Context, p RepositoryEnrollment, run func
 		return ErrBoundary
 	}
 	defer f.root.Close()
+	lock, e := lockProviderTransition(f)
+	if e != nil {
+		return ErrBoundary
+	}
+	defer lock.Close()
 	s, e := OpenSession(ctx, p.Boundary)
 	if e != nil {
 		return ErrBoundary
@@ -348,13 +353,17 @@ func withEnrollmentSession(ctx context.Context, p RepositoryEnrollment, run func
 	if s.ControllerID() != p.ControllerID {
 		return ErrBoundary
 	}
+	return run(ctx, f, s.enrollmentTransport(p.Generation, credentialMutation, routeDeadline))
+}
+
+func (s *Session) enrollmentTransport(generation string, credentialMutation bool, routeDeadline time.Time) enrollmentExchange {
 	check := func(ctx context.Context) bool {
 		o, e := s.check(ctx)
 		if e != nil {
 			return false
 		}
 		g, e := passthroughGeneration(o)
-		return e == nil && g == p.Generation
+		return e == nil && g == generation
 	}
 	exchange := func(ctx context.Context, method, path string, body any, collection bool) ([]byte, error) {
 		if method == http.MethodPost && path == "/api/v1/github/credentials" {
@@ -380,7 +389,7 @@ func withEnrollmentSession(ctx context.Context, p RepositoryEnrollment, run func
 		}
 		return raw, nil
 	}
-	return run(ctx, f, exchange)
+	return exchange
 }
 
 // Revalidate the actual reviewed successor immediately before issuing the

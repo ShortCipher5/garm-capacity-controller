@@ -51,6 +51,11 @@ func ControlledRestart(ctx context.Context, s *Session, source ProviderProfileCo
 		return nil, err
 	}
 	defer files.root.Close()
+	lock, err := lockProviderTransition(files)
+	if err != nil {
+		return nil, ErrBoundary
+	}
+	defer lock.Close()
 	order, err := managedRestartOrder(s.spec)
 	if err != nil {
 		return nil, err

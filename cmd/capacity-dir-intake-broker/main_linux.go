@@ -627,6 +627,30 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if err := load(cfgPath, &cfg); err != nil {
 		return err
 	}
+	if cfg.GenerationSource != nil && sub == "preflight" {
+		e, err := cfg.GenerationSource.Current(ctx)
+		if err != nil {
+			return err
+		}
+		cfg, err = resolveGeneration(cfg, e)
+		if err != nil {
+			return err
+		}
+		a := e.Result.Allocation
+		cfg.StateDir = filepath.Join(cfg.StateDir, a.ID)
+		anchor := filepath.Join(filepath.Dir(cfg.AnchorPath), a.ID)
+		cfg.AnchorPath = filepath.Join(anchor, filepath.Base(cfg.AnchorPath))
+		ca, err := dirintake.GenerationMediationCA(anchor, a.Digest(), false)
+		if err != nil {
+			return err
+		}
+		cfg.Enrollment.MediationCASHA256 = ca.SHA256()
+		_, cfg.PinnedHead, err = dirintake.PreflightBroker(ctx, cfg.StateDir, cfg.AnchorPath, cfg.AnchorBinding, writeranchor.Head{})
+		if err != nil {
+			return err
+		}
+		return preflightWithMediationLoader(ctx, cfg, dirintake.DefaultNFTTableReader, defaultEligibilityCheck, func(configuration) (*dirintake.MediationCA, error) { return ca, nil }, out)
+	}
 	switch sub {
 	case "provision":
 		head, err := dirintake.ProvisionBroker(ctx, cfg.StateDir, cfg.AnchorPath, cfg.AnchorBinding, cfg.Enrollment)
@@ -651,18 +675,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return dirintake.ErrIntakeConflict
 		}
 		return cfg.GenerationSource.Run(ctx, func(ctx context.Context, e dircustody.HostGenerationEvidence) error {
-			next := cfg
-			a := e.Result.Allocation
-			pin, err := cfg.GenerationContinuity.ForGeneration(e)
+			next, err := resolveGeneration(cfg, e)
 			if err != nil {
 				return err
 			}
-			authority := *cfg.ContinuityAuthority
-			authority.Pin = pin
-			next.ContinuityAuthority = &authority
-			next.Enrollment.Allocation = a
-			next.Enrollment.Paths = e.Result.Paths
-			next.Enrollment.InitialHead.CheckpointSHA256 = nativeidentity.Fingerprint([]byte("garm-fenced-intake-genesis/v1\x00" + cfg.Enrollment.InitialHead.CheckpointSHA256 + "\x00" + a.Digest()))
+			a := e.Result.Allocation
 			next.StateDir, err = dircustody.GenerationDirectory(cfg.StateDir, a.ID)
 			if err != nil {
 				return err
@@ -697,6 +714,25 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return serveWithCA(ctx, next, func(configuration) (*dirintake.MediationCA, error) { return ca, nil })
 		})
 	}
+}
+
+func resolveGeneration(cfg configuration, e dircustody.HostGenerationEvidence) (configuration, error) {
+	if cfg.GenerationContinuity == nil || cfg.ContinuityAuthority == nil {
+		return cfg, dirintake.ErrIntakeConflict
+	}
+	next := cfg
+	a := e.Result.Allocation
+	pin, err := cfg.GenerationContinuity.ForGeneration(e)
+	if err != nil {
+		return next, err
+	}
+	authority := *cfg.ContinuityAuthority
+	authority.Pin = pin
+	next.ContinuityAuthority = &authority
+	next.Enrollment.Allocation = a
+	next.Enrollment.Paths = e.Result.Paths
+	next.Enrollment.InitialHead.CheckpointSHA256 = nativeidentity.Fingerprint([]byte("garm-fenced-intake-genesis/v1\x00" + cfg.Enrollment.InitialHead.CheckpointSHA256 + "\x00" + a.Digest()))
+	return next, nil
 }
 
 func main() {

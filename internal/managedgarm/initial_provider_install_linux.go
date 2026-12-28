@@ -296,15 +296,19 @@ func initialProviderInputFiles(p InitialProviderTransitionConfig) (map[string][]
 	return files, nil
 }
 func initialProviderExecutable(s Specification, p InitialProviderTransitionConfig, stock initialStockZeroObservation) error {
-	root, err := os.OpenRoot(fmt.Sprintf("/proc/%d/root", stock.PID))
+	return verifyProviderExecutableAtPID(stock.PID, p.BridgeSHA256)
+}
+
+func verifyProviderExecutableAtPID(pid int, bridgeSHA256 string) error {
+	root, err := os.OpenRoot(fmt.Sprintf("/proc/%d/root", pid))
 	if err != nil {
 		return ErrBoundary
 	}
 	defer root.Close()
-	if _, err := providerExecutable(root, "usr/local/bin/capacity-provider", p.BridgeSHA256); err != nil {
+	if _, err := providerExecutable(root, "usr/local/bin/capacity-provider", bridgeSHA256); err != nil {
 		return ErrBoundary
 	}
-	command, err := boundedRead(fmt.Sprintf("/proc/%d/cmdline", stock.PID), 8192)
+	command, err := boundedRead(fmt.Sprintf("/proc/%d/cmdline", pid), 8192)
 	if err != nil || !bytes.Equal(command, []byte("/bin/garm\x00--config\x00/etc/garm/garm.toml\x00")) {
 		return ErrBoundary
 	}

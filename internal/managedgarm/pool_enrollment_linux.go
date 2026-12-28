@@ -234,15 +234,9 @@ func (p PoolEnrollment) run(ctx context.Context, f *bootstrapFiles, x enrollment
 	pair := poolPair{Binding: b}
 	phase := "native-pools-disabled"
 	if enable {
-		var attempt poolPair
-		if f.read(phase+"-attempt.json", &attempt) != nil || attempt != pair || f.read(phase+"-complete.json", &pair) != nil || pair.Binding != b || pair.IDs[0] == pair.IDs[1] {
-			return none, ErrBoundary
-		}
-		for i, id := range pair.IDs {
-			var ack string
-			if !stockUUID(id) || f.read(phase+"-"+strconv.Itoa(i)+"-ack.json", &ack) != nil || ack != id {
-				return none, ErrBoundary
-			}
+		pair, err = disabledPair(f, b)
+		if err != nil {
+			return none, err
 		}
 		phase = "native-pools-enable"
 	}
@@ -311,4 +305,19 @@ func EnrollReviewedDisabledPools(ctx context.Context, p PoolEnrollment) ([2]stri
 }
 func EnableReviewedPools(ctx context.Context, p PoolEnrollment) ([2]string, error) {
 	return p.execute(ctx, true)
+}
+
+func disabledPair(f *bootstrapFiles, b poolBinding) (poolPair, error) {
+	phase := "native-pools-disabled"
+	var pair, attempt poolPair
+	if f.read(phase+"-attempt.json", &attempt) != nil || attempt != (poolPair{Binding: b}) || f.read(phase+"-complete.json", &pair) != nil || pair.Binding != b || pair.IDs[0] == pair.IDs[1] {
+		return poolPair{}, ErrBoundary
+	}
+	for i, id := range pair.IDs {
+		var ack string
+		if !stockUUID(id) || f.read(phase+"-"+strconv.Itoa(i)+"-ack.json", &ack) != nil || ack != id {
+			return poolPair{}, ErrBoundary
+		}
+	}
+	return pair, nil
 }

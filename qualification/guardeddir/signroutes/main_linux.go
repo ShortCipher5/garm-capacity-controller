@@ -14,11 +14,11 @@ import (
 )
 
 func main() {
-	if len(os.Args) != 4 || (os.Args[1] != "initial" && os.Args[1] != "current") {
-		fmt.Fprintln(os.Stderr, "usage: signroutes initial|current private-key.pem observation.json")
+	if len(os.Args) != 4 || (os.Args[1] != "initial" && os.Args[1] != "current" && os.Args[1] != "enrolled") {
+		fmt.Fprintln(os.Stderr, "usage: signroutes initial|current|enrolled private-key.pem observation.json")
 		os.Exit(2)
 	}
-	if run(os.Args[1] == "current", os.Args[2], os.Args[3]) != nil {
+	if run(os.Args[1], os.Args[2], os.Args[3]) != nil {
 		fmt.Fprintln(os.Stderr, "route review failed; check private inputs, evidence and output paths")
 		os.Exit(1)
 	}
@@ -34,7 +34,8 @@ func write(name string, b []byte) error {
 	}
 	return f.Close()
 }
-func run(current bool, keyPath, reportPath string) error {
+func run(mode, keyPath, reportPath string) error {
+	current := mode != "initial"
 	b, err := securefiles.Read(keyPath, 4096)
 	if err != nil {
 		return err
@@ -84,7 +85,20 @@ func run(current bool, keyPath, reportPath string) error {
 			}
 		}
 	}
-	raw, sig, pub, err := managedgarm.SignOfflineRouteReview(key, report, evidence, certs, ca, original, signature)
+	var raw, sig, pub []byte
+	if mode == "enrolled" {
+		writer, errRead := securefiles.Read("writer.json", 1<<20)
+		if errRead != nil {
+			return errRead
+		}
+		raw, sig, err = managedgarm.SignEnrolledReview(key, report, writer, evidence, original, signature)
+		if err == nil {
+			der, _ := x509.MarshalPKIXPublicKey(key.Public())
+			pub = pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+		}
+	} else {
+		raw, sig, pub, err = managedgarm.SignOfflineRouteReview(key, report, evidence, certs, ca, original, signature)
+	}
 	if err != nil {
 		return err
 	}

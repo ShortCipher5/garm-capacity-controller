@@ -267,3 +267,35 @@ func TestRuntimeInitializeRefusesExistingOutputsAndSidecars(t *testing.T) {
 		})
 	}
 }
+
+func TestDormantPilotUsesExistingLedger(t *testing.T) {
+	path, id := filepath.Join(sqliteBackupDir(t), "ledger.db"), filepath.Join(sqliteBackupDir(t), "id")
+	cfg := fixture(time.Now())
+	for name, h := range cfg.Hosts {
+		h.Mode = "disabled"
+		cfg.Hosts[name] = h
+	}
+	for pool, host := range map[string]string{"app": "a", "api": "b"} {
+		v := cfg.Pools[pool]
+		v.Hosts = []string{host}
+		cfg.Pools[pool] = v
+	}
+	if err := InitializeSQLite(path, id, cfg); err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenRuntimeSQLite(path, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	v, err := store.InspectDormantPilot(context.Background())
+	if err != nil || v.Status.LineageID != store.runtimeID || v.Status.State != "dormant" || v.ObservedAt.IsZero() {
+		t.Fatal("dormant", err)
+	}
+	if _, err := store.db.Exec("DROP TABLE broker_grants"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.InspectDormantPilot(context.Background()); err == nil {
+		t.Fatal("accepted unknown grant state")
+	}
+}

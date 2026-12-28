@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -322,6 +323,17 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if err := load(configPath, &cfg); err != nil {
 		return err
 	}
+	if cfg.GenerationSource != nil && (sub == "preflight" || sub == "status") {
+		e, err := cfg.GenerationSource.Current(ctx)
+		if err != nil {
+			return err
+		}
+		cfg, err = resolveGeneration(cfg, e)
+		if err != nil {
+			return err
+		}
+		cfg.Journal = filepath.Join(cfg.Journal, e.Result.Allocation.ID)
+	}
 	switch sub {
 	case "provision":
 		return dircustody.Provision(cfg.Journal, cfg.Enrollment)
@@ -337,18 +349,10 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return dircustody.ErrHeld
 		}
 		return cfg.GenerationSource.Run(ctx, func(ctx context.Context, e dircustody.HostGenerationEvidence) error {
-			next := cfg
-			var err error
-			next.generation = &e
-			next.Enrollment.InitialHead, err = cfg.GenerationSource.RetirementHead(e, cfg.Anchor.Binding, writeranchor.RetirementRoleStorage, cfg.Enrollment.InitialHead)
+			next, err := resolveGeneration(cfg, e)
 			if err != nil {
 				return err
 			}
-			next.Anchor.ExpectedEpoch = next.Enrollment.InitialHead.Epoch
-			next.Enrollment.Allocation = e.Result.Allocation
-			next.Enrollment.Paths = e.Result.Paths
-			next.Enrollment.PolicySHA256 = e.Result.ExclusionPolicySHA256
-			next.PlatformEnforcement = &e.Platform
 			next.Journal, err = dircustody.EnsureFencedCustodyEnrollment(cfg.Journal, next.Enrollment)
 			if err != nil {
 				return err
@@ -356,6 +360,23 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return serve(ctx, next, true)
 		})
 	}
+}
+
+func resolveGeneration(cfg configuration, e dircustody.HostGenerationEvidence) (configuration, error) {
+	var err error
+	next := cfg
+
+	next.generation = &e
+	next.Enrollment.InitialHead, err = cfg.GenerationSource.RetirementHead(e, cfg.Anchor.Binding, writeranchor.RetirementRoleStorage, cfg.Enrollment.InitialHead)
+	if err != nil {
+		return next, err
+	}
+	next.Anchor.ExpectedEpoch = next.Enrollment.InitialHead.Epoch
+	next.Enrollment.Allocation = e.Result.Allocation
+	next.Enrollment.Paths = e.Result.Paths
+	next.Enrollment.PolicySHA256 = e.Result.ExclusionPolicySHA256
+	next.PlatformEnforcement = &e.Platform
+	return next, nil
 }
 
 func main() {

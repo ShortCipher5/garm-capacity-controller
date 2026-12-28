@@ -121,7 +121,7 @@ func loadDirOwnerConfig(path string) (dirOwnerConfiguration, error) {
 		return c, errDirOwnerConfig
 	}
 	if c.GenerationSource != nil {
-		if c.GenerationContinuity == nil || c.CapsuleAttachment == nil || c.IntakeAuthority == nil {
+		if !generationOwnerShape(c) {
 			return c, errDirOwnerConfig
 		}
 		return c, nil
@@ -174,10 +174,44 @@ func validateDirOwnerConfig(c dirOwnerConfiguration) error {
 	return nil
 }
 
+func ownerGeneration(c dirOwnerConfiguration, e dircustody.HostGenerationEvidence) (dirOwnerConfiguration, error) {
+	next := c
+	a := e.Result.Allocation
+	next.Allocation = a
+	next.Paths = e.Result.Paths
+	next.PlatformEnforcement = &e.Platform
+	next.ExclusionPolicySHA = e.Result.ExclusionPolicySHA256
+	next.Policy.DomainID = a.DomainID
+	pin, err := next.GenerationContinuity.ForGeneration(e)
+	if err != nil {
+		return next, err
+	}
+	intake := *next.IntakeAuthority
+	intake.Continuity = pin
+	next.IntakeAuthority = &intake
+	next.InitialKeeperHead, err = c.GenerationSource.RetirementHead(e, c.Keeper.Binding, writeranchor.RetirementRoleNative, c.InitialKeeperHead)
+	if err != nil {
+		return next, err
+	}
+	next.Keeper.Binding.Scope = a.OwnerScopeSHA256
+	next.Keeper.ExpectedEpoch = next.InitialKeeperHead.Epoch
+	return next, nil
+}
+
 func checkDirOwnerConfig(ctx context.Context, path string, out io.Writer) error {
 	c, err := loadDirOwnerConfig(path)
 	if err != nil {
 		return err
+	}
+	if c.GenerationSource != nil {
+		e, err := c.GenerationSource.Current(ctx)
+		if err != nil {
+			return errDirOwnerBoundary
+		}
+		c, err = ownerGeneration(c, e)
+		if err != nil || validateDirOwnerConfig(c) != nil {
+			return errDirOwnerConfig
+		}
 	}
 	report := inspectDirOwnerPreflight(ctx, c)
 	enc := json.NewEncoder(out)
@@ -277,13 +311,28 @@ func renderDirOwnerUnit(path string, output io.Writer) error {
 	return err
 }
 
+func generationOwnerShape(c dirOwnerConfiguration) bool {
+	return c.GenerationSource != nil && c.GenerationContinuity != nil && c.IntakeAuthority != nil &&
+		c.CapsuleAttachment != nil && capsuleHash(c.CapsuleAttachment.ServerSPKI) &&
+		c.Allocation == (nativeidentity.DirAllocation{}) && c.Paths == (remotedisktelemetry.GuardedDirPaths{}) && c.PlatformEnforcement == nil
+}
+
 func dirOwnerUnit(c dirOwnerConfiguration, path string) (string, error) {
-	if !unitPath(path) || !unitPath(c.DomainDir) || !unitPath(c.Paths.BackingDirectory) || !unitPath(c.Paths.SourceDirectory) {
+	if !unitPath(path) || !unitPath(c.DomainDir) {
+		return "", errDirOwnerConfig
+	}
+	if c.GenerationSource != nil {
+		if !generationOwnerShape(c) {
+			return "", errDirOwnerConfig
+		}
+	} else if !unitPath(c.Paths.BackingDirectory) || !unitPath(c.Paths.SourceDirectory) {
 		return "", errDirOwnerConfig
 	}
 	if c.CapsuleAttachment != nil {
 		return fmt.Sprintf(`[Unit]
 Description=GARM disposable guarded dir capsule owner
+After=local-fs.target garm-dir-fence.service garm-dir-custodian.service garm-dir-exclusion-authority.service garm-dir-egress-authority.service garm-dir-intake-broker.service
+Before=garm-tier1-writer-dir.service
 StopWhenUnneeded=no
 
 [Service]
@@ -353,26 +402,11 @@ func serveConfiguredDirOwner(ctx context.Context, path string) error {
 		return startConfiguredDirOwner(ctx, c)
 	}
 	return c.GenerationSource.Run(ctx, func(ctx context.Context, e dircustody.HostGenerationEvidence) error {
-		next := c
+		next, err := ownerGeneration(c, e)
+		if err != nil {
+			return err
+		}
 		a := e.Result.Allocation
-		next.Allocation = a
-		next.Paths = e.Result.Paths
-		next.PlatformEnforcement = &e.Platform
-		next.ExclusionPolicySHA = e.Result.ExclusionPolicySHA256
-		next.Policy.DomainID = a.DomainID
-		pin, err := next.GenerationContinuity.ForGeneration(e)
-		if err != nil {
-			return err
-		}
-		intake := *next.IntakeAuthority
-		intake.Continuity = pin
-		next.IntakeAuthority = &intake
-		next.InitialKeeperHead, err = c.GenerationSource.RetirementHead(e, c.Keeper.Binding, writeranchor.RetirementRoleNative, c.InitialKeeperHead)
-		if err != nil {
-			return err
-		}
-		next.Keeper.Binding.Scope = a.OwnerScopeSHA256
-		next.Keeper.ExpectedEpoch = next.InitialKeeperHead.Epoch
 		generationDir, err := dircustody.GenerationDirectory(c.DomainDir, a.ID)
 		if err != nil {
 			return err
