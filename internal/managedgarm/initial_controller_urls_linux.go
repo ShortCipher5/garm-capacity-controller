@@ -552,35 +552,92 @@ func initialControllerURLReceiptDeadline(ctx context.Context, s *Session, sameGe
 		return time.Time{}, ErrBoundary
 	}
 	defer files.root.Close()
-	var intent initialControllerURLIntent
-	var completion initialControllerURLCompletion
-	if files.read("initial-controller-urls-intent.json", &intent) != nil || files.read("initial-controller-urls-complete.json", &completion) != nil || intent.Version != "managed-initial-stock-controller-urls/v1" || completion.Generation != intent.Review.Generation || completion.CompletedAt.IsZero() || completion.CompletedAt.After(time.Now().UTC()) || !validInitialControllerURLReview(intent.Review, completion.CompletedAt) {
-		return time.Time{}, ErrBoundary
-	}
-	raw, err := json.Marshal(intent)
-	if err != nil || completion.IntentSHA256 != hashBytes(raw) {
-		return time.Time{}, ErrBoundary
-	}
-	review, ca, err := initialURLReviewFiles(files, InitialControllerURLCommissioning{Boundary: s.spec, ReviewSHA256: intent.ReviewSHA256, ReviewerSPKISHA256: intent.ReviewerSPKISHA256}, completion.CompletedAt)
-	if err != nil || !reflect.DeepEqual(review, intent.Review) {
-		return time.Time{}, ErrBoundary
-	}
-	before, err := initialControllerURLActualGeneration(ctx, s, review.Generation.NetworkID)
-	if err != nil || before.StockID != review.Generation.StockID || before.ControllerUUID != review.Generation.ControllerUUID || (sameGeneration && before != review.Generation) {
-		return time.Time{}, ErrBoundary
-	}
-	state, err := initialControllerURLRead(ctx, s)
-	if err != nil || !initialControllerURLMatches(state, review, ca) {
-		return time.Time{}, ErrBoundary
-	}
-	after, err := initialControllerURLActualGeneration(ctx, s, review.Generation.NetworkID)
-	if err != nil || after != before {
+	intent, after, err := commissionedControllerGeneration(files, s.spec, sameGeneration, func(network string) (initialControllerURLGeneration, error) {
+		return initialControllerURLActualGeneration(ctx, s, network)
+	}, func() (initialControllerURLState, error) { return initialControllerURLRead(ctx, s) })
+	if err != nil {
 		return time.Time{}, ErrBoundary
 	}
 	if !sameGeneration {
-		return verifyCurrentInitialControllerRouteReviewDeadline(files, intent, review, after)
+		return verifyCurrentInitialControllerRouteReviewDeadline(files, intent, intent.Review, after)
 	}
 	return time.Time{}, nil
+}
+
+func commissionedControllerGeneration(files *bootstrapFiles, spec Specification, sameGeneration bool, observe func(string) (initialControllerURLGeneration, error), read func() (initialControllerURLState, error)) (initialControllerURLIntent, initialControllerURLGeneration, error) {
+	var intent initialControllerURLIntent
+	var completion initialControllerURLCompletion
+	if files.read("initial-controller-urls-intent.json", &intent) != nil || files.read("initial-controller-urls-complete.json", &completion) != nil || intent.Version != "managed-initial-stock-controller-urls/v1" || completion.Generation != intent.Review.Generation || completion.CompletedAt.IsZero() || completion.CompletedAt.After(time.Now().UTC()) || !validInitialControllerURLReview(intent.Review, completion.CompletedAt) {
+		return initialControllerURLIntent{}, initialControllerURLGeneration{}, ErrBoundary
+	}
+	raw, err := json.Marshal(intent)
+	if err != nil || completion.IntentSHA256 != hashBytes(raw) {
+		return initialControllerURLIntent{}, initialControllerURLGeneration{}, ErrBoundary
+	}
+	review, ca, err := initialURLReviewFiles(files, InitialControllerURLCommissioning{Boundary: spec, ReviewSHA256: intent.ReviewSHA256, ReviewerSPKISHA256: intent.ReviewerSPKISHA256}, completion.CompletedAt)
+	if err != nil || !reflect.DeepEqual(review, intent.Review) {
+		return initialControllerURLIntent{}, initialControllerURLGeneration{}, ErrBoundary
+	}
+	after, err := checkCommissionedController(review, ca, sameGeneration, observe, read)
+	return intent, after, err
+}
+
+func checkCommissionedController(review initialControllerURLReview, ca []byte, sameGeneration bool, observe func(string) (initialControllerURLGeneration, error), read func() (initialControllerURLState, error)) (initialControllerURLGeneration, error) {
+	before, err := observe(review.Generation.NetworkID)
+	if err != nil || before.StockID != review.Generation.StockID || before.ControllerUUID != review.Generation.ControllerUUID || (sameGeneration && before != review.Generation) {
+		return initialControllerURLGeneration{}, ErrBoundary
+	}
+	state, err := read()
+	if err != nil || !initialControllerURLMatches(state, review, ca) {
+		return initialControllerURLGeneration{}, ErrBoundary
+	}
+	after, err := observe(review.Generation.NetworkID)
+	if err != nil || after != before {
+		return initialControllerURLGeneration{}, ErrBoundary
+	}
+	return after, nil
+}
+
+// InspectCurrentControllerURLGeneration supplies observation inputs only.
+// The fresh signed review remains mandatory at credential dispatch.
+func InspectCurrentControllerURLGeneration(ctx context.Context, p InitialControllerURLObservationConfig) ([]byte, error) {
+	if ctx == nil || ctx.Err() != nil || os.Geteuid() != 0 || !validSpec(p.Boundary) || !p.Boundary.RequireUnpublishedIngress || !p.Boundary.GuardedDirStagedGateway || !digest.MatchString(p.NetworkID) {
+		return nil, ErrBoundary
+	}
+	s, err := OpenSession(ctx, p.Boundary)
+	if err != nil {
+		return nil, ErrBoundary
+	}
+	defer s.Close()
+	files, err := openBootstrapFiles(s.spec.AdminSecretDirectory, 0)
+	if err != nil {
+		return nil, ErrBoundary
+	}
+	defer files.root.Close()
+	receipt, err := readInitialProviderTransitionEvidence(files, s.spec)
+	if err != nil || receipt.Stage.InternalNetworkID != p.NetworkID {
+		return nil, ErrBoundary
+	}
+	intent, after, err := commissionedControllerGeneration(files, s.spec, false, func(network string) (initialControllerURLGeneration, error) {
+		if network != p.NetworkID {
+			return initialControllerURLGeneration{}, ErrBoundary
+		}
+		return initialControllerURLActualGeneration(ctx, s, network)
+	}, func() (initialControllerURLState, error) { return initialControllerURLRead(ctx, s) })
+	if err != nil || ctx.Err() != nil {
+		return nil, ErrBoundary
+	}
+	return currentControllerReport(intent, after, receipt.Stock)
+}
+
+func currentControllerReport(intent initialControllerURLIntent, after initialControllerURLGeneration, stock initialStockZeroObservation) ([]byte, error) {
+	if after == intent.Review.Generation || after.PIDs != stock.ContainerPIDs || after.Starts != stock.ContainerStarts || after.ControllerUUID != stock.ControllerUUID || after.StockID != stock.StockID || after.Namespace != stock.Namespace || after.BootID != stock.BootID || after.PassthroughGeneration != stock.PassthroughGeneration || after.NamespaceDev != stock.NamespaceDev || after.NamespaceInode != stock.NamespaceInode {
+		return nil, ErrBoundary
+	}
+	return json.Marshal(struct {
+		Generation          initialControllerURLGeneration `json:"generation"`
+		InitialReviewSHA256 string                         `json:"initial_review_sha256"`
+	}{after, intent.ReviewSHA256})
 }
 
 // InitialControllerURLObservationConfig pin-selects the actual disposable

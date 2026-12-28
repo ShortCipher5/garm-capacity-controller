@@ -267,3 +267,81 @@ func TestInitialCurrentControllerRouteWitnessRejectsStaleGenerationAndWrongLeaf(
 		t.Fatal("non-HMAC webhook accepted even when signed")
 	}
 }
+
+func TestCurrentControllerGeneration(t *testing.T) {
+	r, ca, _, _, p, _, _, _ := initialURLReviewFixture(t)
+	next := r.Generation
+	next.PIDs[0]++
+	next.PassthroughGeneration = strings.Repeat("f", 64)
+	observe := func(string) (initialControllerURLGeneration, error) { return next, nil }
+	state := initialControllerURLState{ControllerUUID: r.Generation.ControllerUUID}
+	read := func() (initialControllerURLState, error) { return state, nil }
+	if _, _, err := commissionedControllerGeneration(bootstrapFixture(t), Specification{}, false, observe, read); err == nil {
+		t.Fatal("uncommissioned")
+	}
+	if _, err := checkCommissionedController(r, ca, false, observe, read); err == nil {
+		t.Fatal("blank")
+	}
+	state = initialControllerURLState{ControllerUUID: next.ControllerUUID, MetadataURL: r.MetadataURL, CallbackURL: r.CallbackURL, WebhookURL: r.WebhookURL, ControllerWebhookURL: r.WebhookURL + "/" + next.ControllerUUID, AgentURL: r.AgentURL, CABundle: ca}
+	after, err := checkCommissionedController(r, ca, false, observe, read)
+	if err != nil || after != next {
+		t.Fatal(err)
+	}
+	stock := initialStockZeroObservation{StockID: next.StockID, ControllerUUID: next.ControllerUUID, Namespace: next.Namespace, ContainerPIDs: next.PIDs, ContainerStarts: next.Starts, BootID: next.BootID, PassthroughGeneration: next.PassthroughGeneration, NamespaceDev: next.NamespaceDev, NamespaceInode: next.NamespaceInode}
+	intent := initialControllerURLIntent{Review: r, ReviewSHA256: p.ReviewSHA256}
+	raw, err := currentControllerReport(intent, after, stock)
+	var report initialCurrentControllerRouteReview
+	if err != nil || json.Unmarshal(raw, &report) != nil || report.Generation != next || report.InitialReviewSHA256 != p.ReviewSHA256 {
+		t.Fatal("wrong successor report")
+	}
+	stock.ContainerStarts[1]++
+	if _, err := currentControllerReport(intent, after, stock); err == nil {
+		t.Fatal("wrong transition")
+	}
+	if _, err := checkCommissionedController(r, ca, false, observe, func() (initialControllerURLState, error) { next.Starts[1]++; return state, nil }); err == nil {
+		t.Fatal("generation changed during read")
+	}
+	state.CallbackURL = ""
+	if _, err := checkCommissionedController(r, ca, false, observe, read); err == nil {
+		t.Fatal("route drift")
+	}
+}
+
+func TestOfflineRouteReviewer(t *testing.T) {
+	r, ca, certs, evidence, _, _, _, _ := initialURLReviewFixture(t)
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, _ := json.Marshal(map[string]any{"generation": r.Generation, "fresh_empty_stock_evidence_sha256": r.FreshEmptyStockEvidenceSHA256, "fresh_stock_proof": initialFreshProofFixture(r.Generation)})
+	raw, sig, _, err := SignOfflineRouteReview(key, report, evidence, certs, ca, nil, nil)
+	if err != nil || !ed25519.Verify(pub, raw, sig) {
+		t.Fatal("initial review", err)
+	}
+	next := r.Generation
+	next.Starts[0]++
+	next.PassthroughGeneration = strings.Repeat("7", 64)
+	current, _ := json.Marshal(map[string]any{"generation": next, "initial_review_sha256": hashBytes(raw)})
+	sign := func() ([]byte, []byte, []byte, error) {
+		return SignOfflineRouteReview(key, current, evidence, nil, nil, raw, sig)
+	}
+	if _, _, _, err := sign(); err == nil {
+		t.Fatal("signed old observations")
+	}
+	for role, b := range evidence {
+		var e initialControllerURLRouteEvidence
+		if err := json.Unmarshal(b, &e); err != nil {
+			t.Fatal(err)
+		}
+		e.Generation = next
+		evidence[role], _ = json.Marshal(e)
+	}
+	updated, detached, _, err := sign()
+	if err != nil || !ed25519.Verify(pub, updated, detached) {
+		t.Fatal("current review", err)
+	}
+	sig[0] ^= 1
+	if _, _, _, err := sign(); err == nil {
+		t.Fatal("accepted altered original signature")
+	}
+}

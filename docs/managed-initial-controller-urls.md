@@ -80,3 +80,45 @@ is permitted. The three exact native base paths are `/api/v1/metadata`,
    (fresh observations using the same fixed path and original leaf pins). This
    is independent route evidence, not a direct external network operation by the
    supervisor. Credential enrollment is deadline-bound by this witness and revalidates it immediately before the one-shot POST; a refreshed witness cannot extend a started operation. Re-observe again before later provider/job commissioning as needed.
+
+## Off-host signing for the disposable pilot
+
+Build `go build ./qualification/guardeddir/signroutes` for the isolated
+reviewer. Never install a signing key on the controller. Use a dedicated
+Ed25519 PKCS#8 PEM key, owner-only inputs, a trusted private working
+directory and `umask 077`. Pin the public DER SPKI digest independently
+before commissioning. If custody is isolated but one operator performs
+both roles, record that limitation explicitly in the pilot evidence.
+Production still requires independent second-human review.
+
+1. Save the initial inspector's JSON as `initial.json`. Confirm the actual
+   generation and blank-stock proof, the stock-local agent URL and that the
+   protected runner does not use that agent. Signing attests these facts.
+   Place the CA, three chains and three actual route evidence files named
+   above in the working directory. Each evidence object uses exactly
+   `version`, `role`, `generation`, `url`, `leaf_sha256`, `endpoint_reached`,
+   `admin_surface_excluded`, `private_only`, `hmac_only` and `observed_at`.
+   Preserve the inspector's generation keys and integer precision. Observe
+   TLS and denial of unauthorized requests from the real public and guest
+   paths. The signer supplies no probes or observation results.
+2. Run `signroutes initial /protected/reviewer.pem initial.json`. It creates
+   the public PEM, exact review JSON (24 hours) and detached signature,
+   and prints both recipe digests. Compare against the approved signer.
+   Transfer only the required public review material to supervisor-admin.
+3. After provider installation, rebind the relays to the successor and run
+   `capacity-managed-garm inspect-current-controller-url-generation obs.json`
+   with the original observation config. Save stdout as `current.json`.
+   This read-only command checks the original signed material, both durable
+   completions, network, commissioned settings and stable successor identity.
+   It grants no route approval.
+4. On the isolated reviewer, retain the original review JSON and signature.
+   Re-observe all three routes for this generation and stage the three fresh
+   current evidence files. Run `signroutes current /protected/reviewer.pem current.json`.
+   It verifies the original signature with the same key and emits the current
+   JSON and signature. Stage both with the fresh evidence and enroll the
+   credential promptly. The 15-minute observation age limit can expire
+   before the signature does. For fresh observations use a new private
+   directory with the original signed review. Outputs are never overwritten.
+
+Continue with [the reviewed pilot pool sequence](managed-pilot-pools.md)
+only after credential and repository enrollment.

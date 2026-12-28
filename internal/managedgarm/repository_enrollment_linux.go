@@ -111,6 +111,9 @@ func enrollmentCredential(raw []byte, p RepositoryEnrollment) bool {
 	return json.Unmarshal(f["updated_at"], &t) == nil && t.Equal(p.CredentialUpdatedAt)
 }
 func enrollmentRow(raw []byte, p RepositoryEnrollment, r EnrollmentRepository, id string) bool {
+	return enrollmentRepositoryMatches(raw, p, r, id, "")
+}
+func enrollmentRepositoryMatches(raw []byte, p RepositoryEnrollment, r EnrollmentRepository, id, expectedPool string) bool {
 	f, e := keyedJSONObject(raw, true)
 	if e != nil || !enrollmentText(f, "id", id) || !enrollmentText(f, "owner", p.Owner) || !enrollmentText(f, "name", r.Name) ||
 		!enrollmentText(f, "credentials_name", p.CredentialName) || !enrollmentNumber(f, "credentials_id", p.CredentialID) ||
@@ -122,7 +125,20 @@ func enrollmentRow(raw []byte, p RepositoryEnrollment, r EnrollmentRepository, i
 		return false
 	}
 	var pools []json.RawMessage
-	return len(f["pool"]) == 0 || json.Unmarshal(f["pool"], &pools) == nil && len(pools) == 0
+	if len(f["pool"]) == 0 {
+		return true
+	} // Stock list responses omit nested pools.
+	if json.Unmarshal(f["pool"], &pools) != nil {
+		return false
+	}
+	if expectedPool == "" {
+		return len(pools) == 0
+	}
+	if len(pools) != 1 {
+		return false
+	}
+	pool, err := keyedJSONObject(pools[0], true)
+	return err == nil && enrollmentText(pool, "id", expectedPool) && enrollmentText(pool, "repo_id", id)
 }
 func enrollmentArray(raw []byte) ([]json.RawMessage, error) {
 	var out []json.RawMessage

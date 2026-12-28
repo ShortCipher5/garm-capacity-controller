@@ -3,10 +3,17 @@
 package dircustody
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirfence"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/remotedisktelemetry"
 )
 
 func makeSyntheticOnboardingFixture(t *testing.T) (OnboardingConfig, OnboardingProbe, string) {
@@ -47,13 +54,26 @@ func makeSyntheticOnboardingFixture(t *testing.T) (OnboardingConfig, OnboardingP
 	unitPath := filepath.Join(root, "etc/systemd/system/garm-dir-owner.service")
 	_ = os.WriteFile(unitPath, []byte("[Unit]\nAfter=local-fs.target garm-dir-custodian.service garm-dir-exclusion-authority.service garm-dir-fence.service\nRequires=garm-dir-custodian.service garm-dir-exclusion-authority.service\nBefore=garm-tier1-writer-dir.service\n"), 0644)
 
-	readyJSON := []byte(`{"status":"ready_for_platform_custody","ready":true,"hold_reasons":[]}`)
-	custPF := filepath.Join(root, "preflights/custodian.json")
-	exclPF := filepath.Join(root, "preflights/exclusion.json")
-	fencePF := filepath.Join(root, "preflights/fence.json")
-	_ = os.WriteFile(custPF, readyJSON, 0600)
-	_ = os.WriteFile(exclPF, readyJSON, 0600)
-	_ = os.WriteFile(fencePF, readyJSON, 0600)
+	// All three synthetic role reports must describe the same staged allocation.
+	e, _ := testEnrollment()
+	a := e.Allocation
+	a.Version, a.RequestKey, a.Host = nativeidentity.DirStagedAllocationVersion, a.ID, "host-a"
+	record := dirfence.GenerationRecord{ScopeKey: dirfence.ScopeKey(a), Epoch: 1, Allocation: a, AllocationSHA256: a.Digest()}
+	record.Head.Epoch = 1
+	record.Head.CheckpointSHA256 = dirfence.CheckpointDigest(record.ScopeKey, 1, a.Digest(), "")
+	platform := PlatformPreflightReport{Ready: true, PolicySHA256: e.PolicySHA256}
+	headroom := remotedisktelemetry.GuardedDirHeadroom{AllocationSHA256: a.Digest(), ObservedAt: time.Now().UTC()}
+	writeReport := func(name, report string) string {
+		t.Helper()
+		path := filepath.Join(root, "preflights", name+".json")
+		if err := os.WriteFile(path, []byte(report), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	custPF := writeReport("custodian", fmt.Sprintf(`{"status":"ready_for_platform_custody","enable_custody":true,"allocation_sha256":%q,"policy_generation":1,"platform":%s,"headroom":%s}`, a.Digest(), canonical(platform), canonical(headroom)))
+	exclPF := writeReport("exclusion", fmt.Sprintf(`{"status":"ready_for_exclusion_authority","enable_exclusion":true,"allocation_sha256":%q,"policy_generation":1,"policy_sha256":%q,"platform":%s,"fence_verified":true}`, a.Digest(), e.PolicySHA256, canonical(platform)))
+	fencePF := writeReport("fence", fmt.Sprintf(`{"status":"ready","enable_fence":true,"current":%s}`, canonical(record)))
 
 	cfg := OnboardingConfig{
 		Host:                    "host-a",
@@ -250,9 +270,14 @@ func TestOriginalHostCommissionCannotChangePoolBootOrNativeKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer dir.Close()
-	claim := InitialHostCommission{BootID: "first-boot"}
-	claim.Scope.PoolID = "first-pool"
-	claim.Scope.NativeServerKey = "original-key"
+	e, _ := testEnrollment()
+	a := e.Allocation
+	claim := InitialHostCommission{BootID: a.BootID, Scope: dircommission.Scope{
+		Controller: a.Controller, Host: a.Host, GroupID: a.GroupID, PoolID: a.GARMPoolID, RepositoryID: a.RepositoryID, RepositoryNumericID: 1,
+		DomainID: a.DomainID, PolicyDigest: a.PolicyDigest, OwnerIncarnation: a.OwnerIncarnation, OwnerScopeSHA256: a.OwnerScopeSHA256,
+		NativeServerKey: a.NativeServerKey, RequestKey: a.RequestKey, HostIdentitySHA256: a.NativeOrigin, OnboardingSHA256: e.PolicySHA256,
+		BirthClientLeaf: commitment("test", "birth"), OwnerClientLeaf: commitment("test", "client"), OwnerServerLeaf: commitment("test", "server"),
+	}}
 	if checkHostCommissionSeal(dir, claim, false) == nil {
 		t.Fatal("withdrawal created a new seal")
 	}
@@ -267,8 +292,8 @@ func TestOriginalHostCommissionCannotChangePoolBootOrNativeKey(t *testing.T) {
 	}
 	for _, mutate := range []func(*InitialHostCommission){
 		func(c *InitialHostCommission) { c.BootID = "new-boot" },
-		func(c *InitialHostCommission) { c.Scope.PoolID = "second-pool" },
-		func(c *InitialHostCommission) { c.Scope.NativeServerKey = "different-key" },
+		func(c *InitialHostCommission) { c.Scope.PoolID = "66666666-6666-4666-8666-666666666666" },
+		func(c *InitialHostCommission) { c.Scope.NativeServerKey = commitment("test", "different-key") },
 	} {
 		other := claim
 		mutate(&other)
