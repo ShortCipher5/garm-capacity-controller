@@ -49,7 +49,7 @@ func TestIncidentJournalWithoutBrowser(t *testing.T) {
 		t.Fatal("duplicated on restart")
 	}
 	a := IncidentAction{Revision: m.Report().Revision, ID: 1, Handoff: "review queue", MuteMinutes: 5}
-	if m.Acknowledge(a, "operator") != nil || m.Acknowledge(a, "operator") == nil {
+	if m.acknowledgeAt(a, "operator", now) != nil || m.acknowledgeAt(a, "operator", now) == nil {
 		t.Fatal("revision conflict")
 	}
 	q = nil

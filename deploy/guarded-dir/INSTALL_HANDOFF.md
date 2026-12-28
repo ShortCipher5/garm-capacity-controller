@@ -1,5 +1,7 @@
 # Guarded Incus `dir` Controlled-Test-Lane Install, Preflight & Rollback Handoff (CJ)
 
+Before sealing a disposable host with retained loop media, follow the [fixed media commissioning handoff](FIXED_MEDIA.md).
+
 Target scope: **Controlled two-repo, one-slot disposable turnover qualification (`controlled_test_lane`)** on two distinct disposable logical hosts (`host_a`, `host_b`) and two private test repositories (`repo_a`, `repo_b`), shared runner cap `1`, warm idle `0`.
 
 > **Default-off invariant:** Every template, binary, and systemd unit ships strictly default-off (`enable_custody: false`, `enable_fence: false`, `enable_dir_owner: false`, `enable_intake_broker: false`, static systemd units with `Restart=no`). Do **not** activate live scaling on production pools or arbitrary shared-CI workflows.

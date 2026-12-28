@@ -50,6 +50,7 @@ type OnboardingConfig struct {
 	OwnerAppArmorProfile    string                 `json:"owner_apparmor_profile"`
 	ExistingIncusPools      []string               `json:"existing_incus_pools,omitempty"`
 	PreservedBootMounts     []string               `json:"preserved_boot_mounts,omitempty"`
+	FixedMedia              []FixedMedium          `json:"fixed_media,omitempty"`
 	RequiredUnitOrdering    []UnitOrderRequirement `json:"required_unit_ordering,omitempty"`
 	SignerSeedPaths         map[string]string      `json:"signer_seed_paths,omitempty"`
 	CustodyPreflightPath    string                 `json:"custody_preflight_path,omitempty"`
@@ -389,6 +390,10 @@ func checkHostOnboarding(ctx context.Context, cfg OnboardingConfig, probe Onboar
 
 	// 2. Coexistence & preserved existing Incus pools / boot mounts
 	coexistenceOK := true
+	if cfg.CheckFixedMedia() != nil {
+		coexistenceOK = false
+		add("coexistence", "fixed_media", false, "invalid fixed media", "review original dedicated host media", "fixed_media_invalid")
+	}
 	if cfg.HostMode == HostModeCoexistenceScoped {
 		if cfg.DedicatedSlice == "" || !strings.HasSuffix(cfg.DedicatedSlice, ".slice") {
 			coexistenceOK = false
@@ -430,6 +435,11 @@ func checkHostOnboarding(ctx context.Context, cfg OnboardingConfig, probe Onboar
 	for _, mountPath := range cfg.PreservedBootMounts {
 		snap, err := probe.StatMount(mountPath)
 		report.PreservedBootMounts[mountPath] = snap
+		for _, m := range cfg.FixedMedia {
+			if m.Root.Path == mountPath && m.Root != snap {
+				err = ErrHeld
+			}
+		}
 		overlaps := false
 		for _, md := range managedDirs {
 			if md != "" && mountPath != "/" && pathOverlaps(mountPath, md) {
@@ -588,6 +598,9 @@ func runHostSetup(ctx context.Context, cfg OnboardingConfig, apply bool, probe O
 	if ctx == nil || ctx.Err() != nil || cfg.Host == "" || !filepath.IsAbs(cfg.SetupStateFile) || filepath.Clean(cfg.SetupStateFile) != cfg.SetupStateFile || cfg.SetupStateFile == "/" ||
 		(cfg.HostMode != HostModeCoexistenceScoped && cfg.HostMode != HostModeDedicated) {
 		out.Rejected = "invalid_onboarding_config"
+		return out, ErrHeld
+	}
+	if cfg.CheckFixedMedia() != nil {
 		return out, ErrHeld
 	}
 	targetDirs := []string{cfg.BackingDirectory, cfg.SourceRootDirectory, cfg.JournalDirectory, cfg.LoopReservationDir}

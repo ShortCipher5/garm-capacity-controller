@@ -331,3 +331,31 @@ func TestWithdrawalCommissionOnlyRelaxesFreeSpace(t *testing.T) {
 		t.Fatal("missing host enforcement accepted")
 	}
 }
+
+func TestFixedMediaBoundToBootSetup(t *testing.T) {
+	cfg, probe, _ := makeSyntheticOnboardingFixture(t)
+	cfg.HostMode = HostModeDedicated
+	snap := MountIdentitySnapshot{Path: "/var/lib/garm-dir-egress-authority/runtime", Exists: true, MountID: 303, DeviceMajor: 7, Inode: 2}
+	cfg.PreservedBootMounts = []string{snap.Path}
+	cfg.FixedMedia = []FixedMedium{{Role: "runtime", Root: snap, Device: 2049, Inode: 15, DiskSequence: 4, LoopFlags: 1, Options: "ro,nodev,nosuid", SuperOptions: "ro", Backing: "/build/runtime.raw", Manifest: "/review/manifest.json", ManifestSHA: fmt.Sprintf("%064x", 1), ImageSHA: fmt.Sprintf("%064x", 2)}}
+	original := probe.StatMount
+	probe.StatMount = func(path string) (MountIdentitySnapshot, error) {
+		if path == snap.Path {
+			return snap, nil
+		}
+		return original(path)
+	}
+	result, err := runHostSetup(t.Context(), cfg, true, probe, true)
+	if err != nil || !result.Report.BirthOnlyReady || result.State.PreservedMountsSnapshot[snap.Path] != snap || birthHostReady(t.Context(), cfg, probe) != nil {
+		t.Fatal(result, err)
+	}
+	cfg.FixedMedia[0].DiskSequence++
+	if birthHostReady(t.Context(), cfg, probe) == nil {
+		t.Fatal("unreviewed media substitution")
+	}
+	cfg.FixedMedia[0].DiskSequence--
+	snap.MountID++
+	if birthHostReady(t.Context(), cfg, probe) == nil {
+		t.Fatal("replacement mount")
+	}
+}

@@ -18,13 +18,14 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecapsule"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/remotedisktelemetry"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
+	"golang.org/x/sys/unix"
 )
 
 type Route struct {
 	Commission                           dircustody.InitialHostCommission
 	Onboard                              dircustody.OnboardingConfig
 	Root, Storage, Backing, Mount, Slice string
-	NativeSHA, LXCVersion                string
+	NativeSHA, StageSHA, LXCVersion      string
 	Source                               dircustody.GenerationSource
 	WriterKey                            ed25519.PublicKey
 	OwnerJournal                         string
@@ -97,9 +98,51 @@ func (r Route) terminal(e dircustody.HostGenerationEvidence) error {
 	}
 	return nil
 }
+func (h Host) CheckMediaRoutes() error {
+	if len(h.Routes) == 0 {
+		return held
+	}
+	first := h.Routes[0]
+	for _, r := range h.Routes {
+		if r.Onboard.CheckFixedMedia() != nil {
+			return held
+		}
+		if !slices.Equal(first.Onboard.FixedMedia, r.Onboard.FixedMedia) || len(first.Onboard.FixedMedia) > 0 && (first.NativeSHA != r.NativeSHA || first.StageSHA != r.StageSHA || first.LXCVersion != r.LXCVersion) {
+			return held
+		}
+		for _, m := range r.Onboard.FixedMedia {
+			for _, p := range []string{r.Root, r.Storage, r.Source.HandoffDirectory, r.Mount, r.Backing, r.OwnerJournal} {
+				if inGroup(p, m.Root.Path) || inGroup(m.Root.Path, p) || inGroup(m.Backing, p) || inGroup(p, m.Backing) {
+					return held
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// CheckUnbornMedia is a read-only diagnostic before the irreversible first
+// host seal. It never emits a writer observation or opens a generation journal.
+func (h Host) CheckUnbornMedia(ctx context.Context) error {
+	if h.CheckMediaRoutes() != nil {
+		return held
+	}
+	first := h.Routes[0]
+	if len(first.Onboard.FixedMedia) == 0 || os.Geteuid() != 0 {
+		return held
+	}
+	mounts := map[string]bool{}
+	backing := map[string]bool{}
+	for _, r := range h.Routes {
+		mounts[r.Mount] = false
+		backing[r.Backing] = true
+	}
+	return first.verifyStorageCensus(ctx, nil, backing, mounts)
+}
+
 func (h Host) Inventory(ctx context.Context) (dirinventory.Observation, error) {
 	var zero dirinventory.Observation
-	if ctx == nil || os.Geteuid() != 0 || len(h.Routes) == 0 || len(h.Routes) > 128 {
+	if ctx == nil || os.Geteuid() != 0 || len(h.Routes) == 0 || len(h.Routes) > 128 || h.CheckMediaRoutes() != nil {
 		return zero, held
 	}
 	boot, err := nativecapsule.CommissioningBootID(h.Machine)
@@ -118,6 +161,7 @@ func (h Host) Inventory(ctx context.Context) (dirinventory.Observation, error) {
 	used := map[string]bool{}
 	mounts := map[string]bool{}
 	backing := map[string]bool{}
+	first := routes[0]
 	for _, r := range routes {
 		if r.Commission.Scope.Host != h.Name || r.Commission.Scope.HostIdentitySHA256 != h.Machine || !strings.HasPrefix(r.Slice, "/") || strings.Count(r.Slice, "/") != 1 || !strings.HasSuffix(r.Slice, ".slice") {
 			return zero, held
@@ -149,7 +193,7 @@ func (h Host) Inventory(ctx context.Context) (dirinventory.Observation, error) {
 		return zero, err
 	}
 	obs := dirinventory.Observation{Host: h.Name, HostIdentitySHA256: h.Machine, BootID: boot, Generations: []dirinventory.Generation{}}
-	active := map[string]bool{}
+	active := map[string]allocationLoop{}
 	for i, r := range routes {
 		d, live, err := originalDaemon(r.Slice, before)
 		if err != nil {
@@ -194,10 +238,10 @@ func (h Host) Inventory(ctx context.Context) (dirinventory.Observation, error) {
 			if err != nil {
 				return zero, err
 			}
-			if active[paths.BackingFile] {
+			if _, dup := active[paths.BackingFile]; dup {
 				return zero, held
 			}
-			active[paths.BackingFile] = true
+			active[paths.BackingFile] = allocationLoop{a.LoopIndex, unix.Mkdev(a.BackingFile.DeviceMajor, a.BackingFile.DeviceMinor), a.BackingFile.Inode, r.Mount, a.DeviceMapper.Present()}
 			mounts[r.Mount] = true
 		} else {
 			g = dirinventory.Generation{Allocation: a, State: "retired", Instances: []dirinventory.Instance{}, Operations: []dirinventory.Operation{}}
@@ -223,7 +267,7 @@ func (h Host) Inventory(ctx context.Context) (dirinventory.Observation, error) {
 		}
 		obs.Generations = append(obs.Generations, g)
 	}
-	if err := verifyStorageCensus(active, backing, mounts); err != nil {
+	if err := first.verifyStorageCensus(ctx, active, backing, mounts); err != nil {
 		return zero, err
 	}
 	after, err := hostProcesses(ctx, groups, h.Services)

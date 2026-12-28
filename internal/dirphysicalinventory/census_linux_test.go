@@ -40,13 +40,13 @@ func TestLinuxInventoryKernelReadback(t *testing.T) {
 	}
 	root := t.TempDir()
 	back := map[string]bool{root: true}
-	if err := verifyStorageCensus(nil, back, map[string]bool{root: false}); err != nil {
+	if err := (Route{}).verifyStorageCensus(ctx, nil, back, map[string]bool{root: false}); err != nil {
 		t.Fatal("cold media census", err)
 	}
 	if err := os.WriteFile(filepath.Join(root, "unexpected.img"), []byte("foreign"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyStorageCensus(nil, back, map[string]bool{root: false}); err == nil {
+	if err := (Route{}).verifyStorageCensus(ctx, nil, back, map[string]bool{root: false}); err == nil {
 		t.Fatal("foreign backing reported idle")
 	}
 }
