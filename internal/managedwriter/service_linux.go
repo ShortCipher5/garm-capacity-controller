@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"net"
 	"net/http"
@@ -81,6 +82,16 @@ func newService(ctx context.Context, boundary managedgarm.Specification, journal
 	}
 	if leaf := options.SiteCollectorLeaf; leaf != "" && (leaf == inspectorLeaf || leaf == serverPin || leaf == boundary.GarmServerFingerprint) {
 		return nil, managedgarm.ErrBoundary
+	}
+	if leaf := options.GatewayAllocatorLeaf; leaf != "" {
+		cert, e := x509.ParseCertificate(trust.Certificates[0].Certificate[0])
+		if e != nil {
+			return nil, managedgarm.ErrBoundary
+		}
+		serverSPKI := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+		if e != nil || leaf == clientLeaf || leaf == inspectorLeaf || leaf == serverPin || leaf == boundary.GarmServerFingerprint || options.GatewayAllocatorSPKI == hex.EncodeToString(serverSPKI[:]) || custody != nil || anchor != nil {
+			return nil, managedgarm.ErrBoundary
+		}
 	}
 	options.PlannerLeaves = append([]string(nil), options.PlannerLeaves...)
 	for _, leaf := range options.PlannerLeaves {

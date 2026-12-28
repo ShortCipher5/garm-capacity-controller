@@ -58,9 +58,15 @@ type container struct {
 		PortBindings                  map[string][]struct{ HostIP, HostPort string }
 		PublishAllPorts               *bool
 		Devices                       []json.RawMessage
+		Dns, DnsSearch, DnsOptions    []string
 	}
 	NetworkSettings *struct {
-		Ports map[string][]struct{ HostIP, HostPort string }
+		Ports    map[string][]struct{ HostIP, HostPort string }
+		Networks map[string]struct {
+			NetworkID, IPAddress, Gateway string
+			IPPrefixLen                   int
+			IPAMConfig                    *struct{ IPv4Address, IPv6Address string }
+		}
 	}
 	Mounts []struct {
 		Source, Destination string
@@ -72,14 +78,16 @@ type container struct {
 // permit. Admin-account bootstrap/rotation and ongoing generation fencing must
 // also be qualified before management writes can be enabled.
 type Observation struct {
-	namespace     string
-	at            time.Time
-	ids           [3]string
-	garmPID       int
-	processStart  uint64
-	namespaceDev  uint64
-	namespaceIno  uint64
-	specification Specification
+	namespace       string
+	at              time.Time
+	ids             [3]string
+	garmPID         int
+	processStart    uint64
+	containerPIDs   [3]int
+	containerStarts [3]uint64
+	namespaceDev    uint64
+	namespaceIno    uint64
+	specification   Specification
 }
 
 func (o Observation) ObservedAt() time.Time { return o.at }
@@ -232,10 +240,17 @@ func Observe(ctx context.Context, s Specification) (Observation, error) {
 	if validateContainers(s, c) != nil {
 		return Observation{}, ErrBoundary
 	}
-	start, e := processStartTime(c[0].State.Pid)
-	if e != nil {
-		return Observation{}, ErrBoundary
+	var pids [3]int
+	var starts [3]uint64
+	for i, v := range c {
+		pids[i] = v.State.Pid
+		start, e := processStartTime(pids[i])
+		if e != nil {
+			return Observation{}, ErrBoundary
+		}
+		starts[i] = start
 	}
+	start := starts[0]
 	ns, e := os.Readlink(fmt.Sprintf("/proc/%d/ns/net", c[0].State.Pid))
 	self, _ := os.Readlink("/proc/self/ns/net")
 	if e != nil || ns == "" || ns == self {
@@ -274,7 +289,15 @@ func Observe(ctx context.Context, s Specification) (Observation, error) {
 	if checkListeners(c[0].State.Pid) != nil {
 		return Observation{}, ErrBoundary
 	}
-	for _, v := range c {
+	for i, v := range c {
+		current, e := docker.inspect(ctx, v.ID)
+		if e != nil || current.ID != v.ID || !current.State.Running || current.State.Pid != pids[i] {
+			return Observation{}, ErrBoundary
+		}
+		now, e := processStartTime(pids[i])
+		if e != nil || now != starts[i] {
+			return Observation{}, ErrBoundary
+		}
 		n, e := os.Readlink(fmt.Sprintf("/proc/%d/ns/net", v.State.Pid))
 		if e != nil || n != ns {
 			return Observation{}, ErrBoundary
@@ -289,7 +312,7 @@ func Observe(ctx context.Context, s Specification) (Observation, error) {
 	if !ok {
 		return Observation{}, ErrBoundary
 	}
-	return Observation{processStart: start, namespaceDev: uint64(nsStat.Dev), namespaceIno: nsStat.Ino, namespace: ns, at: time.Now().UTC(), ids: [3]string{s.GarmID, s.ControllerID, s.IngressID}, garmPID: c[0].State.Pid, specification: s}, nil
+	return Observation{containerPIDs: pids, containerStarts: starts, processStart: start, namespaceDev: uint64(nsStat.Dev), namespaceIno: nsStat.Ino, namespace: ns, at: time.Now().UTC(), ids: [3]string{s.GarmID, s.ControllerID, s.IngressID}, garmPID: c[0].State.Pid, specification: s}, nil
 }
 func checkListeners(pid int) error {
 	admin := false

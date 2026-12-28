@@ -3,6 +3,7 @@ package managedgarm
 import (
 	"bytes"
 	"fmt"
+	"net/netip"
 	"regexp"
 	"sort"
 	"strings"
@@ -38,7 +39,38 @@ func providerSections(names []string) (string, error) {
 	}
 	return b.String(), nil
 }
+
+// managedStockProxySection accepts an independently approved canonical RFC1918
+// IPv4 address and nonzero port, not a discovered URL or user-provided TOML.
+// Upstream stock 0.2.2 uses these exact two fields to set both uppercase and
+// lowercase proxy environment variables. The approved bridge listener must be a
+// restricted CONNECT broker; neither this string nor this renderer qualifies it.
+func managedStockProxySection(approvedBridge string) (string, error) {
+	endpoint, err := netip.ParseAddrPort(approvedBridge)
+	if err != nil || endpoint.String() != approvedBridge || !endpoint.Addr().Is4() || !endpoint.Addr().IsPrivate() || endpoint.Port() == 0 {
+		return "", ErrBoundary
+	}
+	proxy := "http://" + endpoint.String()
+	return fmt.Sprintf("[proxy]\nhttp_proxy = %q\nhttps_proxy = %q\n", proxy, proxy), nil
+}
+
 func validateProviderTOML(raw []byte, names []string) error {
+	return validateProviderTOMLWithSection(raw, names, "")
+}
+
+// ValidateManagedProviderConfigurationWithStockProxy requires an independently
+// supplied, reviewed site bridge endpoint. It never extracts trust from raw.
+// This is a configuration-only check; ProviderPathObserver deliberately does
+// not use it until the site transport is independently observed and enforced.
+func ValidateManagedProviderConfigurationWithStockProxy(raw []byte, names []string, approvedBridge string) error {
+	section, err := managedStockProxySection(approvedBridge)
+	if err != nil {
+		return err
+	}
+	return validateProviderTOMLWithSection(raw, names, section)
+}
+
+func validateProviderTOMLWithSection(raw []byte, names []string, proxySection string) error {
 	base, err := stockBase(raw)
 	if err != nil {
 		return err
@@ -47,7 +79,7 @@ func validateProviderTOML(raw []byte, names []string) error {
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(raw, []byte(base+tail)) {
+	if !bytes.Equal(raw, []byte(base+proxySection+tail)) {
 		return ErrBoundary
 	}
 	return nil
@@ -57,6 +89,23 @@ func validateProviderTOML(raw []byte, names []string) error {
 // installs a file, starts GARM or grants authority. Only the exact generated
 // stock configuration subset is accepted, not arbitrary TOML adoption.
 func RenderManagedProviderConfiguration(base []byte, names []string) ([]byte, error) {
+	return renderManagedProviderConfigurationWithSection(base, names, "")
+}
+
+// RenderManagedProviderConfigurationWithStockProxy is an opt-in preparation
+// helper for stock 0.2.2. It cannot install, start, or approve any broker and
+// requires exactly the original generated no-proxy base. No env override,
+// caller-chosen exclusion, username, password, DNS name, or URL syntax enters
+// the canonical document. Keep legacy preparation unchanged by default.
+func RenderManagedProviderConfigurationWithStockProxy(base []byte, names []string, approvedBridge string) ([]byte, error) {
+	section, err := managedStockProxySection(approvedBridge)
+	if err != nil {
+		return nil, err
+	}
+	return renderManagedProviderConfigurationWithSection(base, names, section)
+}
+
+func renderManagedProviderConfigurationWithSection(base []byte, names []string, proxySection string) ([]byte, error) {
 	prefix, err := stockBase(base)
 	if err != nil || !bytes.Equal(base, []byte(prefix)) {
 		return nil, ErrBoundary
@@ -67,5 +116,5 @@ func RenderManagedProviderConfiguration(base []byte, names []string) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
-	return []byte(prefix + tail), nil
+	return []byte(prefix + proxySection + tail), nil
 }

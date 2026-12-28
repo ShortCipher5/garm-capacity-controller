@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"io"
 	"os"
+	"time"
 )
 
 func run(args []string) error {
@@ -37,6 +39,68 @@ func run(args []string) error {
 			return managedgarm.ErrBoundary
 		}
 		return managedgarm.Bootstrap(context.Background(), p)
+	case "enroll-reviewed-disabled-pools", "enable-reviewed-pools":
+		var p managedgarm.PoolEnrollment
+		if gatewayrpc.Decode(bytes.NewReader(b), &p) != nil {
+			return managedgarm.ErrBoundary
+		}
+		runPools := managedgarm.EnrollReviewedDisabledPools
+		if args[0] == "enable-reviewed-pools" {
+			runPools = managedgarm.EnableReviewedPools
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+		defer cancel()
+		ids, err := runPools(ctx, p)
+		if err == nil {
+			fmt.Printf("verified pools A %s B %s\n", ids[0], ids[1])
+		}
+		return err
+	case "enroll-reviewed-credential":
+		return runCredentialEnrollment(b)
+	case "enroll-reviewed-repositories":
+		return runRepositoryEnrollment(b)
+	case "prepare-initial-provider-stage", "inspect-initial-provider-stage", "install-initial-providers":
+		var p managedgarm.InitialProviderTransitionConfig
+		if d.Decode(&p) != nil || d.Decode(new(any)) != io.EOF {
+			return managedgarm.ErrBoundary
+		}
+		if args[0] == "inspect-initial-provider-stage" {
+			return managedgarm.InspectInitialProviderStage(context.Background(), p)
+		}
+		if args[0] == "prepare-initial-provider-stage" {
+			return managedgarm.PrepareInitialProviderStage(context.Background(), p)
+		}
+		return managedgarm.InstallInitialProviders(context.Background(), p)
+	case "inspect-initial-controller-url-generation", "inspect-current-controller-url-generation":
+		var p managedgarm.InitialControllerURLObservationConfig
+		if d.Decode(&p) != nil || d.Decode(new(any)) != io.EOF {
+			return managedgarm.ErrBoundary
+		}
+		inspect := managedgarm.InspectInitialControllerURLGeneration
+		if args[0] == "inspect-current-controller-url-generation" {
+			inspect = managedgarm.InspectCurrentControllerURLGeneration
+		}
+		raw, err := inspect(context.Background(), p)
+		if err == nil {
+			fmt.Println(string(raw))
+		}
+		return err
+	case "commission-initial-controller-urls":
+		var p managedgarm.InitialControllerURLCommissioning
+		if d.Decode(&p) != nil || d.Decode(new(any)) != io.EOF {
+			return managedgarm.ErrBoundary
+		}
+		return managedgarm.CommissionInitialControllerURLs(context.Background(), p)
+	case "inspect-initial-stock":
+		var p managedgarm.Specification
+		if d.Decode(&p) != nil || d.Decode(new(any)) != io.EOF {
+			return managedgarm.ErrBoundary
+		}
+		if err := managedgarm.InspectInitialStock(context.Background(), p); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return err
+		}
+		return nil
 	case "inspect-provider":
 		var p struct {
 			Boundary    managedgarm.Specification

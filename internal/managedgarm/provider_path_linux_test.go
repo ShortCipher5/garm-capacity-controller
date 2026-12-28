@@ -121,3 +121,46 @@ func TestActualPoolMappingRequiresEveryEnrolledProvider(t *testing.T) {
 		t.Fatal("one credential provider claimed multiple pools")
 	}
 }
+
+func TestManagedStock022ProviderRouteRequiresExactCommandAndNativeOrigin(t *testing.T) {
+	controller := "11111111-1111-4111-8111-111111111111"
+	legacy, err := EncodeManagedProviderCredentials("repo-one", controller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	native, err := EncodeManagedNativeOriginalProviderCredentials("repo-one", controller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyPin := strings.Repeat("a", 64)
+	stockPin := StockGARM022AMD64SHA256
+	legacyCommand := []byte("/usr/bin/garm\x00-config\x00/etc/garm/garm.toml\x00")
+	stockCommand := []byte("/bin/garm\x00--config\x00/etc/garm/garm.toml\x00")
+	for _, scenario := range []struct {
+		pin                                       string
+		command, wrongCommand, accepted, rejected []byte
+	}{
+		{stockPin, stockCommand, legacyCommand, native, legacy},
+		{legacyPin, legacyCommand, stockCommand, legacy, native},
+	} {
+		if !verifyManagedProviderCommand(scenario.command, scenario.pin) ||
+			verifyManagedProviderCommand(scenario.wrongCommand, scenario.pin) ||
+			verifyManagedProviderCommand(append(append([]byte{}, scenario.command...), 'x'), scenario.pin) {
+			t.Fatal("command boundary")
+		}
+		origin := managedProviderCreateOrigin(scenario.pin)
+		if _, err := decodeProviderConfigurationForOrigin(scenario.accepted, "repo-one", controller, origin); err != nil {
+			t.Fatal(err)
+		}
+		for _, forbidden := range [][]byte{
+			scenario.rejected,
+			bytes.ReplaceAll(scenario.accepted, []byte(origin), []byte("prepared")),
+			bytes.ReplaceAll(scenario.accepted, []byte("provider-repo-one-stock-key.pem"), []byte("api-key.pem")),
+			append(append([]byte{}, scenario.accepted[:len(scenario.accepted)-1]...), []byte(`,"source_tls":{}`+"}")...),
+		} {
+			if _, err := decodeProviderConfigurationForOrigin(forbidden, "repo-one", controller, origin); err == nil {
+				t.Fatal("credential scope bypass")
+			}
+		}
+	}
+}

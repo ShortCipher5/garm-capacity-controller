@@ -35,8 +35,14 @@ type guardianStockReaderConfiguration struct {
 	CertificateFile string `json:"certificate_file"`
 }
 
+type gatewayAllocatorReaderConfiguration struct {
+	Leaf            string `json:"client_leaf"`
+	SPKI            string `json:"client_spki_sha256"`
+	CertificateFile string `json:"certificate_file"`
+}
 type configuration struct {
-	PlannerReaders []struct {
+	GatewayAllocatorReader *gatewayAllocatorReaderConfiguration `json:"gateway_allocator_reader,omitempty"`
+	PlannerReaders         []struct {
 		Leaf            string `json:"client_leaf"`
 		CertificateFile string `json:"certificate_file"`
 	} `json:"planner_stock_readers,omitempty"`
@@ -198,6 +204,31 @@ func run(ctx context.Context, args []string) error {
 		}
 		roles = append(roles, cert)
 		options.PlannerLeaves = append(options.PlannerLeaves, planner.Leaf)
+	}
+	if c.GatewayAllocatorReader != nil {
+		g := c.GatewayAllocatorReader
+		if !c.ReadOnly || c.DormantStock022SHA256 != managedgarm.StockGARM022AMD64SHA256 || len(c.GuardianStockReaders) != 2 || len(c.PlannerReaders) != 2 || c.SiteAssignments || c.LocalCustody != nil || c.WriterAnchor != nil || c.AdditionalScopesFile != "" {
+			return managedgarm.ErrBoundary
+		}
+		cert, err := readRoleCertificate(g.CertificateFile, g.Leaf)
+		if err != nil || cert.IsCA || cert.KeyUsage&x509.KeyUsageDigitalSignature == 0 || len(cert.ExtKeyUsage) != 1 || cert.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth || len(cert.UnknownExtKeyUsage) != 0 {
+			return managedgarm.ErrBoundary
+		}
+		key := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+		if len(cert.RawSubjectPublicKeyInfo) == 0 || hex.EncodeToString(key[:]) != g.SPKI {
+			return managedgarm.ErrBoundary
+		}
+		if _, err = cert.Verify(x509.VerifyOptions{Roots: trust.RootCAs, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+			return managedgarm.ErrBoundary
+		}
+		for _, other := range roles {
+			if bytes.Equal(cert.RawSubjectPublicKeyInfo, other.RawSubjectPublicKeyInfo) || bytes.Equal(cert.Raw, other.Raw) {
+				return managedgarm.ErrBoundary
+			}
+		}
+		roles = append(roles, cert)
+		options.GatewayAllocatorLeaf = g.Leaf
+		options.GatewayAllocatorSPKI = g.SPKI
 	}
 	var anchor *writeranchor.Client
 	if c.WriterAnchor != nil {
