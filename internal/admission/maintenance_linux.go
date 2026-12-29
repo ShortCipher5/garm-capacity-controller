@@ -9,6 +9,9 @@ import (
 	"time"
 )
 
+// MaintenanceHostLimit bounds a single verified handoff.
+const MaintenanceHostLimit = 16
+
 type MaintenanceCommand struct {
 	Generation uint64    `json:"generation"`
 	Operation  string    `json:"operation"`
@@ -90,7 +93,7 @@ func maintenancePreview(v ForecastLedger, routes TeamRoutes, c MaintenanceComman
 	if len(c.Hosts) == 0 {
 		return out, nil
 	}
-	if len(c.Hosts) > 16 || !slices.IsSorted(c.Hosts) || len(slices.Compact(slices.Clone(c.Hosts))) != len(c.Hosts) {
+	if len(c.Hosts) > MaintenanceHostLimit || !slices.IsSorted(c.Hosts) || len(slices.Compact(slices.Clone(c.Hosts))) != len(c.Hosts) {
 		return out, ErrDenied
 	}
 	for _, id := range c.Hosts {
@@ -153,7 +156,7 @@ func (s *SQLiteStore) MaintenancePlan(ctx context.Context, actor string, c Maint
 			c = MaintenanceCommand{Generation: auth.Generation, Hosts: m.Hosts}
 		}
 		var v ForecastLedger
-		if e = s.forecastLedgerTx(ctx, tx, &v); e != nil {
+		if e = s.effectiveForecastTx(ctx, tx, &v); e != nil {
 			return e
 		}
 		out, e = maintenancePreview(v, routes, c, m.Operation)
@@ -187,7 +190,7 @@ func (m *MaintenanceRecord) collect(v ForecastLedger) {
 // missing row cannot override either a charged original or a retained receipt.
 func (s *SQLiteStore) maintenanceBlocker(tx *sql.Tx, m *MaintenanceRecord, v ForecastLedger, in GuardedDirInventory, act Tier1ActivationRecord, routes TeamRoutes) string {
 	_, ready, epoch, nonce, e := sqliteMetadata(tx)
-	if e != nil || !ready || epoch != m.Epoch || nonce != "" || !v.Ready || len(in.Hosts) != len(v.Config.Hosts) || in.Stock == nil || !nonZeroDigest(in.StockSource) {
+	if e != nil || !ready || epoch != m.Epoch || nonce != "" || !v.InventoryReady || len(in.Hosts) != len(v.Config.Hosts) || in.Stock == nil || !nonZeroDigest(in.StockSource) {
 		return "Fresh complete inventory required"
 	}
 	scopes := guardedInventoryScopes(act.Spec)
@@ -265,7 +268,7 @@ func (s *SQLiteStore) maintenanceTx(ctx context.Context, tx *sql.Tx, act Tier1Ac
 		return e
 	}
 	var v ForecastLedger
-	if e = s.forecastLedgerTx(ctx, tx, &v); e != nil {
+	if e = s.effectiveForecastTx(ctx, tx, &v); e != nil {
 		return e
 	}
 	mode := ""

@@ -473,15 +473,20 @@ func (s *SQLiteStore) ProfileEstimate(ctx context.Context, host, profile string)
 
 // profileFitEstimate mirrors fits(): CPU, RAM and runner counts use the legacy
 // bounded math (a zero budget fits nothing), while a zero disk budget is
-// unconstrained and a zero per-runner disk ignores the disk dimension.
+// unconstrained and zero disk demand still requires no existing overage.
 func profileFitEstimate(used, perRunner, budget Resources) int64 {
 	estimate := int64(1<<63 - 1)
 	limit := func(used, per, budget int64, zeroBudgetUnconstrained bool) {
+		if budget > 0 && used > budget {
+			estimate = 0
+			return
+		}
 		if per <= 0 || estimate == 0 {
 			return
 		}
 		if budget == 0 {
 			if zeroBudgetUnconstrained {
+				estimate = min(estimate, (1<<63-1-used)/per)
 				return
 			}
 			estimate = 0

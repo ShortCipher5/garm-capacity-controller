@@ -2,6 +2,7 @@ package adminview
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -27,6 +28,7 @@ func (h *Handler) UpgradeGate(ctx context.Context, gen uint64) admission.Upgrade
 	if ledger.Outstanding.UnmatchedLanes > 0 || ledger.Hold != "" || len(ledger.Config.Hosts) == 0 {
 		g.Blocks = append(g.Blocks, "inventory or ownership unresolved")
 	}
+	checkHandoffSize(&g, ledger.Config)
 	if !ledger.Paused {
 		g.Drain = append(g.Drain, "pause new grants and fence idle registrations")
 	}
@@ -68,4 +70,10 @@ func (h *Handler) UpgradeGate(ctx context.Context, gen uint64) admission.Upgrade
 		return unavailable()
 	}
 	return g
+}
+
+func checkHandoffSize(g *admission.UpgradeGate, cfg admission.Config) {
+	if len(cfg.Hosts) > admission.MaintenanceHostLimit {
+		g.Drain = append(g.Drain, fmt.Sprintf("Physical upgrade review supports up to %d hosts in one verified handoff", admission.MaintenanceHostLimit))
+	}
 }

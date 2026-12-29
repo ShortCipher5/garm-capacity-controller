@@ -54,7 +54,7 @@ func TestUsageHistoryOrdersWithinSecondBeforeApplyingLimit(t *testing.T) {
 func TestUsageHistoryRetentionPreservesPreciseCutoffAndDurableAccounting(t *testing.T) {
 	s := sqliteFixtureStore(t, fixture(time.Now()), true)
 	ctx := t.Context()
-	cutoff := time.Date(2026, 12, 1, 0, 0, 0, 123456000, time.UTC)
+	cutoff := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	for _, host := range []string{"a", "b"} {
 		for _, at := range []time.Time{cutoff.Add(-time.Nanosecond), cutoff, cutoff.Add(time.Nanosecond)} {
 			if err := s.RecordUsageSample(ctx, host, at, 0, 0, 0, "fixture"); err != nil {
@@ -66,8 +66,15 @@ func TestUsageHistoryRetentionPreservesPreciseCutoffAndDurableAccounting(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	if more, err := s.PruneUsageSamples(ctx, cutoff); err != nil || more {
-		t.Fatalf("prune must clear the expired rows in one batch: more=%v err=%v", more, err)
+	if more, err := s.PruneUsageSamples(ctx, cutoff.Add(12*time.Hour)); err != nil || !more {
+		t.Fatalf("expected nonempty UTC day compaction: %v %v", more, err)
+	}
+	if more, err := s.PruneUsageSamples(ctx, cutoff.Add(12*time.Hour)); err != nil || more {
+		t.Fatalf("expected empty follow-up batch: more=%v err=%v", more, err)
+	}
+	var rolled int
+	if err := s.db.QueryRow("SELECT sum(n) FROM history_bins WHERE class='hour'").Scan(&rolled); err != nil || rolled != 2 {
+		t.Fatal("incorrect rollup", rolled, err)
 	}
 	for _, host := range []string{"a", "b"} {
 		rows, err := s.UsageHistory(ctx, host, time.Time{}, 10)

@@ -149,6 +149,8 @@ func (s *Store) withLock(fn func() error) error {
 	return fn()
 }
 
+const ledgerByteLimit = 16 << 20
+
 func (s *Store) load() (Ledger, error) {
 	f, err := os.Open(s.path)
 	if err != nil {
@@ -156,11 +158,11 @@ func (s *Store) load() (Ledger, error) {
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || info.Size() > 16<<20 {
+	if err != nil || info.Size() > ledgerByteLimit {
 		return Ledger{}, errors.New("ledger unavailable or too large")
 	}
 	var l Ledger
-	d := json.NewDecoder(io.LimitReader(f, 16<<20))
+	d := json.NewDecoder(io.LimitReader(f, ledgerByteLimit))
 	d.DisallowUnknownFields()
 	if err := d.Decode(&l); err != nil {
 		return Ledger{}, fmt.Errorf("invalid ledger: %w", err)
@@ -189,16 +191,19 @@ func (s *Store) load() (Ledger, error) {
 }
 
 func (s *Store) save(l Ledger) (err error) {
+	b, err := json.MarshalIndent(l, "", "  ")
+	if err != nil {
+		return err
+	}
+	if len(b) > ledgerByteLimit {
+		return errors.New("ledger too large")
+	}
 	// Any failed persistence makes the current Store refuse subsequent operations.
 	defer func() {
 		if err != nil {
 			s.poisoned = true
 		}
 	}()
-	b, err := json.MarshalIndent(l, "", "  ")
-	if err != nil {
-		return err
-	}
 	f, err := os.CreateTemp(filepath.Dir(s.path), ".capacity-ledger-*")
 	if err != nil {
 		return err
@@ -376,7 +381,7 @@ func fitsBounded(used, request, budget int64) bool {
 
 func fitsDisk(used, request, budget int64) bool {
 	if budget == 0 {
-		return true
+		budget = 1<<63 - 1 // Policy is unlimited, accounting is signed.
 	}
 	return used <= budget && request <= budget-used
 }

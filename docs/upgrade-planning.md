@@ -4,6 +4,8 @@ Open **Staged upgrade review** from management or the site rollout record. This 
 
 ## Inventory and order
 
+Physical upgrade review supports at most 16 configured hosts because every host needs evidence from one current maintenance handoff. Larger fleets must stop before planning a physical stage. Sequential handoffs cannot be combined across epochs.
+
 Use a separate cohort digest for each exact site, backend, host set, mode and topology. The management GET shows the writer build when available, schema version, authority digest, generation, readiness cutoff, charged slots and latest verified recovery digest. Inspect the full manifest under Backups. Do not assume that a declared artifact digest matches the running build.
 
 Fill each component row with current and proposed SHA-256 digests of immutable version evidence, capability lists before and after, compatibility, proof digest and irreversible flag. Use `same` for unchanged artifacts, `unknown` when evidence is missing, `mixed` only with specific old/new coexistence evidence, and `offline` for exclusive cutover. Declare records an unverified inventory even if versions are missing. A declaration cannot advance. Plan creates a separate verified baseline.

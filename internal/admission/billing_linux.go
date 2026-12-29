@@ -448,6 +448,12 @@ type billedRun struct {
 	bad     bool
 }
 
+// Completion is an outcome even if the metered interval is empty.
+func (fact guardedDirJobFact) billableOutcome(workflow string) bool {
+	job := fact.Job.Attempt
+	return !fact.StartedAt.IsZero() && !fact.CompletedAt.Before(fact.StartedAt) && job.Attempt > 0 && job.RunID > 0 && strconv.FormatInt(job.WorkflowID, 10) == workflow
+}
+
 const microsDivisor = 3600000
 
 func money(raw *big.Int, roundUp bool) (int64, error) {
@@ -578,7 +584,7 @@ func costReport(tx *sql.Tx, vs []BudgetVersion, now, period time.Time, scope str
 		}
 		execStart, execEnd := fact.StartedAt.UnixMilli(), fact.CompletedAt.UnixMilli()
 		job := fact.Job.Attempt
-		complete := !fact.StartedAt.IsZero() && execEnd > execStart && job.Attempt > 0 && job.RunID > 0 && strconv.FormatInt(job.WorkflowID, 10) == x.Workflow
+		complete := fact.billableOutcome(x.Workflow)
 		if complete && execEnd >= from && execEnd < end.UnixMilli() && execEnd <= until {
 			k := fleetHash([]any{x.Repo, job.Source, job.WorkflowID, job.RunID})
 			prev := runs[k]
