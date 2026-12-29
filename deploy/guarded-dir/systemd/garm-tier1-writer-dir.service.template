@@ -17,6 +17,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateDevices=yes
 DevicePolicy=strict
+DeviceAllow=/dev/null rw
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 ReadWritePaths=/var/lib/garm-tier1-writer
