@@ -77,6 +77,7 @@ done
 docker build -f "$work/locked.Dockerfile" --target stock-ingress -t "$ingress_tag" .
 docker build -f "$work/locked.Dockerfile" --target ci-history-init-tool -t "$history_init_tag" .
 docker build -f "$work/locked.Dockerfile" --target provider-artifact --output "type=local,dest=$work/provider" .
+bash deploy/runtime/inventory_packaged.sh "$work" "$results" "$ingress_tag" "$history_init_tag"
 
 restricted=(--rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 --cpus 1 --memory 512m --user 65532:65532)
 docker run "${restricted[@]}" capacity-ledger:qualification --help >/dev/null
