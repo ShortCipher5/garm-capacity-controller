@@ -78,6 +78,11 @@ func newWriterTestPKI(t *testing.T) *writerTestPKI {
 
 func (p *writerTestPKI) mintTLS(t *testing.T, cn string, client bool) (*tls.Config, string) {
 	t.Helper()
+	return p.mintTLSWithIPs(t, cn, client, []net.IP{net.ParseIP("127.0.0.1")})
+}
+
+func (p *writerTestPKI) mintTLSWithIPs(t *testing.T, cn string, client bool, ips []net.IP) (*tls.Config, string) {
+	t.Helper()
 	p.serial++
 	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -94,7 +99,7 @@ func (p *writerTestPKI) mintTLS(t *testing.T, cn string, client bool) (*tls.Conf
 		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{usage},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		IPAddresses:  ips,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tpl, p.caCert, &k.PublicKey, p.caKey)
 	if err != nil {

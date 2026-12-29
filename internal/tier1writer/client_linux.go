@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -21,9 +22,33 @@ import (
 // and expected active lineage ID for one role-separated caller.
 type ClientConfig struct {
 	Endpoint              string `json:"endpoint"`
+	RelayTLSServerName    string `json:"relay_tls_server_name,omitempty"`
 	ServerLeafFingerprint string `json:"server_leaf_fingerprint"`
 	ExpectedLineageID     string `json:"expected_lineage_id,omitempty"`
 	ExpectedGeneration    uint64 `json:"expected_generation,omitempty"`
+}
+
+// ValidateRelayTLSName permits a separately enrolled private TLS identity only
+// for the managed writer relay. The transport URL still pins the exact private
+// relay, and TLS verifies the separately configured name, CA and leaf. Direct
+// clients retain the original URL-hostname verification when the field is blank.
+func (cfg ClientConfig) ValidateRelayTLSName() error {
+	if cfg.RelayTLSServerName == "" {
+		return nil
+	}
+	u, err := url.Parse(cfg.Endpoint)
+	if err != nil || u.Scheme != "https" || cfg.Endpoint != "https://"+u.Host {
+		return ErrUnavailable
+	}
+	peer, err := netip.ParseAddrPort(u.Host)
+	name, nameErr := netip.ParseAddr(cfg.RelayTLSServerName)
+	if err != nil || nameErr != nil || peer.String() != u.Host || name.String() != cfg.RelayTLSServerName ||
+		!peer.Addr().Is4() || !peer.Addr().IsPrivate() || peer.Port() != 19440 ||
+		!name.Is4() || !name.IsPrivate() || name == peer.Addr() ||
+		cfg.ExpectedGeneration == 0 || !isHexLen(cfg.ExpectedLineageID, 32) || !isHexLen(cfg.ServerLeafFingerprint, 32) {
+		return ErrUnavailable
+	}
+	return nil
 }
 
 // Client is a role-separated mTLS 1.3 RPC client to the Tier 1 writer service.
@@ -39,7 +64,7 @@ type Client struct {
 // server leaf certificate fingerprint.
 func NewClient(cfg ClientConfig, tlsCfg *tls.Config) (*Client, error) {
 	u, err := url.Parse(cfg.Endpoint)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.RawQuery != "" ||
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.RawQuery != "" || cfg.ValidateRelayTLSName() != nil ||
 		len(cfg.ServerLeafFingerprint) != 64 || tlsCfg == nil || tlsCfg.InsecureSkipVerify ||
 		tlsCfg.RootCAs == nil || len(tlsCfg.Certificates) != 1 ||
 		((cfg.ExpectedGeneration != 0 || cfg.ExpectedLineageID != "") && !isHexLen(cfg.ExpectedLineageID, 32)) {
@@ -48,6 +73,7 @@ func NewClient(cfg ClientConfig, tlsCfg *tls.Config) (*Client, error) {
 	pinnedFP := cfg.ServerLeafFingerprint
 	frozen := &tls.Config{
 		RootCAs:                tlsCfg.RootCAs.Clone(),
+		ServerName:             cfg.RelayTLSServerName,
 		Certificates:           []tls.Certificate{tlsCfg.Certificates[0]},
 		MinVersion:             tls.VersionTLS13,
 		MaxVersion:             tls.VersionTLS13,

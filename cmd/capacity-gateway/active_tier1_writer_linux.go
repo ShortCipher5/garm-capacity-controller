@@ -34,6 +34,7 @@ type activeTier1WriterConfiguration struct {
 	GuardedDirIntents       map[string]string                `json:"guarded_dir_intents,omitempty"`
 	PressureAdvisory        *allocatorPressureAdvisoryConfig `json:"tier3_pressure,omitempty"`
 	Endpoint                string                           `json:"endpoint"`
+	RelayTLSServerName      string                           `json:"relay_tls_server_name,omitempty"`
 	ServerLeafFingerprint   string                           `json:"server_leaf_fingerprint"`
 	ExpectedLineageID       string                           `json:"expected_lineage_id"`
 	ExpectedQualificationID string                           `json:"expected_qualification_id"`
@@ -97,7 +98,7 @@ func validateActiveTier1WriterConfig(c configuration, provision bool) error {
 		return gatewayrpc.ErrConfiguration
 	}
 	u, err := url.Parse(w.Endpoint)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.RawQuery != "" {
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.RawQuery != "" || w.clientConfig().ValidateRelayTLSName() != nil {
 		return gatewayrpc.ErrConfiguration
 	}
 	if !isLowerHex32(w.ServerLeafFingerprint) {
@@ -137,6 +138,7 @@ func validateActiveTier1WriterConfig(c configuration, provision bool) error {
 func (w activeTier1WriterConfiguration) clientConfig() tier1writer.ClientConfig {
 	return tier1writer.ClientConfig{
 		Endpoint:              w.Endpoint,
+		RelayTLSServerName:    w.RelayTLSServerName,
 		ServerLeafFingerprint: w.ServerLeafFingerprint,
 		ExpectedLineageID:     w.ExpectedLineageID,
 		ExpectedGeneration:    w.ExpectedGeneration,
