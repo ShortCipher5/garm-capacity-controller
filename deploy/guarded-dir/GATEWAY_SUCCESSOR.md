@@ -25,14 +25,38 @@ firewall. The gateway config must **not exist** at
 controlled-restart intent, or foreign enrollment attempt may exist. Obtain a
 fresh authenticated active writer status on the independent writer host using
 `capacity-tier1-writer status -config <protected-operator-config> --pilot-observation`.
-Do not open the active v33 ledger with a dormant inspector. The exporter must
-identify both sealed DIR pool/repository/host scopes, the single group, writer
-authority, lineage, qualification, generation and audit sequence, and show all
-unresolved/charge/grant counts zero. The separate reviewer must verify the
-three actual writer TLS role leaf pins against the retained activation
-specification (gateway client, allocator client, writer server), not infer
-them from a rendered gateway config. Keep the writer paused throughout the
-sequence; no concurrent operator resume, handover or activation is authorized.
+Do not open the active v33 ledger with a dormant inspector. Collect that output **directly from the authenticated original operator RPC**
+as the independent reviewer, not via a supplied narrative or fixture. Save it
+privately as `operator-status.json`. The original writer intentionally has
+only prospective BirthScopes, so GuardedDirPools is empty before first birth;
+do not manufacture promoted Scope rows. The new native read-only tool can run
+on the original writer host without replacing/restarting the pinned writer:
+
+    capacity-ledger inspect-paused-prospective-pilot --source <original-live-v33-db> --identity-file <original-independent-identity> --writer-status-file operator-status.json > writer.json
+
+This uses a physically read-only current WAL view and requires the existing
+WAL/SHM, matching independent lineage/physical database and identity file,
+exact original activation, both prepared prospective BirthScopes, exact
+unchanged sole committed operator pause operation, no owner/promoted scopes,
+and zero native reservation/grant/dispatch/release/unknown history. The
+authenticated status is **not authenticated by the file argument**: reviewer
+must obtain it directly, correlate the actual original ledger paths/device/
+inode with site evidence, and retain chain of custody. The exporter includes
+the complete safe post-pause reconciliation suffix; the durable pause operation
+sequence is stable even if ordinary reconciliation advances the global audit
+sequence. Failed or missing complete observation is not positive live
+qualification. The reviewer must also verify the three actual writer TLS role
+leaf pins against the retained activation and installed writer (gateway
+client, allocator client, writer server), not infer them from the rendered
+gateway config.
+
+Throughout the successor effect keep the writer's original operator signing
+credentials under independent exclusive custody; no concurrent resume,
+handover, policy edit or additional operator operation is authorized. The
+reviewer must affirm control of this condition for the entire signed review
+window. The root E supervisor does not obtain or use the remote operator key;
+the explicit separately affirmed custody assertion is mandatory. If
+exclusive operator custody cannot be established, do not proceed.
 
 Prepare an independently reviewed successor image, pin its Docker image ID and
 SHA256 of the actual gateway executable. On the same daemon, precreate a
@@ -42,7 +66,23 @@ mounts, environment, namespaces and complete Docker Config/HostConfig
 original gateway container record. The supervisor does not pull images,
 create containers or copy files. No proxy, credential, owner role or private
 key is added through the successor command. The reviewer must establish the
-image build provenance and actual immutable ID before signing.
+image build provenance and actual immutable ID before signing. Docker defaults
+may change on recreate (especially hostname derived from the new ID). To
+prepare an exact **create request only**, export the original root-daemon
+container inspect into a private file, then render from the observed complete
+Config and HostConfig rather than reconstructing flags:
+
+    jq --arg candidate '<sha256:approved-image-id>'       '.[0] | .Config + {Image:$candidate,HostConfig:.HostConfig}'       original-gateway-inspect.json > candidate-create.json
+
+This preserves the explicit old Config.Hostname, inherited labels, arguments,
+environment, user, working directory and all HostConfig limits, namespace
+mode and bind paths. Review both JSONs including no auto-restart, no auto-
+remove, original read-only config mount, and no published ports. Submit the
+create request only through the independently authorized root-owned daemon
+using its local Unix socket and a distinct name (no start). Re-inspect the
+created candidate; the supervisor will compare complete Config/HostConfig
+other than Image and reject mismatches. Never fabricate an inspect response
+or remove a retained original. Names need not be reused.
 
 ## One-shot authorization
 
@@ -56,7 +96,11 @@ replace placeholders from actual independent evidence):
   `JournalLineage`, and `LineageID`.
 - In `Original.PausedWriter` supply the exact active writer
   `AuthorityID`, `QualificationID`, `GroupID`, `Generation`,
-  `AuditSequence`, `GatewayClientLeafSHA256`,
+  `PauseOperationSequence`, `LedgerDevice`, `LedgerInode`,
+  `IdentityDevice`, `IdentityInode`, `ActivationSHA256`,
+  `PauseOperationSHA256`, exact two `BirthReceiptSHA256`,
+  `RepositoryNumericIDs`, `ProviderNames`, `ProviderClientLeaves`,
+  `GatewayClientLeafSHA256`,
   `AllocatorClientLeafSHA256`, `WriterServerLeafSHA256`, and two
   `Hosts` and stock-UUID `Repositories`, in original pool slot order.
   `GatewaySuccessorSHA256`, `TransitionSHA256` and `WriterOnlyRoutes`
@@ -73,7 +117,15 @@ inventory/history, exact complete Docker definitions and candidate image ID.
 
 On the independent offline reviewer system, place the fresh writer exporter
 output in `writer.json`; independently review the exact report and the image
-artifact. Then run:
+artifact. Independently confirm exclusive operator credential custody and
+prepare a private `custody.json` explicitly stating the exact hash of
+`writer.json`, no concurrent operator writes, and the end of the custody
+window (at least fifteen minutes after writer observation):
+
+    {"WriterSHA256":"<sha256-of-exact-writer.json>","NoConcurrentWriterOperations":true,"HeldUntil":"<UTC-RFC3339-time>"}
+
+The verifier never infers this assertion from a pause status. Only the
+reviewer with actual custody authority can affirm it. Then run:
 
     signroutes gateway-successor <original-offline-reviewer-private-key> <observation.json>
 
@@ -95,7 +147,8 @@ stock/ingress peers. It reauthenticates the same stock UUID, measures the
 candidate executable, checks the retained DB inode/config/history, and writes
 an immutable completion receipt before returning the `gateway_successor_sha256`.
 The original stock and ingress share the exact same namespace and process
-identities throughout. The original gateway remains stopped; the candidate
+identities throughout. The measured stock-only firewall, bridge and address
+policy must remain byte-identical throughout both effects. The original gateway remains stopped; the candidate
 still waits for an absent configuration.
 
 If any result is unknown or a pending/ack journal is incomplete, stop.
@@ -116,8 +169,25 @@ journal, same paused-writer binding, and adds the returned
 `GatewaySuccessorSHA256`. Set the current `Relay.Config.Boundary` to the
 candidate specification, with a newly measured relay binding. No gateway
 configuration is published yet. Inspect with `inspect-enrolled-controller`;
-obtain fresh independent route evidence and active-paused writer status,
-sign with `signroutes enrolled`, and run `resume-enrolled-controller`.
+obtain fresh independent route evidence and a new native active-paused
+prospective proof combined with direct operator status, sign with
+`signroutes enrolled`, and run `resume-enrolled-controller`. For the fresh
+route evidence, use the **actual successor** enrollment observation's
+`generation` and `initial_review_sha256` fields; the old
+`inspect-current-controller-url-generation` command uses historical boundary
+semantics and is not the input for the gateway-only replacement. For example:
+
+    jq '{generation,initial_review_sha256}' successor-enrolled-observation.json > successor-route-input.json
+
+Use those exact values when independently measuring the original three route
+URLs and leaves; the offline enrolled signer extracts the same objects from
+the complete successor enrollment observation, and validates the historical
+review and fresh route evidence. It does not invent generation data.
+The active-paused writer proof must retain the same pause-operation sequence,
+activation and file identities, and its audit sequence cannot regress below the
+earlier signed successor review. Every later signed continuation repeats the
+actual status and prospective read-only proof; the enable review must also
+not regress below the committed signed recovery review.
 This only writes a recovery receipt; it does not enable pools.
 
 Existing stock-egress policy transition and signed installed-route procedure

@@ -11,9 +11,10 @@ import (
 )
 
 type pilotApproval struct {
-	Observation      enrolledObservation
-	WriterSHA256     string
-	WriterObservedAt time.Time
+	Observation         enrolledObservation
+	WriterSHA256        string
+	WriterObservedAt    time.Time
+	WriterAuditSequence int64 `json:",omitempty"`
 }
 
 func checkPilotWriter(raw []byte, o enrolledObservation, now time.Time) (pilotApproval, error) {
@@ -29,9 +30,11 @@ func checkPilotWriter(raw []byte, o enrolledObservation, now time.Time) (pilotAp
 		return pilotApproval{}, ErrBoundary
 	}
 	if o.PausedWriterSHA256 != "" || o.PausedWriterBinding != "" {
-		if !pausedWriterMatches(w, o) {
+		if !pausedWriterMatches(w, o) || w.Prospective.ObservedAt.After(now) || now.Sub(w.Prospective.ObservedAt) > 15*time.Minute {
 			return pilotApproval{}, ErrBoundary
 		}
+	} else if w.Prospective != nil {
+		return pilotApproval{}, ErrBoundary
 	} else if o.Enable {
 		if len(w.DormantPools) != 0 || st.State != "grants_paused" || !st.Activated || !st.GrantsPaused || st.Generation == 0 || st.ControllerID != o.Generation.ControllerUUID || len(st.GroupCharged) != 1 {
 			return pilotApproval{}, ErrBoundary
@@ -50,7 +53,11 @@ func checkPilotWriter(raw []byte, o enrolledObservation, now time.Time) (pilotAp
 			return pilotApproval{}, ErrBoundary
 		}
 	}
-	return pilotApproval{o, hashBytes(raw), w.ObservedAt}, nil
+	approval := pilotApproval{Observation: o, WriterSHA256: hashBytes(raw), WriterObservedAt: w.ObservedAt}
+	if w.Prospective != nil {
+		approval.WriterAuditSequence = w.Prospective.AuditSequence
+	}
+	return approval, nil
 }
 
 // SignEnrolledReview is isolated reviewer code. The reviewer receives the
@@ -84,6 +91,24 @@ func SignEnrolledReview(key ed25519.PrivateKey, report, writer []byte, evidence 
 
 func (o enrolledObservation) reviewPrefix() string { return "pilot-" + o.PlanSHA256 + "-" }
 
+// Exact historical suffix extension, not merely a larger audit number.
+// The previous bytes were committed under the original reviewer signature.
+func prospectiveAuditExtends(oldRaw, newRaw []byte) bool {
+	var old, next admission.PilotWriterObservation
+	if gatewayrpc.Decode(bytes.NewReader(oldRaw), &old) != nil || gatewayrpc.Decode(bytes.NewReader(newRaw), &next) != nil || old.Prospective == nil || next.Prospective == nil {
+		return false
+	}
+	a, b := old.Prospective, next.Prospective
+	if !a.ValidAuditSuffix() || !b.ValidAuditSuffix() || a.PauseOperationSequence != b.PauseOperationSequence || a.OpenReconciliationAtPauseSequence != b.OpenReconciliationAtPauseSequence || a.PauseOperationSHA256 != b.PauseOperationSHA256 || a.ActivationSHA256 != b.ActivationSHA256 || b.AuditSequence < a.AuditSequence || len(b.AuditSuffix) < len(a.AuditSuffix) {
+		return false
+	}
+	for i, event := range a.AuditSuffix {
+		if event != b.AuditSuffix[i] {
+			return false
+		}
+	}
+	return true
+}
 func enrolledApproval(f *bootstrapFiles, o enrolledObservation) (string, time.Time, error) {
 	var intent initialControllerURLIntent
 	if f.read("initial-controller-urls-intent.json", &intent) != nil || o.Initial != intent.ReviewSHA256 {
@@ -94,5 +119,45 @@ func enrolledApproval(f *bootstrapFiles, o enrolledObservation) (string, time.Ti
 		return "", time.Time{}, ErrBoundary
 	}
 	end, err := currentReviewDeadline(f, intent, intent.Review, o.Generation, raw, &o)
-	return hashBytes(raw), end, err
+	if err != nil {
+		return "", time.Time{}, ErrBoundary
+	}
+	if o.GatewaySuccessorSHA256 != "" {
+		var current initialCurrentControllerRouteReview
+		var prior gatewaySuccessorReview
+		var receipt gatewaySuccessorReceipt
+		if gatewayrpc.Decode(bytes.NewReader(raw), &current) != nil || current.Pilot == nil || f.read(successorPrefix+"complete.json", &receipt) != nil || receipt.digest() != o.GatewaySuccessorSHA256 {
+			return "", time.Time{}, ErrBoundary
+		}
+		before, _, e := providerFile(f.root, successorPrefix+"review.json", 1<<20, f.uid, false)
+		if e != nil || hashBytes(before) != receipt.ReviewSHA256 || gatewayrpc.Decode(bytes.NewReader(before), &prior) != nil || current.Pilot.WriterAuditSequence < prior.WriterAuditSequence {
+			return "", time.Time{}, ErrBoundary
+		}
+		oldWriter, _, e := providerFile(f.root, successorPrefix+"writer.json", 1<<20, f.uid, false)
+		newWriter, _, ne := providerFile(f.root, o.reviewPrefix()+"writer.json", 1<<20, f.uid, false)
+		if e != nil || ne != nil || hashBytes(oldWriter) != prior.WriterSHA256 || hashBytes(newWriter) != current.Pilot.WriterSHA256 || !prospectiveAuditExtends(oldWriter, newWriter) {
+			return "", time.Time{}, ErrBoundary
+		}
+		// The enable phase must not regress beyond the already signed recovery
+		// review. That historical review need not still be within its TTL;
+		// its exact digest was committed under a valid signature at recovery.
+		if o.Enable {
+			var record recoveryRecord
+			var complete recoveryCompletion
+			if f.read(o.prefix()+"-intent.json", &record) != nil || f.read(o.prefix()+"-complete.json", &complete) != nil || complete.IntentSHA256 != record.digest() {
+				return "", time.Time{}, ErrBoundary
+			}
+			old, _, e := providerFile(f.root, record.Observation.reviewPrefix()+"review.json", 1<<20, f.uid, false)
+			var priorRoute initialCurrentControllerRouteReview
+			if e != nil || hashBytes(old) != complete.ReviewSHA256 || gatewayrpc.Decode(bytes.NewReader(old), &priorRoute) != nil || priorRoute.Pilot == nil || current.Pilot.WriterAuditSequence < priorRoute.Pilot.WriterAuditSequence {
+				return "", time.Time{}, ErrBoundary
+			}
+			recoveryWriter, _, e := providerFile(f.root, record.Observation.reviewPrefix()+"writer.json", 1<<20, f.uid, false)
+			if e != nil || hashBytes(recoveryWriter) != priorRoute.Pilot.WriterSHA256 || !prospectiveAuditExtends(recoveryWriter, newWriter) {
+				return "", time.Time{}, ErrBoundary
+			}
+
+		}
+	}
+	return hashBytes(raw), end, nil
 }

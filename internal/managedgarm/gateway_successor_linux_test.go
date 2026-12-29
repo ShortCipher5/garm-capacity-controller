@@ -22,7 +22,7 @@ func successorFixture(t *testing.T) (GatewaySuccessorPlan, enrolledObservation, 
 	spec.RequireUnpublishedIngress = true
 	h := func(c string) string { return strings.Repeat(c, 64) }
 	pair := poolPair{IDs: [2]string{"11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"}, Binding: poolBinding{Repositories: [2]string{"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"}}}
-	bind := &PausedPilotWriterBinding{AuthorityID: h("a"), GatewayClientLeafSHA256: h("e"), AllocatorClientLeafSHA256: h("f"), WriterServerLeafSHA256: h("d"), QualificationID: h("b"), GroupID: "33333333-3333-4333-8333-333333333333", Generation: 1, AuditSequence: 40, Hosts: [2]string{"host-a", "host-b"}, Repositories: pair.Binding.Repositories}
+	bind := &PausedPilotWriterBinding{AuthorityID: h("a"), GatewayClientLeafSHA256: h("e"), AllocatorClientLeafSHA256: h("f"), WriterServerLeafSHA256: h("d"), QualificationID: h("b"), GroupID: "33333333-3333-4333-8333-333333333333", Generation: 1, PauseOperationSequence: 40, LedgerDevice: 1, LedgerInode: 2, IdentityDevice: 3, IdentityInode: 4, ActivationSHA256: h("1"), PauseOperationSHA256: h("2"), BirthReceiptSHA256: [2]string{h("3"), h("4")}, RepositoryNumericIDs: [2]int64{7, 8}, ProviderNames: [2]string{"provider-a", "provider-b"}, ProviderClientLeaves: [2]string{h("a"), h("b")}, Hosts: [2]string{"host-a", "host-b"}, Repositories: pair.Binding.Repositories}
 	controller := "44444444-4444-4444-8444-444444444444"
 	p := GatewaySuccessorPlan{Original: EnrolledControllerPlan{Original: PoolEnrollment{Enrollment: RepositoryEnrollment{Boundary: spec, ControllerID: controller}, Pools: []ReviewedPool{{ProviderName: "provider-a"}, {ProviderName: "provider-b"}}}, PausedWriter: bind, LineageID: h("c")}, Candidate: spec, ExecutableSHA256: h("d")}
 	p.Candidate.ControllerID = h("8")
@@ -34,10 +34,13 @@ func successorFixture(t *testing.T) (GatewaySuccessorPlan, enrolledObservation, 
 	raw, _ := json.Marshal(bind)
 	o := enrolledObservation{Generation: initialControllerURLGeneration{ControllerUUID: controller}, Pair: pair, LineageID: p.Original.LineageID, PlanSHA256: h("7"), PausedWriterSHA256: pin, PausedWriterBinding: string(raw)}
 	w := admission.PilotWriterObservation{ObservedAt: time.Now().UTC(), Status: admission.Tier1ActiveStatusReport{State: "grants_paused", Activated: true, GrantsPaused: true, Generation: 1, AuditSequence: 40, AuthorityID: bind.AuthorityID, QualificationID: bind.QualificationID, LineageID: o.LineageID, ControllerID: controller, GroupCharged: map[string]int64{bind.GroupID: 0}}}
-	var n int64
+	proof := &admission.ProspectivePilotProof{ObservedAt: w.ObservedAt.Add(time.Microsecond), LedgerDevice: bind.LedgerDevice, LedgerInode: bind.LedgerInode, IdentityDevice: bind.IdentityDevice, IdentityInode: bind.IdentityInode, ActivationSHA256: bind.ActivationSHA256, PauseOperationSHA256: bind.PauseOperationSHA256, PauseOperationSequence: bind.PauseOperationSequence, AuditSequence: 40, AuthorityID: bind.AuthorityID, LineageID: o.LineageID, ControllerID: controller, QualificationID: bind.QualificationID, Generation: bind.Generation, GatewayClientLeafSHA256: bind.GatewayClientLeafSHA256, AllocatorClientLeafSHA256: bind.AllocatorClientLeafSHA256, AuditSuffix: []admission.ProspectivePilotAudit{}}
 	for i, id := range pair.IDs {
-		w.Status.GuardedDirPools = append(w.Status.GuardedDirPools, admission.GuardedDirPoolStatus{PoolID: id, RepositoryID: bind.Repositories[i], Host: bind.Hosts[i], GroupID: bind.GroupID, StorageBackend: "dir", GroupChargedRunners: &n})
+		proof.BirthScopes = append(proof.BirthScopes, admission.ProspectivePilotScope{PoolID: id, RepositoryID: bind.Repositories[i], Host: bind.Hosts[i], GroupID: bind.GroupID, ProviderName: bind.ProviderNames[i], ProviderClientLeaf: bind.ProviderClientLeaves[i], BirthReceiptSHA256: bind.BirthReceiptSHA256[i], RepositoryNumericID: bind.RepositoryNumericIDs[i]})
 	}
+	proof.ObservedAt = w.ObservedAt
+	w.Prospective = proof
+
 	return p, o, w
 }
 func TestGatewaySuccessorOnlyChangesGatewayAndRetainsPeers(t *testing.T) {
@@ -74,8 +77,9 @@ func TestGatewaySuccessorPausedWriterAndIndependentSignature(t *testing.T) {
 	if _, e := checkPilotWriter(encode(w), o, time.Now().UTC()); e != nil {
 		t.Fatal(e)
 	}
-	for _, mutate := range []func(*admission.PilotWriterObservation){func(w *admission.PilotWriterObservation) { w.Status.GrantsPaused = false }, func(w *admission.PilotWriterObservation) { w.Status.Generation++ }, func(w *admission.PilotWriterObservation) { w.Status.AuditSequence++ }, func(w *admission.PilotWriterObservation) { w.Status.ActiveGrantCount = 1 }, func(w *admission.PilotWriterObservation) { w.Status.HeldChargeCount = 1 }, func(w *admission.PilotWriterObservation) { w.Status.GuardedDirPools[0].RepositoryID = "foreign" }, func(w *admission.PilotWriterObservation) {
-		w.Status.GuardedDirPools[0].HeldOriginals.ExecutionOrDrainHeld = 1
+	for _, mutate := range []func(*admission.PilotWriterObservation){func(w *admission.PilotWriterObservation) { w.Status.GrantsPaused = false }, func(w *admission.PilotWriterObservation) { w.Status.Generation++ }, func(w *admission.PilotWriterObservation) { w.Status.AuditSequence++ }, func(w *admission.PilotWriterObservation) { w.Status.ActiveGrantCount = 1 }, func(w *admission.PilotWriterObservation) { w.Status.HeldChargeCount = 1 }, func(w *admission.PilotWriterObservation) { w.Prospective.BirthScopes[0].RepositoryID = "foreign" }, func(w *admission.PilotWriterObservation) {
+		w.Prospective.AuditSequence = 41
+		w.Prospective.AuditSuffix = []admission.ProspectivePilotAudit{{Sequence: 41, Kind: "tier1_grants_resumed"}}
 	}, func(w *admission.PilotWriterObservation) { w.Status.GroupCharged[p.Original.PausedWriter.GroupID] = 1 }, func(w *admission.PilotWriterObservation) { w.DormantPools = o.Pair.IDs[:] }, func(w *admission.PilotWriterObservation) { w.ObservedAt = time.Now().Add(-time.Hour) }} {
 		var q admission.PilotWriterObservation
 		_ = json.Unmarshal(encode(w), &q)
@@ -84,15 +88,37 @@ func TestGatewaySuccessorPausedWriterAndIndependentSignature(t *testing.T) {
 			t.Fatal("untrusted or nonquiescent writer accepted")
 		}
 	}
+	var advanced admission.PilotWriterObservation
+	_ = json.Unmarshal(encode(w), &advanced)
+	advanced.Status.AuditSequence = 44
+	advanced.Prospective.AuditSequence = 46
+	advanced.Prospective.AuditSuffix = []admission.ProspectivePilotAudit{{Sequence: 41, Kind: "reconciliation_started"}, {Sequence: 42, Kind: admission.GuardedInventoryStockHeld}, {Sequence: 43, Kind: "reconciliation_started"}, {Sequence: 44, Kind: "guarded_inventory_host_empty", Host: "host-a"}, {Sequence: 45, Kind: "guarded_inventory_host_empty", Host: "host-b"}, {Sequence: 46, Kind: "reconciliation_completed"}}
+	if _, e := checkPilotWriter(encode(advanced), o, time.Now().UTC()); e != nil {
+		t.Fatal("benign reconciliation refused", e)
+	}
+	if !prospectiveAuditExtends(encode(w), encode(advanced)) || prospectiveAuditExtends(encode(advanced), encode(w)) {
+		t.Fatal("audit rollback accepted")
+	}
+	var alternate admission.PilotWriterObservation
+	_ = json.Unmarshal(encode(advanced), &alternate)
+	alternate.Prospective.AuditSuffix[1].Kind = admission.GuardedInventoryPhysicalHeld
+	if prospectiveAuditExtends(encode(advanced), encode(alternate)) {
+		t.Fatal("rewritten same-length reconciliation history accepted")
+	}
+
 	h := strings.Repeat("d", 64)
-	r := gatewaySuccessorObservation{Version: "managed-gateway-successor/v1", PlanSHA256: p.digest(), Original: o, Candidate: p.Candidate, CandidateDefinitionSHA256: h, OriginalDefinitionSHA256: h, FullDefinitionSHA256: h, ExecutableSHA256: h, HistoricalReceiptSHA256: h, HistoricalIntentSHA256: h}
+	r := gatewaySuccessorObservation{Version: "managed-gateway-successor/v1", PlanSHA256: p.digest(), Original: o, Candidate: p.Candidate, CandidateDefinitionSHA256: h, OriginalDefinitionSHA256: h, FullDefinitionSHA256: h, ExecutableSHA256: h, HistoricalReceiptSHA256: h, HistoricalIntentSHA256: h, StockOnlyFirewallSHA256: h}
 	pub, key, _ := ed25519.GenerateKey(rand.Reader)
-	raw, sig, e := SignGatewaySuccessorReview(key, encode(r), encode(w))
+	custody := encode(gatewaySuccessorCustody{WriterSHA256: hashBytes(encode(w)), NoConcurrentWriterOperations: true, HeldUntil: w.ObservedAt.Add(15 * time.Minute)})
+	raw, sig, e := SignGatewaySuccessorReview(key, encode(r), encode(w), custody)
 	if e != nil || !ed25519.Verify(pub, raw, sig) {
 		t.Fatal("signed report failed", e)
 	}
+	if _, _, e = SignGatewaySuccessorReview(key, encode(r), encode(w), []byte("{}")); e == nil {
+		t.Fatal("missing independent custody accepted")
+	}
 	r.Original.PausedWriterBinding = "{}"
-	if _, _, e = SignGatewaySuccessorReview(key, encode(r), encode(w)); e == nil {
+	if _, _, e = SignGatewaySuccessorReview(key, encode(r), encode(w), custody); e == nil {
 		t.Fatal("unbound writer accepted")
 	}
 }

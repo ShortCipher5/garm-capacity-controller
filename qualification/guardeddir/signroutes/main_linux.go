@@ -61,7 +61,11 @@ func run(mode, keyPath, reportPath string) error {
 		if e != nil {
 			return e
 		}
-		raw, sig, e := managedgarm.SignGatewaySuccessorReview(key, report, writer)
+		custody, e := securefiles.Read("custody.json", 4096)
+		if e != nil {
+			return e
+		}
+		raw, sig, e := managedgarm.SignGatewaySuccessorReview(key, report, writer, custody)
 		if e != nil {
 			return e
 		}

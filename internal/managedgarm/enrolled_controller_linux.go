@@ -212,6 +212,11 @@ func (p EnrolledControllerPlan) measure(ctx context.Context, s *Session, f *boot
 		if err != nil {
 			return zero, ErrBoundary
 		}
+		for i, pool := range p.Original.Pools {
+			if p.PausedWriter.RepositoryNumericIDs[i] != pool.RepositoryID || p.PausedWriter.ProviderNames[i] != pool.ProviderName || p.PausedWriter.ProviderClientLeaves[i] != stage.RoleLeafPins[pool.ProviderName+"-stock"] {
+				return zero, ErrBoundary
+			}
+		}
 		b, _ := json.Marshal(p.PausedWriter)
 		pausedBinding = string(b)
 	}
