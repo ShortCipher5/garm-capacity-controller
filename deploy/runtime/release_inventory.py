@@ -25,7 +25,9 @@ def build_inventory(binary, expected, revision, bases, version_info, embedded, w
             raise ValueError("unreviewed module replacement")
         if fields[:1] == ["dep"]:
             components["go/" + fields[1]] = " ".join(fields[2:])
-        elif fields[:1] == ["path"] and fields[1].endswith("/cmd/" + binary.name):
+        elif fields[:1] == ["path"] and (fields[1].endswith("/cmd/" + binary.name)
+                or binary.name == "writercustodian" and fields[1].endswith("/qualification/writercustodian")
+                or binary.name == "ancillary-proof" and fields[1].endswith("/ancillary-proof")):
             components["target"] = fields[1]
         elif fields[:1] == ["build"] and fields[1].startswith("CGO_ENABLED="):
             components["cgo"] = fields[1].split("=")[1]
@@ -59,22 +61,29 @@ if __name__ == "__main__":
     parser.add_argument("sha256")
     parser.add_argument("revision")
     parser.add_argument("bases", type=Path)
+    parser.add_argument("--metadata", type=Path)
     parser.add_argument("--previous", type=Path)
     args = parser.parse_args()
-    if not re.fullmatch("capacity-[a-z0-9-]+", args.binary.name):
+    if not re.fullmatch("(?:capacity|garm)-[a-z0-9-]+|writercustodian|ancillary-proof", args.binary.name):
         parser.error("expected capacity executable")
     info = subprocess.check_output(["go", "version", "-m", str(args.binary)], text=True)
     # Use the package graph of the reviewed checkout with the same build flags.
-    listing = subprocess.check_output([
+    package = "./cmd/" + args.binary.name
+    if args.binary.name == "writercustodian":
+        package = "./qualification/writercustodian"
+    listing = "" if args.binary.name == "ancillary-proof" else subprocess.check_output([
         "go", "list", "-deps", "-f",
         "{{if .Module}}{{if .Module.Main}}{{range .EmbedFiles}}{{$.Dir}}/{{.}}{{println}}{{end}}{{end}}{{end}}",
-        "./cmd/" + args.binary.name], text=True)
+        package], text=True)
     files = [Path(line).relative_to(Path.cwd()) for line in listing.splitlines() if line]
     web = None
-    if args.binary.name == "capacity-gateway":
+    if args.binary.name == "capacity-gateway" and (not args.metadata or (args.metadata / "assets").exists()):
         web = json.loads(Path("web/package-lock.json").read_text())
     report = build_inventory(args.binary, args.sha256, args.revision,
                              json.loads(args.bases.read_text()), info, files, web)
+    if args.metadata:
+        from package_components import enrich
+        enrich(report, args.binary, args.metadata)
     if args.previous:
         report["changes"] = compare(json.loads(args.previous.read_text()), report)
     print(json.dumps(report, sort_keys=True, indent=2))

@@ -27,7 +27,7 @@ concurrency:
 jobs:
   disposable-docker:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -50,6 +50,32 @@ jobs:
         env:
           GARM_ARCHIVE_FORMAT_PROBE: ${{ github.event_name == 'workflow_dispatch' && inputs.archive_format_probe == true && 'true' || 'false' }}
         run: deploy/runtime/test.sh
+      - name: Fetch the most recent published release inventory
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIN: ${{ vars.PREVIOUS_INVENTORY_SHA256 }}
+        run: |
+          set -euo pipefail
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq '[.[] | select(.draft == false and .prerelease == false)] | sort_by(.published_at) | last | .tag_name // ""')
+          if [[ -n $release && -n $PIN ]]; then
+            [[ $PIN =~ ^[0-9a-f]{64}$ ]]
+            gh release download "$release" --pattern release-inventory.json --output "$RUNNER_TEMP/prior.json"
+          elif [[ -n $PIN || ( -n $release && "${{ vars.INVENTORY_BOOTSTRAP == 'true' }}" != true ) ]]; then
+            echo "::error::Release maintainers must pin the previous inventory or explicitly approve initial collection"
+            exit 1
+          fi
+      - name: Compare release inputs and route advisory review
+        env:
+          PIN: ${{ vars.PREVIOUS_INVENTORY_SHA256 }}
+          REVIEW: ${{ vars.INVENTORY_REVIEW }}
+        run: |
+          set -euo pipefail
+          options=()
+          if [[ -n $PIN ]]; then options+=(--baseline "$RUNNER_TEMP/prior.json" --digest "$PIN"); fi
+          python3 -B deploy/runtime/release_delta.py qualification-results "${options[@]}" --decision "$REVIEW" >> "$GITHUB_STEP_SUMMARY"
+          if [[ $(jq -r .review.state qualification-results/release-delta.json) == pending ]]; then
+            echo "::warning::Release maintainers must review this delta privately before release"
+          fi
       - name: Report boundaries without uploading fixtures or credentials
         if: always()
         shell: bash
