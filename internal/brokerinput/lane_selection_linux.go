@@ -166,13 +166,14 @@ func SelectReviewedLane(view tier1writer.PlanningStateResponse, obs garmapi.Dema
 			}
 			opt.Shares[id] = pref
 		}
+		opt.Lendable = spare
 		for i := range policy.Repositories {
 			r := &policy.Repositories[i]
 			x, ok := c.Shares[r.ID]
 			if !ok {
 				continue
 			}
-			r.MaxRunners = min(r.MaxRunners, x.Normal+min(spare, x.Burst))
+			r.MaxRunners = min(r.MaxRunners, x.Normal+min(spare, x.Burst, state.BurstRemaining[r.ID]))
 			for k := range r.Pools {
 				r.Pools[k].MaxRunners = min(r.Pools[k].MaxRunners, r.MaxRunners)
 			}

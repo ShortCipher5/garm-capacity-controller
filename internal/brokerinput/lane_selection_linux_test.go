@@ -98,7 +98,7 @@ func TestProductionLaneCandidatesReserveAccordingToPriorityAndWeight(t *testing.
 			gate := make(chan struct{})
 			for _, pool := range pools {
 				pin := strings.Repeat("a", 64)
-				host := laneprovision.HostConfig{PoolScoped: true, Host: "host", LeaseEndpoint: "https://localhost", OwnerEndpoint: "https://localhost", LeaseServerKeySHA256: pin, OwnerKey: pin, StorageKey: pin, PolicyGeneration: 1, ExclusionPolicySHA256: pin, OnboardedMarker: "/marker",
+				host := laneprovision.HostConfig{PoolScoped: true, Host: "host", LeaseEndpoint: "https://127.0.0.1:1001", OwnerEndpoint: "https://localhost", LeaseServerKeySHA256: pin, OwnerKey: pin, StorageKey: pin, PolicyGeneration: 1, ExclusionPolicySHA256: pin, OnboardedMarker: "/marker",
 					Allocation: dircustody.AllocateSpec{AllocationID: pin, Controller: "controller", RepositoryID: pool.repo, GroupID: group, Host: "host", GARMPoolID: pool.id, NativeProject: "default", NativePool: "guarded", NativeServerKey: pin, NativeOrigin: pin, NativeScope: pin, DomainID: pin, PolicyDigest: pin, OwnerIncarnation: pin, OwnerScopeSHA256: pin, BackingDirectory: "/backing", BackingFileName: "alloc.img", SourceDirectory: "/mounts/source", AllocatedBytes: 1 << 20, MKFSPath: "/mkfs", MKFSSHA256: pin, LoopReservationDir: "/locks", ReservationDir: "/reservation"}}
 				cfg := laneprovision.ProductionConfig{Controller: "controller", Hosts: []laneprovision.HostConfig{host}, RepositoryIDs: map[int64]string{11: scRepoA, 12: scRepoB}, AllowedRepositories: map[string][]int64{group: {11, 12}}, AllowedWorkflows: map[string][]int64{group: {21}}}
 				effects, err := laneprovision.NewProductionEffects(cfg, writer, sourceFor(), func(context.Context, dircustody.AllocateSpec) (dircustody.AllocationResult, error) {

@@ -391,40 +391,53 @@ func replayInvestment(ctx context.Context, v admission.ForecastLedger, c Plannin
 	waits := map[string][]int64{}
 	days := map[string]bool{}
 	now := time.Time{}
-	for _, j := range jobs {
+	pending := slices.Clone(jobs)
+	for len(pending) > 0 {
 		if ctx.Err() != nil {
 			return res
 		}
-		if j.Arrival.After(now) {
-			now = j.Arrival
+		if pending[0].Arrival.After(now) {
+			now = pending[0].Arrival
 		}
-		routes := slices.Clone(j.Routes)
-		if name == "smaller" {
-			routes = append(slices.Clone(j.Smaller), routes...)
-		}
-		for _, sc := range j.Routes {
-			if extra, ok := copied[sc.PoolID]; ok {
-				routes = append(routes, extra)
+		charges := slices.Clone(v.Charges)
+		next := time.Time{}
+		live := active[:0]
+		for _, q := range active {
+			if !q.end.After(now) {
+				continue
+			}
+			live = append(live, q)
+			charges = append(charges, q.charge)
+			if next.IsZero() || q.end.Before(next) {
+				next = q.end
 			}
 		}
-		if name != "spread" && name != "smaller" {
-			sort.SliceStable(routes, func(a, b int) bool { return routes[a].PoolID == j.Pool && routes[b].PoolID != j.Pool })
-		}
-		for {
-			charges := slices.Clone(v.Charges)
-			next := time.Time{}
-			live := active[:0]
-			for _, q := range active {
-				if !q.end.After(now) {
-					continue
+		active = live
+
+		waiting := pending[:0]
+		for _, j := range pending {
+			if ctx.Err() != nil {
+				return res
+			}
+			if j.Arrival.After(now) {
+				if next.IsZero() || j.Arrival.Before(next) {
+					next = j.Arrival
 				}
-				live = append(live, q)
-				charges = append(charges, q.charge)
-				if next.IsZero() || q.end.Before(next) {
-					next = q.end
+				waiting = append(waiting, j)
+				continue
+			}
+			routes := slices.Clone(j.Routes)
+			if name == "smaller" {
+				routes = append(slices.Clone(j.Smaller), routes...)
+			}
+			for _, sc := range j.Routes {
+				if extra, ok := copied[sc.PoolID]; ok {
+					routes = append(routes, extra)
 				}
 			}
-			active = live
+			if name != "spread" && name != "smaller" {
+				sort.SliceStable(routes, func(a, b int) bool { return routes[a].PoolID == j.Pool && routes[b].PoolID != j.Pool })
+			}
 			if name == "spread" {
 				load := map[string]int{}
 				for _, q := range charges {
@@ -440,7 +453,7 @@ func replayInvestment(ctx context.Context, v admission.ForecastLedger, c Plannin
 				}
 			}
 			if chosen.PoolID == "" && !next.IsZero() {
-				now = next
+				waiting = append(waiting, j)
 				continue
 			}
 			late := false
@@ -462,6 +475,10 @@ func replayInvestment(ctx context.Context, v admission.ForecastLedger, c Plannin
 					charge admission.OutstandingCharge
 					end    time.Time
 				}{admission.OutstandingCharge{Host: chosen.Host, Pool: chosen.PoolID, Size: size}, end})
+				charges = append(charges, active[len(active)-1].charge)
+				if next.IsZero() || end.Before(next) {
+					next = end
+				}
 				res.Reserve = min(res.Reserve, max(0, slots-int64(len(active))))
 				wait := waitSeconds(start.Sub(j.Arrival))
 				repo := j.Key.Source + "/" + j.Key.Repo
@@ -474,8 +491,9 @@ func replayInvestment(ctx context.Context, v admission.ForecastLedger, c Plannin
 			if late {
 				days[j.Arrival.UTC().Format(time.DateOnly)] = true
 			}
-			break
 		}
+		pending = waiting
+		now = next
 	}
 	res.LateDays = len(days)
 	for repo, times := range waits {

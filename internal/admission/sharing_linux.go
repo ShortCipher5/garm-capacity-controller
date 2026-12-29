@@ -189,6 +189,8 @@ func validateSharing(tx *sql.Tx, p BrokerPolicy, act *Tier1ActivationSpec) error
 	return nil
 }
 
+const activeLoanCount = "SELECT count(*) FROM lane_loans WHERE borrower=? AND (returned IS NULL OR window_end>? OR started>?)"
+
 type LendingFence struct {
 	Free     map[string]bool
 	Until    time.Time
@@ -218,7 +220,7 @@ func (c *SharingPolicy) selectLoan(tx *sql.Tx, shared *sharedAdmission, policy B
 	lent := map[string]int64{}
 	var count int64
 	// Count the entire applicable window even if older than the displayed sample.
-	if len(history) > 0 && tx.QueryRow("SELECT count(*) FROM lane_loans WHERE borrower=? AND (returned IS NULL OR window_end>? OR started>?)", repo, now.Unix(), now.Unix()-c.Window).Scan(&count) != nil {
+	if len(history) > 0 && tx.QueryRow(activeLoanCount, repo, now.Unix(), now.Unix()-c.Window).Scan(&count) != nil {
 		return ErrDenied
 	}
 	if len(history) >= 767 {
