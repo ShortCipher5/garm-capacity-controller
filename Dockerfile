@@ -4,11 +4,14 @@ FROM node:22.23.4-bookworm-slim AS web-build
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --ignore-scripts
-COPY web/index.html ./
+COPY web/index.html web/vite.config.js ./
 COPY web/src ./src
 # Browser tests use the assets embedded in the observer binary.
 COPY internal/observerview/dashboard.html internal/observerview/dashboard.js /src/internal/observerview/
-RUN npm test && npm run build
+RUN npm test && RELEASE_ATTRIBUTION=/chunks.json npm run build
+
+FROM scratch AS web-attribution
+COPY --from=web-build /chunks.json /chunks.json
 
 FROM golang:1.26.11-bookworm AS go-build
 WORKDIR /src
