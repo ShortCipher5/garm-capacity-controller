@@ -154,3 +154,20 @@ func TestSizeProfileUnknownAtStartupFailsPolicy(t *testing.T) {
 		t.Fatalf("unknown size profile accepted %v", err)
 	}
 }
+
+func TestDiskBudgetBlocksUnboundedPhysicalOrphan(t *testing.T) {
+	ctx := t.Context()
+	s := sizeProfileStore(t, admission.Resources{CPU: 4000, RAM: 8192, Disk: 7680, Runners: 4})
+	if err := s.ProfileUpsert(ctx, "small", 2000, 2048, 5120); err != nil {
+		t.Fatal(err)
+	}
+	f, b := sizeProfileFacade(t, s)
+	b.instances["orphan"] = incusapi.Instance{Name: "orphan", Status: 103, CPUMillis: 2000, RAMMiB: 2048, ControllerID: "controller-a", PoolID: "pool-a"}
+	if !errors.Is(f.Reconcile(ctx, garmRows{}), ErrUnavailable) {
+		t.Fatal("unbounded disk accepted")
+	}
+	st, err := s.Snapshot(ctx)
+	if err != nil || st.Ready {
+		t.Fatal("barrier lost", err)
+	}
+}

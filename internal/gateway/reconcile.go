@@ -122,6 +122,12 @@ func (f *Facade) Reconcile(ctx context.Context, garm GarmSource) error {
 			if err != nil {
 				return ErrUnavailable
 			}
+			// Without a matching reservation the listed instance has no trusted
+			// disk limit. A current pool profile cannot bound an older orphan.
+			cfg := state.Config
+			if _, ok := state.Reservations[req.Key]; !ok && (cfg.Global.Disk > 0 || cfg.Hosts[host].Budget.Disk > 0 || cfg.Pools[instance.PoolID].Budget.Disk > 0) {
+				return ErrUnavailable
+			}
 			hostNames[instance.Name] = true
 			physicalNames[instance.Name] = true
 			delete(preparations, [2]string{host, instance.Name})

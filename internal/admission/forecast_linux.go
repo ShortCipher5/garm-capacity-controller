@@ -9,17 +9,18 @@ import (
 // ForecastLedger is detached reporting input. No simulated completion or
 // estimated preparation is written back to the source ledger.
 type ForecastLedger struct {
-	Head         int64
-	At           time.Time
-	Config       Config
-	Policy       BrokerPolicy
-	Scopes       FleetScopes
-	Profiles     map[string]BrokerPoolProfile
-	Fair         map[string]FairStatus
-	Charges      []OutstandingCharge
-	Concurrent   bool
-	Ready        bool
-	Preparations map[string][]time.Duration
+	Head           int64
+	At             time.Time
+	Config         Config
+	Policy         BrokerPolicy
+	Scopes         FleetScopes
+	Profiles       map[string]BrokerPoolProfile
+	Fair           map[string]FairStatus
+	Charges        []OutstandingCharge
+	Concurrent     bool
+	InventoryReady bool
+	Ready          bool
+	Preparations   map[string][]time.Duration
 }
 
 func (s *SQLiteStore) ReadForecastLedger(ctx context.Context) (ForecastLedger, error) {
@@ -77,7 +78,7 @@ func (s *SQLiteStore) forecastLedgerTx(ctx context.Context, tx *sql.Tx, v *Forec
 	if v.Charges, err = outstandingRows(tx, &view); err != nil {
 		return err
 	}
-	v.Ready = v.Ready && sqliteObservationsFresh(v.Config, v.At) && hold == "" && !auth.GrantsPaused && view.UnmatchedLanes == 0
+	v.setReadiness(v.Ready, hold, view.UnmatchedLanes != 0, auth.GrantsPaused)
 	v.Preparations = map[string][]time.Duration{}
 	exists, err := prepCatalog.check(tx, false)
 	if err != nil || !exists {
@@ -193,4 +194,9 @@ func (s *SQLiteStore) ForecastCurrent(ctx context.Context, head int64) bool {
 		return tx.QueryRowContext(ctx, "SELECT coalesce(max(sequence),0) FROM audit").Scan(&current)
 	})
 	return err == nil && current == head
+}
+
+func (v *ForecastLedger) setReadiness(complete bool, hold string, unmatched, paused bool) {
+	v.InventoryReady = complete && sqliteObservationsFresh(v.Config, v.At) && hold == "" && !unmatched
+	v.Ready = v.InventoryReady && !paused
 }
