@@ -28,12 +28,15 @@ import (
 )
 
 type inventoryRoute struct {
-	OwnerJournal string                      `json:"owner_journal"`
-	OwnerPublic  string                      `json:"owner_public_key"`
-	Custody      fenceConfig                 `json:"custody_status"`
-	BirthConfig  string                      `json:"birth_config"`
-	Source       dircustody.GenerationSource `json:"generation_source"`
-	LXCVersion   string                      `json:"lxc_version"`
+	OwnerJournal string `json:"owner_journal"`
+	OwnerPublic  string `json:"owner_public_key"`
+
+	CustodyPrivateAddress string `json:"custody_private_address,omitempty"`
+
+	Custody     fenceConfig                 `json:"custody_status"`
+	BirthConfig string                      `json:"birth_config"`
+	Source      dircustody.GenerationSource `json:"generation_source"`
+	LXCVersion  string                      `json:"lxc_version"`
 }
 type inventoryConfig struct {
 	Enabled    bool                                 `json:"enable_inventory"`
@@ -144,7 +147,7 @@ func runInventory(ctx context.Context, mode, path string) error {
 		if err != nil {
 			return err
 		}
-		custodian, err := dircustody.NewClient(route.Custody.Endpoint, route.Custody.Pin, ct)
+		custodian, err := dircustody.NewCommissionedClient(route.Custody.Endpoint, route.CustodyPrivateAddress, route.Custody.Pin, ct)
 		if err != nil {
 			return err
 		}

@@ -27,7 +27,7 @@ const RouteGuardedDirLaneAttach = "/v1/tier1/dir/lane-attach"
 // per-host onboarding template (which holds the non-serializable enrollment
 // parts: client identities, pool observer, commissioning policy) and the
 // next exact allocation. Allocation-scoped pins ride in Route; endpoints are
-// loopback custodian owner/reader addresses with pinned server keys.
+// commissioned custodian and owner addresses with pinned server keys.
 type GuardedDirLaneAttachRequest struct {
 	MutationHeader
 	RequestKey string `json:"request_key"`
@@ -39,7 +39,7 @@ type GuardedDirLaneAttachRequest struct {
 	LeaseEndpoint        string `json:"lease_endpoint"`
 	LeaseServerKeySHA256 string `json:"lease_server_key_sha256"`
 	// ReaderEndpoint overrides the template reader endpoint when the host
-	// serves reads on a separate loopback address.
+	// serves reads on a separate address already pinned by the template.
 	ReaderEndpoint string `json:"reader_endpoint,omitempty"`
 	// OwnerEndpoint is the native owner epoch service for this allocation.
 	OwnerEndpoint string `json:"owner_endpoint"`

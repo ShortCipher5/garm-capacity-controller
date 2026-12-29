@@ -20,8 +20,12 @@ LSM enforcement, pinned BPF cgroup device filter, mount namespace and
 capability bounding-set checks) and prints clear hold reasons without mutating
 host state or starting a listener.
 
-`serve` binds a literal loopback HTTPS address with separate pinned owner,
-reader and storage-anchor TLS roles:
+`serve` binds a literal loopback HTTPS address by default. A separately
+reviewed private peer may explicitly specify an identical canonical RFC1918
+IPv4 address and port in `listen` and `commissioned_private_address`; the
+server certificate must cover that exact IP. See the
+[fixed-media commissioning recipe](../../deploy/guarded-dir/FIXED_MEDIA.md#explicit-private-custody-route).
+All modes retain separate pinned owner, reader and storage-anchor TLS roles:
 
 - **Default (without `--allow-experimental-dir-platform-custody`)**: serves
   retained evidence only (`/v1/receipt`, `/v1/recover`, `/v1/checkpoint`). New
