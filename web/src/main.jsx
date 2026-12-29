@@ -1,3 +1,4 @@
+import { startOperatorSession } from "./operator-session.js";
 import React, { useEffect, useRef, useState, useCallback } from "react";
 import { createRoot } from "react-dom/client";
 import { ReadSession, SessionEnded } from "./client.js";
@@ -281,7 +282,7 @@ export function App() {
     </div>
   );
 }
-if (typeof document !== "undefined") {
+function renderConsole() {
   const root=createRoot(document.getElementById("root"));
   if(window.location.hash==="#diagnostics"){
     const Diagnostics=React.lazy(()=>import("./diagnostics.jsx"));
@@ -344,4 +345,11 @@ if (typeof document !== "undefined") {
     const Team=React.lazy(()=>import("./team.jsx"));
     root.render(<RouteError><React.Suspense fallback="Opening team access…"><Team/></React.Suspense></RouteError>);
   }else root.render(<App />);
+}
+
+
+if (typeof document !== "undefined") {
+  void startOperatorSession(renderConsole).catch(() => {
+    document.getElementById("root").textContent = "Unable to verify operator access. Reload to retry.";
+  });
 }

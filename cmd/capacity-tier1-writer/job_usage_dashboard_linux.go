@@ -20,10 +20,11 @@ import (
 )
 
 type writerJobUsageDashboardConfig struct {
-	Listen string               `json:"listen"`
-	Token  string               `json:"token_file"`
-	Assets string               `json:"assets"`
-	TLS    securefiles.TLSFiles `json:"tls"`
+	OperatorSessions *adminview.OperatorSessions `json:"operator_sessions,omitempty"`
+	Listen           string                      `json:"listen"`
+	Token            string                      `json:"token_file"`
+	Assets           string                      `json:"assets"`
+	TLS              securefiles.TLSFiles        `json:"tls"`
 }
 
 func (c writerJobUsageDashboardConfig) valid() bool {
@@ -82,6 +83,12 @@ func startWriterDashboard(cfg writerJobUsageDashboardConfig, store *admission.SQ
 		listenerTLS.ClientCAs = operatorRoots
 		listenerTLS.ClientAuth = tls.VerifyClientCertIfGiven
 	}
+	if err := cfg.OperatorSessions.Configure(listenerTLS); err != nil {
+		_ = listener.Close()
+		_ = assets.Close()
+		return nil, errConfig
+	}
+	guarded = cfg.OperatorSessions.Wrap(guarded)
 	server := &http.Server{
 		Handler:           guarded,
 		TLSConfig:         listenerTLS,

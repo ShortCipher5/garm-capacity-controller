@@ -120,7 +120,7 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 	}
 	credentials, err := securefiles.LoadTLS(config.TLS)
 	if err == nil {
-		err = config.OperatorSessions.configure(credentials)
+		err = config.OperatorSessions.Configure(credentials)
 	}
 	if err != nil {
 		return nil, noop, err
@@ -574,5 +574,5 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 		cleanup = func() { stop(); old() }
 	}
 	handler.Audit = func(event string) { log.Print(event) }
-	return &http.Server{Addr: config.Listen, Handler: config.OperatorSessions.wrap(handler), TLSConfig: credentials, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10, ErrorLog: log.New(redactedConnectionLog{}, "", 0)}, cleanup, nil
+	return &http.Server{Addr: config.Listen, Handler: config.OperatorSessions.Wrap(handler), TLSConfig: credentials, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10, ErrorLog: log.New(redactedConnectionLog{}, "", 0)}, cleanup, nil
 }
