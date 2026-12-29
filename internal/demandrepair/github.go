@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -282,6 +283,20 @@ func (c *GitHubClient) QueuedWorkflowDefinitionID(ctx context.Context, garmRepoI
 	return c.workflowDefinitionID(ctx, garmRepoID, jobID, repositoryNumericID)
 }
 
+type runObservationKey struct{}
+type observedRun struct {
+	client          *GitHubClient
+	scope           string
+	repository, run int64
+}
+
+// WithQueuedRunObservation scopes parent-run lookups to a single bounded
+// queue observation. Never share a result across clients or observations.
+// Every job is still read independently to check identity and queue status.
+func WithQueuedRunObservation(ctx context.Context) context.Context {
+	return context.WithValue(ctx, runObservationKey{}, new(sync.Map))
+}
+
 func (c *GitHubClient) workflowDefinitionID(ctx context.Context, garmRepoID string, jobID, expectedRepository int64) (int64, error) {
 	repo, ok := c.scope[garmRepoID]
 	if !ok || jobID <= 0 {
@@ -300,6 +315,13 @@ func (c *GitHubClient) workflowDefinitionID(ctx context.Context, garmRepoID stri
 	if expectedRepository > 0 && job.Status != "queued" {
 		return 0, nil
 	}
+	cache, _ := ctx.Value(runObservationKey{}).(*sync.Map)
+	key := observedRun{c, garmRepoID, expectedRepository, job.RunID}
+	if cache != nil && expectedRepository > 0 {
+		if workflow, ok := cache.Load(key); ok {
+			return workflow.(int64), nil
+		}
+	}
 	var run struct {
 		ID         int64 `json:"id"`
 		WorkflowID int64 `json:"workflow_id"`
@@ -313,6 +335,9 @@ func (c *GitHubClient) workflowDefinitionID(ctx context.Context, garmRepoID stri
 	}
 	if run.ID != job.RunID || run.WorkflowID <= 0 || expectedRepository > 0 && run.Repository.ID != expectedRepository {
 		return 0, ErrObservation
+	}
+	if cache != nil && expectedRepository > 0 {
+		cache.Store(key, run.WorkflowID)
 	}
 	return run.WorkflowID, nil
 }

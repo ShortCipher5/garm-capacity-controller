@@ -12,6 +12,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/capacitybroker"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
@@ -68,12 +69,23 @@ func (s GarmDemandSource) Queued(ctx context.Context) ([]DemandItem, error) {
 	if s.Demand == nil || s.GroupID == "" || len(s.NumericByGarmRepo) == 0 || s.Definitions == nil {
 		return nil, ErrHeld
 	}
+	started := time.Now()
 	obs, err := s.Demand.Observe(ctx)
 	if err != nil {
 		return nil, HoldError{Class: "authority_unavailable", Err: err}
 	}
+	// The stock planner caps freshness at one minute from collection
+	// start. Keep the rate-gated client serial and reuse only parent runs.
+	if !obs.StartedAt.IsZero() && obs.StartedAt.Before(started) {
+		started = obs.StartedAt
+	}
+	deadline := started.Add(time.Minute)
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	ctx = demandrepair.WithQueuedRunObservation(ctx)
+	expired := func() bool { return ctx.Err() != nil || !time.Now().Before(deadline) }
+	timeout := HoldError{Class: "workflow_lookup_deadline", Err: context.DeadlineExceeded}
 	var out []DemandItem
-	var lookupError error
 	for _, job := range obs.Jobs {
 		if job.Locked || len(job.CandidatePoolIDs) == 0 {
 			continue
@@ -82,10 +94,15 @@ func (s GarmDemandSource) Queued(ctx context.Context) ([]DemandItem, error) {
 		if !ok {
 			continue // not a rollout-approved repository
 		}
+		if expired() {
+			return nil, timeout
+		}
 		definitionID, err := s.Definitions(ctx, job.RepositoryID, job.WorkflowJobID)
+		if expired() {
+			return nil, timeout
+		}
 		if err != nil {
-			lookupError = err
-			continue
+			return nil, HoldError{Class: "workflow_lookup_unavailable", Err: err}
 		}
 		if definitionID <= 0 {
 			continue // workflow definition unresolvable: not admissible
@@ -98,8 +115,8 @@ func (s GarmDemandSource) Queued(ctx context.Context) ([]DemandItem, error) {
 			CandidatePoolIDs:     job.CandidatePoolIDs,
 		})
 	}
-	if len(out) == 0 && lookupError != nil {
-		return nil, HoldError{Class: "workflow_lookup_unavailable", Err: lookupError}
+	if expired() {
+		return nil, timeout
 	}
 	if s.Select != nil && len(out) > 0 {
 		view, err := s.Planning.ReadPlanningState(ctx)
@@ -118,6 +135,9 @@ func (s GarmDemandSource) Queued(ctx context.Context) ([]DemandItem, error) {
 			definitions[id] = item.WorkflowDefinitionID
 		}
 		plan, until, err := s.Select(view, obs, definitions, time.Now().UTC())
+		if expired() {
+			return nil, timeout
+		}
 		if err != nil {
 			return nil, HoldError{Class: "authority_unavailable", Err: err}
 		}

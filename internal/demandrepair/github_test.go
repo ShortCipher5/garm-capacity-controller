@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -311,5 +313,35 @@ func TestLaneDemandRequiresQueuedJobAndNumericRepository(t *testing.T) {
 		if (err != nil) != test.failed || id != test.want {
 			t.Fatalf("%s repository %d: got %d, %v", test.status, test.numeric, id, err)
 		}
+	}
+}
+
+func TestRunReuseOnlyWithinObservation(t *testing.T) {
+	var jobs, runs atomic.Int32
+	c := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/owner/repo/actions/jobs/71", "/repos/owner/repo/actions/jobs/72":
+			jobs.Add(1)
+			fmt.Fprintf(w, `{"id":%s,"run_id":8,"status":"queued","labels":[]}`, path.Base(r.URL.Path))
+		case "/repos/owner/repo/actions/runs/8":
+			runs.Add(1)
+			fmt.Fprint(w, `{"id":8,"workflow_id":77,"repository":{"id":101}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	for range 2 {
+		ctx := WithQueuedRunObservation(t.Context())
+		for _, id := range []int64{71, 72} {
+			if workflow, e := c.QueuedWorkflowDefinitionID(ctx, repo.GarmID, id, 101); e != nil || workflow != 77 {
+				t.Fatal(workflow, e)
+			}
+		}
+		if _, e := c.QueuedWorkflowDefinitionID(ctx, repo.GarmID, 72, 102); e == nil {
+			t.Fatal("reused parent across repository change")
+		}
+	}
+	if jobs.Load() != 6 || runs.Load() != 4 {
+		t.Fatal(jobs.Load(), runs.Load())
 	}
 }

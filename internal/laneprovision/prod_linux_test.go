@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
@@ -1064,5 +1065,64 @@ func TestProductionConfigCommissionedCustodyRoute(t *testing.T) {
 	h.ReaderEndpoint = h.LeaseEndpoint
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSiblingSealPreservesLaneHold(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		root := laneRoot(t)
+		cfg := prodTestConfig(root, "host", "host")
+		for i := range cfg.Hosts {
+			cfg.Hosts[i].PoolScoped = true
+		}
+		p, err := NewProvisioner(root, newFakeEffects(), 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := cfg.Hosts[0].key(cfg.Controller, cfg.Hosts[0].Allocation.GroupID)
+		second := cfg.Hosts[1].key(cfg.Controller, cfg.Hosts[1].Allocation.GroupID)
+		first.Epoch, second.Epoch = 1, 1
+		if _, err = p.Drive(t.Context(), second); err != nil {
+			t.Fatal(err)
+		}
+		released := []LaneKey{first, second}
+		if reverse {
+			released[0], released[1] = released[1], released[0]
+		}
+		report, e := p.DriveDemand(t.Context(), cfg, &fakeDemand{released: released})
+		if e != nil || len(report.LaneHolds) != 1 || report.LaneHolds[0] != (LaneHold{first, "seal_failed"}) || report.Holds["host"] != "seal_failed" {
+			t.Fatal(report, e)
+		}
+	}
+}
+
+type stockObservation struct{ garmapi.DemandObservation }
+
+func (s stockObservation) Observe(context.Context) (garmapi.DemandObservation, error) {
+	return s.DemandObservation, nil
+}
+func TestExpiredOrIncompleteObservationCannotProducePartialDemand(t *testing.T) {
+	obs := stockObservation{garmapi.DemandObservation{StartedAt: time.Now().Add(-2 * time.Minute), Jobs: []garmapi.QueuedJob{
+		{RepositoryID: "repo", WorkflowJobID: 1, CandidatePoolIDs: []string{"p"}},
+		{RepositoryID: "repo", WorkflowJobID: 2, CandidatePoolIDs: []string{"p"}},
+	}}}
+	calls := 0
+	source := GarmDemandSource{GroupID: "g", Demand: obs, NumericByGarmRepo: map[string]int64{"repo": 1}, Definitions: func(ctx context.Context, repo string, id int64) (int64, error) {
+		calls++
+		if _, ok := ctx.Deadline(); !ok {
+			t.Fatal("no observation deadline")
+		}
+		if id == 2 {
+			return 0, ErrHeld
+		}
+		return 99, nil
+	}}
+	if jobs, e := source.Queued(t.Context()); len(jobs) != 0 || Classify(e) != "workflow_lookup_deadline" || calls != 0 {
+		t.Fatal(jobs, e, calls)
+	}
+	obs.StartedAt = time.Now()
+	source.Demand = obs
+	if jobs, e := source.Queued(t.Context()); len(jobs) != 0 || Classify(e) != "workflow_lookup_unavailable" || calls != 2 {
+		t.Fatal(jobs, e, calls)
 	}
 }

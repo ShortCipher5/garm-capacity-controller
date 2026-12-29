@@ -633,10 +633,10 @@ func (p *Provisioner) DriveDemand(ctx context.Context, cfg ProductionConfig, dem
 	}
 	for _, key := range released {
 		if err := p.Seal(ctx, key); err != nil {
-			report.Holds[key.Host] = "seal_failed"
+			report.hold(key, "seal_failed")
 			continue
 		}
-		delete(report.Holds, key.Host)
+
 	}
 	queued, err := demand.Queued(ctx)
 	if errors.Is(err, capacitybroker.ErrSnapshot) {
@@ -644,9 +644,13 @@ func (p *Provisioner) DriveDemand(ctx context.Context, cfg ProductionConfig, dem
 		// reconciliation. Hold new work and recover any journalled operation.
 		queued = nil
 		for _, host := range cfg.Hosts {
-			report.Holds[host.Host] = "planning_snapshot_unavailable"
+			report.hold(host.key(cfg.Controller, host.Allocation.GroupID), "planning_snapshot_unavailable")
 		}
 	} else if err != nil {
+		var hold HoldError
+		if errors.As(err, &hold) {
+			return report, err
+		}
 		return report, HoldError{Class: "authority_unavailable", Err: err}
 	}
 	groups := []string{}
@@ -679,7 +683,7 @@ func (p *Provisioner) DriveDemand(ctx context.Context, cfg ProductionConfig, dem
 			key := host.key(cfg.Controller, group)
 			cur, err := p.LaneStatus(key)
 			if err != nil {
-				report.Holds[host.Host] = Classify(err)
+				report.hold(key, Classify(err))
 				continue
 			}
 			occupied := false
@@ -693,7 +697,8 @@ func (p *Provisioner) DriveDemand(ctx context.Context, cfg ProductionConfig, dem
 				// the writer's placement/charge domain; new demand waits
 				// for its verified release and seal rather than displacing
 				// it or binding a second host.
-				report.Holds[host.Host] = "lane_occupied"
+				key = cur.Key
+				report.hold(key, "lane_occupied")
 				occupied = true
 			default:
 				// A held lane resumes the SAME operation when its
@@ -709,7 +714,7 @@ func (p *Provisioner) DriveDemand(ctx context.Context, cfg ProductionConfig, dem
 						if item.WaitOnly && effects.admits(cur.Key, host, item) {
 							item.BackingBytes = host.Allocation.AllocatedBytes
 							if _, err := effects.Reserve(ctx, cur.Key, cur.Key.id(), item); err != nil {
-								report.Holds[host.Host] = Classify(err)
+								report.hold(key, Classify(err))
 							}
 							break
 						}
@@ -735,13 +740,17 @@ func (p *Provisioner) DriveDemand(ctx context.Context, cfg ProductionConfig, dem
 				if reason == "" {
 					reason = Classify(err)
 				}
-				report.Holds[host.Host] = reason
+				report.hold(key, reason)
 				if reason == "retry_budget_exhausted" {
 					report.Exhausted = append(report.Exhausted, RetryDiagnostic{
 						LaneID: key.id(), Host: key.Host, Epoch: key.Epoch, Phase: st.HoldPhase,
 						Attempts: st.Attempts[st.HoldPhase], Failure: st.LastEffectFailure,
 					})
 				}
+				continue
+			}
+			if !st.terminalReady() {
+				report.hold(key, "invalid_checkpoint")
 				continue
 			}
 			report.Ready = &key
@@ -772,7 +781,29 @@ type RetryDiagnostic struct {
 type DriveReport struct {
 	Ready     *LaneKey
 	Holds     map[string]string
+	LaneHolds []LaneHold        `json:",omitempty"`
 	Exhausted []RetryDiagnostic `json:",omitempty"`
+}
+
+// LaneHold records the exact epoch when known. Pre-selection holds
+// identify the pool and host before any epoch has been read.
+type LaneHold struct {
+	Key    LaneKey
+	Reason string
+}
+
+func (r *DriveReport) hold(key LaneKey, reason string) {
+	for _, h := range r.LaneHolds {
+		if h.Key == key && h.Reason == reason {
+			return
+		}
+	}
+	r.LaneHolds = append(r.LaneHolds, LaneHold{key, reason})
+	// Preserve a deterministic host summary for existing consumers.
+	old := r.Holds[key.Host]
+	if old == "" || reason == "seal_failed" || old != "seal_failed" && reason < old {
+		r.Holds[key.Host] = reason
+	}
 }
 
 // DemandFileSource is the production DemandSource seam: the operator's
