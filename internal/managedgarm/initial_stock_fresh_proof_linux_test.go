@@ -16,7 +16,7 @@ func TestInitialFreshStockCountsReadOnlyConsistentSnapshotIncludingWAL(t *testin
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec("CREATE TABLE controller_infos(controller_id TEXT,metadata_url TEXT,callback_url TEXT,webhook_base_url TEXT,agent_url TEXT,ca_cert_bundle BLOB,allow_insecure_garm_agent BOOLEAN,sync_garm_agent_tools BOOLEAN,id TEXT,created_at TEXT,deleted_at TEXT,garm_agent_releases_url TEXT,garm_agent_version TEXT,minimum_job_age_backoff INTEGER,cached_garm_agent_releases BLOB,cached_garm_agent_release_fetched_at TEXT); INSERT INTO controller_infos(controller_id,id,created_at,garm_agent_releases_url,minimum_job_age_backoff) VALUES(?,'11111111-1111-4111-8111-111111111111','2026-12-27T00:00:00Z','https://api.github.com/repos/cloudbase/garm-agent/releases',30)", controller); err != nil {
+	if _, err := db.Exec("CREATE TABLE controller_infos(controller_id TEXT,metadata_url TEXT,callback_url TEXT,webhook_base_url TEXT,agent_url TEXT,ca_cert_bundle BLOB,allow_insecure_garm_agent BOOLEAN,sync_garm_agent_tools BOOLEAN,id TEXT,created_at TEXT,deleted_at TEXT,garm_agent_releases_url TEXT,garm_agent_version TEXT,minimum_job_age_backoff INTEGER,cached_garm_agent_releases BLOB,cached_garm_agent_release_fetched_at TEXT); INSERT INTO controller_infos(controller_id,id,created_at,garm_agent_releases_url,minimum_job_age_backoff) VALUES(?,'11111111-1111-4111-8111-111111111111','2020-01-01T00:00:00Z','https://api.github.com/repos/cloudbase/garm-agent/releases',30)", controller); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range initialFreshStockTables {
@@ -59,7 +59,48 @@ func TestInitialFreshStockCountsReadOnlyConsistentSnapshotIncludingWAL(t *testin
 		t.Fatal(err)
 	}
 	enrolled := map[string]int64{"repositories": 2, "pools": 2, "github_credentials": 1}
-	if _, _, _, err := readStockCounts(context.Background(), path, controller, enrolled); err != nil {
+	_, _, original, err := readStockCounts(context.Background(), path, controller, enrolled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheTime := "2020-01-02 00:00:00.066380925+00:00"
+	if _, err := db.Exec("UPDATE controller_infos SET cached_garm_agent_releases=?,cached_garm_agent_release_fetched_at=?", []byte(testEnrolledStockCache), cacheTime); err != nil {
+		t.Fatal(err)
+	}
+	_, _, normalized, err := readStockCounts(context.Background(), path, controller, enrolled)
+	if err != nil || normalized != original || !normalized.freshDefaults() {
+		t.Fatal("valid enrolled cache did not preserve historical invariant", err)
+	}
+	// Prove normalization never writes the returned cache back to the database.
+	var stored []byte
+	var fetched string
+	if err := db.QueryRow("SELECT cached_garm_agent_releases,CAST(cached_garm_agent_release_fetched_at AS TEXT) FROM controller_infos").Scan(&stored, &fetched); err != nil || string(stored) != testEnrolledStockCache || fetched != cacheTime {
+		t.Fatal("cache was modified", err)
+	}
+	// The native refresh stores a BLOB, not a text coercion.
+	if _, err := db.Exec("UPDATE controller_infos SET cached_garm_agent_releases=CAST(? AS TEXT)", testEnrolledStockCache); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := readStockCounts(context.Background(), path, controller, enrolled); err == nil {
+		t.Fatal("non-native cache storage class accepted")
+	}
+	if _, err := db.Exec("UPDATE controller_infos SET cached_garm_agent_releases=?", []byte(testEnrolledStockCache)); err != nil {
+		t.Fatal(err)
+	}
+	// Even with a valid cache the successor cannot waive unrelated invariants.
+	if _, err := db.Exec("UPDATE controller_infos SET minimum_job_age_backoff=31"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := readStockCounts(context.Background(), path, controller, enrolled); err == nil {
+		t.Fatal("unrelated controller defaults drift accepted with cache")
+	}
+	if _, err := db.Exec("UPDATE controller_infos SET minimum_job_age_backoff=30,cached_garm_agent_releases=zeroblob(?)", maxEnrolledStockReleaseCacheBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := readStockCounts(context.Background(), path, controller, enrolled); err == nil {
+		t.Fatal("oversized release cache accepted")
+	}
+	if _, err := db.Exec("UPDATE controller_infos SET cached_garm_agent_releases=?", []byte(testEnrolledStockCache)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec("INSERT INTO workflow_jobs VALUES(1)"); err != nil {
@@ -71,7 +112,13 @@ func TestInitialFreshStockCountsReadOnlyConsistentSnapshotIncludingWAL(t *testin
 	if _, err := db.Exec("DELETE FROM workflow_jobs; DELETE FROM pools; DELETE FROM repositories"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec("DELETE FROM github_credentials; DROP TABLE scale_set_jobs"); err != nil {
+	if _, err := db.Exec("DELETE FROM github_credentials"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := readInitialFreshStockCounts(context.Background(), path, controller); err == nil {
+		t.Fatal("initial fresh qualification accepted autonomous cache")
+	}
+	if _, err := db.Exec("UPDATE controller_infos SET cached_garm_agent_releases=NULL,cached_garm_agent_release_fetched_at=NULL; DROP TABLE scale_set_jobs"); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, err := readInitialFreshStockCounts(context.Background(), path, controller); err == nil {
