@@ -316,7 +316,7 @@ function renderPressureHistoryControl(observed, token, generation) {
     try {
       const response = await fetch("/admin/api/v1/observer/host-pressure-history?host=" + host, {
         headers: { Authorization: "Bearer " + token },
-        cache: "no-store", redirect: "error", credentials: "omit", signal: request.signal,
+        cache: "no-store", redirect: "error", credentials: "omit", signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
       });
       if (response.status === 401 && current()) {
         invalidateDashboardAuthorization("Dashboard token was not accepted.");
@@ -370,7 +370,11 @@ function renderPressureHistoryControl(observed, token, generation) {
   historyPanel = section;
 }
 
+let refreshRequest;
 function invalidateDashboardAuthorization(message) {
+  refreshRequest?.abort();
+  refreshRequest = undefined;
+  byID("refresh").disabled = false;
   ++authorizationGeneration;
   clearMeasurementTimers();
   clearPressureHistory();
@@ -398,6 +402,7 @@ byID("refresh").addEventListener("click", async () => {
   clearMeasurementTimers();
   clearPressureHistory();
   clearHostPressure();
+  const request = refreshRequest = new AbortController();
   byID("refresh").disabled = true;
   byID("snapshot").hidden = true;
   byID("status").textContent = "Loading current observations…";
@@ -418,6 +423,7 @@ byID("refresh").addEventListener("click", async () => {
       return clockFault ? Infinity : Math.max(ticks, wall);
     };
     const result = await fetch("/admin/api/v1/observer", {
+      signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
       headers: { Authorization: `Bearer ${token}` },
       cache: "no-store",
       redirect: "error",
@@ -541,6 +547,9 @@ byID("refresh").addEventListener("click", async () => {
     clearPressureHistory();
     byID("status").textContent = error instanceof Error ? error.message : "Observation is unavailable.";
   } finally {
-    byID("refresh").disabled = false;
+    if (refreshRequest === request) {
+      refreshRequest = undefined;
+      byID("refresh").disabled = false;
+    }
   }
 });

@@ -1,3 +1,4 @@
+import {writeScope,uncertainWrite} from "./write-recovery.js";
 import {Find} from "./find.jsx";
 import {TeamWaiting} from "./diagnosis.jsx";
 import Requests from "./requests.jsx";
@@ -51,7 +52,9 @@ export default function Team(){
   const token=useRef(null), pending=useRef(null);
   const [retry,remember]=useState(null);
   const [v,show]=useState(null),[draft,stage]=useState(null),[msg,status]=useState(""),[busy,setBusy]=useState(false);
+  const scope=useRef(""), uncertain=useRef(null);
   function reset(){
+    scope.current="";
     pending.current?.abort();remember(null);stage(null);show(null);setBusy(false);status("");
   }
   useEffect(()=>{
@@ -70,19 +73,22 @@ export default function Team(){
     setBusy(true);status("");
     try{
       const cap=!body&&await discover(token.current.value,c.signal,"team");
+      if(body?.review)uncertain.current={operation:body.operation,scope:scope.current};
       const result=await control("team",token.current.value,body,c.signal);
       if(c.signal.aborted)return;
       if(!body){
         if(cap.generation!==result.generation||Date.now()>=Date.parse(cap.valid_until)||
            (cap.role==="fleet_operator"?"fleet_admin":cap.role)!==result.role)throw Error();
+        scope.current=writeScope(cap,result);
         stage(null);show(result);
+        status(uncertainWrite(uncertain.current,scope.current,result));
         if(download)downloadJSON("team-usage",result);
       }else if(!body.review){
         if(!result.review||result.operation!==body.operation)throw Error();
         stage({...body,review:result.review});
       }else{
         if(!result.committed||result.operation!==body.operation)throw Error();
-        remember(null);reset();status("Recorded "+result.operation+". Read current access to confirm.");
+        uncertain.current=null;remember(null);reset();status("Recorded "+result.operation+". Read current access to confirm.");
       }
     }catch(error){
       if(!c.signal.aborted){

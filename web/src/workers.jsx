@@ -3,7 +3,7 @@ import {OperatorConsole} from "./operator-console.jsx";
 import {useFreshReport} from "./fresh-report.jsx";
 
 const when=t=>t?new Date(t).toLocaleString():"—";
-function List({v,run}){
+function List({v,run=undefined}){
  return <>
   <p>Generation {v.generation} · observed {when(v.observed_at)}. Publication times describe successful worker passes. A runner can still require reconciliation after a successful pass.</p>
   {v.rows.map(r=><section key={r.name}>

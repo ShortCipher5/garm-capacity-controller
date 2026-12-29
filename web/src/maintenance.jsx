@@ -11,7 +11,7 @@ function Schedule({modes,run}){
  return <form onSubmit={e=>{
    e.preventDefault();
    const data=new FormData(e.currentTarget);
-   run({action:"preview",hosts:data.getAll("host").sort(),start:new Date(data.get("start")).toISOString(),end:new Date(data.get("end")).toISOString()});
+   run({action:"preview",hosts:data.getAll("host").sort(),start:new Date(String(data.get("start"))).toISOString(),end:new Date(String(data.get("end"))).toISOString()});
  }}>
    <p>Select up to 16 enabled hosts. The handoff window uses your local time. Approval pauses new admissions immediately.</p>
    {Object.entries(modes).map(([host,mode])=><label key={host}><input type="checkbox" name="host" value={host} disabled={mode!=="enabled"}/>{host} · {mode}</label>)}
@@ -22,9 +22,11 @@ function Schedule({modes,run}){
 }
 
 function Plan({v,run}){
- const m=v.current,p=v.preview,steps=actions[m.state],selection=p||(steps&&m);
+ const [discarded,discard]=React.useState(null);
+ const m=v.current,p=v.preview===discarded?null:v.preview,steps=actions[m.state],selection=p||(steps&&m);
  return <>
-  {!steps&&<Schedule modes={v.modes} run={run}/>}
+  {!steps&&<fieldset disabled={!!p}><Schedule modes={v.modes} run={run}/></fieldset>}
+  {p&&<button onClick={()=>discard(p)}>Edit hosts or window</button>}
   {selection&&<>
    <h2>{selection.hosts.join(", ")} · {p?"Preview":m.state}</h2>
    <p>{selection.start} to {selection.end}</p>

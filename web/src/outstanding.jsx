@@ -81,7 +81,7 @@ export function Outstanding({read,hosts}) {
     <p>Includes older charges outside the receipt window. Time, cancellation and missing observations never free capacity.</p>
     <form className="host-filter" onSubmit={e=>{e.preventDefault();load(Object.fromEntries(new FormData(e.currentTarget)));}}
       onChange={()=>{pending.current?.abort();setBusy(false);setError("");setView(null);}}>
-      <label>Exact ID or digest <input name="identity" pattern="[A-Za-z0-9_.:\-]*" maxLength="128" placeholder="Job, original or pool"/></label>
+      <label>Exact ID or digest <input name="identity" pattern="[A-Za-z0-9_.:\-]*" maxLength={128} placeholder="Job, original or pool"/></label>
       <label>Host <select name="host"><option value="">All hosts</option>{hosts.map(h=><option key={h.id}>{h.id}</option>)}</select></label>
       <label>State <select name="state"><option value="">All states</option>{states.map(s=><option key={s}>{s}</option>)}</select></label>
       <label>Order <select name="sort">{["severity","age","cpu","ram","disk","runners"].map(s=><option key={s}>{s}</option>)}</select></label>

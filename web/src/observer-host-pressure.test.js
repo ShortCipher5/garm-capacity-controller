@@ -40,7 +40,7 @@ function mount(initial) {
   ids.refresh.click = () => (lastClick = ids.refresh.handlers.click());
   class BrowserDate extends Date { static now() { return wall; } }
   const advance = (ms, wallStep = ms) => { monotonic += ms; wall += wallStep; };
-  vm.runInNewContext(js, {
+  vm.runInNewContext(js, { AbortController, AbortSignal,
     Date: BrowserDate,
     document,
     performance: { now: () => monotonic },

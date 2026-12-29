@@ -69,7 +69,7 @@ function Occupancy({events,asOf,partial,coverage}) {
   const hosts=[...new Set(events.map(e=>e.server).filter(Boolean))];
   const incomplete=partial || coverage.filtered || coverage.removed>0 || !(coverage.retention>=+days) ||
     events.some(e=>e.kind==="outage" && (!e.server || e.server===host) &&
-      (!e.until || Date.parse(e.until)>asOf-days*86400000));
+      (!e.until || Date.parse(e.until)>asOf-Number(days)*86400000));
   function change(fn,v){confirm(false);fn(v);}
   return <details>
     <summary>Residency and ownership cost</summary>
@@ -82,8 +82,8 @@ function Occupancy({events,asOf,partial,coverage}) {
     <label>Currency code <input maxLength={3} value={currency} onChange={e=>{
       change(code,e.target.value.toUpperCase().replace(/[^A-Z]/g,""));price("");
     }}/></label>
-    {[[days,period,"Billing days"],[amount,price,"Ownership cost"],[slots,supply,"Supplied slots"],
-      [cpu,millis,"Available mCPU"],[overhead,reserve,"System reserve (% of cost)"]].map(([v,set,label])=>
+    {/** @type {[string, typeof price, string][]} */ ([[days,period,"Billing days"],[amount,price,"Ownership cost"],[slots,supply,"Supplied slots"],
+      [cpu,millis,"Available mCPU"],[overhead,reserve,"System reserve (% of cost)"]]).map(([v,set,label])=>
       <label key={label}>{label}<input type="number" min="0" step={set===price?"0.01":"1"}
         value={v} onChange={e=>change(set,e.target.value)}/></label>)}
     {incomplete?<p>Partial history. Residual spend remains unexplained.</p>:
@@ -97,7 +97,7 @@ function Occupancy({events,asOf,partial,coverage}) {
         <h4>{basis}</h4>
         {!report?<p>Enter a price, currency, valid period, whole reserve percentage and capacity for this basis.</p>:
           report.conflict?<p role="alert">Conflicting receipts or capacity exceeded. Review originals before estimating.</p>:<>
-            <p>{stamp(asOf-days*86400000)} to {stamp(asOf)} UTC · {currency} {money(report.price)} spent ·
+            <p>{stamp(asOf-Number(days)*86400000)} to {stamp(asOf)} UTC · {currency} {money(report.price)} spent ·
               system reserve {money(report.system)} · unobserved {money(report.unobserved?report.residual:0)} ·
               unallocated {report.unobserved?"unknown":money(report.residual)} (residual includes rounding) ·
               {report.gaps} missing, conflicting or open records. Closed receipts only.</p>

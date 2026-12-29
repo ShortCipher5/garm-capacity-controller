@@ -50,14 +50,17 @@ export function RolloutReview() {
   function append(event) {
     event.preventDefault();
     const fields = new FormData(event.currentTarget);
-    const read = k => fields.get(k).trim();
+    const read = k => {
+      const value = fields.get(k);
+      return typeof value === "string" ? value.trim() : "";
+    };
     const row = Object.fromEntries(["Site alias","Host","Release","Topology","Reviewer","date","mode","backend"]
       .map(k => [k,read(k)]));
-    row.versions = Object.fromEntries(components.map(k => [k,read(k)]));
-    row.results = Object.fromEntries(criteria.map(([k]) =>
+    const versions = Object.fromEntries(components.map(k => [k,read(k)]));
+    const results = Object.fromEntries(criteria.map(([k]) =>
       [k,{state:read(k),reference:read(k+" reference")}]));
     try {
-      merge([row]);
+      merge([{...row,versions,results}]);
       event.currentTarget.reset();
     } catch { tell("Check the record limit, required aliases, date and evidence reference for every observed result."); }
   }

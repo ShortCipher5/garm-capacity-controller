@@ -594,7 +594,7 @@ export function CIHealthPanel({enabled, read, onActivity = undefined,cycle=0}) {
       {!snapshot && <div id="analytics" />}
       <div className="section-heading">
         <h2 id="ci-health-heading">CI Health</h2>
-        <button type="button" id="read-timing" disabled={state === "loading"} onClick={refresh}>{snapshot ? "Refresh timing snapshot" : "Load timing snapshot"}</button>
+        <button type="button" id="read-timing" disabled={state === "loading"} onClick={()=>refresh()}>{snapshot ? "Refresh timing snapshot" : "Load timing snapshot"}</button>
       </div>
       <p className="muted">Read-only workflow, job and step timings and outcomes. Exact job resource readings appear when verified evidence is available.</p>
       <p className="muted">Loading checks the latest available observation; it does not start a GitHub collection or automatically update the view. A fresh observation may not be available between collections.</p>

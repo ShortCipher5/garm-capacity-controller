@@ -12,7 +12,8 @@ test("initial application renders login without an authenticated snapshot", asyn
   try {
     // Exercise the real JSX entry component, not a separate login fixture. A
     // snapshot dereference while App's initial data is null must fail here.
-    const { App, Dashboard } = await server.ssrLoadModule("/src/main.jsx");
+    const { Dashboard } = await server.ssrLoadModule("/src/dashboard.jsx");
+    const { App } = await server.ssrLoadModule("/src/main.jsx");
     const html = renderToStaticMarkup(React.createElement(App));
     assert.match(html, /Connect to your ledger/);
     assert.match(html, /Admin read token/);
@@ -44,8 +45,10 @@ test("initial application renders login without an authenticated snapshot", asyn
     const placement = renderToStaticMarkup(React.createElement(Dashboard, { data: { ...data, pools: [{id:"pool-a", hosts:["missing-host"], budget:resources, allocated:resources}] } }));
     assert.match(placement, /0 host gates not paused · 0 paused · 1 unavailable in this snapshot/);
     assert.match(placement, /not live health, available budget, pool admission or a permission to provision/);
-    const stockDiagnostics = dashboard.match(/<section[^>]*aria-label="Stock settings apply controller state"[^>]*>.*?<\/section>/)?.[0];
-    assert.ok(stockDiagnostics, "stock diagnostics render on the authenticated dashboard");
+    assert.match(dashboard, /id="stock-apply"/);
+    const { StockApplyControllerView } = await server.ssrLoadModule("/src/stock-apply-view.jsx");
+    const stockDiagnostics = renderToStaticMarkup(React.createElement(StockApplyControllerView)).match(/<section[^>]*aria-label="Stock settings apply controller state"[^>]*>.*?<\/section>/)?.[0];
+    assert.ok(stockDiagnostics, "stock diagnostics render when the deferred panel opens");
     assert.match(stockDiagnostics, /no qualified read-only source for operation status/);
     assert.match(stockDiagnostics, /Recorded runner charge: unavailable here/);
     assert.match(stockDiagnostics, /Local maintenance pause status: unavailable here/);

@@ -46,7 +46,7 @@ test("advisory runner sizing renders only qualified advice and never an apply ac
   try {
     server = await createServer({cacheDir, optimizeDeps: {noDiscovery: true, include: []}, server: {middlewareMode: true, hmr: false, ws: false}, appType: "custom"});
     const {CISizingPanel, CISizingAdvisory} = await server.ssrLoadModule("/src/ci-health-sizing.jsx");
-    const {Dashboard} = await server.ssrLoadModule("/src/main.jsx");
+    const {Dashboard} = await server.ssrLoadModule("/src/dashboard.jsx");
     const read = () => { assert.fail("render must not probe the optional route"); };
     const panel = (enabled, reader) => renderToStaticMarkup(React.createElement(CISizingPanel, {enabled, read: reader}));
     assert.equal(panel(undefined, read), "");

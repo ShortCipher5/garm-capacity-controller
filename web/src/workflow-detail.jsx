@@ -26,7 +26,7 @@ function Workflow({v,role}){
  <h3>{x.reference_route} → {x.route}</h3>
  <p>{x.workload} · {x.finding} {x.sustained_regressions?.length>0&&<strong> · Sustained regression in {x.sustained_regressions.join(", ")}</strong>}</p>
  <details><summary>Compare distributions · baseline {x.baseline_id.slice(0,12)}</summary><h4>Baseline</h4><Stats s={x.baseline}/><h4>Recent</h4><Stats s={x.recent}/></details>
- <p>Contributing jobs {x.contributors.map(k=><button key={k} onClick={()=>{const el=document.getElementById(k);if(el){el.open=true;el.focus();el.scrollIntoView()}}}>{k.slice(0,8)}</button>)}</p>
+ <p>Contributing jobs {x.contributors.map(k=><button key={k} onClick={()=>{const el=document.getElementById(k);if(el){if(el instanceof HTMLDetailsElement)el.open=true;el.focus();el.scrollIntoView()}}}>{k.slice(0,8)}</button>)}</p>
  </article>)}
  <h2>Execution evidence</h2>
  <p>Queue ends at reservation. Setup continues to execution start and can include provisioning and registration. Do not add overlapping intervals. Times use seconds. Sampled peaks can miss spikes.</p>

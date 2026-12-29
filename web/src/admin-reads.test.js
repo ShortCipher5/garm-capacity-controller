@@ -273,3 +273,31 @@ test("repository catalog discards late requests when the authenticated scope is 
   await stale;
   await assert.rejects(session.repositoryCatalogSnapshot(), SessionEnded);
 });
+
+test("shared history releases only the last subscriber and retires its flight immediately", async () => {
+  const requests = [];
+  const session = new ReadSession(async (url, options) => {
+    if (url.endsWith("/overview")) return overviewResponse();
+    const body = Promise.withResolvers();
+    requests.push({signal: options.signal, body});
+    return {ok: true, status: 200, json: () => body.promise};
+  });
+  await session.connect(token);
+  const subscribe = () => {
+    const c = new AbortController();
+    const read = session.usageHistory("host-a", {signal:c.signal});
+    return {c, read};
+  };
+  const a = subscribe(), b = subscribe();
+  assert.equal(requests.length, 1);
+  a.c.abort();
+  assert.equal(requests[0].signal.aborted, false);
+  b.c.abort();
+  assert.equal(requests[0].signal.aborted, true);
+  const replacement = subscribe();
+  assert.equal(requests.length, 2);
+  requests[0].body.resolve([]);
+  requests[1].body.resolve([]);
+  await Promise.all([a,b].map(s=>assert.rejects(s.read, SessionEnded)));
+  assert.deepEqual(await replacement.read, []);
+});

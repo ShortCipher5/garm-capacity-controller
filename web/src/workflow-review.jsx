@@ -21,6 +21,6 @@ export function ReviewReturn() {
   if (!review?.selected) return null;
   return <a className="review-return" href="#workflow-review-heading" onClick={()=>{
     const panel = document.getElementById("workflow-review");
-    if (panel) panel.open = true;
+    if (panel instanceof HTMLDetailsElement) panel.open = true;
   }}>Return to workflow review</a>;
 }

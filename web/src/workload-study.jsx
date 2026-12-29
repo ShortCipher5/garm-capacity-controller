@@ -298,7 +298,7 @@ export function WorkloadStudy({
           ])}
         />
         <Grid head={["Rerun","Preceding leg outcome","Current outcome","Observed seconds"]}
-          rows={jobs.filter(j=>j.attempt>1&&j.at<asOf&&j.at+(j.duration||0)*1000>asOf-days*2*86400000)
+          rows={jobs.filter(j=>j.attempt>1&&j.at<asOf&&j.at+(j.duration||0)*1000>asOf-Number(days)*2*86400000)
             .map(j=>[inspect(j),priorResult(j),outcome(j),number(j.duration)])}/>
         <p>Outcome before a retry is context only. The reason for retrying needs independent confirmation.</p>
         {compare.map((x) => (

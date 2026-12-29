@@ -98,8 +98,8 @@ export function App() {
   const overviewFlight=useRef(null);
   const load = useCallback(async (token = undefined, signal = undefined) => {
     if(token===undefined && overviewFlight.current && (!overviewFlight.current.signal || signal && !overviewFlight.current.signal.aborted))return overviewFlight.current.done;
-    let finish;
-    const flight={signal,done:new Promise(resolve=>{finish=resolve;})};
+    let finish=()=>{};
+    const flight={signal,done:new Promise(resolve=>{finish=()=>resolve(undefined);})};
     overviewFlight.current=flight;
     const request = ++generation.current;
     setBusy(true);

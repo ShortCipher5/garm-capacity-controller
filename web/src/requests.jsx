@@ -3,7 +3,7 @@ import React,{useState,useEffect} from "react";
 const stamp=t=>t?new Date(t*1000).toLocaleString():"Not supplied";
 const editable=["legacy","submitted","information","revised","approved","failed"];
 
-function Proposal({v,r,review}){
+function Proposal({v,r=undefined,review}){
   const [cap,setCap]=useState(r?.requested_cap||v.saved_cap+1);
   const [minutes,duration]=useState(60);
   const [start,schedule]=useState("");

@@ -1,4 +1,5 @@
 // Private reviewer notes. Neither a receipt nor an authorization input.
+/** @type {[string,string,string,string[]][]} */
 export const criteria = [
   ["Installation and upgrade", "Host custodian", "Isolation, fresh challenge, observers and baseline", ["Writer","Controller","Provisioner","Storage","Stock","Image","Observer"]],
   ["Management UI", "UI reviewer", "Two hosts, shared limits, revocation and restart readback", ["Writer","Controller","Stock"]],

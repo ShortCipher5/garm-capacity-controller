@@ -45,7 +45,7 @@ function TimelineRows({view:v}) {
 }
 
 export function Timeline({read,selection}){
-  const [fields,set]=useState({}),[view,show]=useState(null),[status,message]=useState("");
+  const [fields,set]=useState({request:""}),[view,show]=useState(null),[status,message]=useState("");
   const pending=useRef(null),root=useRef(null),reader=useRef(read);
   reader.current=read;
   function clear(){
