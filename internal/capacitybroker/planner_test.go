@@ -241,3 +241,31 @@ func TestPoolResourceBudgetsPreserveFairnessAndHistoricalCharges(t *testing.T) {
 		})
 	}
 }
+
+func TestBorrowersShareOneLenderBudget(t *testing.T) {
+	s, opt := fixture()
+	opt.Shares = map[string]SharePreference{"a": {Normal: 1}, "b": {Normal: 1}}
+	for _, n := range []int64{0, 1, 2} {
+		opt.Lendable = n
+		plan, err := Build(s, opt)
+		got := counts(plan)
+		if err != nil || int64(len(plan.Assignments)) != 2+n || got["a"] < 1 || got["b"] < 1 {
+			t.Fatalf("lendable=%d assignments=%v err=%v", n, got, err)
+		}
+	}
+}
+
+func TestProjectionPriorityAndDominantShare(t *testing.T) {
+	global := Resources{1000, 1000, 1000, 10}
+	rank := func(group, boost uint32, load Resources, age time.Duration) ProjectionRank {
+		return RankProjection(GroupRanking{Priority: group}, Repository{}, load, global, ServiceRank{Priority: boost}, age, true, true, 0)
+	}
+	high := rank(10, 0, Resources{}, time.Minute)
+	boosted := rank(0, 1, Resources{}, time.Minute)
+	if !high.Precedes(boosted) || boosted.Precedes(high) || !rank(0, 0, Resources{}, time.Hour).Precedes(high) {
+		t.Fatal("group priority or aging precedence diverged")
+	}
+	if !rank(0, 0, Resources{100, 100, 100, 2}, time.Minute).Precedes(rank(0, 0, Resources{900, 100, 100, 1}, time.Minute)) {
+		t.Fatal("runner count displaced dominant share")
+	}
+}

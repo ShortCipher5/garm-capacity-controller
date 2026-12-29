@@ -174,6 +174,8 @@ type SharePreference struct {
 	Repayment         int
 }
 type Options struct {
+	// Lendable is the total observed idle share for this planning pass.
+	Lendable  int64                      `json:"-"`
 	Shares    map[string]SharePreference `json:"-"`
 	Trials    map[string][2]string       `json:"-"`
 	Preferred map[string]string          `json:"-"`
@@ -573,6 +575,9 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 			for _, id := range keys {
 				p := s.Pools[id]
 				r := s.Repositories[p.Repository]
+				if pref, shared := opt.Shares[p.Repository]; shared && opt.Lendable <= 0 {
+					r.MaxRunners = min(r.MaxRunners, pref.Normal)
+				}
 				if explain {
 					review := &CandidateReview{Idle: p.AvailableIdle}
 					(*opt.Review)[id] = review
@@ -846,6 +851,9 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 			global, _ = add(global, p.Size)
 			hosts[host], _ = add(hosts[host], p.Size)
 			heavy[host] += s.Hosts[host].HeavyCharge(p.Size)
+			if pref, shared := opt.Shares[p.Repository]; shared && repos[p.Repository][3] >= pref.Normal {
+				opt.Lendable -= p.Size[3]
+			}
 			repos[p.Repository], _ = add(repos[p.Repository], p.Size)
 			pools[selected]++
 			poolResources[selected], _ = add(poolResources[selected], p.Size)
@@ -988,3 +996,17 @@ func preferRoute(opt Options, s Snapshot, used map[string]Resources, pool, host,
 	}
 	return host < otherHost || host == otherHost && pool < otherPool
 }
+
+// ProjectionRank evaluates a detached queue candidate with the planner's
+// exact comparator. No credentials, assignments or grants are produced.
+type ProjectionRank struct{ rank placementRank }
+
+func RankProjection(group GroupRanking, repo Repository, used, global Resources, service ServiceRank, age time.Duration, aging, weighted bool, preference int) ProjectionRank {
+	r := placementRank{groupPriority: group.Priority, priority: repo.Priority, preference: preference, service: service, share: share(used, global, weight(repo)), oldest: time.Unix(0, 0).Add(-age), aged: aging && age >= priorityAgingWindow}
+	if weighted {
+		r.groupShare = share(group.Charged, global, max(1, int64(group.Weight)))
+	}
+	return ProjectionRank{r}
+}
+
+func (r ProjectionRank) Precedes(other ProjectionRank) bool { return r.rank.precedes(other.rank) }

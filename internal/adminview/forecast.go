@@ -7,12 +7,14 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/capacitybroker"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/observations"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 )
@@ -195,14 +197,12 @@ func comparable(key attemptID, route admission.FleetScopeRow, history ciRecorded
 }
 
 type predictedJob struct {
-	reserved         bool
-	service          uint32
-	row              forecast
-	route            admission.FleetScopeRow
-	age              time.Duration
-	priority, weight uint32
-	times            durations
-	prep             []time.Duration
+	row   forecast
+	route admission.FleetScopeRow
+	age   time.Duration
+
+	times durations
+	prep  []time.Duration
 }
 type projectedCharge struct {
 	charge admission.OutstandingCharge
@@ -247,31 +247,63 @@ func occupancies(v admission.ForecastLedger, feed reportTiming, upper bool) []pr
 func simulateQueue(ctx context.Context, v admission.ForecastLedger, feed reportTiming, jobs []predictedJob, upper bool) {
 	charges := occupancies(v, feed, upper)
 	var now time.Duration
-	for i := range jobs {
-		if ctx.Err() != nil {
-			return
-		}
-		p := &jobs[i]
-		if !p.times.enough() || p.row.Confidence == "withheld" {
-			continue
-		}
-		uncertain := false
-		for _, prior := range jobs[:i] {
-			if prior.row.Confidence == "withheld" && prior.route.PoolID != "" && (prior.route.PoolID == p.route.PoolID || prior.route.Host == p.route.Host || prior.route.RepositoryID == p.route.RepositoryID || prior.route.GroupID == p.route.GroupID) {
-				uncertain = true
-				break
+	done := make([]bool, len(jobs))
+	blocked := make([]string, len(jobs))
+	for {
+		var next time.Duration
+		var live []admission.OutstandingCharge
+		for _, c := range charges {
+			if c.end > 0 && c.end <= now {
+				continue
+			}
+			live = append(live, c.charge)
+			if c.end > now && (next == 0 || c.end < next) {
+				next = c.end
 			}
 		}
-		if uncertain {
-			p.row.Confidence, p.row.Constraint = "withheld", "unresolved competing work"
-			continue
+		usage := v.ProjectionUsage(live)
+		type entry struct {
+			index int
+			rank  capacitybroker.ProjectionRank
 		}
-		var blocked string
-		for {
+		var order []entry
+		for i, p := range jobs {
+			if !done[i] {
+				order = append(order, entry{i, usage.Rank(p.route, p.row.Key.Workflow, p.age+now)})
+			}
+		}
+		sort.SliceStable(order, func(i, j int) bool {
+			x, y := order[i], order[j]
+			if x.rank.Precedes(y.rank) {
+				return true
+			}
+			if y.rank.Precedes(x.rank) {
+				return false
+			}
+			a, b := jobs[x.index].row.Key, jobs[y.index].row.Key
+			return a.cohort(a.Run, a.Attempt+"/"+a.Job) < b.cohort(b.Run, b.Attempt+"/"+b.Job)
+		})
+		placed := false
+		var uncertain []admission.FleetScopeRow
+		for _, candidate := range order {
 			if ctx.Err() != nil {
 				return
 			}
-			var next time.Duration
+			i := candidate.index
+			p := &jobs[i]
+			if !p.times.enough() || p.row.Confidence == "withheld" {
+				if p.route.PoolID != "" {
+					uncertain = append(uncertain, p.route)
+				}
+				continue
+			}
+			if slices.ContainsFunc(uncertain, func(r admission.FleetScopeRow) bool {
+				return r.PoolID == p.route.PoolID || r.Host == p.route.Host || r.RepositoryID == p.route.RepositoryID || r.GroupID != "" && r.GroupID == p.route.GroupID
+			}) {
+				p.row.Confidence, p.row.Constraint = "withheld", "unresolved competing work"
+				uncertain = append(uncertain, p.route)
+				continue
+			}
 			active := []admission.OutstandingCharge{}
 			prep := time.Duration(0)
 			for _, c := range charges {
@@ -291,9 +323,6 @@ func simulateQueue(ctx context.Context, v admission.ForecastLedger, feed reportT
 					}
 				}
 				active = append(active, c.charge)
-				if c.end > now && (next == 0 || c.end < next) {
-					next = c.end
-				}
 			}
 			reason := v.ForecastConstraint(p.route, active)
 			if reason == "" {
@@ -301,15 +330,16 @@ func simulateQueue(ctx context.Context, v admission.ForecastLedger, feed reportT
 				end := start + percentileDuration(p.times.execution, upper) + percentileDuration(p.times.retirement, upper)
 				if start > 24*time.Hour {
 					p.row.Confidence, p.row.Constraint = "withheld", "outside forecast horizon"
-					break
+					uncertain = append(uncertain, p.route)
+					continue
 				}
-				if blocked == "" {
-					blocked = "provisioning"
+				if blocked[i] == "" {
+					blocked[i] = "provisioning"
 				}
 				if prep > 0 {
-					blocked = "preparation"
+					blocked[i] = "preparation"
 				}
-				p.row.Constraint = blocked
+				p.row.Constraint = blocked[i]
 				if upper {
 					p.row.High = max(1, int64(math.Ceil(start.Seconds())))
 				} else {
@@ -323,14 +353,20 @@ func simulateQueue(ctx context.Context, v admission.ForecastLedger, feed reportT
 				}
 				profile := v.Profiles[p.route.PoolID]
 				charges = append(remaining, projectedCharge{admission.OutstandingCharge{Host: p.route.Host, Pool: p.route.PoolID, Size: profile.Resources}, end})
+				done[i], placed = true, true
 				break
 			}
-			if blocked == "" {
-				blocked = reason
+			if blocked[i] == "" {
+				blocked[i] = reason
 			}
 			if next == 0 {
 				p.row.Constraint, p.row.Confidence = reason+" · no supported retirement time", "withheld"
-				break
+				uncertain = append(uncertain, p.route)
+			}
+		}
+		if !placed {
+			if next == 0 || len(order) == 0 {
+				return
 			}
 			now = next
 		}
@@ -409,16 +445,6 @@ func (h *Handler) forecastJob(v admission.ForecastLedger, feed reportTiming, key
 			return p
 		}
 	}
-	for _, repo := range v.Policy.Repositories {
-		if repo.ID == p.route.RepositoryID {
-			p.weight, p.priority = max(1, repo.Weight), repo.Priority
-		}
-	}
-	if targets := v.Policy.Targets; targets != nil && targets.Promote {
-		if t, ok := targets.Resolve(p.route.GroupID, p.route.RepositoryID, key.Workflow); ok {
-			p.service, p.reserved = t.Score(age, p.route.PoolID)
-		}
-	}
 	p.times = comparable(key, p.route, feed.Recorded)
 	r.Samples, r.Candidates = len(p.times.execution), p.times.candidates
 	if !p.times.enough() {
@@ -431,43 +457,6 @@ func (h *Handler) forecastJob(v admission.ForecastLedger, feed reportTiming, key
 		r.Confidence = "higher"
 	}
 	return p
-}
-
-// Prioritize aged work, then compare weighted service already received.
-// Ties use exact identities and never depend on map iteration.
-func rankForecasts(jobs []predictedJob, v admission.ForecastLedger) {
-	used := map[string]int64{}
-	for _, c := range v.Charges {
-		used[v.Profiles[c.Pool].Repository] += c.Size.Runners
-	}
-	for i := range jobs {
-		rank := func(p predictedJob) float64 { return float64(used[p.route.RepositoryID]+1) / float64(max(1, p.weight)) }
-		sort.SliceStable(jobs[i:], func(a, b int) bool {
-			x, y := jobs[a+i], jobs[b+i]
-			if (x.age >= 30*time.Minute) != (y.age >= 30*time.Minute) {
-				return x.age >= 30*time.Minute
-			}
-			if x.age < 30*time.Minute {
-				if x.reserved != y.reserved {
-					return x.reserved
-				}
-				if x.service != y.service {
-					return x.service > y.service
-				}
-				if x.priority != y.priority {
-					return x.priority > y.priority
-				}
-				if rank(x) != rank(y) {
-					return rank(x) < rank(y)
-				}
-			}
-			if x.age != y.age {
-				return x.age > y.age
-			}
-			return x.row.Key.cohort(x.row.Key.Run, x.row.Key.Job) < y.row.Key.cohort(y.row.Key.Run, y.row.Key.Job)
-		})
-		used[jobs[i].route.RepositoryID]++
-	}
 }
 
 func (h *Handler) buildForecasts(ctx context.Context, feed reportTiming, current func(context.Context) bool, targets *targetView) forecastView {
@@ -526,14 +515,19 @@ func (h *Handler) buildForecasts(ctx context.Context, feed reportTiming, current
 			jobs = append(jobs, p)
 		}
 	}
-	rankForecasts(jobs, ledger)
-	simulateQueue(ctx, ledger, feed, jobs, false)
+
+	low := slices.Clone(jobs)
+	simulateQueue(ctx, ledger, feed, low, false)
 	simulateQueue(ctx, ledger, feed, jobs, true)
 	if ctx.Err() != nil {
 		return result
 	}
-	for _, p := range jobs {
+	for i, p := range jobs {
 		r := p.row
+		r.Low = low[i].row.Low
+		if low[i].row.Confidence == "withheld" {
+			r.Confidence, r.Constraint = "withheld", low[i].row.Constraint
+		}
 		if r.Confidence == "withheld" || r.High <= 0 || r.High < r.Low || !time.Now().Before(r.Until) {
 			r.Confidence = "withheld"
 			r.Low, r.High = 0, 0

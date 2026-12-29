@@ -7,6 +7,8 @@ import (
 	"slices"
 	"sort"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/capacitybroker"
 )
 
 // ImpactPin is the only simulation data retained with a committed document.
@@ -144,8 +146,6 @@ func (sc Scenario) Valid(v ForecastLedger, d FleetDocument) bool {
 
 type impactOption struct {
 	route     FleetScopeRow
-	group     ServerGroup
-	repo      BrokerRepositoryPolicy
 	target    QueueTarget
 	estimate  PlacementEstimate
 	preferred bool
@@ -159,13 +159,13 @@ type occupancy struct {
 	charge OutstandingCharge
 }
 type ranked struct {
-	index                  int
-	option                 impactOption
-	age                    int64
-	share, groupShare, fit float64
-	reserve                bool
-	priority               uint32
-	lost                   int
+	index   int
+	option  impactOption
+	age     int64
+	fit     float64
+	rank    capacitybroker.ProjectionRank
+	reserve bool
+	lost    int
 }
 
 func (a ranked) better(b ranked, placement string) bool {
@@ -173,32 +173,11 @@ func (a ranked) better(b ranked, placement string) bool {
 		return true
 	}
 	if a.index != b.index {
-		if a.age >= 1800 || b.age >= 1800 {
-			if a.age != b.age {
-				return a.age > b.age
-			}
-		} else {
-			if a.reserve != b.reserve {
-				return a.reserve
-			}
-			if a.priority != b.priority {
-				return a.priority > b.priority
-			}
-			if a.option.group.Priority != b.option.group.Priority {
-				return a.option.group.Priority > b.option.group.Priority
-			}
-			if a.groupShare != b.groupShare {
-				return a.groupShare < b.groupShare
-			}
-			if a.option.repo.Priority != b.option.repo.Priority {
-				return a.option.repo.Priority > b.option.repo.Priority
-			}
-			if a.share != b.share {
-				return a.share < b.share
-			}
-			if a.age != b.age {
-				return a.age > b.age
-			}
+		if a.rank.Precedes(b.rank) {
+			return true
+		}
+		if b.rank.Precedes(a.rank) {
+			return false
 		}
 		return a.index < b.index
 	}
@@ -267,7 +246,7 @@ func (v ForecastLedger) impactOptions(d FleetDocument, jobs []ImpactJob) ([]impa
 			r.PoolLimit = pools[r.PoolID]
 			r.SizeProfile = p.SizeProfile
 			target, _ := v.Policy.Targets.Resolve(r.GroupID, r.RepositoryID, j.Workflow)
-			x := impactOption{route: r, repo: repo, group: g.groups[r.GroupID], target: target, preferred: d.Workflows[j.Repository][j.Workflow] == r.PoolID}
+			x := impactOption{route: r, target: target, preferred: d.Workflows[j.Repository][j.Workflow] == r.PoolID}
 			if model := v.Policy.Model; model != nil {
 				for _, m := range model.Routes {
 					if m.Pool == r.PoolID && m.Host == r.Host && m.Profile == p.SizeProfile && m.ValidUntil > v.At.Unix() {
@@ -319,7 +298,7 @@ func (v ForecastLedger) model(ctx context.Context, d FleetDocument, jobs []Impac
 	var active []occupancy
 	var now int64
 	checks, order := 0, 0
-	weighted := slices.ContainsFunc(v.Policy.Groups, func(g ServerGroup) bool { return g.ParentID == "" && g.Weight > 0 })
+
 	for {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -336,14 +315,11 @@ func (v ForecastLedger) model(ctx context.Context, d FleetDocument, jobs []Impac
 		}
 		active = kept
 		used := map[string]Resources{}
-		repoUse, groupUse := map[string]int64{}, map[string]int64{}
-		groups, _ := indexGroups(v.Policy)
+		ranking := v.ProjectionUsage(charges)
 		for _, c := range charges {
 			r := used[c.Host]
 			accumulate(&r, c.Size)
 			used[c.Host] = r
-			repoUse[v.Profiles[c.Pool].Repository] += c.Size.Runners
-			groupUse[groups.byPool[c.Pool]] += c.Size.Runners
 		}
 		best := ranked{index: -1}
 		for i, j := range jobs {
@@ -374,12 +350,10 @@ func (v ForecastLedger) model(ctx context.Context, d FleetDocument, jobs []Impac
 				if h.Budget.Disk > 0 {
 					fit = max(fit, float64(u.Disk)/float64(h.Budget.Disk))
 				}
-				a := ranked{index: i, option: o, age: now - j.Arrival, fit: fit, share: float64(repoUse[j.Repository]+1) / float64(max(1, o.repo.Weight))}
-				if weighted {
-					a.groupShare = float64(groupUse[r.GroupID]+1) / float64(max(1, o.group.Weight))
-				}
+				a := ranked{index: i, option: o, age: now - j.Arrival, fit: fit}
+				a.rank = ranking.Rank(r, j.Workflow, time.Duration(a.age)*time.Second)
 				if q := v.Policy.Targets; q != nil && q.Promote {
-					a.priority, a.reserve = o.target.Score(time.Duration(a.age)*time.Second, r.PoolID)
+					_, a.reserve = o.target.Score(time.Duration(a.age)*time.Second, r.PoolID)
 				}
 				if strategy == PlacementPreserveSoleFits {
 					for k, w := range work {
@@ -409,7 +383,7 @@ func (v ForecastLedger) model(ctx context.Context, d FleetDocument, jobs []Impac
 			constraint = "rank or preference"
 		}
 		order++
-		x := Placement{Order: order, State: "served", Constraint: constraint, Host: r.Host, Pool: r.PoolID, Profile: p.SizeProfile, Group: r.GroupID, Wait: &wait, Heavy: heavyCharge(v.Config.Hosts[r.Host], p.Resources) > 0, Protected: best.reserve || best.age >= 1800, Cost: o.estimate.CostMicros, Miss: o.target.Max > 0 && wait > o.target.Max, Tail: o.target.P95 > 0 && wait > o.target.P95}
+		x := Placement{Order: order, State: "served", Constraint: constraint, Host: r.Host, Pool: r.PoolID, Profile: p.SizeProfile, Group: r.GroupID, Wait: &wait, Heavy: heavyCharge(v.Config.Hosts[r.Host], p.Resources) > 0, Protected: best.reserve || ranking.aging && best.age >= 1800, Cost: o.estimate.CostMicros, Miss: o.target.Max > 0 && wait > o.target.Max, Tail: o.target.P95 > 0 && wait > o.target.P95}
 		if x.Cost != nil {
 			x.Currency = v.Policy.Model.Currency
 		}
@@ -548,4 +522,78 @@ func (v ForecastLedger) CompareImpact(ctx context.Context, rev string, t ImpactT
 	pin.Result = fleetHash([]any{out, after, mapping})
 	out.Pin = pin
 	return out, nil
+}
+
+// ProjectionUsage captures charged resources at one scheduling event. Both
+// reports and policy review use this view, never future completion guesses.
+func (v ForecastLedger) ProjectionUsage(charges []OutstandingCharge) projectionUsage {
+	u := projectionUsage{policy: v.Policy, global: projectionResources(v.Config.Global), groups: map[string]capacitybroker.GroupRanking{}, repos: map[string]capacitybroker.Repository{}, used: map[string]Resources{}}
+	g, err := indexGroups(v.Policy)
+	if err != nil {
+		return u
+	} // ForecastConstraint rejects invalid groups.
+	u.aging = v.Policy.Sharing != nil
+	for _, r := range v.Policy.Repositories {
+		u.repos[r.ID] = capacitybroker.Repository{Priority: r.Priority, Weight: r.Weight}
+		u.aging = u.aging || r.Priority > 0
+	}
+	for _, r := range v.Policy.Groups {
+		if r.ParentID != "" {
+			continue
+		}
+		u.groups[r.ID] = capacitybroker.GroupRanking{Weight: r.Weight, Priority: r.Priority}
+		u.weighted = u.weighted || r.Weight > 0
+		u.aging = u.aging || r.Priority > 0
+	}
+	if t := v.Policy.Targets; t != nil && t.Promote && len(t.Rules) > 0 {
+		u.aging = true
+	}
+	for _, c := range charges {
+		id := v.Profiles[c.Pool].Repository
+		r := u.used[id]
+		accumulate(&r, c.Size)
+		u.used[id] = r
+		group := g.byPool[c.Pool]
+		gr := u.groups[group]
+		for i, n := range projectionResources(c.Size) {
+			gr.Charged[i] += n
+		}
+		u.groups[group] = gr
+	}
+	return u
+}
+func projectionResources(r Resources) capacitybroker.Resources {
+	return capacitybroker.Resources{r.CPU, r.RAM, r.Disk, r.Runners}
+}
+
+type projectionUsage struct {
+	policy          BrokerPolicy
+	global          capacitybroker.Resources
+	groups          map[string]capacitybroker.GroupRanking
+	repos           map[string]capacitybroker.Repository
+	used            map[string]Resources
+	aging, weighted bool
+}
+
+func (u projectionUsage) Rank(r FleetScopeRow, workflow string, age time.Duration) capacitybroker.ProjectionRank {
+	var service capacitybroker.ServiceRank
+	if q := u.policy.Targets; q != nil && q.Promote {
+		t, _ := q.Resolve(r.GroupID, r.RepositoryID, workflow)
+		service.Priority, service.Reserved = t.Score(age, r.PoolID)
+	}
+	used := u.used[r.RepositoryID]
+	preference := 0
+	if c := u.policy.Sharing; c != nil {
+		if x, ok := c.Shares[r.RepositoryID]; ok {
+			switch {
+			case used.Runners < x.Protected:
+				preference = 100
+			case used.Runners < x.Normal:
+				preference = 1
+			default:
+				preference = -1
+			}
+		}
+	}
+	return capacitybroker.RankProjection(u.groups[r.GroupID], u.repos[r.RepositoryID], projectionResources(used), u.global, service, age, u.aging, u.weighted, preference)
 }

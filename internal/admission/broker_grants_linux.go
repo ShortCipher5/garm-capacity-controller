@@ -77,6 +77,7 @@ func (v BrokerGrantState) PoolBinding(pool, host string) (HostBinding, bool) {
 }
 
 type BrokerGrantState struct {
+	BurstRemaining  map[string]int64      `json:"burst_remaining,omitempty"`
 	Lent            map[string]int64      `json:"lent,omitempty"`
 	Repayment       []string              `json:"repayment,omitempty"`
 	Sizing          *SizingRoute          `json:"sizing,omitempty"`
@@ -437,7 +438,8 @@ func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Prof
 		if planning && s.ActiveTier1WriterBound() {
 			if v.Policy.Sharing != nil {
 				v.Lent = map[string]int64{}
-				history, err := loanHistory(tx, s.now())
+				now := s.now()
+				history, err := loanHistory(tx, now)
 				if err != nil {
 					return err
 				}
@@ -448,6 +450,23 @@ func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Prof
 					}
 					if l.Returned == 0 && !slices.Contains(v.Repayment, l.Lender) {
 						v.Repayment = append(v.Repayment, l.Lender)
+					}
+				}
+				// Count the complete rolling window, not just the display page.
+				c := v.Policy.Sharing
+				v.BurstRemaining = map[string]int64{}
+				for repo, x := range c.Shares {
+					var n int64
+					if len(history) != 0 {
+						if err := tx.QueryRow(activeLoanCount, repo, now.Unix(), now.Unix()-c.Window).Scan(&n); err != nil {
+							return err
+						}
+					}
+					overdue := slices.ContainsFunc(history, func(l Loan) bool {
+						return l.Borrower == repo && l.Returned == 0 && now.Unix() >= l.Expires
+					})
+					if !overdue && len(history) < 767 && v.Lent[repo] == 0 {
+						v.BurstRemaining[repo] = max(0, x.Burst-n)
 					}
 				}
 			}
