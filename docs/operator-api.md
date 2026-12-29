@@ -317,3 +317,19 @@ All rows below share the v1 prefix. A configured route can still be disabled or 
 |POST `incus-setup/repository-origin/status`|W|Guided setup|16 shared handler slots, request ≤ 1024 bytes|Exact scoped review. Check status after lost confirmation. Never automatically repeat. No activation authority.|
 |POST `incus-setup/repository-handoff/status`|W|Guided setup|16 shared handler slots, request ≤ 1024 bytes|Exact scoped review. Check status after lost confirmation. Never automatically repeat. No activation authority.|
 |POST `incus-setup/link/status`|W|Guided setup|16 shared handler slots, request ≤ 1024 bytes|Exact scoped review. Check status after lost confirmation. Never automatically repeat. No activation authority.|
+
+## Reviewing permission changes
+
+Review [operator-permissions.json](operator-permissions.json) separately from
+the guide and OpenAPI changes. Each key is a method and canonical path
+template. Its value selects the listener, principal and scope in the table
+above. New operations require all three records. CI reports the method and
+template for each permission case without credentials or request bodies.
+
+The offline suite exercises the fleet and jobs reader wrappers, control
+registration and certificate guard, separate gateway credentials, feature
+gates and origin checks. Synthetic dispatch stops before external actions.
+A disposable activated ledger exercises delegated report projection and
+withdrawal before serialization reaches the caller. The permission suite
+covers authorization boundaries. Successful backend operations still
+require their feature-specific qualification.
