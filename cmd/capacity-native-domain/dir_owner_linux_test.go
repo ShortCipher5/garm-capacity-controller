@@ -137,6 +137,7 @@ func TestDirOwnerDefaultOffAndUnitRender(t *testing.T) {
 		"--allow-experimental-dir-owner",
 		"PrivateDevices=yes",
 		"DevicePolicy=strict",
+		"DeviceAllow=/dev/null rw",
 		"InaccessiblePaths=/var/lib/garm-dir-custody/backing",
 		"Restart=no",
 	} {
@@ -144,8 +145,36 @@ func TestDirOwnerDefaultOffAndUnitRender(t *testing.T) {
 			t.Fatalf("rendered unit missing %q:\n%s", want, unit)
 		}
 	}
+	if strings.Count(unit, "\nDeviceAllow=") != 1 {
+		t.Fatalf("rendered unit must allow only the null device:\n%s", unit)
+	}
 	if strings.Contains(unit, "CAP_DAC_READ_SEARCH") || strings.Contains(unit, "CAP_SYS_RAWIO") || strings.Contains(unit, "[Install]") {
 		t.Fatalf("rendered unit contains forbidden capability or auto-install section:\n%s", unit)
+	}
+}
+
+// Strict device policy otherwise denies systemd's own default stdin=null
+// before the service executable can run (status 208/STDIN).
+func TestGuardedDirStrictUnitNullDeviceOnly(t *testing.T) {
+	for _, name := range []string{
+		"garm-dir-fence.service.template",
+		"garm-dir-intake-broker.service.template",
+		"garm-dir-owner.service.template",
+		"garm-tier1-writer-dir.service.template",
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, err := os.ReadFile("../../deploy/guarded-dir/systemd/" + name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unit := "\n" + string(raw)
+			if !strings.Contains(unit, "\nPrivateDevices=yes\n") ||
+				!strings.Contains(unit, "\nDevicePolicy=strict\n") ||
+				!strings.Contains(unit, "\nDeviceAllow=/dev/null rw\n") ||
+				strings.Count(unit, "\nDeviceAllow=") != 1 {
+				t.Fatal("strict guarded-dir unit must allow only /dev/null")
+			}
+		})
 	}
 }
 
