@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -103,9 +104,17 @@ func stockCacheString(fields map[string]json.RawMessage, key string) string {
 
 func stockCacheURL(value, host, prefix string) bool {
 	u, err := url.Parse(value)
-	return err == nil && u.Scheme == "https" && u.Host == host && u.User == nil &&
-		u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" &&
-		strings.HasPrefix(u.Path, prefix) && len(u.Path) > len(prefix)
+	if err != nil || u.Scheme != "https" || u.Host != host || u.User != nil ||
+		u.Opaque != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" ||
+		!strings.HasPrefix(u.Path, prefix) || len(u.Path) <= len(prefix) ||
+		path.Clean(u.Path) != u.Path || strings.ContainsRune(u.Path, '\\') {
+		return false
+	}
+	// Reject a differently encoded path separator or dot; a downstream
+	// URL parser must not reinterpret a path outside this repository.
+	escaped := strings.ToLower(u.EscapedPath())
+	return !strings.Contains(escaped, "%2f") && !strings.Contains(escaped, "%5c") &&
+		!strings.Contains(escaped, "%2e") && !strings.Contains(escaped, "%25")
 }
 
 func validEnrolledStockReleaseCache(index []byte) bool {

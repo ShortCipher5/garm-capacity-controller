@@ -77,6 +77,16 @@ func TestInitialFreshStockCountsReadOnlyConsistentSnapshotIncludingWAL(t *testin
 	if err := db.QueryRow("SELECT cached_garm_agent_releases,CAST(cached_garm_agent_release_fetched_at AS TEXT) FROM controller_infos").Scan(&stored, &fetched); err != nil || string(stored) != testEnrolledStockCache || fetched != cacheTime {
 		t.Fatal("cache was modified", err)
 	}
+	// The native refresh stores a BLOB, not a text coercion.
+	if _, err := db.Exec("UPDATE controller_infos SET cached_garm_agent_releases=CAST(? AS TEXT)", testEnrolledStockCache); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := readStockCounts(context.Background(), path, controller, enrolled); err == nil {
+		t.Fatal("non-native cache storage class accepted")
+	}
+	if _, err := db.Exec("UPDATE controller_infos SET cached_garm_agent_releases=?", []byte(testEnrolledStockCache)); err != nil {
+		t.Fatal(err)
+	}
 	// Even with a valid cache the successor cannot waive unrelated invariants.
 	if _, err := db.Exec("UPDATE controller_infos SET minimum_job_age_backoff=31"); err != nil {
 		t.Fatal(err)

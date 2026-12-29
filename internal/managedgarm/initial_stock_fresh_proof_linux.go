@@ -119,7 +119,7 @@ func readStockCounts(ctx context.Context, path, controller string, expected map[
 	if tx.QueryRowContext(ctx, "PRAGMA query_only").Scan(&readOnly) != nil || readOnly != 1 {
 		return nil, initialStockDBURLState{}, initialStockControllerInvariant{}, ErrBoundary
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT CAST(controller_id AS TEXT), COALESCE(metadata_url, ''), COALESCE(callback_url, ''), COALESCE(webhook_base_url, ''), COALESCE(agent_url, ''), COALESCE(ca_cert_bundle, X''), COALESCE(allow_insecure_garm_agent,0), COALESCE(sync_garm_agent_tools,0), CAST(id AS TEXT), CAST(created_at AS TEXT), COALESCE(CAST(deleted_at AS TEXT), ''), COALESCE(garm_agent_releases_url, ''), COALESCE(garm_agent_version, ''), COALESCE(minimum_job_age_backoff,0), length(CAST(COALESCE(cached_garm_agent_releases,X'') AS BLOB)), CASE WHEN length(CAST(COALESCE(cached_garm_agent_releases,X'') AS BLOB)) <= ? THEN COALESCE(cached_garm_agent_releases,X'') ELSE X'' END, CASE WHEN length(COALESCE(CAST(cached_garm_agent_release_fetched_at AS TEXT), '')) <= 128 THEN COALESCE(CAST(cached_garm_agent_release_fetched_at AS TEXT), '') ELSE 'invalid' END FROM controller_infos LIMIT 2", maxEnrolledStockReleaseCacheBytes)
+	rows, err := tx.QueryContext(ctx, "SELECT CAST(controller_id AS TEXT), COALESCE(metadata_url, ''), COALESCE(callback_url, ''), COALESCE(webhook_base_url, ''), COALESCE(agent_url, ''), COALESCE(ca_cert_bundle, X''), COALESCE(allow_insecure_garm_agent,0), COALESCE(sync_garm_agent_tools,0), CAST(id AS TEXT), CAST(created_at AS TEXT), COALESCE(CAST(deleted_at AS TEXT), ''), COALESCE(garm_agent_releases_url, ''), COALESCE(garm_agent_version, ''), COALESCE(minimum_job_age_backoff,0), typeof(cached_garm_agent_releases), length(CAST(COALESCE(cached_garm_agent_releases,X'') AS BLOB)), CASE WHEN length(CAST(COALESCE(cached_garm_agent_releases,X'') AS BLOB)) <= ? THEN COALESCE(cached_garm_agent_releases,X'') ELSE X'' END, CASE WHEN length(COALESCE(CAST(cached_garm_agent_release_fetched_at AS TEXT), '')) <= 128 THEN COALESCE(CAST(cached_garm_agent_release_fetched_at AS TEXT), '') ELSE 'invalid' END FROM controller_infos LIMIT 2", maxEnrolledStockReleaseCacheBytes)
 	if err != nil {
 		return nil, initialStockDBURLState{}, initialStockControllerInvariant{}, ErrBoundary
 	}
@@ -128,9 +128,10 @@ func readStockCounts(ctx context.Context, path, controller string, expected map[
 	var invariant initialStockControllerInvariant
 	var ca, index []byte
 	var indexBytes int64
+	var indexType string
 	count := 0
 	for rows.Next() {
-		if rows.Scan(&got, &urls.MetadataURL, &urls.CallbackURL, &urls.WebhookURL, &urls.AgentURL, &ca, &urls.AllowInsecureAgent, &urls.SyncAgentTools, &invariant.RowID, &invariant.CreatedAt, &invariant.DeletedAt, &invariant.GARMAgentReleasesURL, &invariant.GARMAgentVersion, &invariant.MinimumJobAgeBackoff, &indexBytes, &index, &invariant.CachedReleaseFetchedAt) != nil || got != controller {
+		if rows.Scan(&got, &urls.MetadataURL, &urls.CallbackURL, &urls.WebhookURL, &urls.AgentURL, &ca, &urls.AllowInsecureAgent, &urls.SyncAgentTools, &invariant.RowID, &invariant.CreatedAt, &invariant.DeletedAt, &invariant.GARMAgentReleasesURL, &invariant.GARMAgentVersion, &invariant.MinimumJobAgeBackoff, &indexType, &indexBytes, &index, &invariant.CachedReleaseFetchedAt) != nil || got != controller {
 			rows.Close()
 			return nil, initialStockDBURLState{}, initialStockControllerInvariant{}, ErrBoundary
 		}
@@ -141,7 +142,10 @@ func readStockCounts(ctx context.Context, path, controller string, expected map[
 	}
 	urls.CABundleBytes = int64(len(ca))
 	urls.CABundleSHA256 = hashBytes(ca)
-	if indexBytes != int64(len(index)) || indexBytes > maxEnrolledStockReleaseCacheBytes {
+	// Native v0.2.2 UpdateCachedGARMAgentReleases stores the []byte index
+	// directly via the update map; a populated value is a SQLite BLOB.
+	if indexBytes != int64(len(index)) || indexBytes > maxEnrolledStockReleaseCacheBytes ||
+		indexBytes > 0 && indexType != "blob" {
 		return nil, initialStockDBURLState{}, initialStockControllerInvariant{}, ErrBoundary
 	}
 	invariant.CachedReleaseBytes = indexBytes
