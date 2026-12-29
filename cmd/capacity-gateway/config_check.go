@@ -249,6 +249,9 @@ func checkStaticConfig(c configuration, provision bool) error {
 		return fail()
 	}
 	adminTLS, e := securefiles.LoadTLS(a.TLS)
+	if e == nil {
+		e = a.OperatorSessions.configure(adminTLS)
+	}
 	if e != nil {
 		return fail()
 	}

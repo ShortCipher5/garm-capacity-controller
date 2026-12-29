@@ -26,6 +26,7 @@ import (
 )
 
 type adminConfiguration struct {
+	OperatorSessions            *operatorSessions                     `json:"operator_sessions,omitempty"`
 	CertificateHealth           *certhealth.Reader                    `json:"certificate_health,omitempty"`
 	HostObservations            *hostmetrics.FleetConfiguration       `json:"host_observations,omitempty"`
 	IncusSetup                  *incusSetupConfiguration              `json:"incus_host_setup,omitempty"`
@@ -118,6 +119,9 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 		return nil, noop, err
 	}
 	credentials, err := securefiles.LoadTLS(config.TLS)
+	if err == nil {
+		err = config.OperatorSessions.configure(credentials)
+	}
 	if err != nil {
 		return nil, noop, err
 	}
@@ -570,5 +574,5 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 		cleanup = func() { stop(); old() }
 	}
 	handler.Audit = func(event string) { log.Print(event) }
-	return &http.Server{Addr: config.Listen, Handler: handler, TLSConfig: credentials, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10, ErrorLog: log.New(redactedConnectionLog{}, "", 0)}, cleanup, nil
+	return &http.Server{Addr: config.Listen, Handler: config.OperatorSessions.wrap(handler), TLSConfig: credentials, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10, ErrorLog: log.New(redactedConnectionLog{}, "", 0)}, cleanup, nil
 }
