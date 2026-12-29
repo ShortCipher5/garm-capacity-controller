@@ -50,3 +50,27 @@ The public app shell contains no private ledger data. Assets are confined with `
 The optional admin server shares lifecycle with the provider service but not its authentication role. Startup validates private full JSON configuration before serving; shutdown closes both listeners. Actual TLS lifecycle tests cover unauthenticated versus authenticated admin reads, provider reserve behavior, denied cross-role create attempts, failed authoritative reconciliation and shutdown.
 
 The read-only configuration shown here does not enable management actions or deploy infrastructure. Scoped management authorization exists under the separate feature contracts; individual operator attribution, safe retirement/release and installed physical-host qualification remain incomplete. A successful read or discovery response is not production qualification.
+
+## Optional standalone operator windows
+
+To require an additional individual identity on the standalone admin listener, configure
+`admin.operator_sessions` with absolute paths `client_ca_file` and `roster_file`.
+Use a dedicated operator client CA and an owner-only roster in a protected directory.
+Every connection, including static assets, requires a verified TLS 1.3 client certificate.
+The existing role-specific bearer and origin checks still apply. Test compatible browsers
+on an isolated fixture before use. This option does not configure the active fleet writer.
+
+Each roster line contains four fields separated by single spaces. In order they are
+a unique non-secret audit alias (lowercase letter followed by at most 47 lowercase
+letters, digits, underscores or hyphens), the lowercase SHA-256 digest of the exact
+DER client leaf, and two RFC3339 timestamps for inclusive start and exclusive end.
+A window lasts at most ten minutes even when polling. Use at most 256 unique leaves.
+An empty file denies all access. Replace the file atomically to grant or revoke
+access. Malformed or missing rosters deny requests. A restart reloads CA changes.
+
+The gateway rechecks the roster at response time and logs the alias and whether
+the request is a write candidate. It never logs request bodies or credentials.
+Withdrawal cannot undo committed operations. Reconcile any uncertain response
+before retrying. Disconnect clears local browser credentials. Remove the roster
+entry to revoke access across tabs and devices. The window is independent of
+browser activity and does not provide federated sign-in or individual ledger attribution.
