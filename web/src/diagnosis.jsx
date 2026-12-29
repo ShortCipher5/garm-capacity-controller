@@ -31,7 +31,7 @@ function Compare({option:x}){
   </section>
 }
 
-export function Diagnosis({value:v,role}){
+export function Diagnosis({value:v,role=undefined}){
   const [expired,expire]=useState(false);
   useEffect(()=>{
     if(!v)return;
@@ -58,7 +58,7 @@ export function Diagnosis({value:v,role}){
 
 export function TeamWaiting({role}){
   const [page,show]=useState(null),[v,select]=useState(null),[msg,status]=useState("");
-  const request=useRef(),origin=useRef(),detail=useRef();
+  const request=useRef(null),origin=useRef(null),detail=useRef(null);
   useEffect(()=>()=>request.current?.abort(),[]);
   useEffect(()=>{
     if(!page)return;

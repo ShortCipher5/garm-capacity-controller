@@ -48,7 +48,9 @@ export function studies(){
       ...Array.from({length:32},(_,i)=>arrival("S"+i,"C",1+60*i,20,"S",[0],"Y",{priority:2}))];
     compare("Aging at "+seconds+" s",edge,[wide],preferred(edge,"C"));
   }
-  for(const [name,offset,maintenance] of [["On time",0,false],["Late",120,false],["Maintenance",0,true]]){
+  /** @type {[string,number,boolean][]} */
+  const scenarios=[["On time",0,false],["Late",120,false],["Maintenance",0,true]];
+  for(const [name,offset,maintenance] of scenarios){
     const stream=[arrival("Routine","A",0,80,"S",[0,1]),arrival("Urgent","C",5,10,"S",[0,1],"X",{priority:3}),
       arrival("Release","B",10+offset,20),arrival("Cancelled","B",6,20,"S",[0],"X",{cancelAt:7000})];
     // Cancellation is known before the queue becomes eligible.

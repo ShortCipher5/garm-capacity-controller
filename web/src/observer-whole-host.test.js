@@ -13,7 +13,7 @@ test("actual observer dashboard distinguishes OS, unavailable pool, stale data a
   ids.auto.checked=true;
   const at=new Date().toISOString(), expires=new Date(Date.now()+90000).toISOString();let tick,requests=0;
   const doc={addEventListener(){},hidden:false,createElement:item,getElementById:id=>ids[id]};
-  vm.runInNewContext(js,{performance,document:doc,setTimeout:()=>1,clearTimeout:()=>{},setInterval:(fn,ms)=>{assert.equal(ms,30000);tick=fn},fetch:async(path,opts)=>{
+  vm.runInNewContext(js,{AbortController, AbortSignal,performance,document:doc,setTimeout:()=>1,clearTimeout:()=>{},setInterval:(fn,ms)=>{assert.equal(ms,30000);tick=fn},fetch:async(path,opts)=>{
     requests++;assert.equal(path,"/admin/api/v1/observer");assert.equal(opts.headers.Authorization,"Bearer "+token);
     return {status:200,json:async()=>({mode:"observation_only",observed_at:at,hosts:[],whole_hosts:[
       {host:"host-a",status:"partial",last_observed_at:at,sample_expires_at:expires,sample:{cpu_idle_basis_points:0,available_ram_mib:40,ram_mib:80}},
@@ -39,7 +39,7 @@ test("raw Incus counters survive missing stock data, stay decimal and expire ind
   const row = (name, report) => ({source:name,pool:"observed-pool",status:"observed",sample:report});
   let requests = 0;
   const timers = [];
-  vm.runInNewContext(js, {
+  vm.runInNewContext(js, { AbortController, AbortSignal,
     performance,
     document:{addEventListener(){},hidden:false,getElementById:id=>ids[id],createElement:item},
     setInterval:()=>{},clearTimeout:()=>{},setTimeout:(f,ms)=>{timers.push({f,ms});return 1},
@@ -84,7 +84,7 @@ test("stock-only dashboard stays manual until the viewer opts into polling", asy
   ids.token.value = "ab".repeat(32);
   let requests = 0;
   let tick;
-  vm.runInNewContext(js, {
+  vm.runInNewContext(js, { AbortController, AbortSignal,
     performance,
     document: {addEventListener() {}, hidden: false, getElementById: id => ids[id], createElement: item},
     setInterval: (fn, ms) => { assert.equal(ms, 30000); tick = fn; },
@@ -125,7 +125,7 @@ test("actual dashboard clears a held whole-host sample at the earlier lease dead
   const lease = new Date(serverAt + 12000).toISOString();
   let withdrawn = false, requests = 0, elapsed = 0, wallElapsed = 0, onVisible;
   const timers = [];
-  vm.runInNewContext(js, {
+  vm.runInNewContext(js, { AbortController, AbortSignal,
     Date: class extends Date { static now() { return Date.parse(at) - 600000 + wallElapsed; } },
     performance: { now: () => elapsed },
     document: {addEventListener(type, callback) { assert.equal(type, "visibilitychange"); onVisible = callback; }, hidden: false, getElementById: id => ids[id], createElement: item},
@@ -183,7 +183,7 @@ test("observation queue distinguishes no enabled label match from unavailable ma
   ids.token.value = token;
   let stock = {jobs: [matched, disabledIdleOnly, {}, {candidate_pool_ids: null}, {candidate_pool_ids: [42]}, null]};
   let requests = 0;
-  vm.runInNewContext(js, {
+  vm.runInNewContext(js, { AbortController, AbortSignal,
     performance, setInterval() {}, clearTimeout() {}, setTimeout: () => 1,
     document: {addEventListener() {}, hidden: false, getElementById: id => ids[id], createElement: item},
     fetch: async (path, opts) => {
@@ -252,14 +252,15 @@ test("changing the observer token clears rendered data and discards a late old r
     }),
   });
   const tokens = [], cleared = [];
-  let resolveOld;
+  let resolveOld, oldSignal;
   const lateOld = new Promise(resolve => { resolveOld = resolve; });
-  vm.runInNewContext(js, {
+  vm.runInNewContext(js, { AbortController, AbortSignal,
     performance,
     document: {addEventListener(){}, hidden: false, getElementById: id => ids[id], createElement: item},
     setInterval: () => {}, setTimeout: () => 1, clearTimeout: id => cleared.push(id),
     fetch: async (_path, opts) => {
       tokens.push(opts.headers.Authorization);
+      if(tokens.length === 2) oldSignal = opts.signal;
       return tokens.length === 2 ? lateOld : response(tokens.length === 1 ? "old" : "new");
     },
   });
@@ -285,6 +286,8 @@ test("changing the observer token clears rendered data and discards a late old r
   ids.token.value = newToken;
   ids.token.handlers.input();
   assert.deepEqual(cleared, [1]);
+  assert.equal(oldSignal.aborted,true);
+  assert.equal(ids.refresh.disabled,false);
   scrubbed();
   resolveOld(response("late-old"));
   await pending;
@@ -317,7 +320,7 @@ test("raw Incus pool expiry uses server-relative time and conservative request e
     let ticks=0, wall=0, delay=2000, requests=0, onVisible, onPoll;
     const timers=[];
     const row = (source, sample) => ({source,pool:"reported-pool",status:"observed",sample});
-    vm.runInNewContext(js, {
+    vm.runInNewContext(js, { AbortController, AbortSignal,
       Date: class extends Date { static now() { return serverAt + offset + wall; } },
       performance: {now:()=>ticks},
       document: {addEventListener(k,f){if(k==="visibilitychange")onVisible=f;},hidden:false,

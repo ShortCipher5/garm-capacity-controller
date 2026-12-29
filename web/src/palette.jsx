@@ -4,7 +4,7 @@ import {TraceContext} from "./trace-link.jsx";
 import "./palette.css";
 
 export function Palette({read,team,origin,close}){
-  const trace=useContext(TraceContext),dialog=useRef(),input=useRef(),current=useRef(),reader=useRef(read);
+  const trace=useContext(TraceContext),dialog=useRef(null),input=useRef(null),current=useRef(null),reader=useRef(read);
   reader.current=read;
   const [q,type]=useState(""),[kind,filter]=useState(""),[page,go]=useState({offset:0,snapshot:""});
   const [result,show]=useState(null),[msg,status]=useState(""),[i,choose]=useState(0),[detail,inspect]=useState(null);

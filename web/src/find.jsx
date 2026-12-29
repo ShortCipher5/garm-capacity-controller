@@ -2,7 +2,7 @@ import React,{useState,useEffect,useRef} from "react";
 
 export function Find(props){
   const [Panel,mount]=useState(null),[failed,fail]=useState(false);
-  const button=useRef(),origin=useRef(),version=useRef(0);
+  const button=useRef(null),origin=useRef(null),version=useRef(0);
   useEffect(()=>{
     function key(e){
       if(e.defaultPrevented||e.isComposing||e.repeat||e.shiftKey||e.altKey||!(e.ctrlKey||e.metaKey)||e.key.toLowerCase()!=="k")return;

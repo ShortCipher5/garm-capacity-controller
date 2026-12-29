@@ -873,18 +873,25 @@ export class ReadSession {
       promise.then(finish,finish);
     }
     flight.consumers++;
+    let released=false;
+    const release=()=>{
+      if(released)return;
+      released=true;
+      if(!--flight.consumers)flight.controller.abort();
+    };
     let stop;
     try {
       const cancelled=new Promise((_,reject)=>{
-        stop=()=>reject(new SessionEnded());
-        signal?.addEventListener("abort",stop,{once:true});
+        stop=()=>{release();reject(new SessionEnded());};
+        if(signal?.aborted)stop();
+        else signal?.addEventListener("abort",stop,{once:true});
       });
       const result=await Promise.race([flight.promise,cancelled]);
       if(signal?.aborted||flight.controller.signal.aborted)throw new SessionEnded();
       return structuredClone(result);
     } finally {
       signal?.removeEventListener("abort",stop);
-      if(!--flight.consumers)flight.controller.abort();
+      release();
     }
   }
   async #readHistory(route,validate,host,{since,until,limit,order,signal},query){

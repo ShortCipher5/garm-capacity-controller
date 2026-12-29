@@ -177,7 +177,7 @@ export function BrokerPolicy({ readCatalog, scenario, fleetGeneration, fleetCons
       setMessage("Defaults copied into this draft. Check all affected rows and queue impact before saving.");
       setView({...view,policy});
     }}/>}
-    {view&&dirty&&<button type="button" disabled={busy||(blocked&&!conflict)||checking||!readPolicy} onClick={compare}>Check concurrent edits</button>}
+    {view&&dirty&&<button type="button" disabled={busy||(blocked&&!conflict)||checking||!readPolicy} onClick={()=>compare()}>Check concurrent edits</button>}
     {current&&<Rebase base={savedPolicy} draft={view.policy} current={current} apply={policy=>{
       setUncertain("");setSavedPolicy(current.policy);setView({...current,policy});setCurrent(null);setComparisonStale(false);setBlocked(false);setMessage("Recheck the updated draft. Nothing submitted.");
     }}/>}

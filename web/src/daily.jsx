@@ -227,13 +227,13 @@ export function Daily({scopes,onHandoff,readRepositoryLifecycle,readHostLifecycl
   const held=complete?hosts.reduce((n,h)=>n+h.runner_states.held,0):null;
   const healthy=hosts.filter(h=>h.backend_binding_status==="bound_observation"&&h.observation_fresh&&h.last_observed_healthy).length;
   const alerts=hosts.flatMap(h=>(h.diskRows||[]).flatMap(d=>d.state==="current"?["Bytes","Inodes"].filter(k=>d["available"+k]*100n<=d["total"+k]*BigInt(100-settings.percent)).map(k=>h.id+" · "+d.pool+" · "+(k==="Inodes"?"Inode":"Byte")+" pressure"):[]));
-  const options=routes(data,scaling,hosts,Date.now());
+  const routesNow=routes(data,scaling,hosts,Date.now());
   const [view,choose]=useState({});
-  for(const o of options){
+  const options=routesNow.map(o=>{
     const ages=(data.fleet_summary?.recent_waits||[]).filter(w=>w.host===o.id&&w.pool===o.p.pool_id&&w.repository_id===o.repo.repository_id)
       .map(w=>(Date.parse(data.observed_at)-Date.parse(w.observed_at))/60000).filter(n=>n>=0);
-    o.waitAgeMinutes=Math.min(...ages);
-  }
+    return {...o,waitAgeMinutes:Math.min(...ages)};
+  });
   const visible=options.filter(o=>matchesRoute(o,view));
   const [shown,jobNav]=usePage(jobs.filter(j=>j.state===phase),"jobs",phase);
   const waits=data.fleet_summary?.recent_waits;

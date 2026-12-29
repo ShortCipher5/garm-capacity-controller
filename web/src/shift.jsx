@@ -271,6 +271,7 @@ export function Triage({ data, hosts, activity, summary, interrupted }) {
   React.useLayoutEffect(()=>{
     if(review?.selected) {
       const panel=document.getElementById("workflow-review");
+      if(!(panel instanceof HTMLDetailsElement))return;
       panel.open=true;
       panel.querySelector("summary").focus({preventScroll:true});
       panel.scrollIntoView({block:"start"});

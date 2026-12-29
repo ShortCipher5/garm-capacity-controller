@@ -13,7 +13,7 @@ test("native timing shows only verified evidence and explicitly guarded navigati
   try {
     server = await createServer({cacheDir, optimizeDeps: {noDiscovery: true, include: []}, server: {middlewareMode: true, hmr: false, ws: false}, appType: "custom"});
     const {CIHealthPanel, CIHealthTiming} = await server.ssrLoadModule("/src/ci-health.jsx");
-    const {Dashboard} = await server.ssrLoadModule("/src/main.jsx");
+    const {Dashboard} = await server.ssrLoadModule("/src/dashboard.jsx");
     const read = () => { assert.fail("render must not probe the optional route"); };
     const panel = (enabled, reader) => renderToStaticMarkup(React.createElement(CIHealthPanel, {enabled, read: reader}));
     assert.equal(panel(undefined, read), "");

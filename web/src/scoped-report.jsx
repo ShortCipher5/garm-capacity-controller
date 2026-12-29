@@ -1,8 +1,8 @@
 import React,{useEffect,useRef,useState} from "react";
 import {control,discover,downloadJSON} from "./control.js";
 
-export function ScopedReport({path,title,filters,children}){
- const token=useRef(), pending=useRef(), clock=useRef();
+export function ScopedReport({path,title,filters=null,children}){
+ const token=useRef(null), pending=useRef(null), clock=useRef(null);
  const [report,set]=useState(null),[status,say]=useState("");
  function clear(){
   pending.current?.abort(); clearTimeout(clock.current); set(null);say("");

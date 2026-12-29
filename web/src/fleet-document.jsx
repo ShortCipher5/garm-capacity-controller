@@ -30,8 +30,8 @@ export default function FleetDocument(){
       }else if(action==="review"){
         review(null);
         const draft={site:view.site,generation:view.generation,revision:view.revision,operation:operationID(),
-          ...(previous?{rollback_before:previous}:{document:documentText})};
-        if(scenario.trim())draft.scenario=JSON.parse(scenario);
+          ...(previous?{rollback_before:previous}:{document:documentText}),
+          ...(scenario.trim()?{scenario:JSON.parse(scenario)}:{})};
         const r=await call(draft);
         if(c.signal.aborted)return;
         if(!r.diff?.review||r.committed||r.operation!==draft.operation)throw Error();

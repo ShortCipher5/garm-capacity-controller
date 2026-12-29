@@ -5,7 +5,7 @@ import {discover} from "./control.js";
 const actions=new Map([["team","team"],["diagnostics","diagnostics"],["worker-control","worker-control"],["upgrade","upgrade"],["bulk","bulk"],["retention","retention"],["summaries","summaries"],["chargeback","chargeback"],["budget-settings","budget-settings"],["workflow-detail","workflow-detail"],["policy-trial","policy-trial"],["sharing","sharing"],["prediction","prediction"],["recommendations","recommendations"],["delivery-control","delivery-control"],["sizing","sizing"],["maintenance","maintenance"],["recovery-plan","recovery"],["fleet-document","fleet-document"]]);
 const sections=new Map([["trust","trust"],["playback","playback"],["host-forecasts","host-forecasts"],["database-health","database-health"],["readiness","readiness"],["backups","backups"],["workers","workers"],["reports","reports"],["jobs","jobs"],["outstanding","outstanding"],["timeline","timeline"],["observation-review","observation-review"]]);
 
-function Catalogue({v,management}){
+function Catalogue({v,management=false}){
   if(!Array.isArray(v?.items)||!v.revision||!management&&v.role!=="fleet_reader")return <p>Unknown catalogue. Check client compatibility.</p>;
   return <>
     <p>{v.role} · {v.listener} listener · {v.backend} · site {v.site?.slice(0,12)} · generation {v.generation} · build {v.build?.slice(0,12)}</p>
@@ -30,7 +30,7 @@ export function Capabilities({read,scope}){
 }
 
 export default function Discovery(){
-  const token=useRef(),pending=useRef();
+  const token=useRef(null),pending=useRef(null);
   const [v,set]=useState(null),[error,fail]=useState(false);
   function reset(){pending.current?.abort();set(null);fail(false)}
   function disconnect(){reset();token.current.value=""}

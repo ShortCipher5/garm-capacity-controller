@@ -26,7 +26,7 @@ export function FleetViews({ options, value, onChange }) {
   const [saved, update] = useState(load),
     [name, type] = useState(""),
     [message, tell] = useState("");
-  const current = React.useRef();
+  const current = React.useRef(null);
   current.current = options;
   const choices = {
     window: new Map([["15","Wait in last 15 minutes"],["60","Wait in last hour"],["1440","Wait in last day"]]),
