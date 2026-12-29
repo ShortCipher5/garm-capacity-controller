@@ -85,6 +85,11 @@ jobs:
 
           mod = "github.com/ShortCipher5/garm-capacity-controller/"
           required = {
+              (mod + "internal/adminview", "TestOperatorRouteMatrix"): [],
+              (mod + "internal/adminview", "TestOperatorGrantLifetimeAndWithdrawal"): [],
+              (mod + "cmd/capacity-tier1-writer", "TestOperatorListenerMatrix"): [],
+              (mod + "cmd/capacity-tier1-writer", "TestOperatorResponseGenerationFence"): [],
+              (mod + "cmd/capacity-tier1-writer", "TestOperatorScopedExportWithdrawal"): [],
               (mod + "internal/tier1writer", "TestGuardedDirInstalledStockCreatePreAdmissionRecovery"): [],
               (mod + "internal/tier1writer", "TestGuardedDirInstalledStockCreateBrokerCommissionToRelease"): [],
               (mod + "internal/tier1writer", "TestUnattendedTwoHostThreeJobTurnover"): [],
@@ -154,6 +159,8 @@ jobs:
           for line in sys.stdin:
               event = json.loads(line)
               package, test, action = event.get("Package"), event.get("Test"), event["Action"]
+              if test and test.startswith(("TestOperatorListenerMatrix/", "TestOperatorRouteMatrix/")) and action in ("pass", "skip", "fail"):
+                  print("Operator permission", test, action, flush=True)
               if action == "output":
                   if test:
                       test_output[package].append(event["Output"])
