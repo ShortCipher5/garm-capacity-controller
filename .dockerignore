@@ -8,6 +8,15 @@
 !cmd/**/*.go
 !internal/
 !internal/**/*.go
+!internal/firstboot/installer.py
+!internal/firstboot/preflight.py
+!internal/firstboot/rotation.py
+!internal/incussetup/recipe.py
+!internal/nativeassettransfer/upload.py
+!internal/nativeprovision/diagnostic.py
+!internal/nativeprovision/upload.py
+!internal/admission/migration-proposals/onboarding-connected-enrollment.sql
+!internal/admission/migration-proposals/onboarding-review-connection-identity.sql
 !internal/observerview/dashboard.html
 !internal/observerview/dashboard.js
 !qualification/
