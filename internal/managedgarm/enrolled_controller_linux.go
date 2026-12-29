@@ -22,6 +22,9 @@ type EnrolledControllerPlan struct {
 	LineageID               string
 	TransitionSHA256        string `json:",omitempty"`
 	Enable                  bool
+	PausedWriter            *PausedPilotWriterBinding `json:",omitempty"`
+	GatewaySuccessorSHA256  string                    `json:",omitempty"`
+	WriterOnlyRoutes        bool                      `json:",omitempty"`
 }
 
 type enrolledObservation struct {
@@ -34,6 +37,10 @@ type enrolledObservation struct {
 	RelayBinarySHA256, GatewayConfigSHA256 string
 	TransitionSHA256                       string
 	Enable                                 bool
+	PausedWriterSHA256                     string `json:",omitempty"`
+	PausedWriterBinding                    string `json:",omitempty"`
+	GatewaySuccessorSHA256                 string `json:",omitempty"`
+	WriterOnlyRoutes                       bool   `json:",omitempty"`
 }
 
 func freshSuccessor(old initialStockZeroObservation, g initialControllerURLGeneration) bool {
@@ -144,9 +151,9 @@ func (p EnrolledControllerPlan) measure(ctx context.Context, s *Session, f *boot
 	if err != nil {
 		return zero, ErrBoundary
 	}
-	receipt, err := readInitialProviderTransitionEvidence(f, s.spec)
+	receipt, err := readInitialProviderTransitionEvidence(f, e.Boundary)
 	var r initialProviderJournal
-	if err != nil || f.read("initial-provider-transition-intent.json", &r) != nil || r.Evidence == nil || r.Stage == nil || r.Spec != s.spec || verifyProviderBootstrap(f, r) != nil || !reflect.DeepEqual(*r.Stage, receipt.Stage) || receipt.Stock.PassthroughGeneration != e.Generation || receipt.Stock.ControllerUUID != e.ControllerID {
+	if err != nil || f.read("initial-provider-transition-intent.json", &r) != nil || r.Evidence == nil || r.Stage == nil || r.Spec != e.Boundary || verifyProviderBootstrap(f, r) != nil || !reflect.DeepEqual(*r.Stage, receipt.Stage) || receipt.Stock.PassthroughGeneration != e.Generation || receipt.Stock.ControllerUUID != e.ControllerID {
 		return zero, ErrBoundary
 	}
 	stage := receipt.Stage
@@ -154,7 +161,7 @@ func (p EnrolledControllerPlan) measure(ctx context.Context, s *Session, f *boot
 	if !p.Enable && p.TransitionSHA256 != "" || c.Boundary != s.spec || c.NetworkID != stage.InternalNetworkID || c.Listen != stage.ApprovedStockProxy || !digest.MatchString(p.Relay.ExpectedListener) || !p.Enable && initialGatewayAbsent(s.spec) != nil {
 		return zero, ErrBoundary
 	}
-	intent, g, err := commissionedControllerGeneration(f, s.spec, false, func(network string) (initialControllerURLGeneration, error) {
+	intent, g, err := commissionedControllerGeneration(f, e.Boundary, false, func(network string) (initialControllerURLGeneration, error) {
 		if network != c.NetworkID {
 			return initialControllerURLGeneration{}, ErrBoundary
 		}
@@ -174,7 +181,7 @@ func (p EnrolledControllerPlan) measure(ctx context.Context, s *Session, f *boot
 	defer daemon.transport.CloseIdleConnections()
 	for i, id := range []string{s.spec.GarmID, s.spec.ControllerID, s.spec.IngressID} {
 		row, err := daemon.inspect(ctx, id)
-		if err != nil || !matchesEnrolledDefinition(row, r.Evidence.Definitions[i]) || row.State.Pid != g.PIDs[i] {
+		if err != nil || !(s.spec != e.Boundary && i == 1 && matchesCurrentEnrolledDefinition(row, i, e.Boundary, r.Evidence.Definitions[i]) || matchesEnrolledDefinition(row, r.Evidence.Definitions[i])) || row.State.Pid != g.PIDs[i] {
 			return zero, ErrBoundary
 		}
 	}
@@ -199,6 +206,18 @@ func (p EnrolledControllerPlan) measure(ctx context.Context, s *Session, f *boot
 		}
 		gatewayDigest = hashBytes(gateway)
 	}
+	pausedDigest, pausedBinding := "", ""
+	if p.PausedWriter != nil {
+		pausedDigest, err = p.PausedWriter.validate(pair, p.LineageID)
+		if err != nil {
+			return zero, ErrBoundary
+		}
+		b, _ := json.Marshal(p.PausedWriter)
+		pausedBinding = string(b)
+	}
+	if p.WriterOnlyRoutes && (!p.Enable || p.PausedWriter == nil || p.GatewaySuccessorSHA256 == "") {
+		return zero, ErrBoundary
+	}
 	raw, err := json.Marshal(p)
 	if err != nil {
 		return zero, ErrBoundary
@@ -206,7 +225,7 @@ func (p EnrolledControllerPlan) measure(ctx context.Context, s *Session, f *boot
 	return enrolledObservation{
 		RelayGeneration: c.ExpectedGeneration, RelayListener: listener, RelayBinarySHA256: p.Relay.RelayExecutableSHA256,
 		GatewayConfigSHA256: gatewayDigest, TransitionSHA256: p.TransitionSHA256,
-		Generation: g, Initial: intent.ReviewSHA256, Pair: pair, LineageID: p.LineageID, PlanSHA256: hashBytes(raw), Enable: p.Enable,
+		Generation: g, Initial: intent.ReviewSHA256, Pair: pair, LineageID: p.LineageID, PlanSHA256: hashBytes(raw), Enable: p.Enable, PausedWriterSHA256: pausedDigest, PausedWriterBinding: pausedBinding, GatewaySuccessorSHA256: p.GatewaySuccessorSHA256, WriterOnlyRoutes: p.WriterOnlyRoutes,
 	}, nil
 }
 
@@ -300,10 +319,10 @@ func checkRelayTransition(f *bootstrapFiles, o enrolledObservation, relay StockE
 	}
 	var old recoveryRecord
 	var complete recoveryCompletion
-	if f.read(o.prefix()+"-intent.json", &old) != nil || f.read(o.prefix()+"-complete.json", &complete) != nil || complete.IntentSHA256 != old.digest() || !digest.MatchString(complete.ReviewSHA256) || old.Observation.Enable || old.Observation.JournalIdentity != o.JournalIdentity || old.Observation.Pair != o.Pair || old.Observation.Generation != o.Generation || old.Observation.Initial != o.Initial || old.Observation.LineageID != o.LineageID || old.Relay.RelayExecutableSHA256 != relay.RelayExecutableSHA256 {
+	if f.read(o.prefix()+"-intent.json", &old) != nil || f.read(o.prefix()+"-complete.json", &complete) != nil || complete.IntentSHA256 != old.digest() || !digest.MatchString(complete.ReviewSHA256) || old.Observation.Enable || old.Observation.JournalIdentity != o.JournalIdentity || old.Observation.Pair != o.Pair || old.Observation.Generation != o.Generation || old.Observation.Initial != o.Initial || old.Observation.LineageID != o.LineageID || old.Observation.PausedWriterSHA256 != o.PausedWriterSHA256 || old.Observation.GatewaySuccessorSHA256 != o.GatewaySuccessorSHA256 || old.Relay.RelayExecutableSHA256 != relay.RelayExecutableSHA256 {
 		return ErrBoundary
 	}
-	if c.OwnerAEndpoint == "" || c.OwnerBEndpoint == "" || c.IngressPeer == "" {
+	if c.IngressPeer == "" || c.WriterEndpoint == "" || (o.WriterOnlyRoutes && (c.OwnerAEndpoint != "" || c.OwnerBEndpoint != "")) || (!o.WriterOnlyRoutes && (c.OwnerAEndpoint == "" || c.OwnerBEndpoint == "")) {
 		return ErrBoundary
 	}
 	c.ExpectedGeneration = ""
@@ -356,7 +375,11 @@ func ContinueEnrolledController(ctx context.Context, p EnrolledControllerPlan, i
 		return nil, ErrBoundary
 	}
 	defer lock.Close()
-	s, err := OpenSession(ctx, e.Boundary)
+	spec, err := p.currentBoundary(f)
+	if err != nil {
+		return nil, ErrBoundary
+	}
+	s, err := OpenSession(ctx, spec)
 	if err != nil {
 		return nil, ErrBoundary
 	}
@@ -375,6 +398,12 @@ func ContinueEnrolledController(ctx context.Context, p EnrolledControllerPlan, i
 			return enrolledObservation{}, ErrBoundary
 		}
 		observation.JournalIdentity = journal.identity
+		if p.GatewaySuccessorSHA256 != "" && p.verifySuccessorObservation(ctx, f, observation) != nil {
+			return enrolledObservation{}, ErrBoundary
+		}
+		if p.WriterOnlyRoutes && verifyWriterOnlyGateway(s.spec, p, observation) != nil {
+			return enrolledObservation{}, ErrBoundary
+		}
 		return observation, nil
 	}
 	o, err := measure()

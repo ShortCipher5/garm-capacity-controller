@@ -14,8 +14,8 @@ import (
 )
 
 func main() {
-	if len(os.Args) != 4 || (os.Args[1] != "initial" && os.Args[1] != "current" && os.Args[1] != "enrolled") {
-		fmt.Fprintln(os.Stderr, "usage: signroutes initial|current|enrolled private-key.pem observation.json")
+	if len(os.Args) != 4 || (os.Args[1] != "initial" && os.Args[1] != "current" && os.Args[1] != "enrolled" && os.Args[1] != "gateway-successor") {
+		fmt.Fprintln(os.Stderr, "usage: signroutes initial|current|enrolled|gateway-successor private-key.pem observation.json")
 		os.Exit(2)
 	}
 	if run(os.Args[1], os.Args[2], os.Args[3]) != nil {
@@ -55,6 +55,21 @@ func run(mode, keyPath, reportPath string) error {
 	report, err := securefiles.Read(reportPath, 1<<20)
 	if err != nil {
 		return err
+	}
+	if mode == "gateway-successor" {
+		writer, e := securefiles.Read("writer.json", 1<<20)
+		if e != nil {
+			return e
+		}
+		raw, sig, e := managedgarm.SignGatewaySuccessorReview(key, report, writer)
+		if e != nil {
+			return e
+		}
+		if write("native-gateway-successor-review.json", raw) != nil || write("native-gateway-successor-review.sig", sig) != nil {
+			return managedgarm.ErrBoundary
+		}
+		fmt.Printf("review_sha256 %x\n", sha256.Sum256(raw))
+		return nil
 	}
 	const base = "controller-url-"
 	prefix := base

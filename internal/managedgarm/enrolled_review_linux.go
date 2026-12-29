@@ -28,7 +28,11 @@ func checkPilotWriter(raw []byte, o enrolledObservation, now time.Time) (pilotAp
 	if err != nil || !bytes.Equal(canonical, compact.Bytes()) || !digest.MatchString(o.PlanSHA256) || !digest.MatchString(o.LineageID) || st.LineageID != o.LineageID || w.ObservedAt.After(now) || now.Sub(w.ObservedAt) > 15*time.Minute || st.PendingOperationCount != 0 || st.UnresolvedCreateCount != 0 || st.UnresolvedDispatchCount != 0 || st.UnresolvedRetirementCount != 0 || st.HeldChargeCount != 0 || st.ActiveGrantCount != 0 || st.HandoverPending || st.Fenced || st.PendingHandover != nil {
 		return pilotApproval{}, ErrBoundary
 	}
-	if o.Enable {
+	if o.PausedWriterSHA256 != "" || o.PausedWriterBinding != "" {
+		if !pausedWriterMatches(w, o) {
+			return pilotApproval{}, ErrBoundary
+		}
+	} else if o.Enable {
 		if len(w.DormantPools) != 0 || st.State != "grants_paused" || !st.Activated || !st.GrantsPaused || st.Generation == 0 || st.ControllerID != o.Generation.ControllerUUID || len(st.GroupCharged) != 1 {
 			return pilotApproval{}, ErrBoundary
 		}
