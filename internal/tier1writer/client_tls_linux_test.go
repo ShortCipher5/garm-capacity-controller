@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -154,5 +155,108 @@ func TestEnrolledGatewayAndAllocatorDoNotFollowWriterGeneration(t *testing.T) {
 	}
 	if _, err := bridge.ListStockProvider(ctx, auth); err != nil {
 		t.Fatalf("stale gateway could not read the pinned lineage: %v", err)
+	}
+}
+
+func TestManagedWriterRelayTLSIdentity(t *testing.T) {
+	pki := newWriterTestPKI(t)
+	server, pin := pki.mintTLSWithIPs(t, "enrolled-writer", false, []net.IP{net.ParseIP("172.31.254.2")})
+	_, wrongPin := pki.mintTLS(t, "wrong-leaf", false)
+	gatewayTLS, gatewayFP := pki.mintTLS(t, "gateway", true)
+	allocatorTLS, allocatorFP := pki.mintTLS(t, "allocator", true)
+	lineage := strings.Repeat("a", 64)
+	const relay = "172.31.248.1:19440"
+
+	var handled atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handled.Add(1)
+		peer := verifiedPeerLeaf(r.TLS)
+		if r.Host != relay || r.Header.Get(expectedWriterLineageHeader) != lineage ||
+			peer == nil || (LeafFingerprint(peer) != gatewayFP && LeafFingerprint(peer) != allocatorFP) {
+			t.Error("relay request changed endpoint, lineage, or role certificate")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		writeJSON(w, http.StatusOK, admission.Tier1ActiveStatusReport{Activated: true, LineageID: lineage, Generation: 1})
+	}))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.TLS = &tls.Config{
+		Certificates: server.Certificates, ClientCAs: pki.roots.Clone(), ClientAuth: tls.RequireAndVerifyClientCert,
+		MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13,
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	cfg := ClientConfig{
+		Endpoint: "https://" + relay, RelayTLSServerName: "172.31.254.2",
+		ServerLeafFingerprint: pin, ExpectedLineageID: lineage, ExpectedGeneration: 1,
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	status := func(config ClientConfig, role *tls.Config) error {
+		c, err := NewClient(config, role)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		// Test-only adapter emulates the independently bound TCP relay using
+		// a loopback fixture. The production transport and TLS verification
+		// still derive their destination and identity from config.
+		c.http.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr != relay {
+				t.Errorf("wrong relay dial target %s", addr)
+				return nil, ErrUnavailable
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+		}
+		_, err = c.Status(ctx)
+		return err
+	}
+	for _, role := range []*tls.Config{gatewayTLS, allocatorTLS} {
+		if err := status(cfg, role); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wrongName := cfg
+	wrongName.RelayTLSServerName = "172.31.254.1"
+	wrongLeaf := cfg
+	wrongLeaf.ServerLeafFingerprint = wrongPin
+	direct := cfg
+	direct.RelayTLSServerName = ""
+	untrusted := gatewayTLS.Clone()
+	untrusted.RootCAs = newWriterTestPKI(t).roots
+	for _, bad := range []struct {
+		config ClientConfig
+		role *tls.Config
+	}{{wrongName, gatewayTLS}, {wrongLeaf, gatewayTLS}, {direct, gatewayTLS}, {cfg, untrusted}} {
+		if err := status(bad.config, bad.role); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("unverified TLS relay reached HTTP or gave unexpected error: %v", err)
+		}
+	}
+	if handled.Load() != 2 {
+		t.Fatalf("only two valid role calls may reach the handler, got %d", handled.Load())
+	}
+
+	for _, change := range []func(*ClientConfig){
+		func(c *ClientConfig) { c.Endpoint = "https://172.31.248.1:9440" },
+		func(c *ClientConfig) { c.Endpoint = "https://127.0.0.1:19440" },
+		func(c *ClientConfig) { c.Endpoint = "https://relay.example:19440" },
+		func(c *ClientConfig) { c.Endpoint += "/extra" },
+		func(c *ClientConfig) { c.Endpoint += "#fragment" },
+		func(c *ClientConfig) { c.Endpoint = "https://user@" + relay },
+		func(c *ClientConfig) { c.RelayTLSServerName = "8.8.8.8" },
+		func(c *ClientConfig) { c.RelayTLSServerName = "writer.example" },
+		func(c *ClientConfig) { c.RelayTLSServerName = "172.31.248.1" },
+		func(c *ClientConfig) { c.ExpectedGeneration = 0 },
+		func(c *ClientConfig) { c.ExpectedLineageID = "" },
+		func(c *ClientConfig) { c.ServerLeafFingerprint = "bad" },
+	} {
+		bad := cfg
+		change(&bad)
+		if !errors.Is(bad.ValidateRelayTLSName(), ErrUnavailable) {
+			t.Fatalf("invalid relay config accepted by static validation: %+v", bad)
+		}
+		if c, err := NewClient(bad, gatewayTLS); c != nil || !errors.Is(err, ErrUnavailable) {
+			t.Fatal("invalid relay config accepted by client constructor", err)
+		}
 	}
 }
