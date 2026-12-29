@@ -20,10 +20,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      # Exact reviewed #1091 head; #1088 changed no gateway dependency or web files.
-      APP_COMMIT: 54c4d3675682725fef7a58b63f6f2e0a5bd638e3
-      APP_TREE: 23214ea0c4b130767117925ed3f71872a0b1c06b
-      APP_PARENT: 67f45299b14848b3b3f59fc450542cf4fe44d9cf
+      # Exact reviewed #1091 successor: five #1122 web fixes only; gateway and recipe unchanged.
+      APP_COMMIT: 7f44e8c19651c3fc802b9a739f6a03a3eab798d1
+      APP_TREE: 40c734734b42156ce9428afa54ae783db84ebfe7
+      APP_PARENT: 54c4d3675682725fef7a58b63f6f2e0a5bd638e3
       REVIEW_SHA256: ${{ inputs.review_sha256 }}
       CONTENT_VERIFY_SHA256: e33381a38928b6a54012c209be7b577c66a8c87d07574f2cabfaa2793f4982d6
       RENDERED_SHA256: b047e25d9152250b302960a25aa72b1fdbaf6064b8d49326896750b53c2aaccf
