@@ -81,7 +81,7 @@ without enabling admission or management.
 
 ## Test without infrastructure
 
-Requires Linux, the Go compiler **1.26.11**, CGO and a C compiler for the pinned SQLite driver. Standard tests need no credentials or live infrastructure.
+Requires Linux, the Go compiler **1.26.11**, CGO and a C compiler for the pinned SQLite driver. Use a [protected checkout and temporary directory](docs/guarded-dir-scaling.md) with no group- or world-writable ancestors. Native tests create private fixtures inside the checkout, so changing TMPDIR alone cannot correct an unsafe parent. Standard tests need no credentials or live infrastructure.
 
 ```sh
 go test -race -timeout=60m -count=1 ./...
