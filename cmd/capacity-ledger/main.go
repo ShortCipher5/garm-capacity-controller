@@ -30,6 +30,7 @@ const usage = `Usage:
   capacity-ledger register-pool-profile --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY --config PRIVATE_REGISTRATION_JSON
   capacity-ledger enroll-native --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY --config PRIVATE_OWNERS_JSON [--bind-initial-hosts]
   capacity-ledger prepare-tier1-journal --source EXISTING_OFFLINE_LEDGER
+  capacity-ledger inspect-paused-prospective-pilot --source ACTIVE_V33_LEDGER --identity-file PRIVATE_IDENTITY --writer-status-file AUTHENTICATED_OPERATOR_STATUS
   capacity-ledger inspect-dormant-pilot --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY
   capacity-ledger tier1-status --source EXISTING_OFFLINE_LEDGER
   capacity-ledger migrate-tier1-active --source EXISTING_ACTIVE_LEDGER --identity-file PRIVATE_IDENTITY
@@ -60,6 +61,32 @@ for offline recovery research, but cannot activate an artifact. Keep scheduling 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
 		fmt.Fprint(stdout, usage)
+		return 0
+	}
+	if len(args) > 0 && args[0] == "inspect-paused-prospective-pilot" {
+		fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		source := fs.String("source", "", "")
+		identity := fs.String("identity-file", "", "")
+		statusFile := fs.String("writer-status-file", "", "")
+		if fs.Parse(args[1:]) != nil || fs.NArg() != 0 || *source == "" || *identity == "" || *statusFile == "" {
+			return 2
+		}
+		raw, e := securefiles.Read(*statusFile, 1<<20)
+		var status admission.PilotWriterObservation
+		if e != nil || gatewayrpc.Decode(bytes.NewReader(raw), &status) != nil {
+			return 1
+		}
+		var compact bytes.Buffer
+		canonical, e := json.Marshal(status)
+		if e != nil || json.Compact(&compact, raw) != nil || !bytes.Equal(canonical, compact.Bytes()) {
+			return 1
+		}
+		proof, e := admission.InspectPausedProspectivePilot(ctx, *source, *identity, status)
+		if e != nil || json.NewEncoder(stdout).Encode(proof) != nil {
+			fmt.Fprintln(stderr, "prospective pilot proof refused; no writable ledger opened")
+			return 1
+		}
 		return 0
 	}
 	if len(args) > 0 && args[0] == "inspect-dormant-pilot" {

@@ -12,7 +12,8 @@ import (
 type PilotWriterObservation struct {
 	ObservedAt   time.Time
 	Status       Tier1ActiveStatusReport
-	DormantPools []string `json:",omitempty"`
+	DormantPools []string               `json:",omitempty"`
+	Prospective  *ProspectivePilotProof `json:",omitempty"`
 }
 
 // InspectDormantPilot refuses even historical grants or reservations. The

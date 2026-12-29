@@ -292,4 +292,67 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 			t.Fatal("runnable policy committed")
 		}
 	}
+	// Continue the actual v32 prospective fixture into v33, without creating
+	// any owner/Scope rows or running a workload. The read-only observer must
+	// accept genuine guarded inventory reconciliation while pause stays fixed.
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = MigrateActiveTier1SQLite(ctx, path, identity); err != nil {
+		t.Fatal(err)
+	}
+	pin := func(p string) string { return evidenceDigest([]byte("prospective-pilot-fixture/" + p)) }
+	spec := Tier1ActivationSpec{Version: Tier1ActiveActivationVersion, LineageID: tier1ReadLineageFile(t, identity), WriterAuthorityID: pin("writer"), ControllerID: controller, GatewayClientLeaf: pin("gateway"), AllocatorClientLeaf: pin("allocator"), OperatorClientLeaf: pin("operator"), QualificationID: pin("qualification"), BirthScopes: scopes}
+	act, err := ActivateTier1ActiveLedger(ctx, path, identity, spec)
+	if err != nil {
+		t.Fatal("activate prospective fixture", err)
+	}
+	// The tested read-only observer does not open or grant a writer handle.
+	// The fixture uses the native unactivated opener only for simulated
+	// reconciliation and pause; installed startup remains separately qualified.
+	writer, err := OpenActiveTier1UnactivatedSQLite(ctx, path, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	fence, err := writer.BeginReconciliation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pause, _, seq, err := writer.SetActiveTier1GrantsPaused(ctx, Tier1WriterEnvelope{OperationID: pin("pause"), Generation: 1, Role: Tier1RoleOperator, CallerFingerprint: spec.OperatorClientLeaf, RequestDigest: pin("pause-request")}, true)
+	if err != nil || !pause.GrantsPaused {
+		t.Fatal("pause fixture failed", err)
+	}
+	status, err := writer.InspectActiveTier1Status(ctx)
+	if err != nil || len(status.GuardedDirPools) != 0 {
+		t.Fatalf("expected native pre-birth projection empty, err=%v", err)
+	}
+	authStatus := PilotWriterObservation{ObservedAt: time.Now().UTC(), Status: status}
+	proof, err := InspectPausedProspectivePilot(ctx, path, identity, authStatus)
+	if err != nil || proof.Prospective.PauseOperationSequence != seq || proof.Prospective.ActivationSHA256 != act.PayloadHash || proof.Prospective.OpenReconciliationAtPauseSequence == 0 || len(proof.Prospective.BirthScopes) != 2 {
+		t.Fatalf("native paused proof failed: %v", err)
+	}
+	inv := GuardedDirInventory{StockSource: scopes[0].SourceIdentity, StockObservedAt: time.Now().UTC(), Stock: []GuardedDirInventoryStock{}}
+	for _, b := range scopes {
+		inv.Hosts = append(inv.Hosts, GuardedDirInventoryHost{Host: b.Scope.Host, HostIdentitySHA256: b.Scope.HostIdentitySHA256, BootID: b.BootID, ObservedAt: time.Now().UTC(), Generations: []dirinventory.Generation{}})
+	}
+	if err = writer.CompleteGuardedDirInventory(ctx, fence, inv); err != nil {
+		t.Fatal("real empty guarded reconciliation fixture", err)
+	}
+	later, err := InspectPausedProspectivePilot(ctx, path, identity, authStatus)
+	if err != nil || later.Prospective.PauseOperationSequence != seq || later.Prospective.PauseOperationSHA256 != proof.Prospective.PauseOperationSHA256 || later.Prospective.AuditSequence <= proof.Prospective.AuditSequence || !later.Prospective.ValidAuditSuffix() {
+		t.Fatalf("valid reconciliation progression refused: %v", err)
+	}
+	// Observe itself must not write or advance the ledger.
+	lastStatus, err := writer.InspectActiveTier1Status(ctx)
+	if err != nil || lastStatus.AuditSequence != later.Prospective.AuditSequence {
+		t.Fatal("read-only observer advanced audit", err)
+	}
+	if _, _, _, err = writer.SetActiveTier1GrantsPaused(ctx, Tier1WriterEnvelope{OperationID: pin("resume"), Generation: 1, Role: Tier1RoleOperator, CallerFingerprint: spec.OperatorClientLeaf, RequestDigest: pin("resume-request")}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = InspectPausedProspectivePilot(ctx, path, identity, authStatus); err == nil {
+		t.Fatal("stale paused status after real resume accepted")
+	}
+
 }

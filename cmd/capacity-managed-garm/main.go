@@ -39,6 +39,18 @@ func run(args []string) error {
 			return managedgarm.ErrBoundary
 		}
 		return managedgarm.Bootstrap(context.Background(), p)
+	case "inspect-gateway-successor", "replace-gateway-successor":
+		var plan managedgarm.GatewaySuccessorPlan
+		if gatewayrpc.Decode(bytes.NewReader(b), &plan) != nil {
+			return managedgarm.ErrBoundary
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+		defer cancel()
+		raw, err := managedgarm.ReplaceGatewaySuccessor(ctx, plan, args[0] == "inspect-gateway-successor")
+		if err == nil {
+			fmt.Println(string(raw))
+		}
+		return err
 	case "inspect-enrolled-controller", "resume-enrolled-controller", "enable-enrolled-pools":
 		var plan managedgarm.EnrolledControllerPlan
 		inspect := args[0] == "inspect-enrolled-controller"
@@ -166,7 +178,7 @@ func main() {
 		os.Exit(1)
 	}
 	// Both generation reports are consumed as a single JSON document.
-	if os.Args[1] != "inspect-enrolled-controller" && os.Args[1] != "inspect-initial-controller-url-generation" && os.Args[1] != "inspect-current-controller-url-generation" {
+	if os.Args[1] != "inspect-gateway-successor" && os.Args[1] != "replace-gateway-successor" && os.Args[1] != "inspect-enrolled-controller" && os.Args[1] != "inspect-initial-controller-url-generation" && os.Args[1] != "inspect-current-controller-url-generation" {
 		fmt.Println("managed boundary step completed; writer activation remains disabled")
 	}
 }
