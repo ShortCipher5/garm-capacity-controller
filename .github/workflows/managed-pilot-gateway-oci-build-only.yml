@@ -1,0 +1,256 @@
+# One exact pilot gateway image only. No deploy, release, push, or automatic trigger.
+# Operator must approve dispatch after independent review; the input is a digest
+# binding to the external review, not authentication or a deployment permit.
+name: Managed pilot gateway OCI build only
+on:
+  workflow_dispatch:
+    inputs:
+      review_sha256:
+        description: "SHA-256 of independently reviewed source/build approval record"
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: managed-pilot-gateway-oci-build-only
+  cancel-in-progress: false
+jobs:
+  managed-oci:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Exact reviewed #1091 head; #1088 changed no gateway dependency or web files.
+      APP_COMMIT: 54c4d3675682725fef7a58b63f6f2e0a5bd638e3
+      APP_TREE: 23214ea0c4b130767117925ed3f71872a0b1c06b
+      APP_PARENT: 67f45299b14848b3b3f59fc450542cf4fe44d9cf
+      REVIEW_SHA256: ${{ inputs.review_sha256 }}
+      CONTENT_VERIFY_SHA256: e33381a38928b6a54012c209be7b577c66a8c87d07574f2cabfaa2793f4982d6
+      RENDERED_SHA256: b047e25d9152250b302960a25aa72b1fdbaf6064b8d49326896750b53c2aaccf
+      RENDER_COMMIT: 19292e0b8f5e0b03cc1709d5999c1dbc70841f06
+      INSPECT_COMMIT: 6542a370b50daeb46009765361c14f17c63453ca
+      INSPECT_TREE: a0118adb2ecdad5eaa40ddca1ff0e3a01a37e88a
+      INSPECT_SHA256: 94c96f885eae58af7b9fda34316e8c1d946788705de06bd2d65b2fb911edda7b
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.APP_COMMIT }}
+          persist-credentials: false
+          path: app
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.RENDER_COMMIT }}
+          persist-credentials: false
+          path: recipe-source
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.INSPECT_COMMIT }}
+          persist-credentials: false
+          path: inspection-source
+      - name: Render the exact gateway OCI artifact and verify stored contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(uname -s)" = Linux
+          test "$(uname -m)" = x86_64
+          for sha in "$APP_COMMIT" "$APP_TREE" "$APP_PARENT" "$RENDER_COMMIT" "$INSPECT_COMMIT" "$INSPECT_TREE"; do
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          done
+          for sha in "$INSPECT_SHA256" "$CONTENT_VERIFY_SHA256" "$RENDERED_SHA256" "$REVIEW_SHA256"; do
+            [[ "$sha" =~ ^[0-9a-f]{64}$ && "$sha" != "$(printf '%064d' 0)" ]]
+          done
+          test "$(git -C app rev-parse HEAD)" = "$APP_COMMIT"
+          test "$(git -C app rev-parse 'HEAD^{tree}')" = "$APP_TREE"
+          test "$(git -C app cat-file -p HEAD | sed -n '/^$/q; s/^parent //p')" = "$APP_PARENT"
+          test "$(git -C recipe-source rev-parse HEAD)" = "$RENDER_COMMIT"
+          test "$(git -C inspection-source rev-parse HEAD)" = "$INSPECT_COMMIT"
+          test "$(git -C inspection-source rev-parse 'HEAD^{tree}')" = "$INSPECT_TREE"
+          stage="$(mktemp -d "$RUNNER_TEMP/managed-oci.XXXXXXXX")"
+          out="$RUNNER_TEMP/managed-oci-artifacts"
+          mkdir "$stage/ctx" "$stage/recipe" "$stage/config" "$stage/cli" "$out"
+          git -C app archive --format=tar "$APP_COMMIT" | tar -xf - -C "$stage/ctx"
+          git -C recipe-source show "$RENDER_COMMIT:deploy/managed-control-plane/prepare_build_recipe.py" > "$stage/render.py"
+          git -C inspection-source show "$INSPECT_COMMIT:deploy/managed-control-plane/inspect_buildx_oci.py" > "$stage/inspect_buildx_oci.py"
+          git -C app show "$APP_COMMIT:deploy/managed-control-plane/verify_managed_oci_contents.py" > "$stage/verify_managed_oci_contents.py"
+          printf '%s  %s\n' "$INSPECT_SHA256" "$stage/inspect_buildx_oci.py" | sha256sum -c -
+          printf '%s  %s\n' "$CONTENT_VERIFY_SHA256" "$stage/verify_managed_oci_contents.py" | sha256sum -c -
+          python3 -I -B "$stage/render.py" "$stage/ctx/Dockerfile" --platform linux/amd64 \
+            --frontend sha256:7b32114e84ca21aeb2d6f871a0b62b3a0762193f75d9afd048ee4cbe889f3148 \
+            --node sha256:aaa4b5baf1ecff3b283486bb1f90405cdda225a3e6f79660d2c559fa510a7292 \
+            --go sha256:66c04b389c4b0a2e0f0d51f3a37de0109650887a321b2a3b8cd9f573d7490a01 \
+            --debian sha256:c67e92c8099ba22853ab4cfda7cfb494d253d6012ca82dee98ba8976772af018 \
+            > "$stage/recipe/Dockerfile"
+          printf '%s  %s\n' "$RENDERED_SHA256" "$stage/recipe/Dockerfile" | sha256sum -c -
+          cat > "$stage/config/buildkitd.toml" <<'EOF'
+          insecure-entitlements = []
+          root = "/var/lib/buildkit"
+          [grpc]
+            address = ["unix:///run/buildkit-private/buildkitd.sock"]
+            uid = 0
+            gid = 0
+          [worker.oci]
+            enabled = true
+            networkMode = "bridge"
+          [worker.containerd]
+            enabled = false
+          EOF
+          unset DOCKER_CONTEXT DOCKER_DEFAULT_PLATFORM DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_AUTH_CONFIG
+          export DOCKER_CONFIG="$stage/cli" DOCKER_HOST=unix:///var/run/docker.sock
+          docker=/usr/bin/docker
+          image=docker.io/moby/buildkit@sha256:7583a0667093d941826bcd1d2878d6a360dfd08a82c93e6d6a6f6cce78801e12
+          image_config=sha256:d0ff8587a88d8adf2744704927bc567a23f4e8a1f4e732b579d673623a8a0fb2
+          worker="managed-oci-$(basename "$stage")"
+          socket=unix:///run/buildkit-private/buildkitd.sock
+          worker_id=
+          cleanup() {
+            if [[ -n "$worker_id" ]]; then
+              timeout 20 "$docker" rm --force --volumes "$worker_id" >/dev/null
+            elif [[ -f "$stage/create-attempted" ]]; then
+              # Docker create can commit even if its caller times out. This
+              # per-run name derives from the newly created private directory.
+              timeout 20 "$docker" rm --force --volumes "$worker" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup EXIT
+          timeout 180 "$docker" pull --platform linux/amd64 "$image"
+          test "$(timeout 20 "$docker" image inspect --format '{{.Id}} {{.Os}} {{.Architecture}}' "$image")" = "$image_config linux amd64"
+          touch "$stage/create-attempted"
+          worker_id="$(timeout 30 "$docker" create --platform linux/amd64 --pull=never --name "$worker" \
+            --privileged --cgroupns private --network bridge --entrypoint /usr/bin/buildkitd \
+            --tmpfs /run/buildkit-private:rw,noexec,nosuid,nodev,mode=0700,size=16m \
+            --mount "type=bind,src=$stage/config,dst=/managed/config,readonly" \
+            --mount "type=bind,src=$stage/ctx,dst=/managed/context,readonly" \
+            --mount "type=bind,src=$stage/recipe,dst=/managed/recipe,readonly" \
+            --mount "type=bind,src=$out,dst=/managed/output" \
+            "$image" --config /managed/config/buildkitd.toml)"
+          [[ "$worker_id" =~ ^[0-9a-f]{64}$ ]]
+          timeout 20 "$docker" inspect "$worker_id" > "$stage/topology.json"
+          python3 -I -B - "$stage" "$out" "$worker_id" "$image_config" <<'PY'
+          import json, pathlib, sys
+          root, out, ident, image = sys.argv[1:]
+          [c] = json.loads((pathlib.Path(root) / "topology.json").read_bytes())
+          assert c["Id"] == ident and c["Image"] == image
+          assert c["Path"] == "/usr/bin/buildkitd" and c["Args"] == ["--config", "/managed/config/buildkitd.toml"]
+          h = c["HostConfig"]
+          assert h["Privileged"] is True and h["NetworkMode"] == "bridge" and h["CgroupnsMode"] == "private"
+          assert not h["PortBindings"] and not h["PublishAllPorts"] and not h["Binds"]
+          assert set(h["Tmpfs"]) == {"/run/buildkit-private"}
+          expected = {
+              "/managed/config": (root + "/config", False),
+              "/managed/context": (root + "/ctx", False),
+              "/managed/recipe": (root + "/recipe", False),
+              "/managed/output": (out, True),
+          }
+          binds = [m for m in c["Mounts"] if m["Type"] == "bind"]
+          assert len(binds) == len(expected)
+          assert {m["Destination"]: (m["Source"], m["RW"]) for m in binds} == expected
+          # Any worker state volume must be Docker-created anonymous state,
+          # never a host bind or a previously named volume. Review exact image
+          # VOLUME metadata before rollout; only this destination is admissible.
+          other = [m for m in c["Mounts"] if m["Type"] != "bind"]
+          assert len({m["Destination"] for m in other}) == len(other)
+          assert all((m["Type"], m["Destination"]) in {
+              ("volume", "/var/lib/buildkit"),
+              ("tmpfs", "/run/buildkit-private"),
+          } for m in other)
+          PY
+          timeout 30 "$docker" start "$worker_id" >/dev/null
+          timeout 35 bash -c 'until "$1" exec "$2" /usr/bin/buildctl --addr "$3" debug workers >/dev/null 2>&1; do sleep 1; done' _ "$docker" "$worker_id" "$socket"
+          timeout 600 "$docker" exec "$worker_id" /usr/bin/buildctl --addr "$socket" build \
+            --frontend dockerfile.v0 --local context=/managed/context --local dockerfile=/managed/recipe \
+            --opt filename=Dockerfile --opt platform=linux/amd64 --opt target=gateway \
+            --output "type=oci,dest=/managed/output/gateway.oci.tar,oci-mediatypes=true,compression=gzip,force-compression=true"
+          timeout 15 "$docker" exec "$worker_id" /bin/busybox chown "$(id -u):$(id -g)" "/managed/output/gateway.oci.tar"
+          cleanup
+          worker_id=
+          trap - EXIT
+          # Reuse the reviewed envelope and stored-content verifier. A private
+          # import directory and -I avoid ambient Python paths.
+          python3 -I -B - "$stage" "$out" <<'PY'
+          import hashlib, json, os, pathlib, re, sys, tarfile
+          stage, out = map(pathlib.Path, sys.argv[1:])
+          sys.path.insert(0, str(stage))
+          from verify_managed_oci_contents import verify_contents, parse_layer, apply_layer, MAX_LAYER, MAX_TOTAL
+          archive = out / "gateway.oci.tar"
+          assert {x.name for x in out.iterdir()} == {"gateway.oci.tar"}
+          record = verify_contents(archive, "gateway")
+          assert record["target"] == "gateway" and record["platform"] == "linux/amd64"
+          assert record["compressed_layer_digests_verified"] is True
+          assert record["diffids_verified"] is True
+          assert record["stored_elf_structure_verified"] is True
+          assert record["stored_numeric_role_nonroot_dac_verified"] is True
+          assert record["deployment_authorized"] is False
+          assert re.fullmatch("[0-9a-f]{64}", record["role_executable_sha256"])
+          assert re.fullmatch("[0-9a-f]{64}", record["archive_sha256"])
+          for k in ("manifest_digest", "config_digest"):
+              assert re.fullmatch("sha256:[0-9a-f]{64}", record[k])
+          # Inspect the fully applied filesystem from the same validated,
+          # bounded OCI archive, including the whole matching web asset set.
+          with tarfile.open(archive, "r:") as t:
+              def blob(digest):
+                  return t.extractfile("blobs/sha256/" + digest[7:])
+              with blob(record["manifest_digest"]) as f:
+                  raw = f.read(1024**2 + 1)
+                  assert len(raw) <= 1024**2
+                  assert "sha256:" + hashlib.sha256(raw).hexdigest() == record["manifest_digest"]
+                  manifest = json.loads(raw)
+              with blob(record["config_digest"]) as f:
+                  raw = f.read(1024**2 + 1)
+                  assert len(raw) <= 1024**2
+                  assert "sha256:" + hashlib.sha256(raw).hexdigest() == record["config_digest"]
+                  config = json.loads(raw)
+              fs, total = {}, 0
+              for layer, diff in zip(manifest["layers"], config["rootfs"]["diff_ids"], strict=True):
+                  with blob(layer["digest"]) as f:
+                      records, whites, opaque, measured, unpacked = parse_layer(f, min(MAX_LAYER, MAX_TOTAL-total))
+                  assert "sha256:" + measured == diff
+                  total += unpacked
+                  apply_layer(fs, records, whites, opaque)
+          root = "usr/local/share/capacity-admin"
+          assert fs[root].kind == "directory"
+          assert (fs[root].uid, fs[root].gid) == (0, 0) and fs[root].mode == 0o755
+          web = {}
+          for path, entry in fs.items():
+              if not path.startswith(root + "/"):
+                  continue
+              assert entry.kind in ("file", "directory")
+              assert entry.uid == 0 and entry.gid == 0 and not entry.mode & 0o022
+              if entry.kind == "file":
+                  assert re.fullmatch("[0-9a-f]{64}", entry.sha256)
+                  assert entry.mode & 0o004 and not entry.mode & 0o6000
+                  web[path[len(root)+1:]] = entry.sha256
+          assert "index.html" in web and any(p.startswith("assets/") for p in web)
+          entry = fs["usr/local/bin/capacity-gateway"]
+          assert entry.sha256 == record["role_executable_sha256"]
+          assert (entry.uid, entry.gid, entry.mode) == (0, 0, 0o555)
+          with archive.open("rb") as f:
+              assert hashlib.file_digest(f, "sha256").hexdigest() == record["archive_sha256"]
+          inputs = {}
+          for key in ("APP_COMMIT", "APP_TREE", "APP_PARENT", "RENDER_COMMIT", "INSPECT_COMMIT",
+                      "INSPECT_TREE", "INSPECT_SHA256", "CONTENT_VERIFY_SHA256", "RENDERED_SHA256", "REVIEW_SHA256"):
+              value = os.environ[key]
+              assert re.fullmatch("[0-9a-f]{64}" if key.endswith("SHA256") else "[0-9a-f]{40}", value)
+              inputs[key.lower()] = value
+          evidence = {"inputs": inputs, "gateway": record, "web_assets": dict(sorted(web.items())),
+                      "review_digest_authenticated_by_workflow": False,
+                      "installed_runtime_verified": False, "deployment_authorized": False}
+          (out / "gateway.evidence.json").write_text(json.dumps(evidence, sort_keys=True, indent=2) + "\n", encoding="ascii")
+          with (out / "SHA256SUMS").open("x", encoding="ascii") as report:
+              for name in ("gateway.oci.tar", "gateway.evidence.json"):
+                  with (out / name).open("rb") as f:
+                      print(hashlib.file_digest(f, "sha256").hexdigest() + "  " + name, file=report)
+          assert {x.name for x in out.iterdir()} == {"gateway.oci.tar", "gateway.evidence.json", "SHA256SUMS"}
+          PY
+          (cd "$out" && sha256sum -c SHA256SUMS)
+      - name: Retain only gateway archive, evidence and checksums
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: managed-pilot-gateway-oci
+          path: |
+            ${{ runner.temp }}/managed-oci-artifacts/gateway.oci.tar
+            ${{ runner.temp }}/managed-oci-artifacts/gateway.evidence.json
+            ${{ runner.temp }}/managed-oci-artifacts/SHA256SUMS
+          retention-days: 2
+          if-no-files-found: error
+          compression-level: 0
