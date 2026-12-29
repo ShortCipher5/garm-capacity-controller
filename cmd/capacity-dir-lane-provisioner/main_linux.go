@@ -321,12 +321,13 @@ func run(ctx context.Context, cfg configuration, checkOnly bool) error {
 			}
 			fmt.Printf("lane retry budget exhausted: lane=%s host=%q epoch=%d phase=%q attempts=%d last_failure=%q reconcile original with writer before retry\n", exhausted.LaneID, exhausted.Host, exhausted.Epoch, exhausted.Phase, exhausted.Attempts, cause)
 		}
-		for host, reason := range report.Holds {
+		for _, hold := range report.LaneHolds {
+			host, reason := hold.Key.Host, hold.Reason
 			if reason == laneprovision.SuccessorAdmissionRequired {
-				fmt.Printf("lane hold: host=%s reason=%s first-runner approval only. Review onboarding and independent full host approval in writer rollout. Preserve the original journal.\n", host, reason)
+				fmt.Printf("lane hold: host=%s reason=%s pool=%q epoch=%d first-runner approval only. Review onboarding and independent full host approval in writer rollout. Preserve the original journal.\n", host, reason, hold.Key.Pool, hold.Key.Epoch)
 				continue
 			}
-			fmt.Printf("lane hold: host=%s reason=%s\n", host, reason)
+			fmt.Printf("lane hold: host=%s reason=%s pool=%q epoch=%d\n", host, reason, hold.Key.Pool, hold.Key.Epoch)
 		}
 		select {
 		case <-ctx.Done():

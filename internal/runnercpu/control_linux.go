@@ -137,7 +137,10 @@ func (a Approval) cycle(now time.Time, c pressurepolicy.Counter, b boundary, j *
 			if a.Policy.Instant > 0 {
 				target = min(target, capacity*a.Policy.Instant/10000)
 			}
-			if a.Policy.Preferred > 0 && (!status.Warning || a.Policy.Burst == 0) {
+			// EvaluateLimits holds an expired burst. A rolling warning
+			// alone cannot authorize running above the preferred cap.
+			activeBurst := a.Policy.Burst > 0 && status.Current >= a.Policy.Preferred
+			if a.Policy.Preferred > 0 && !activeBurst {
 				target = min(target, capacity*a.Policy.Preferred/10000)
 			}
 			for _, w := range status.Windows {

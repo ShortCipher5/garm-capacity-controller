@@ -543,3 +543,46 @@ func TestStaleSealCannotReleaseSuccessor(t *testing.T) {
 		t.Fatalf("successor: %+v %v", st, err)
 	}
 }
+
+func TestInconsistentCheckpointHoldsWithoutEffects(t *testing.T) {
+	for name, corrupt := range map[string]func(*LaneState){
+		"version": func(s *LaneState) { s.Version++ },
+		"phase":   func(s *LaneState) { s.Phase = "future" },
+		"hold":    func(s *LaneState) { s.Phase = "held"; s.HoldReason = "paused" },
+		"receipt": func(s *LaneState) { delete(s.Records, "commissioning") },
+		"key":     func(s *LaneState) { s.Key.Pool = "other" },
+		"intent":  func(s *LaneState) { delete(s.Attempts, "allocating") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newFakeEffects()
+			p, err := NewProvisioner(laneRoot(t), fx, 3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			k := nextKey(t, p, "host")
+			st, err := p.Drive(t.Context(), k)
+			if err != nil {
+				t.Fatal(err)
+			}
+			clear(fx.calls)
+			corrupt(&st)
+			raw, err := json.Marshal(st)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(p.laneDir(k), laneFile)
+			if err := os.WriteFile(path, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = p.Drive(t.Context(), k); !errors.Is(err, ErrHeld) {
+				t.Fatal(err)
+			}
+			if err = p.Seal(t.Context(), k); !errors.Is(err, ErrHeld) {
+				t.Fatal(err)
+			}
+			if after, e := os.ReadFile(path); e != nil || string(after) != string(raw) || fx.ledger.inflight != 1 || len(fx.calls) != 0 {
+				t.Fatal("invalid checkpoint changed")
+			}
+		})
+	}
+}

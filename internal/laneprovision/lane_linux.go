@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -77,6 +78,47 @@ type LaneState struct {
 	Attempts  map[string]int             `json:"attempts,omitempty"`
 	CreatedAt time.Time                  `json:"created_at"`
 	UpdatedAt time.Time                  `json:"updated_at"`
+}
+
+// A checkpoint always stores the next phase together with the receipt
+// prefix. Never infer completion from an unfamiliar phase after a restart.
+func (s LaneState) validCheckpoint(dir string) bool {
+	if s.Version != 1 || !s.Key.valid() || s.Key.dirID() != dir || s.Sealed != (s.Phase == "sealed") {
+		return false
+	}
+	phase := s.Phase
+	if phase == "held" {
+		if s.HoldReason == "" || s.HoldPhase == "sealed" {
+			return false
+		}
+		phase = s.HoldPhase
+	} else if s.HoldReason != "" || s.HoldPhase != "" {
+		return false
+	}
+	phases := []string{"reserving", "allocating", "enrolling", "attaching", "commissioning", "ready"}
+	if phase == "sealed" {
+		phase = "ready"
+	}
+	n := slices.Index(phases, phase)
+	if n < 0 || len(s.Records) != n || (n > 0 || s.Attempts["reserving"] > 0) && s.Demand == nil {
+		return false
+	}
+	for _, name := range phases[:n] {
+		if !validReceipt(s.Records[name]) || s.Attempts[name] < 1 {
+			return false
+		}
+	}
+	for name, count := range s.Attempts {
+		i := slices.Index(phases, name)
+		if i < 0 || i > n || name == "ready" || count < 0 {
+			return false
+		}
+	}
+	return true
+}
+func validReceipt(raw json.RawMessage) bool {
+	raw = bytes.TrimSpace(raw)
+	return len(raw) > 0 && raw[0] == '{' && json.Valid(raw)
 }
 
 func (s LaneState) terminalReady() bool { return s.Phase == "ready" }
@@ -276,10 +318,6 @@ func (p *Provisioner) Drive(ctx context.Context, key LaneKey) (LaneState, error)
 		if st.Phase != phase.name {
 			continue // already past it
 		}
-		if raw, ok := st.Records[phase.name]; ok && len(raw) > 0 {
-			st.Phase = phase.next
-			continue
-		}
 		if paused, reason, err := p.fx.Paused(ctx); err != nil {
 			return p.hold(lk, st, Classify(err))
 		} else if paused {
@@ -309,6 +347,9 @@ func (p *Provisioner) Drive(ctx context.Context, key LaneKey) (LaneState, error)
 			}
 			return p.hold(lk, st, st.LastEffectFailure)
 		}
+		if !validReceipt(rec) {
+			return p.hold(lk, st, "invalid_effect_receipt")
+		}
 		st.Records[phase.name] = rec
 		st.Phase = phase.next
 		st.UpdatedAt = p.now()
@@ -316,10 +357,10 @@ func (p *Provisioner) Drive(ctx context.Context, key LaneKey) (LaneState, error)
 			return p.hold(lk, st, "lane_record_write_failed")
 		}
 	}
-	if st.Phase == "ready" {
-		return st, writeLane(lk, st)
+	if !st.terminalReady() || !st.validCheckpoint(key.dirID()) {
+		return st, ErrHeld
 	}
-	return st, nil
+	return st, writeLane(lk, st)
 }
 
 // Seal marks a lane whose slot was released by the normal writer release
@@ -407,7 +448,7 @@ func (p *Provisioner) SealedAllocationDigest(key LaneKey) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return allocationDigestFromLane(raw)
+	return allocationDigestFromLane(raw, key)
 }
 
 // PriorAllocationDigest returns the allocation digest of the sealed epoch
@@ -426,7 +467,7 @@ func (p *Provisioner) PriorAllocationDigest(key LaneKey) (string, error) {
 	}
 	defer lk.Close()
 	if raw, err := readLaneRecord(lk, fmt.Sprintf("sealed-%d.json", key.Epoch-1)); err == nil {
-		return allocationDigestFromLane(raw)
+		return allocationDigestFromLane(raw, key)
 	} else if !errors.Is(err, errRecordAbsent) {
 		return "", err
 	}
@@ -437,12 +478,12 @@ func (p *Provisioner) PriorAllocationDigest(key LaneKey) (string, error) {
 	if st.Key.Epoch != key.Epoch-1 || !st.Sealed {
 		return "", nil
 	}
-	return allocationDigestFromLane(mustMarshalLane(st))
+	return allocationDigestFromLane(mustMarshalLane(st), key)
 }
 
-func allocationDigestFromLane(raw []byte) (string, error) {
+func allocationDigestFromLane(raw []byte, key LaneKey) (string, error) {
 	var st LaneState
-	if err := json.Unmarshal(raw, &st); err != nil {
+	if err := json.Unmarshal(raw, &st); err != nil || !st.Sealed || st.Key.Epoch != key.Epoch-1 || !st.validCheckpoint(key.dirID()) {
 		return "", ErrHeld
 	}
 	alloc, ok := st.Records["allocating"]
@@ -540,7 +581,7 @@ func lockLane(dir string) (*os.File, error) {
 	if err != nil {
 		return nil, ErrHeld
 	}
-	f := os.NewFile(uintptr(fd), "lane-journal")
+	f := os.NewFile(uintptr(fd), dir)
 	var st unix.Stat_t
 	if unix.Fstat(fd, &st) != nil || st.Mode != unix.S_IFDIR|0700 || st.Uid != uint32(os.Geteuid()) {
 		f.Close()
@@ -568,7 +609,7 @@ func readLane(dir *os.File) (LaneState, error) {
 		return st, ErrHeld
 	}
 	raw := make([]byte, sb.Size)
-	if n, err := unix.Pread(fd, raw, 0); err != nil || n != len(raw) || json.Unmarshal(raw, &st) != nil {
+	if n, err := unix.Pread(fd, raw, 0); err != nil || n != len(raw) || json.Unmarshal(raw, &st) != nil || !st.validCheckpoint(filepath.Base(dir.Name())) {
 		return LaneState{}, ErrHeld
 	}
 	return st, nil
