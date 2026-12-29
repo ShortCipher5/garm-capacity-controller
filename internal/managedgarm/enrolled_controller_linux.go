@@ -100,6 +100,39 @@ func retainedStockDB(ctx context.Context, r initialProviderJournal, g initialCon
 	return nil
 }
 
+// Docker can materialize absent DNS arrays as empty arrays after a daemon
+// restart. Match the retained original hash without changing that commitment:
+// only the JSON representation of a zero-length DNS field may differ. All
+// nonempty DNS values (including order) and other definition fields remain
+// exact. This compatibility check is specific to enrolled successor recovery.
+func matchesEnrolledDefinition(row container, want string) bool {
+	if !digest.MatchString(want) {
+		return false
+	}
+variant:
+	for mask := 0; mask < 8; mask++ {
+		c := row
+		for i, field := range []*[]string{&c.HostConfig.Dns, &c.HostConfig.DnsSearch, &c.HostConfig.DnsOptions} {
+			if mask&(1<<i) == 0 {
+				continue
+			}
+			if len(*field) != 0 {
+				continue variant
+			}
+			if *field == nil {
+				*field = []string{}
+			} else {
+				*field = nil
+			}
+		}
+		// Mask zero checks the exact original definition first.
+		if initialDefinitionHash(c) == want {
+			return true
+		}
+	}
+	return false
+}
+
 func (p EnrolledControllerPlan) measure(ctx context.Context, s *Session, f *bootstrapFiles) (enrolledObservation, error) {
 	var zero enrolledObservation
 	e := p.Original.Enrollment
@@ -141,7 +174,7 @@ func (p EnrolledControllerPlan) measure(ctx context.Context, s *Session, f *boot
 	defer daemon.transport.CloseIdleConnections()
 	for i, id := range []string{s.spec.GarmID, s.spec.ControllerID, s.spec.IngressID} {
 		row, err := daemon.inspect(ctx, id)
-		if err != nil || initialDefinitionHash(row) != r.Evidence.Definitions[i] || row.State.Pid != g.PIDs[i] {
+		if err != nil || !matchesEnrolledDefinition(row, r.Evidence.Definitions[i]) || row.State.Pid != g.PIDs[i] {
 			return zero, ErrBoundary
 		}
 	}
