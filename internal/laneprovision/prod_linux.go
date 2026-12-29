@@ -83,17 +83,20 @@ type DemandSource interface {
 // HostConfig is the operator-rendered onboarding template for one enrolled
 // host. It carries no secrets: public pins and endpoints only.
 type HostConfig struct {
-	PoolScoped            bool    `json:"pool_scoped,omitempty"`
-	Host                  string  `json:"host"`
-	AllowedWorkflowIDs    []int64 `json:"allowed_workflow_ids,omitempty"`
-	LeaseEndpoint         string  `json:"lease_endpoint"`
-	LeaseServerKeySHA256  string  `json:"lease_server_key_sha256"`
-	ReaderEndpoint        string  `json:"reader_endpoint,omitempty"`
-	OwnerEndpoint         string  `json:"owner_endpoint"`
-	OwnerKey              string  `json:"owner_public_key_hex"`
-	StorageKey            string  `json:"storage_public_key_hex"`
-	PolicyGeneration      uint64  `json:"policy_generation"`
-	ExclusionPolicySHA256 string  `json:"exclusion_policy_sha256"`
+	PoolScoped         bool    `json:"pool_scoped,omitempty"`
+	Host               string  `json:"host"`
+	AllowedWorkflowIDs []int64 `json:"allowed_workflow_ids,omitempty"`
+
+	CustodianPrivateAddress string `json:"custodian_private_address,omitempty"`
+
+	LeaseEndpoint         string `json:"lease_endpoint"`
+	LeaseServerKeySHA256  string `json:"lease_server_key_sha256"`
+	ReaderEndpoint        string `json:"reader_endpoint,omitempty"`
+	OwnerEndpoint         string `json:"owner_endpoint"`
+	OwnerKey              string `json:"owner_public_key_hex"`
+	StorageKey            string `json:"storage_public_key_hex"`
+	PolicyGeneration      uint64 `json:"policy_generation"`
+	ExclusionPolicySHA256 string `json:"exclusion_policy_sha256"`
 	// RequireGenerationPolicy selects protected birth: no static fallback is
 	// valid, and the authoritative birth result must include its policy hash.
 	RequireGenerationPolicy bool   `json:"require_generation_policy,omitempty"`
@@ -172,7 +175,8 @@ func (c ProductionConfig) Validate() error {
 	hosts := map[LaneKey]struct{}{}
 	pools := map[string]bool{}
 	for _, h := range c.Hosts {
-		if h.Host == "" || h.LeaseEndpoint == "" || h.OwnerEndpoint == "" ||
+		if h.Host == "" || !dircustody.CommissionedEndpointOK(h.LeaseEndpoint, h.CustodianPrivateAddress) ||
+			(h.ReaderEndpoint != "" && !dircustody.CommissionedEndpointOK(h.ReaderEndpoint, h.CustodianPrivateAddress)) || h.OwnerEndpoint == "" ||
 			!validHex64(h.LeaseServerKeySHA256) || !validHex64(h.OwnerKey) || !validHex64(h.StorageKey) ||
 			h.PolicyGeneration == 0 ||
 			(h.RequireGenerationPolicy && h.ExclusionPolicySHA256 != "") ||

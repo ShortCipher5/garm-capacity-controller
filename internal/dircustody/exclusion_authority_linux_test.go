@@ -52,7 +52,7 @@ func (f *fakeFenceChecker) VerifyCurrent(context.Context, nativeidentity.DirAllo
 	return nil
 }
 
-func makeTestMTLS(t *testing.T) (serverTLS, ownerTLS, readerTLS *tls.Config, serverSPKI, ownerSPKI, readerSPKI string) {
+func makeTestMTLS(t *testing.T, extraServerIPs ...net.IP) (serverTLS, ownerTLS, readerTLS *tls.Config, serverSPKI, ownerSPKI, readerSPKI string) {
 	t.Helper()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -92,7 +92,7 @@ func makeTestMTLS(t *testing.T) (serverTLS, ownerTLS, readerTLS *tls.Config, ser
 		}
 		if server {
 			tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
-			tmpl.IPAddresses = []net.IP{net.ParseIP("127.0.0.1")}
+			tmpl.IPAddresses = append([]net.IP{net.ParseIP("127.0.0.1")}, extraServerIPs...)
 		} else {
 			tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
 		}

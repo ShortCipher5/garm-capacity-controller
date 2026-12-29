@@ -59,12 +59,15 @@ type writerGuardedDirConfig struct {
 	RetainedOnly         bool                             `json:"retained_only,omitempty"`
 	Route                admission.GuardedDirRoute        `json:"route"`
 	Endpoint             string                           `json:"custodian_endpoint"`
-	ServerSPKI           string                           `json:"custodian_spki_sha256"`
-	LeaseTLS             securefiles.TLSFiles             `json:"lease_tls"`
-	ReaderTLS            securefiles.TLSFiles             `json:"reader_tls"`
-	OwnerEndpoint        string                           `json:"owner_endpoint"`
-	OwnerTLS             securefiles.TLSFiles             `json:"owner_tls"`
-	CreateSeed           string                           `json:"create_seed_file,omitempty"`
+
+	CustodianPrivateAddress string `json:"custodian_private_address,omitempty"`
+
+	ServerSPKI    string               `json:"custodian_spki_sha256"`
+	LeaseTLS      securefiles.TLSFiles `json:"lease_tls"`
+	ReaderTLS     securefiles.TLSFiles `json:"reader_tls"`
+	OwnerEndpoint string               `json:"owner_endpoint"`
+	OwnerTLS      securefiles.TLSFiles `json:"owner_tls"`
+	CreateSeed    string               `json:"create_seed_file,omitempty"`
 }
 
 // A generation-backed onboarding template is not an enrolled route. Its
@@ -156,11 +159,11 @@ func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLit
 	if err != nil {
 		return entry, err
 	}
-	lease, err := dircustody.NewClient(config.Endpoint, config.ServerSPKI, leaseTrust)
+	lease, err := dircustody.NewCommissionedClient(config.Endpoint, config.CustodianPrivateAddress, config.ServerSPKI, leaseTrust)
 	if err != nil {
 		return entry, err
 	}
-	reader, err := dircustody.NewClient(config.Endpoint, config.ServerSPKI, readerTrust)
+	reader, err := dircustody.NewCommissionedClient(config.Endpoint, config.CustodianPrivateAddress, config.ServerSPKI, readerTrust)
 	if err != nil {
 		return entry, err
 	}

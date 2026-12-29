@@ -36,16 +36,19 @@ type configuration struct {
 	PlatformEnforcement *dircustody.PlatformConfig   `json:"platform_enforcement,omitempty"`
 	Journal             string                       `json:"journal_directory"`
 	Listen              string                       `json:"listen"`
-	TLS                 securefiles.TLSFiles         `json:"server_tls"`
-	AnchorTLS           securefiles.TLSFiles         `json:"anchor_tls"`
-	Anchor              writeranchor.ClientConfig    `json:"anchor"`
-	AnchorOwner         string                       `json:"anchor_client_spki_sha256"`
-	OwnerClient         string                       `json:"owner_client_spki_sha256"`
-	InventoryReader     string                       `json:"inventory_reader_spki_sha256,omitempty"`
-	ReaderClient        string                       `json:"reader_client_spki_sha256"`
-	OwnerPublic         string                       `json:"owner_receipt_public_key_hex"`
-	Enforcer            string                       `json:"enforcer_public_key_hex"`
-	SigningSeed         string                       `json:"storage_receipt_seed_file"`
+
+	CommissionedPrivateAddress string `json:"commissioned_private_address,omitempty"`
+
+	TLS             securefiles.TLSFiles      `json:"server_tls"`
+	AnchorTLS       securefiles.TLSFiles      `json:"anchor_tls"`
+	Anchor          writeranchor.ClientConfig `json:"anchor"`
+	AnchorOwner     string                    `json:"anchor_client_spki_sha256"`
+	OwnerClient     string                    `json:"owner_client_spki_sha256"`
+	InventoryReader string                    `json:"inventory_reader_spki_sha256,omitempty"`
+	ReaderClient    string                    `json:"reader_client_spki_sha256"`
+	OwnerPublic     string                    `json:"owner_receipt_public_key_hex"`
+	Enforcer        string                    `json:"enforcer_public_key_hex"`
+	SigningSeed     string                    `json:"storage_receipt_seed_file"`
 }
 
 type preflightReport struct {
@@ -91,6 +94,9 @@ func runPreflight(ctx context.Context, c configuration, out io.Writer) error {
 		AllocationSHA:    c.Enrollment.Allocation.Digest(),
 		PolicyGeneration: c.Enrollment.PolicyGeneration,
 	}
+	if !dircustody.CommissionedAddressOK(c.Listen, c.CommissionedPrivateAddress) {
+		report.HoldReasons = append(report.HoldReasons, "custody_listener_uncommissioned")
+	}
 	if !c.EnableCustody {
 		report.HoldReasons = append(report.HoldReasons, "custody_disabled_in_config")
 	}
@@ -124,7 +130,7 @@ func runPreflight(ctx context.Context, c configuration, out io.Writer) error {
 }
 
 func serve(ctx context.Context, c configuration, allowPlatformCustody bool) error {
-	if !c.EnableCustody || c.Anchor.ExpectedEpoch != c.Enrollment.InitialHead.Epoch ||
+	if !dircustody.CommissionedAddressOK(c.Listen, c.CommissionedPrivateAddress) || !c.EnableCustody || c.Anchor.ExpectedEpoch != c.Enrollment.InitialHead.Epoch ||
 		c.AnchorOwner == c.OwnerClient || c.AnchorOwner == c.ReaderClient {
 		return dircustody.ErrHeld
 	}
@@ -187,7 +193,7 @@ func serve(ctx context.Context, c configuration, allowPlatformCustody bool) erro
 			return err
 		}
 	}
-	server, err := dircustody.NewInventoryAwareServer(c.Listen, trust, custodian, c.OwnerClient, c.ReaderClient, c.InventoryReader, c.LeaseOnly)
+	server, err := dircustody.NewCommissionedInventoryAwareServer(c.Listen, c.CommissionedPrivateAddress, trust, custodian, c.OwnerClient, c.ReaderClient, c.InventoryReader, c.LeaseOnly)
 	if err != nil {
 		return err
 	}
@@ -322,6 +328,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	var cfg configuration
 	if err := load(configPath, &cfg); err != nil {
 		return err
+	}
+	// Reject an invalid listener before resolving generation custody or
+	// creating any fenced enrollment. Non-serving commands do not bind.
+	if sub == "serve" && !dircustody.CommissionedAddressOK(cfg.Listen, cfg.CommissionedPrivateAddress) {
+		return dircustody.ErrHeld
 	}
 	if cfg.GenerationSource != nil && (sub == "preflight" || sub == "status") {
 		e, err := cfg.GenerationSource.Current(ctx)

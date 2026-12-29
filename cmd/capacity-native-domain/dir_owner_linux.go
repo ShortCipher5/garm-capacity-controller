@@ -84,18 +84,21 @@ type dirOwnerConfiguration struct {
 	KeeperTLS            securefiles.TLSFiles                `json:"keeper_tls"`
 	KeeperOwnerSPKI      string                              `json:"keeper_owner_spki_sha256"`
 	InitialKeeperHead    writeranchor.Head                   `json:"initial_keeper_head"`
-	CustodianEndpoint    string                              `json:"custodian_endpoint"`
-	CustodianServerSPKI  string                              `json:"custodian_spki_sha256"`
-	CustodianTLS         securefiles.TLSFiles                `json:"custodian_tls"`
-	FenceEndpoint        string                              `json:"fence_endpoint"`
-	FenceServerSPKI      string                              `json:"fence_spki_sha256"`
-	FenceTLS             securefiles.TLSFiles                `json:"fence_tls"`
-	ExclusionEndpoint    string                              `json:"exclusion_endpoint"`
-	ExclusionServerSPKI  string                              `json:"exclusion_spki_sha256"`
-	ExclusionTLS         securefiles.TLSFiles                `json:"exclusion_tls"`
-	PlatformEnforcement  *dircustody.PlatformConfig          `json:"platform_enforcement,omitempty"`
-	ExclusionPolicySHA   string                              `json:"exclusion_policy_sha256"`
-	IntakeAuthority      *dirOwnerIntakeConfig               `json:"intake_authority,omitempty"`
+
+	CustodianPrivateAddress string `json:"custodian_private_address,omitempty"`
+
+	CustodianEndpoint   string                     `json:"custodian_endpoint"`
+	CustodianServerSPKI string                     `json:"custodian_spki_sha256"`
+	CustodianTLS        securefiles.TLSFiles       `json:"custodian_tls"`
+	FenceEndpoint       string                     `json:"fence_endpoint"`
+	FenceServerSPKI     string                     `json:"fence_spki_sha256"`
+	FenceTLS            securefiles.TLSFiles       `json:"fence_tls"`
+	ExclusionEndpoint   string                     `json:"exclusion_endpoint"`
+	ExclusionServerSPKI string                     `json:"exclusion_spki_sha256"`
+	ExclusionTLS        securefiles.TLSFiles       `json:"exclusion_tls"`
+	PlatformEnforcement *dircustody.PlatformConfig `json:"platform_enforcement,omitempty"`
+	ExclusionPolicySHA  string                     `json:"exclusion_policy_sha256"`
+	IntakeAuthority     *dirOwnerIntakeConfig      `json:"intake_authority,omitempty"`
 }
 
 type dirOwnerPreflightReport struct {
@@ -130,6 +133,9 @@ func loadDirOwnerConfig(path string) (dirOwnerConfiguration, error) {
 }
 
 func validateDirOwnerConfig(c dirOwnerConfiguration) error {
+	if !dircustody.CommissionedEndpointOK(c.CustodianEndpoint, c.CustodianPrivateAddress) {
+		return errDirOwnerConfig
+	}
 	policy, err := nativeapi.NewGuardedDirPolicy(c.Policy)
 	if err != nil {
 		return errDirOwnerConfig
@@ -312,7 +318,8 @@ func renderDirOwnerUnit(path string, output io.Writer) error {
 }
 
 func generationOwnerShape(c dirOwnerConfiguration) bool {
-	return c.GenerationSource != nil && c.GenerationContinuity != nil && c.IntakeAuthority != nil &&
+	return dircustody.CommissionedEndpointOK(c.CustodianEndpoint, c.CustodianPrivateAddress) &&
+		c.GenerationSource != nil && c.GenerationContinuity != nil && c.IntakeAuthority != nil &&
 		c.CapsuleAttachment != nil && capsuleHash(c.CapsuleAttachment.ServerSPKI) &&
 		c.Allocation == (nativeidentity.DirAllocation{}) && c.Paths == (remotedisktelemetry.GuardedDirPaths{}) && c.PlatformEnforcement == nil
 }
@@ -539,7 +546,7 @@ func startConfiguredDirOwner(ctx context.Context, c dirOwnerConfiguration) error
 	if err != nil {
 		return errDirOwnerConfig
 	}
-	custodyClient, err := dircustody.NewClient(c.CustodianEndpoint, c.CustodianServerSPKI, custodianTLS)
+	custodyClient, err := dircustody.NewCommissionedClient(c.CustodianEndpoint, c.CustodianPrivateAddress, c.CustodianServerSPKI, custodianTLS)
 	if err != nil {
 		return errDirOwnerConfig
 	}

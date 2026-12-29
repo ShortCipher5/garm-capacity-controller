@@ -1042,3 +1042,27 @@ func TestGenerationBoundEnrollmentRequiresBirthPolicy(t *testing.T) {
 		t.Fatalf("birth proof missing from attach: %v", err)
 	}
 }
+
+func TestProductionConfigCommissionedCustodyRoute(t *testing.T) {
+	cfg := prodTestConfig(t.TempDir(), "a")
+	h := &cfg.Hosts[0]
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	h.LeaseEndpoint = "https://172.31.254.1:9444"
+	if cfg.Validate() == nil {
+		t.Fatal("uncommissioned private route accepted")
+	}
+	h.CustodianPrivateAddress = "172.31.254.1:9444"
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	h.ReaderEndpoint = "https://172.31.254.2:9444"
+	if cfg.Validate() == nil {
+		t.Fatal("private reader route differs from commissioning")
+	}
+	h.ReaderEndpoint = h.LeaseEndpoint
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"time"
@@ -38,6 +39,30 @@ func addressOK(address string) bool {
 	return err == nil && portErr == nil && n > 0 && ip != nil && ip.IsLoopback() && strconv.FormatUint(n, 10) == port
 }
 
+// CommissionedAddressOK accepts legacy loopback routes by default. A private
+// route must be explicitly commissioned as this exact canonical IPv4 RFC1918
+// address and port. The opt-in is not valid for loopback, DNS, mapped IPv6,
+// wildcards, public addresses or alternate address spellings.
+func CommissionedAddressOK(address, commissioned string) bool {
+	if commissioned == "" {
+		return addressOK(address)
+	}
+	if address != commissioned {
+		return false
+	}
+	ap, err := netip.ParseAddrPort(address)
+	return err == nil && ap.IsValid() && ap.Port() != 0 && ap.Addr().Is4() &&
+		ap.Addr().IsPrivate() && ap.String() == address
+}
+
+// CommissionedEndpointOK validates a direct HTTPS endpoint without userinfo,
+// path, query or fragment. The commissioned address is not a URL.
+func CommissionedEndpointOK(endpoint, commissioned string) bool {
+	dest, err := url.Parse(endpoint)
+	return err == nil && dest.Scheme == "https" &&
+		endpoint == "https://"+dest.Host && CommissionedAddressOK(dest.Host, commissioned)
+}
+
 func verifiedKey(s *tls.ConnectionState) string {
 	if s == nil || s.Version != tls.VersionTLS13 || len(s.PeerCertificates) == 0 || len(s.VerifiedChains) == 0 ||
 		len(s.VerifiedChains[0]) == 0 || !s.VerifiedChains[0][0].Equal(s.PeerCertificates[0]) {
@@ -55,12 +80,25 @@ func NewServer(address string, conf *tls.Config, c *Custodian, owner, reader str
 	return NewInventoryAwareServer(address, conf, c, owner, reader, "", leaseOnly...)
 }
 func NewInventoryAwareServer(address string, conf *tls.Config, c *Custodian, owner, reader, inventory string, leaseOnly ...string) (*http.Server, error) {
+	return NewCommissionedInventoryAwareServer(address, "", conf, c, owner, reader, inventory, leaseOnly...)
+}
+
+// NewCommissionedInventoryAwareServer is the explicit private-route entry
+// point. All existing role pinning and mTLS restrictions apply unchanged.
+func NewCommissionedInventoryAwareServer(address, commissioned string, conf *tls.Config, c *Custodian, owner, reader, inventory string, leaseOnly ...string) (*http.Server, error) {
 	pinned, own := exactTLS(conf)
 	if inventory != "" && (!validHash(inventory) || inventory == own || inventory == owner || inventory == reader) {
 		return nil, ErrHeld
 	}
-	if !addressOK(address) || pinned == nil || c == nil || !validHash(owner) || !validHash(reader) || own == owner || own == reader || owner == reader {
+	if !CommissionedAddressOK(address, commissioned) || pinned == nil || c == nil || !validHash(owner) || !validHash(reader) || own == owner || own == reader || owner == reader {
 		return nil, ErrHeld
+	}
+	if commissioned != "" {
+		ap, _ := netip.ParseAddrPort(commissioned)
+		leaf, err := x509.ParseCertificate(pinned.Certificates[0].Certificate[0])
+		if err != nil || leaf.VerifyHostname(ap.Addr().String()) != nil {
+			return nil, ErrHeld
+		}
 	}
 	lease := ""
 	if len(leaseOnly) > 1 {
@@ -148,9 +186,14 @@ type Client struct {
 }
 
 func NewClient(endpoint, serverKey string, conf *tls.Config) (*Client, error) {
-	dest, err := url.Parse(endpoint)
+	return NewCommissionedClient(endpoint, "", serverKey, conf)
+}
+
+// NewCommissionedClient connects to a single explicitly commissioned literal
+// address using exact server SPKI, CA/hostname verification and TLS 1.3.
+func NewCommissionedClient(endpoint, commissioned, serverKey string, conf *tls.Config) (*Client, error) {
 	pinned, own := exactTLS(conf)
-	if err != nil || dest.Scheme != "https" || dest.String() != "https://"+dest.Host || !addressOK(dest.Host) ||
+	if !CommissionedEndpointOK(endpoint, commissioned) ||
 		pinned == nil || !validHash(serverKey) || serverKey == own {
 		return nil, ErrHeld
 	}
@@ -161,7 +204,7 @@ func NewClient(endpoint, serverKey string, conf *tls.Config) (*Client, error) {
 		return nil
 	}
 	transport := &http.Transport{TLSClientConfig: pinned, DisableKeepAlives: true, TLSHandshakeTimeout: 2 * time.Second}
-	return &Client{endpoint: dest.String(), http: &http.Client{Transport: transport, Timeout: 12 * time.Second,
+	return &Client{endpoint: endpoint, http: &http.Client{Transport: transport, Timeout: 12 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 

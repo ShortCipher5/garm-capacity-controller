@@ -79,3 +79,26 @@ stock binary change, schema change or new writer protocol is required.
    exact writer and gateway pins, restricted read-only GitHub access and
    signed route transition. Separate enablement and the live A-to-B test
    with original retirement and accounting evidence remain CJ's gates.
+
+### Explicit private custody route
+
+The default custody transport is loopback-only. For a measured, independently
+reviewed private peer installation, include the exact canonical RFC1918 IPv4
+address and port (not a URL) in the root-controlled commissioned configuration.
+For example, use `172.31.254.1:9444` consistently for that host:
+
+- Custodian: `listen` and `commissioned_private_address` both equal the address.
+- Owner and central writer guarded-DIR entry: `custodian_endpoint` equals
+  `https://172.31.254.1:9444` and `custodian_private_address` equals the address.
+- Physical inventory route: `custody_status.endpoint` equals that HTTPS URL
+  and sibling `custody_private_address` equals the address.
+- Provisioner host route: `lease_endpoint` (and `reader_endpoint` where
+  supplied) equals that HTTPS URL and `custodian_private_address` equals the
+  address.
+
+Keep each host's reviewed address, server certificate IP SAN, SPKI pin, and
+distinct owner/inventory/writer-reader/lease client identities unchanged. This
+does not commission the host, alter custody roles, or admit an unreviewed
+route. Do not use forwarding, DNS, public listeners or wildcard binds.
+Regenerate/review exact affected configuration digests before installation.
+The disposable renderer emits loopback-only configurations and needs no opt-in.
