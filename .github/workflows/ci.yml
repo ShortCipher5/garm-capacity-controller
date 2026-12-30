@@ -85,6 +85,14 @@ jobs:
 
           mod = "github.com/ShortCipher5/garm-capacity-controller/"
           required = {
+              (mod + "cmd/capacity-ledger", "TestRenewalRoleFiles"): [],
+              (mod + "internal/admission", "TestRenewalCertificateScope"): [],
+              (mod + "internal/admission", "TestPairedDormantRenewal"): [],
+              (mod + "internal/admission", "TestRebootRenewalPreflight"): [],
+              (mod + "internal/admission", "TestRebootRenewalWitness"): [],
+              (mod + "internal/dircommission", "TestHostRenewalScopeAndGeneration"): [],
+              (mod + "internal/dircommission", "TestRenewalObserverRejectsPreviousLeaf"): [],
+              (mod + "internal/dircustody", "TestRenewalSealRollbackAndReadback"): [],
               (mod + "internal/adminview", "TestOperatorRouteMatrix"): [],
               (mod + "internal/adminview", "TestOperatorGrantLifetimeAndWithdrawal"): [],
               (mod + "cmd/capacity-tier1-writer", "TestOperatorListenerMatrix"): [],
