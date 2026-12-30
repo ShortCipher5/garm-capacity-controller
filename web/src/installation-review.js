@@ -27,7 +27,7 @@ export function installationDiff(previous, candidate, usage=[]) {
 }
 
 // Fixture receipts are deliberately restricted to status and scalar revisions.
-export function onboardingReceipt(revision,row,evidence) {
+export function onboardingReceipt(revision,row,evidence={}) {
   if (!Number.isSafeInteger(revision)||revision<1) throw Error("Invalid revision");
   validate([row]);
   const facts = ["discovery","registration","route","workflow"];
@@ -38,13 +38,32 @@ export function onboardingReceipt(revision,row,evidence) {
     if(fact) {
       if(version!==revision) status="expired";
       else if(fact.id!==row.id||fact.owner_id!==row.owner_id) status="identity mismatch";
+      else if(index===0 && (row.archived!==false || row.disabled!==false)) status="access held";
       else if(fact.approved!==true) status="held";
-      else if(index>0 && (!fact.registration || fact.registration!==evidence.registration?.registration)) status="link unverified";
-      else if(index>1 && (!fact.pool || fact.pool!==evidence.route?.pool)) status="route unverified";
+      else if(index>0 && (typeof fact.registration!=="string" || !fact.registration.trim() || fact.registration!==evidence.registration?.registration)) status="link unverified";
+      else if(index>1 && (typeof fact.pool!=="string" || !fact.pool.trim() || fact.pool!==evidence.route?.pool)) status="route unverified";
       else if(index===3 && !repositoryCatalogID(fact.workflow)) status="workflow unverified";
       else status="confirmed";
     }
     return {name,version,status};
   });
   return {simulation:true, revision, checks, firstUnresolved:checks.find(c=>c.status!=="confirmed")?.name??null};
+}
+
+// Every original retains its own historical authority evidence. The
+// replacement can only block discovery, never promote a new registration.
+export function compareInstallations(f) {
+  const diff=installationDiff(f.previous,f.candidate,f.usage);
+  const receipts=f.previous.map((row,i)=>{
+    const evidence=f.evidence?.[row.id];
+    const original=onboardingReceipt(f.revision,row,evidence);
+    const change=diff.changes[i];
+    const discovery=change.proposed && change.state==="unchanged"
+      ? original.checks[0]
+      : {name:"discovery",version:f.revision,status:change.proposed?"rename review":"access held"};
+    const checks=[discovery,...original.checks.slice(1)];
+    return {original,candidate:{simulation:true,revision:f.revision,checks,
+      firstUnresolved:checks.find(c=>c.status!=="confirmed")?.name??null}};
+  });
+  return {diff,receipts};
 }

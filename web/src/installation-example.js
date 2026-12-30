@@ -42,35 +42,45 @@ export default {
     }
   ],
   "evidence": {
-    "discovery": {
-      "id": "101",
-      "owner_id": "11",
-      "revision": 1,
-      "approved": true
+    "101": {
+      "discovery": {
+        "id": "101",
+        "owner_id": "11",
+        "revision": 1,
+        "approved": true
+      },
+      "registration": {
+        "id": "101",
+        "owner_id": "11",
+        "revision": 1,
+        "approved": true,
+        "registration": "one"
+      },
+      "route": {
+        "id": "101",
+        "owner_id": "11",
+        "revision": 1,
+        "approved": true,
+        "registration": "one",
+        "pool": "first"
+      },
+      "workflow": {
+        "id": "101",
+        "owner_id": "11",
+        "revision": 1,
+        "approved": true,
+        "registration": "one",
+        "pool": "first",
+        "workflow": "42"
+      }
     },
-    "registration": {
-      "id": "101",
-      "owner_id": "11",
-      "revision": 1,
-      "approved": true,
-      "registration": "one"
-    },
-    "route": {
-      "id": "101",
-      "owner_id": "11",
-      "revision": 1,
-      "approved": true,
-      "registration": "one",
-      "pool": "first"
-    },
-    "workflow": {
-      "id": "101",
-      "owner_id": "11",
-      "revision": 1,
-      "approved": true,
-      "registration": "one",
-      "pool": "first",
-      "workflow": "42"
+    "102": {
+      "discovery": {
+        "id": "102",
+        "owner_id": "12",
+        "revision": 1,
+        "approved": true
+      }
     }
   }
 };

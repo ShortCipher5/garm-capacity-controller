@@ -157,3 +157,10 @@ Export one redacted JSON receipt per original. The second operator needs
 the same fixture revision and must independently associate the receipt
 with the intended review. The receipt contains no repository reference
 and cannot act as a registration or writer credential.
+
+Key each evidence set by the original immutable repository ID. Each export
+contains the original checks and a separate candidate view. The proposed
+view retains the original registration, route and workflow history even
+when discovery is held. Renames require fresh review. Transfers, archive,
+disablement and removal hold discovery. Newly visible repositories have
+no original receipt and need their own onboarding review.
