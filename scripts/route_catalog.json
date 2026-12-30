@@ -1,0 +1,213 @@
+{
+  "at": 5,
+  "inventory_revision": 8,
+  "holds": [
+    "installed review"
+  ],
+  "owners": {
+    "image": "builder",
+    "zone": "network",
+    "permission": "administrator",
+    "capacity or isolation": "planner"
+  },
+  "remove_zone": "build",
+  "effective": {
+    "revision": 1,
+    "defaults": {
+      "os": [
+        "linux"
+      ],
+      "arch": [
+        "x64"
+      ]
+    },
+    "overrides": {
+      "a": {
+        "arch": [
+          "x64"
+        ]
+      }
+    },
+    "routes": {
+      "standard": {
+        "queue": "shared",
+        "allow": [
+          "a",
+          "b"
+        ],
+        "team": "red",
+        "profile": "small",
+        "zone": "build",
+        "labels": {
+          "os": [
+            "linux"
+          ],
+          "arch": [
+            "x64"
+          ]
+        }
+      },
+      "backup": {
+        "queue": "backup",
+        "allow": [
+          "a"
+        ],
+        "team": "red",
+        "profile": "small",
+        "zone": "build",
+        "labels": {
+          "os": [
+            "linux"
+          ],
+          "arch": [
+            "x64"
+          ]
+        }
+      }
+    },
+    "profiles": {
+      "small": {
+        "cpu": 1,
+        "environments": [
+          "isolated"
+        ]
+      }
+    },
+    "teams": {
+      "red": [
+        "isolated"
+      ],
+      "blue": [
+        "isolated",
+        "common"
+      ]
+    }
+  },
+  "proposed": {
+    "revision": 2,
+    "defaults": {
+      "os": [
+        "linux"
+      ],
+      "arch": [
+        "x64"
+      ]
+    },
+    "overrides": {},
+    "routes": {
+      "standard": {
+        "queue": "next",
+        "allow": [
+          "a",
+          "b"
+        ],
+        "team": "red",
+        "profile": "small",
+        "zone": "build",
+        "labels": {
+          "os": [
+            "linux"
+          ],
+          "arch": [
+            "x64"
+          ]
+        }
+      },
+      "backup": {
+        "queue": "backup",
+        "allow": [
+          "*"
+        ],
+        "team": "blue",
+        "profile": "small",
+        "zone": "build",
+        "labels": {
+          "os": [
+            "linux"
+          ],
+          "arch": [
+            "x64"
+          ]
+        }
+      }
+    },
+    "profiles": {
+      "small": {
+        "cpu": 1
+      }
+    },
+    "teams": {
+      "red": [
+        "isolated"
+      ],
+      "blue": [
+        "isolated",
+        "common"
+      ]
+    }
+  },
+  "workflows": [
+    {
+      "repo": "a",
+      "workflow": 1,
+      "queue": "shared",
+      "selectors": {}
+    },
+    {
+      "repo": "b",
+      "workflow": 2,
+      "queue": "shared",
+      "selectors": {}
+    },
+    {
+      "repo": "a",
+      "workflow": 3,
+      "queue": "backup",
+      "selectors": {}
+    },
+    {
+      "repo": "c",
+      "workflow": 4,
+      "queue": "backup",
+      "selectors": {}
+    }
+  ],
+  "inventory": [
+    {
+      "slot": 1,
+      "cpu": 2,
+      "environment": "isolated",
+      "zone": {
+        "build": {
+          "from": 1,
+          "until": 9,
+          "approved": true
+        }
+      },
+      "permission": {
+        "a": {
+          "from": 1,
+          "until": 9,
+          "approved": true
+        },
+        "b": {
+          "from": 1,
+          "until": 9,
+          "approved": true
+        },
+        "c": {
+          "from": 1,
+          "until": 5,
+          "approved": true
+        }
+      },
+      "image": {
+        "small": {
+          "from": 1,
+          "until": 9,
+          "approved": true
+        }
+      }
+    }
+  ]
+}
