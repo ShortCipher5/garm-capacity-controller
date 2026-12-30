@@ -253,6 +253,28 @@ func checkedSharedGatewayDefinitions(old, next, stock successorFullDefinition, s
 	return checkedSuccessorDefinitions(old, next)
 }
 
+// A failed Docker start can leave status=created and StartedAt zero. Bind
+// the additional native lifecycle metadata without changing historical hashes.
+func checkGatewayCandidateRawState(state json.RawMessage, restartCount *int, candidate container) error {
+	var raw struct {
+		Error      *string
+		ExitCode   *int
+		FinishedAt *string
+	}
+	if json.Unmarshal(state, &raw) != nil || restartCount == nil || *restartCount != 0 ||
+		raw.Error == nil || *raw.Error != "" || raw.ExitCode == nil || *raw.ExitCode != 0 ||
+		raw.FinishedAt == nil || *raw.FinishedAt != "0001-01-01T00:00:00Z" {
+		return ErrBoundary
+	}
+	if candidate.State.Running {
+		at, err := time.Parse(time.RFC3339Nano, candidate.State.StartedAt)
+		if err != nil || at.IsZero() {
+			return ErrBoundary
+		}
+	}
+	return nil
+}
+
 func inspectGatewayDefinition(ctx context.Context, d *restartDocker, p GatewaySuccessorPlan, definition string) (container, string, string, error) {
 	c, e := d.inspect(ctx, p.Candidate.ControllerID)
 	spec := p.Original.Original.Enrollment.Boundary
@@ -264,8 +286,9 @@ func inspectGatewayDefinition(ctx context.Context, d *restartDocker, p GatewaySu
 		return container{}, "", "", ErrBoundary
 	}
 	var old, next, stock struct {
-		ID, Image string
-		State     json.RawMessage
+		ID, Image    string
+		State        json.RawMessage
+		RestartCount *int
 		successorFullDefinition
 	}
 	if initialReadDockerJSON(ctx, d, "/containers/"+spec.ControllerID+"/json", &old) != nil || old.ID != spec.ControllerID || old.Image != spec.ControllerImage ||
@@ -275,7 +298,7 @@ func inspectGatewayDefinition(ctx context.Context, d *restartDocker, p GatewaySu
 	}
 	var oldState, nextState, stockState container
 	if json.Unmarshal(old.State, &oldState.State) != nil || oldState.State != oldRow.State ||
-		json.Unmarshal(next.State, &nextState.State) != nil || nextState.State != c.State ||
+		json.Unmarshal(next.State, &nextState.State) != nil || nextState.State != c.State || checkGatewayCandidateRawState(next.State, next.RestartCount, c) != nil ||
 		json.Unmarshal(stock.State, &stockState.State) != nil || !stockState.State.Running || stockState.State.Status != "running" ||
 		stockState.State.Pid <= 1 || stockState.State.Paused || stockState.State.Restarting || stockState.State.Dead {
 		return container{}, "", "", ErrBoundary

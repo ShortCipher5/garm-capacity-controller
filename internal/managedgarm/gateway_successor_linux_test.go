@@ -199,6 +199,36 @@ func TestSharedGatewaySuccessorDockerHostnameTransition(t *testing.T) {
 	}
 }
 
+func TestGatewayCandidateRawStateRequiresPristineCreate(t *testing.T) {
+	c := container{}
+	c.State.Status, c.State.StartedAt = "created", "0001-01-01T00:00:00Z"
+	zero, one := 0, 1
+	valid := json.RawMessage(`{"Error":"","ExitCode":0,"FinishedAt":"0001-01-01T00:00:00Z"}`)
+	if checkGatewayCandidateRawState(valid, &zero, c) != nil {
+		t.Fatal("pristine created rejected")
+	}
+	for _, state := range []string{`{}`, `{"Error":"","ExitCode":0}`, `{"Error":"","FinishedAt":"0001-01-01T00:00:00Z"}`, `{"ExitCode":0,"FinishedAt":"0001-01-01T00:00:00Z"}`, `{"Error":"failed start","ExitCode":0,"FinishedAt":"0001-01-01T00:00:00Z"}`, `{"Error":"","ExitCode":128,"FinishedAt":"0001-01-01T00:00:00Z"}`, `{"Error":"","ExitCode":0,"FinishedAt":"2026-12-30T01:00:00Z"}`} {
+		if checkGatewayCandidateRawState(json.RawMessage(state), &zero, c) == nil {
+			t.Fatal("invalid raw state accepted", state)
+		}
+	}
+	for _, count := range []*int{nil, &one} {
+		if checkGatewayCandidateRawState(valid, count, c) == nil {
+			t.Fatal("missing or nonzero restart count accepted")
+		}
+	}
+	c.State.Running, c.State.Status, c.State.StartedAt = true, "running", "2026-12-30T01:00:00.123456789Z"
+	if checkGatewayCandidateRawState(valid, &zero, c) != nil {
+		t.Fatal("valid running state rejected")
+	}
+	for _, at := range []string{"", "invalid", "0001-01-01T00:00:00Z"} {
+		c.State.StartedAt = at
+		if checkGatewayCandidateRawState(valid, &zero, c) == nil {
+			t.Fatal("invalid running timestamp accepted", at)
+		}
+	}
+}
+
 func TestGatewaySuccessorDefinitionsAndOneShotEffects(t *testing.T) {
 	for _, mode := range []string{"exact", "mount", "restart", "remove", "privileged", "env"} {
 		mk := func(image string) successorFullDefinition {
