@@ -1,0 +1,23 @@
+{
+  "Version": 1,
+  "Builds": [
+    {"Run": 1, "Workflow": 1, "Revision": 1, "Profile": 1, "CPU": 1000, "RAM": 2048, "Disk": 8192,
+     "Duration": 120, "Cache": "miss",
+     "Phases": [{"Phase": "setup", "From": 0, "To": 40}, {"Phase": "execution", "From": 40, "To": 120}],
+     "Candidates": [{"Host": 1, "Eligible": true, "Rank": 1}, {"Host": 2, "Eligible": true, "Rank": 1, "Age": 3}]},
+    {"Run": 2, "Workflow": 1, "Revision": 1, "Profile": 1, "CPU": 1000, "RAM": 2048, "Disk": 8192,
+     "Duration": 90, "Cache": "restored",
+     "Phases": [{"Phase": "execution", "From": 10, "To": 90}, {"Phase": "setup", "From": 0, "To": 10}],
+     "Candidates": [{"Host": 2, "Eligible": true, "Rank": 1}, {"Host": 1, "Eligible": true, "Rank": 2, "Age": 4}]},
+    {"Run": 3, "Workflow": 1, "Revision": 1, "Profile": 1, "CPU": 1000, "RAM": 2048, "Disk": 8192,
+     "Duration": 180, "Phases": [{"Phase": "execution", "From": 50, "To": 170}],
+     "Candidates": [{"Host": 1, "Eligible": true, "Rank": 1}, {"Host": 2, "Eligible": true, "Rank": 1, "Age": 600}]},
+    {"Run": 4, "Workflow": 1, "Revision": 2, "Profile": 1, "CPU": 1000, "RAM": 2048, "Disk": 8192,
+     "Duration": 70, "Cache": "restored",
+     "Candidates": [{"Host": 1, "Eligible": false, "Rank": 1, "Age": 1}, {"Host": 2, "Eligible": true, "Rank": 1}]},
+    {"Run": 5, "Workflow": 1, "Revision": 2, "Profile": 1, "CPU": 2000, "RAM": 2048, "Disk": 8192,
+     "Duration": 110, "Cache": "miss"}
+  ],
+  "Image": {"BaselineRun": 1, "BaselineBoot": 10, "PreparedBoot": 20, "Prepare": 100,
+            "Setup": 10, "Execution": 70, "FailedStarts": [10, 15], "Reuse": [1, 4, 5, 10]}
+}
