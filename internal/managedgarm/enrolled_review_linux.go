@@ -33,8 +33,8 @@ func checkPilotWriter(raw []byte, o enrolledObservation, now time.Time) (pilotAp
 	}
 	if o.GatewaySuccessorRestartFromSHA256 != "" {
 		if w.Prospective == nil || w.Prospective.GatewaySuccessorExclusionRelease == nil ||
-			w.Prospective.GatewaySuccessorExclusionRelease.ReleasedAt.After(first) ||
-			w.ObservedAt.Before(last) || w.Prospective.ObservedAt.Before(last) {
+			!w.Prospective.GatewaySuccessorExclusionRelease.ReleasedAt.Before(first) ||
+			!w.ObservedAt.After(last) || !w.Prospective.ObservedAt.After(last) {
 			return pilotApproval{}, ErrBoundary
 		}
 	}
@@ -183,7 +183,7 @@ func enrolledApproval(f *bootstrapFiles, o enrolledObservation) (string, time.Ti
 		}
 		if o.GatewaySuccessorRestartFromSHA256 != "" &&
 			(prior.Exclusion == nil || o.GatewaySuccessorRestartFromSHA256 != receipt.Generation.PassthroughGeneration ||
-				!freshGatewaySuccessorRestart(receipt.Generation, o.Generation)) {
+				!freshGatewaySuccessorRestart(receipt.Generation, o.Generation) || validateGatewayRestartHistory(f, o, newWriter) != nil) {
 			return "", time.Time{}, ErrBoundary
 		}
 		if prior.Exclusion != nil {
