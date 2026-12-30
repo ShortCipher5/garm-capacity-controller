@@ -225,3 +225,29 @@ func renewSpec(spec Tier1ActivationSpec, pins []RenewalPin) (Tier1ActivationSpec
 	}
 	return spec, ValidateTier1ActivationSpec(spec)
 }
+
+// MatchesCertificates checks a historical receipt against public files only.
+// Exact DER equality is independent of current validity. This is never an
+// authorization check for installing, connecting or advancing a generation.
+func (p DIRRenewalPlan) MatchesCertificates(certs []RenewalCertificate) bool {
+	if len(p.Pins) == 0 || len(certs) != len(p.Pins) || len(certs) > 256 {
+		return false
+	}
+	pending := make(map[string]RenewalPin, len(p.Pins))
+	for _, pin := range p.Pins {
+		pending[pin.Role] = pin
+	}
+	matches := func(path, want string) bool {
+		c, err := readRenewalCertificate(path)
+		return err == nil && evidenceDigest(c.Raw) == want
+	}
+	for _, c := range certs {
+		pin, ok := pending[c.Role]
+		if !ok || !matches(c.Previous, pin.Previous) || !matches(c.PreviousCA, pin.PreviousCA) ||
+			!matches(c.Installed, pin.Installed) || !matches(c.InstalledCA, pin.InstalledCA) {
+			return false
+		}
+		delete(pending, c.Role)
+	}
+	return len(pending) == 0
+}
