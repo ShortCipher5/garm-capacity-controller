@@ -1,0 +1,185 @@
+{
+  "hosts": {
+    "a": {
+      "state": "available",
+      "groups": [
+        "shared"
+      ],
+      "routes": [
+        "build"
+      ],
+      "free": {
+        "cpu": 4,
+        "ram": 8
+      }
+    },
+    "b": {
+      "state": "available",
+      "groups": [
+        "shared"
+      ],
+      "routes": [
+        "build"
+      ],
+      "free": {
+        "cpu": 4,
+        "ram": 8
+      }
+    },
+    "c": {
+      "state": "available",
+      "groups": [
+        "shared"
+      ],
+      "routes": [
+        "build"
+      ],
+      "free": {
+        "cpu": 4,
+        "ram": 8
+      }
+    },
+    "d": {
+      "state": "available",
+      "groups": [
+        "shared"
+      ],
+      "routes": [
+        "build"
+      ],
+      "free": {
+        "cpu": 4,
+        "ram": 8
+      }
+    },
+    "e": {
+      "state": "unverified",
+      "groups": [
+        "shared"
+      ],
+      "routes": [
+        "build"
+      ],
+      "free": {
+        "cpu": 4,
+        "ram": 8
+      }
+    }
+  },
+  "limits": {
+    "shared": 3
+  },
+  "requests": [
+    [
+      "a"
+    ],
+    [
+      "a",
+      "b"
+    ]
+  ],
+  "review": {
+    "revision": 1,
+    "complete": true,
+    "runners": [
+      {
+        "id": "one",
+        "host": "a"
+      },
+      {
+        "id": "two",
+        "host": "b",
+        "job": 2,
+        "remaining": 8
+      }
+    ],
+    "charges": 2,
+    "retired": []
+  },
+  "current": {
+    "revision": 2,
+    "complete": true,
+    "runners": [
+      {
+        "id": "one",
+        "host": "a",
+        "job": 1
+      },
+      {
+        "id": "two",
+        "host": "b",
+        "job": 2,
+        "remaining": 8
+      }
+    ],
+    "charges": 2,
+    "retired": []
+  },
+  "moves": [
+    {
+      "route": "build",
+      "need": {
+        "cpu": 3,
+        "ram": 6
+      }
+    },
+    {
+      "route": "build",
+      "need": {
+        "cpu": 3,
+        "ram": 6
+      }
+    }
+  ],
+  "budget": {
+    "cpu": 6,
+    "ram": 12
+  },
+  "starts": [
+    0,
+    60,
+    120
+  ],
+  "length": 30,
+  "demand": [
+    {
+      "at": 3,
+      "minutes": 7,
+      "heavy": false
+    },
+    {
+      "at": 72,
+      "heavy": true
+    },
+    {
+      "at": 129,
+      "minutes": 12,
+      "heavy": true
+    }
+  ],
+  "order": [
+    "a",
+    "b",
+    "c"
+  ],
+  "return_checks": {
+    "a": {
+      "local": true,
+      "route": true,
+      "fleet": true,
+      "inventory": true
+    },
+    "b": {
+      "local": true,
+      "route": true,
+      "fleet": false,
+      "inventory": true
+    },
+    "c": {
+      "local": true,
+      "route": true,
+      "fleet": true,
+      "inventory": true
+    }
+  }
+}
