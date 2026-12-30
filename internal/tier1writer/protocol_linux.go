@@ -19,18 +19,20 @@ import (
 )
 
 const (
-	RouteStatus           = "/v1/tier1/status"
-	RoutePlanningState    = "/v1/tier1/planning-state"
-	RouteGrantState       = "/v1/tier1/grant-state"
-	RouteIssueGrants      = "/v1/tier1/grants/issue"
-	RouteRetireGrant      = "/v1/tier1/grants/retire"
-	RouteObserveCapDenial = "/v1/tier1/grants/observe-denial"
-	RouteStockAdmit       = "/v1/tier1/stock/admit"
-	RouteOperatorPause    = "/v1/tier1/operator/pause"
-	RouteOperatorResume   = "/v1/tier1/operator/resume"
-	RouteOperatorFence    = "/v1/tier1/operator/fence"
-	RouteHandoverPrepare  = "/v1/tier1/operator/handover/prepare"
-	RouteHandoverCommit   = "/v1/tier1/operator/handover/commit"
+	RouteStatus                           = "/v1/tier1/status"
+	RoutePlanningState                    = "/v1/tier1/planning-state"
+	RouteGrantState                       = "/v1/tier1/grant-state"
+	RouteIssueGrants                      = "/v1/tier1/grants/issue"
+	RouteRetireGrant                      = "/v1/tier1/grants/retire"
+	RouteObserveCapDenial                 = "/v1/tier1/grants/observe-denial"
+	RouteStockAdmit                       = "/v1/tier1/stock/admit"
+	RouteGatewaySuccessorExclusionAcquire = "/v1/tier1/operator/gateway-successor-exclusion/acquire"
+	RouteGatewaySuccessorExclusionRelease = "/v1/tier1/operator/gateway-successor-exclusion/release"
+	RouteOperatorPause                    = "/v1/tier1/operator/pause"
+	RouteOperatorResume                   = "/v1/tier1/operator/resume"
+	RouteOperatorFence                    = "/v1/tier1/operator/fence"
+	RouteHandoverPrepare                  = "/v1/tier1/operator/handover/prepare"
+	RouteHandoverCommit                   = "/v1/tier1/operator/handover/commit"
 )
 
 var (
@@ -195,4 +197,9 @@ func CanonicalRequestDigest(opKind string, payload any) (string, error) {
 func DeterministicOperationID(domain, key string) string {
 	sum := sha256.Sum256([]byte("tier1-op-id/v1\x00" + domain + "\x00" + key))
 	return hex.EncodeToString(sum[:])
+}
+
+type GatewaySuccessorExclusionReleaseRequest struct {
+	Release   admission.GatewaySuccessorExclusionRelease
+	Signature string
 }

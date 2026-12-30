@@ -55,23 +55,26 @@ type Tier1HandoverReceipt struct {
 // Tier1ActiveStatusReport is the operator-facing read-only status view of the
 // canonical active Tier 1 ledger and writer authority.
 type Tier1ActiveStatusReport struct {
-	State                     string `json:"state"`
-	Activated                 bool   `json:"activated"`
-	Fenced                    bool   `json:"fenced"`
-	HandoverPending           bool   `json:"handover_pending"`
-	GrantsPaused              bool   `json:"grants_paused"`
-	Generation                uint64 `json:"generation"`
-	AuthorityID               string `json:"authority_id,omitempty"`
-	LineageID                 string `json:"lineage_id,omitempty"`
-	ControllerID              string `json:"controller_id,omitempty"`
-	QualificationID           string `json:"qualification_id,omitempty"`
-	AuditSequence             int64  `json:"audit_sequence"`
-	PendingOperationCount     int    `json:"pending_operation_count"`
-	UnresolvedCreateCount     int    `json:"unresolved_create_count"`
-	UnresolvedDispatchCount   int    `json:"unresolved_dispatch_count"`
-	UnresolvedRetirementCount int    `json:"unresolved_retirement_count"`
-	HeldChargeCount           int    `json:"held_charge_count"`
-	ActiveGrantCount          int    `json:"active_grant_count"`
+	GatewaySuccessorExclusionHistory []GatewaySuccessorExclusionEpoch        `json:"gateway_successor_exclusion_history,omitempty"`
+	GatewaySuccessorExclusion        *GatewaySuccessorExclusion              `json:"gateway_successor_exclusion,omitempty"`
+	GatewaySuccessorExclusionRelease *GatewaySuccessorExclusionReleaseRecord `json:"gateway_successor_exclusion_release,omitempty"`
+	State                            string                                  `json:"state"`
+	Activated                        bool                                    `json:"activated"`
+	Fenced                           bool                                    `json:"fenced"`
+	HandoverPending                  bool                                    `json:"handover_pending"`
+	GrantsPaused                     bool                                    `json:"grants_paused"`
+	Generation                       uint64                                  `json:"generation"`
+	AuthorityID                      string                                  `json:"authority_id,omitempty"`
+	LineageID                        string                                  `json:"lineage_id,omitempty"`
+	ControllerID                     string                                  `json:"controller_id,omitempty"`
+	QualificationID                  string                                  `json:"qualification_id,omitempty"`
+	AuditSequence                    int64                                   `json:"audit_sequence"`
+	PendingOperationCount            int                                     `json:"pending_operation_count"`
+	UnresolvedCreateCount            int                                     `json:"unresolved_create_count"`
+	UnresolvedDispatchCount          int                                     `json:"unresolved_dispatch_count"`
+	UnresolvedRetirementCount        int                                     `json:"unresolved_retirement_count"`
+	HeldChargeCount                  int                                     `json:"held_charge_count"`
+	ActiveGrantCount                 int                                     `json:"active_grant_count"`
 	// PreparationCounts is the portion of GroupCharged awaiting a lane.
 	PreparationCounts map[string]int64       `json:"-"`
 	GroupCharged      map[string]int64       `json:"group_charged,omitempty"`
@@ -831,112 +834,123 @@ func (s *SQLiteStore) InspectActiveTier1Status(ctx context.Context) (Tier1Active
 		return Tier1ActiveStatusReport{State: "inactive"}, ErrTier1NotActivated
 	}
 	var out Tier1ActiveStatusReport
-	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		act, auth, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, false)
-		if err != nil {
-			out.State = "inactive"
-			return nil
-		}
-		out.Activated = true
-		out.Fenced = auth.Status == "fenced"
-		out.HandoverPending = auth.Status == "handover_pending"
-		out.GrantsPaused = auth.GrantsPaused
-		out.Generation = auth.Generation
-		out.AuthorityID = auth.AuthorityID
-		out.LineageID = act.Spec.LineageID
-		out.ControllerID = act.Spec.ControllerID
-		out.QualificationID = act.Spec.QualificationID
-		switch {
-		case out.Fenced:
-			out.State = "fenced"
-		case out.HandoverPending:
-			out.State = "handover_pending"
-		case out.GrantsPaused:
-			out.State = "grants_paused"
-		default:
-			out.State = "active"
-		}
-		if err := tx.QueryRow("SELECT COALESCE(max(sequence),0) FROM audit").Scan(&out.AuditSequence); err != nil {
-			return err
-		}
-		pendingOps, unresolvedCreates, unresolvedDispatches, unresolvedRetirements, err := countUnresolvedMutationsTx(tx)
-		if err != nil {
-			return err
-		}
-		out.PendingOperationCount = pendingOps
-		out.UnresolvedCreateCount = unresolvedCreates
-		out.UnresolvedDispatchCount = unresolvedDispatches
-		out.UnresolvedRetirementCount = unresolvedRetirements
-		if (pendingOps > 0 || unresolvedCreates > 0 || unresolvedDispatches > 0 || unresolvedRetirements > 0) && out.State == "active" {
-			out.State = "pending_outcome"
-		}
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM reservations r LEFT JOIN releases rel ON rel.request_key=r.request_key WHERE rel.request_key IS NULL`).Scan(&out.HeldChargeCount); err != nil {
-			return err
-		}
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM broker_grants WHERE state='unused'`).Scan(&out.ActiveGrantCount); err != nil {
-			return err
-		}
-		config, _, _, _, err := sqliteMetadata(tx)
-		if err != nil {
-			return err
-		}
-		reservations, err := sqliteReservations(tx)
-		if err != nil {
-			return err
-		}
-		inventory, err := sqliteInventory(tx)
-		if err != nil {
-			return err
-		}
-		released, err := sqliteReleasedKeys(tx)
-		if err != nil {
-			return err
-		}
-		allocated, err := sqliteAllocationsWithGrants(tx, config, reservations, inventory, released)
-		if err != nil {
-			return err
-		}
-		policy, err := sqliteBrokerPolicy(tx)
-		if err != nil {
-			return err
-		}
-		out.GroupCharged = make(map[string]int64, len(policy.Groups))
-		charges, ok := policy.GroupCharges(allocated)
-		if !ok {
-			return ErrBrokerGrant
-		}
-		for id, used := range charges {
-			out.GroupCharged[id] = used.Runners
-		}
-		preparations, err := readDirPreparations(tx)
-		if err != nil {
-			return err
-		}
-		if len(preparations) > 0 {
-			out.PreparationCounts = make(map[string]int64)
-			for _, p := range preparations {
-				b, ok := act.Spec.CommissionedBirthScope(p.Pool)
-				if !ok || !p.matches(act, auth, b) {
-					return ErrDenied
-				}
-				out.PreparationCounts[p.GroupID]++
-			}
-		}
-		out.GuardedDirPools, err = readGuardedDirPoolStatus(tx, act.Spec, allocated, out.GroupCharged)
-		if err != nil {
-			return err
-		}
-		var h Tier1HandoverReceipt
-		if err := tx.QueryRow(
-			`SELECT request_id,from_generation,next_generation,from_authority_id,to_authority_id,state,created_at
- FROM tier1_writer_handovers WHERE state='held'`,
-		).Scan(&h.RequestID, &h.FromGeneration, &h.NextGeneration, &h.FromAuthorityID, &h.ToAuthorityID, &h.State, &h.CreatedAt); err == nil {
-			out.PendingHandover = &h
-		}
-		return nil
-	})
+	err := s.readTransaction(ctx, func(tx *sql.Tx) error { return s.inspectActiveTier1StatusTx(tx, &out) })
 	if err != nil {
 		return Tier1ActiveStatusReport{State: "inactive"}, err
 	}
 	return out, nil
+}
+
+func (s *SQLiteStore) inspectActiveTier1StatusTx(tx *sql.Tx, out *Tier1ActiveStatusReport) error {
+	act, auth, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, false)
+	if err != nil {
+		out.State = "inactive"
+		return nil
+	}
+	out.GatewaySuccessorExclusionHistory, err = readGatewaySuccessorExclusionHistoryTx(tx)
+	if err == nil && len(out.GatewaySuccessorExclusionHistory) > 0 {
+		last := out.GatewaySuccessorExclusionHistory[len(out.GatewaySuccessorExclusionHistory)-1]
+		out.GatewaySuccessorExclusion = &last.Lock
+		out.GatewaySuccessorExclusionRelease = last.Release
+	}
+	if err != nil {
+		return err
+	}
+	out.Activated = true
+	out.Fenced = auth.Status == "fenced"
+	out.HandoverPending = auth.Status == "handover_pending"
+	out.GrantsPaused = auth.GrantsPaused
+	out.Generation = auth.Generation
+	out.AuthorityID = auth.AuthorityID
+	out.LineageID = act.Spec.LineageID
+	out.ControllerID = act.Spec.ControllerID
+	out.QualificationID = act.Spec.QualificationID
+	switch {
+	case out.Fenced:
+		out.State = "fenced"
+	case out.HandoverPending:
+		out.State = "handover_pending"
+	case out.GrantsPaused:
+		out.State = "grants_paused"
+	default:
+		out.State = "active"
+	}
+	if err := tx.QueryRow("SELECT COALESCE(max(sequence),0) FROM audit").Scan(&out.AuditSequence); err != nil {
+		return err
+	}
+	pendingOps, unresolvedCreates, unresolvedDispatches, unresolvedRetirements, err := countUnresolvedMutationsTx(tx)
+	if err != nil {
+		return err
+	}
+	out.PendingOperationCount = pendingOps
+	out.UnresolvedCreateCount = unresolvedCreates
+	out.UnresolvedDispatchCount = unresolvedDispatches
+	out.UnresolvedRetirementCount = unresolvedRetirements
+	if (pendingOps > 0 || unresolvedCreates > 0 || unresolvedDispatches > 0 || unresolvedRetirements > 0) && out.State == "active" {
+		out.State = "pending_outcome"
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM reservations r LEFT JOIN releases rel ON rel.request_key=r.request_key WHERE rel.request_key IS NULL`).Scan(&out.HeldChargeCount); err != nil {
+		return err
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM broker_grants WHERE state='unused'`).Scan(&out.ActiveGrantCount); err != nil {
+		return err
+	}
+	config, _, _, _, err := sqliteMetadata(tx)
+	if err != nil {
+		return err
+	}
+	reservations, err := sqliteReservations(tx)
+	if err != nil {
+		return err
+	}
+	inventory, err := sqliteInventory(tx)
+	if err != nil {
+		return err
+	}
+	released, err := sqliteReleasedKeys(tx)
+	if err != nil {
+		return err
+	}
+	allocated, err := sqliteAllocationsWithGrants(tx, config, reservations, inventory, released)
+	if err != nil {
+		return err
+	}
+	policy, err := sqliteBrokerPolicy(tx)
+	if err != nil {
+		return err
+	}
+	out.GroupCharged = make(map[string]int64, len(policy.Groups))
+	charges, ok := policy.GroupCharges(allocated)
+	if !ok {
+		return ErrBrokerGrant
+	}
+	for id, used := range charges {
+		out.GroupCharged[id] = used.Runners
+	}
+	preparations, err := readDirPreparations(tx)
+	if err != nil {
+		return err
+	}
+	if len(preparations) > 0 {
+		out.PreparationCounts = make(map[string]int64)
+		for _, p := range preparations {
+			b, ok := act.Spec.CommissionedBirthScope(p.Pool)
+			if !ok || !p.matches(act, auth, b) {
+				return ErrDenied
+			}
+			out.PreparationCounts[p.GroupID]++
+		}
+	}
+	out.GuardedDirPools, err = readGuardedDirPoolStatus(tx, act.Spec, allocated, out.GroupCharged)
+	if err != nil {
+		return err
+	}
+	var h Tier1HandoverReceipt
+	if err := tx.QueryRow(
+		`SELECT request_id,from_generation,next_generation,from_authority_id,to_authority_id,state,created_at
+ FROM tier1_writer_handovers WHERE state='held'`,
+	).Scan(&h.RequestID, &h.FromGeneration, &h.NextGeneration, &h.FromAuthorityID, &h.ToAuthorityID, &h.State, &h.CreatedAt); err == nil {
+		out.PendingHandover = &h
+	}
+	return nil
 }

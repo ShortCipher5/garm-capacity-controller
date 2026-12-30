@@ -434,6 +434,20 @@ func TestCapacityTier1WriterServeDefaultOffAndValidation(t *testing.T) {
 			},
 		},
 	}
+	for _, invalid := range []string{"garbage", strings.Repeat("A", 64), strings.Repeat("a", 63), strings.Repeat("a", 66)} {
+		candidate := badCfg
+		candidate.GatewaySuccessorReviewPublicKey = invalid
+		if err := validateServeConfig(candidate); !errors.Is(err, errConfig) {
+			t.Fatalf("malformed reviewer key passed validation: %v", err)
+		}
+	}
+	for _, valid := range []string{"", strings.Repeat("a", 64)} {
+		candidate := badCfg
+		candidate.GatewaySuccessorReviewPublicKey = valid
+		if err := validateServeConfig(candidate); err != nil {
+			t.Fatalf("default-off or canonical public key validation: %v", err)
+		}
+	}
 	badCfg.ServerTLS = securefiles.TLSFiles{}
 	if err := serveWriterWithListener(ctx, badCfg, ln); !errors.Is(err, errGuardedOwnerCustody) {
 		t.Fatalf("expected missing custody before runtime file reads, got %v", err)

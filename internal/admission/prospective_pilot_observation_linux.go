@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"os"
+	"reflect"
 	"strings"
 	"syscall"
 	"time"
@@ -18,6 +19,9 @@ import (
 // ProspectivePilotProof is evidence from the original live v33 WAL and its
 // separately held identity file. It contains no keys or write authority.
 type ProspectivePilotProof struct {
+	GatewaySuccessorExclusionHistory                                         []GatewaySuccessorExclusionEpoch        `json:",omitempty"`
+	GatewaySuccessorExclusion                                                *GatewaySuccessorExclusion              `json:",omitempty"`
+	GatewaySuccessorExclusionRelease                                         *GatewaySuccessorExclusionReleaseRecord `json:",omitempty"`
 	ObservedAt                                                               time.Time
 	LedgerDevice, LedgerInode, IdentityDevice, IdentityInode                 uint64
 	ActivationSHA256, PauseOperationSHA256                                   string
@@ -36,6 +40,7 @@ type ProspectivePilotAudit struct {
 	Sequence int64
 	Kind     string
 	Host     string `json:",omitempty"`
+	LockID   string `json:",omitempty"`
 }
 
 // ValidAuditSuffix admits only the canonical empty inventory reconciliation
@@ -57,10 +62,70 @@ func (p ProspectivePilotProof) ValidAuditSuffix() bool {
 	}
 	open := p.OpenReconciliationAtPauseSequence > 0
 	seen := map[string]bool{}
+	history := p.GatewaySuccessorExclusionHistory
+	if len(history) == 0 && (p.GatewaySuccessorExclusion != nil || p.GatewaySuccessorExclusionRelease != nil) {
+		return false
+	}
+	if len(history) > 0 {
+		last := history[len(history)-1]
+		if !reflect.DeepEqual(&last.Lock, p.GatewaySuccessorExclusion) || !reflect.DeepEqual(last.Release, p.GatewaySuccessorExclusionRelease) {
+			return false
+		}
+	}
+	plans, ops, locks := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for i, epoch := range history {
+		lock, release := epoch.Lock, epoch.Release
+		if !lock.valid() || lock.PauseOperationSequence != p.PauseOperationSequence || lock.PauseOperationSHA256 != p.PauseOperationSHA256 || lock.ActivationSHA256 != p.ActivationSHA256 || lock.LineageID != p.LineageID || lock.AuthorityID != p.AuthorityID || lock.ControllerID != p.ControllerID || lock.QualificationID != p.QualificationID || lock.Generation != p.Generation || plans[lock.PlanSHA256] || ops[lock.OperationID] || locks[lock.LockID] {
+			return false
+		}
+		plans[lock.PlanSHA256], ops[lock.OperationID], locks[lock.LockID] = true, true, true
+		if i > 0 {
+			prev := history[i-1]
+			if prev.Release == nil || prev.Release.Outcome != "aborted-before-intent" || lock.AuditSequence <= prev.Release.AuditSequence || lock.AcquiredAt.Before(prev.Release.ReleasedAt) || lock.ReviewKeySHA256 != prev.Lock.ReviewKeySHA256 {
+				return false
+			}
+		}
+		if release != nil {
+			if !ValidateGatewaySuccessorExclusionRelease(lock, *release) || ops[release.OperationID] {
+				return false
+			}
+			ops[release.OperationID] = true
+		}
+	}
+	epochIndex := 0
+	acquired := false
+
 	for i, event := range p.AuditSuffix {
 		if event.Sequence != p.PauseOperationSequence+int64(i)+1 {
 			return false
 		}
+		if event.Kind == GatewaySuccessorExclusionAcquiredAudit {
+			if epochIndex >= len(history) || acquired {
+				return false
+			}
+			lock := history[epochIndex].Lock
+			if event.Host != "" || event.LockID != lock.LockID || event.Sequence != lock.AuditSequence {
+				return false
+			}
+			acquired = true
+			continue
+		}
+		if event.Kind == GatewaySuccessorExclusionReleasedAudit {
+			if !acquired || epochIndex >= len(history) {
+				return false
+			}
+			epoch := history[epochIndex]
+			if epoch.Release == nil || event.Host != "" || event.LockID != epoch.Lock.LockID || event.Sequence != epoch.Release.AuditSequence {
+				return false
+			}
+			epochIndex++
+			acquired = false
+			continue
+		}
+		if event.LockID != "" || acquired {
+			return false
+		}
+
 		switch event.Kind {
 		case "reconciliation_started":
 			if event.Host != "" {
@@ -90,7 +155,10 @@ func (p ProspectivePilotProof) ValidAuditSuffix() bool {
 			return false
 		}
 	}
-	return true
+	if acquired {
+		return epochIndex == len(history)-1 && history[epochIndex].Release == nil
+	}
+	return epochIndex == len(history)
 }
 
 func prospectivePilotFile(path string) (os.FileInfo, uint64, uint64, error) {
@@ -155,132 +223,7 @@ func InspectPausedProspectivePilot(ctx context.Context, path, identityPath strin
 	}
 	s := &SQLiteStore{now: time.Now, path: absolute, runtimeID: lineage, runtimeFile: dbInfo, expectedVersion: sqliteTier1ActiveVersion, activeTier1Writer: true, writerAuthorityID: status.AuthorityID}
 	proof := ProspectivePilotProof{LedgerDevice: dd, LedgerInode: di, IdentityDevice: id, IdentityInode: ii}
-	e = s.readTransaction(ctx, func(tx *sql.Tx) error {
-		var journal string
-		if tx.QueryRow("PRAGMA journal_mode").Scan(&journal) != nil || journal != "wal" {
-			return ErrRuntimeLineage
-		}
-		act, a, e := s.loadActiveTier1ActivationAndAuthorityTx(tx, false)
-		if e != nil || a.Status != "active" || !a.GrantsPaused || a.Generation != status.Generation || a.AuthorityID != status.AuthorityID || act.Spec.LineageID != status.LineageID || act.Spec.ControllerID != status.ControllerID || act.Spec.QualificationID != status.QualificationID || len(act.Spec.BirthScopes) != 2 || len(act.Spec.Scopes) != 0 || len(act.Spec.Owners) != 0 || len(act.Spec.Detached) != 0 || requireUnusedBirthLedger(tx, true) != nil {
-			return ErrTier1NotActivated
-		}
-		// The original running writer's authenticated status verifies serving
-		// authority; unlike its writer opener, this view never needs to access
-		// or recreate external renewal anchors.
-		var prepared int
-		if tx.QueryRow("SELECT count(*) FROM tier1_dir_birth_enrollments").Scan(&prepared) != nil || prepared != 2 {
-			return ErrTier1NotActivated
-		}
-		// Every writer operation, including any completed/unknown old work, is
-		// refused except the exact retained single operator pause.
-		var count int
-		if tx.QueryRow("SELECT COUNT(*) FROM tier1_writer_operations").Scan(&count) != nil || count != 1 {
-			return ErrTier1NotActivated
-		}
-		var op, role, caller, kind, state, response, responseHash, requestHash string
-		var seq int64
-		var gen uint64
-		if tx.QueryRow("SELECT operation_id,generation,role,caller_fingerprint,op_kind,state,response_json,response_hash,request_digest,audit_sequence FROM tier1_writer_operations").Scan(&op, &gen, &role, &caller, &kind, &state, &response, &responseHash, &requestHash, &seq) != nil || !nonZeroDigest(op) || !nonZeroDigest(requestHash) || gen != a.Generation || role != "operator" || caller != act.Spec.OperatorClientLeaf || kind != "set_grants_paused" || state != "committed" || seq != a.LastOperationSeq || evidenceDigest([]byte(response)) != responseHash {
-			return ErrTier1NotActivated
-		}
-		var prior Tier1WriterAuthorityState
-		if json.Unmarshal([]byte(response), &prior) != nil || prior.Generation != a.Generation || prior.AuthorityID != a.AuthorityID || prior.Status != "active" || !prior.GrantsPaused {
-			return ErrTier1NotActivated
-		}
-		var auditKind, auditKey string
-		if tx.QueryRow("SELECT kind,request_key FROM audit WHERE sequence=?", seq).Scan(&auditKind, &auditKey) != nil || auditKind != "tier1_grants_paused" || auditKey != a.AuthorityID {
-			return ErrTier1NotActivated
-		}
-		proof.PauseOperationSHA256 = evidenceDigest([]byte(op + "\x00" + requestHash + "\x00" + responseHash))
-		proof.PauseOperationSequence = seq
-		// The pause may interleave between BeginReconciliation and its
-		// complete/hold transaction. Prove the actual preceding barrier
-		// from the same live WAL; no assumed open cycle is accepted.
-		var prevSeq int64
-		var prevKind, prevKey string
-		prevErr := tx.QueryRow(`SELECT sequence,kind,request_key FROM audit WHERE sequence<? AND kind IN ('reconciliation_started','reconciliation_completed','reconciliation_incarnation_conflict','guarded_inventory_source_missing','guarded_inventory_stock_incomplete','guarded_inventory_physical_incomplete','guarded_inventory_identity_mismatch') ORDER BY sequence DESC LIMIT 1`, seq).Scan(&prevSeq, &prevKind, &prevKey)
-		if prevErr == nil {
-			if prevKey != "" {
-				return ErrTier1NotActivated
-			}
-			if prevKind == "reconciliation_started" {
-				proof.OpenReconciliationAtPauseSequence = prevSeq
-			}
-		} else if prevErr != sql.ErrNoRows {
-			return ErrTier1NotActivated
-		}
-
-		if tx.QueryRow("SELECT COALESCE(MAX(sequence),0) FROM audit").Scan(&proof.AuditSequence) != nil || proof.AuditSequence < status.AuditSequence || status.AuditSequence < seq || proof.AuditSequence-seq > 100000 {
-			return ErrTier1NotActivated
-		}
-		rows, e := tx.Query("SELECT sequence,kind,request_key FROM audit WHERE sequence>? ORDER BY sequence", seq)
-		if e != nil {
-			return e
-		}
-		defer rows.Close()
-		proof.AuditSuffix = []ProspectivePilotAudit{}
-		for rows.Next() {
-			var row ProspectivePilotAudit
-			var key string
-			if rows.Scan(&row.Sequence, &row.Kind, &key) != nil {
-				return ErrTier1NotActivated
-			}
-			if row.Kind == "guarded_inventory_host_empty" {
-				row.Host = key
-			} else if key != "" {
-				return ErrTier1NotActivated
-			}
-			proof.AuditSuffix = append(proof.AuditSuffix, row)
-		}
-		if rows.Err() != nil {
-			return ErrTier1NotActivated
-		}
-		policy, e := sqliteBrokerPolicy(tx)
-		if e != nil || len(policy.Groups) != 1 || policy.Groups[0].Limit.Runners != 1 {
-			return ErrTier1NotActivated
-		}
-		config, _, _, _, e := sqliteMetadata(tx)
-		if e != nil {
-			return e
-		}
-		expected, e := dormantTwoLanePolicy(config, act.Spec.BirthScopes)
-		if e != nil {
-			return ErrTier1NotActivated
-		}
-		expected.Revision = policy.Revision
-		want, _ := json.Marshal(expected)
-		got, _ := json.Marshal(policy)
-		if !bytes.Equal(want, got) {
-			return ErrTier1NotActivated
-		}
-		seen := map[string]bool{}
-		for _, birth := range act.Spec.BirthScopes {
-			sc := birth.Scope
-			if _, ok := act.Spec.PendingBirthScope(sc.PoolID); !ok || verifyPreparedBirth(tx, lineage, birth) != nil || seen[sc.PoolID] || seen[sc.Host] || seen[sc.RepositoryID] || sc.Controller != status.ControllerID {
-				return ErrTier1NotActivated
-			}
-			seen[sc.PoolID] = true
-			seen[sc.Host] = true
-			seen[sc.RepositoryID] = true
-			if n, ok := status.GroupCharged[sc.GroupID]; !ok || n != 0 {
-				return ErrTier1NotActivated
-			}
-			proof.BirthScopes = append(proof.BirthScopes, ProspectivePilotScope{sc.PoolID, sc.RepositoryID, sc.Host, sc.GroupID, birth.Authority.ProviderName, birth.Authority.ClientFingerprint, birth.ReceiptSHA256, sc.RepositoryNumericID})
-		}
-		if !proof.ValidAuditSuffix() {
-			return ErrTier1NotActivated
-		}
-		proof.ActivationSHA256 = act.PayloadHash
-		proof.AuthorityID = a.AuthorityID
-		proof.Generation = a.Generation
-		proof.LineageID = act.Spec.LineageID
-		proof.ControllerID = act.Spec.ControllerID
-		proof.QualificationID = act.Spec.QualificationID
-		proof.GatewayClientLeafSHA256 = act.Spec.GatewayClientLeaf
-		proof.AllocatorClientLeafSHA256 = act.Spec.AllocatorClientLeaf
-		proof.ObservedAt = time.Now().UTC()
-		return nil
-	})
+	e = s.readTransaction(ctx, func(tx *sql.Tx) error { return s.inspectPausedProspectivePilotTx(tx, status, &proof) })
 	if e != nil {
 		return empty, e
 	}
@@ -299,4 +242,152 @@ func InspectPausedProspectivePilot(ctx context.Context, path, identityPath strin
 	}
 	authStatus.Prospective = &proof
 	return authStatus, nil
+}
+
+func (s *SQLiteStore) inspectPausedProspectivePilotTx(tx *sql.Tx, status Tier1ActiveStatusReport, proof *ProspectivePilotProof) error {
+	lineage := status.LineageID
+	history, e := readGatewaySuccessorExclusionHistoryTx(tx)
+	var lock *GatewaySuccessorExclusion
+	var release *GatewaySuccessorExclusionReleaseRecord
+	if len(history) > 0 {
+		last := history[len(history)-1]
+		lock = &last.Lock
+		release = last.Release
+	}
+	if e != nil {
+		return e
+	}
+	// A lock may race the authenticated read; require fresh status.
+	if !reflect.DeepEqual(history, status.GatewaySuccessorExclusionHistory) || !reflect.DeepEqual(lock, status.GatewaySuccessorExclusion) || !reflect.DeepEqual(release, status.GatewaySuccessorExclusionRelease) {
+		return ErrGatewaySuccessorExclusion
+	}
+	proof.GatewaySuccessorExclusion, proof.GatewaySuccessorExclusionRelease = lock, release
+	proof.GatewaySuccessorExclusionHistory = history
+
+	var journal string
+	if tx.QueryRow("PRAGMA journal_mode").Scan(&journal) != nil || journal != "wal" {
+		return ErrRuntimeLineage
+	}
+	act, a, e := s.loadActiveTier1ActivationAndAuthorityTx(tx, false)
+	if e != nil || a.Status != "active" || !a.GrantsPaused || a.Generation != status.Generation || a.AuthorityID != status.AuthorityID || act.Spec.LineageID != status.LineageID || act.Spec.ControllerID != status.ControllerID || act.Spec.QualificationID != status.QualificationID || len(act.Spec.BirthScopes) != 2 || len(act.Spec.Scopes) != 0 || len(act.Spec.Owners) != 0 || len(act.Spec.Detached) != 0 || requireUnusedBirthLedger(tx, true) != nil {
+		return ErrTier1NotActivated
+	}
+	// The original running writer's authenticated status verifies serving
+	// authority; unlike its writer opener, this view never needs to access
+	// or recreate external renewal anchors.
+	var prepared int
+	if tx.QueryRow("SELECT count(*) FROM tier1_dir_birth_enrollments").Scan(&prepared) != nil || prepared != 2 {
+		return ErrTier1NotActivated
+	}
+	// Every writer operation, including any completed/unknown old work, is
+	// refused except the exact retained single operator pause.
+	var count int
+	if tx.QueryRow("SELECT COUNT(*) FROM tier1_writer_operations").Scan(&count) != nil || count != 1 {
+		return ErrTier1NotActivated
+	}
+	var op, role, caller, kind, state, response, responseHash, requestHash string
+	var seq int64
+	var gen uint64
+	if tx.QueryRow("SELECT operation_id,generation,role,caller_fingerprint,op_kind,state,response_json,response_hash,request_digest,audit_sequence FROM tier1_writer_operations").Scan(&op, &gen, &role, &caller, &kind, &state, &response, &responseHash, &requestHash, &seq) != nil || !nonZeroDigest(op) || !nonZeroDigest(requestHash) || gen != a.Generation || role != "operator" || caller != act.Spec.OperatorClientLeaf || kind != "set_grants_paused" || state != "committed" || seq != a.LastOperationSeq || evidenceDigest([]byte(response)) != responseHash {
+		return ErrTier1NotActivated
+	}
+	var prior Tier1WriterAuthorityState
+	if json.Unmarshal([]byte(response), &prior) != nil || prior.Generation != a.Generation || prior.AuthorityID != a.AuthorityID || prior.Status != "active" || !prior.GrantsPaused {
+		return ErrTier1NotActivated
+	}
+	var auditKind, auditKey string
+	if tx.QueryRow("SELECT kind,request_key FROM audit WHERE sequence=?", seq).Scan(&auditKind, &auditKey) != nil || auditKind != "tier1_grants_paused" || auditKey != a.AuthorityID {
+		return ErrTier1NotActivated
+	}
+	proof.PauseOperationSHA256 = evidenceDigest([]byte(op + "\x00" + requestHash + "\x00" + responseHash))
+	proof.PauseOperationSequence = seq
+	// The pause may interleave between BeginReconciliation and its
+	// complete/hold transaction. Prove the actual preceding barrier
+	// from the same live WAL; no assumed open cycle is accepted.
+	var prevSeq int64
+	var prevKind, prevKey string
+	prevErr := tx.QueryRow(`SELECT sequence,kind,request_key FROM audit WHERE sequence<? AND kind IN ('reconciliation_started','reconciliation_completed','reconciliation_incarnation_conflict','guarded_inventory_source_missing','guarded_inventory_stock_incomplete','guarded_inventory_physical_incomplete','guarded_inventory_identity_mismatch') ORDER BY sequence DESC LIMIT 1`, seq).Scan(&prevSeq, &prevKind, &prevKey)
+	if prevErr == nil {
+		if prevKey != "" {
+			return ErrTier1NotActivated
+		}
+		if prevKind == "reconciliation_started" {
+			proof.OpenReconciliationAtPauseSequence = prevSeq
+		}
+	} else if prevErr != sql.ErrNoRows {
+		return ErrTier1NotActivated
+	}
+
+	if tx.QueryRow("SELECT COALESCE(MAX(sequence),0) FROM audit").Scan(&proof.AuditSequence) != nil || proof.AuditSequence < status.AuditSequence || status.AuditSequence < seq || proof.AuditSequence-seq > 100000 {
+		return ErrTier1NotActivated
+	}
+	rows, e := tx.Query("SELECT sequence,kind,request_key FROM audit WHERE sequence>? ORDER BY sequence", seq)
+	if e != nil {
+		return e
+	}
+	defer rows.Close()
+	proof.AuditSuffix = []ProspectivePilotAudit{}
+	for rows.Next() {
+		var row ProspectivePilotAudit
+		var key string
+		if rows.Scan(&row.Sequence, &row.Kind, &key) != nil {
+			return ErrTier1NotActivated
+		}
+		if row.Kind == "guarded_inventory_host_empty" {
+			row.Host = key
+		} else if row.Kind == GatewaySuccessorExclusionAcquiredAudit || row.Kind == GatewaySuccessorExclusionReleasedAudit {
+			row.LockID = key
+		} else if key != "" {
+			return ErrTier1NotActivated
+		}
+		proof.AuditSuffix = append(proof.AuditSuffix, row)
+	}
+	if rows.Err() != nil {
+		return ErrTier1NotActivated
+	}
+	policy, e := sqliteBrokerPolicy(tx)
+	if e != nil || len(policy.Groups) != 1 || policy.Groups[0].Limit.Runners != 1 {
+		return ErrTier1NotActivated
+	}
+	config, _, _, _, e := sqliteMetadata(tx)
+	if e != nil {
+		return e
+	}
+	expected, e := dormantTwoLanePolicy(config, act.Spec.BirthScopes)
+	if e != nil {
+		return ErrTier1NotActivated
+	}
+	expected.Revision = policy.Revision
+	want, _ := json.Marshal(expected)
+	got, _ := json.Marshal(policy)
+	if !bytes.Equal(want, got) {
+		return ErrTier1NotActivated
+	}
+	seen := map[string]bool{}
+	for _, birth := range act.Spec.BirthScopes {
+		sc := birth.Scope
+		if _, ok := act.Spec.PendingBirthScope(sc.PoolID); !ok || verifyPreparedBirth(tx, lineage, birth) != nil || seen[sc.PoolID] || seen[sc.Host] || seen[sc.RepositoryID] || sc.Controller != status.ControllerID {
+			return ErrTier1NotActivated
+		}
+		seen[sc.PoolID] = true
+		seen[sc.Host] = true
+		seen[sc.RepositoryID] = true
+		if n, ok := status.GroupCharged[sc.GroupID]; !ok || n != 0 {
+			return ErrTier1NotActivated
+		}
+		proof.BirthScopes = append(proof.BirthScopes, ProspectivePilotScope{sc.PoolID, sc.RepositoryID, sc.Host, sc.GroupID, birth.Authority.ProviderName, birth.Authority.ClientFingerprint, birth.ReceiptSHA256, sc.RepositoryNumericID})
+	}
+	proof.ActivationSHA256 = act.PayloadHash
+	proof.AuthorityID = a.AuthorityID
+	proof.Generation = a.Generation
+	proof.LineageID = act.Spec.LineageID
+	proof.ControllerID = act.Spec.ControllerID
+	proof.QualificationID = act.Spec.QualificationID
+	proof.GatewayClientLeafSHA256 = act.Spec.GatewayClientLeaf
+	proof.AllocatorClientLeafSHA256 = act.Spec.AllocatorClientLeaf
+	proof.ObservedAt = time.Now().UTC()
+	if !proof.ValidAuditSuffix() {
+		return ErrTier1NotActivated
+	}
+	return nil
 }

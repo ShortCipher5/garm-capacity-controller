@@ -392,6 +392,13 @@ func preparedActiveTier1Schema(tx *sql.Tx) bool {
 			return false
 		}
 	}
+	lock, _, lockErr := readGatewaySuccessorExclusionTx(tx)
+	if lockErr != nil {
+		return false
+	}
+	if lock != nil {
+		expected["tier1_writer_authority"]++
+	}
 	if !checkRenewalCatalog(tx, expected) {
 		return false
 	}
@@ -784,7 +791,7 @@ func openActiveTier1SQLiteInternal(ctx context.Context, path, identityPath, expe
 		activeTier1Writer: true,
 		writerAuthorityID: expectedAuthorityID,
 	}
-	err = s.transaction(ctx, func(tx *sql.Tx) error {
+	err = s.gatewayExclusionTransaction(ctx, func(tx *sql.Tx) error {
 		var version, syncMode, foreignKeys, application int
 		var journal string
 		for pragma, target := range map[string]any{

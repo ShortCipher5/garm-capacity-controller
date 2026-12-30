@@ -4,6 +4,7 @@ package tier1writer
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -195,13 +196,37 @@ func (c *GuardedDirInventoryReconciler) Start(ctx context.Context) (func(), erro
 	if c == nil || c.Store == nil || !c.Store.ActiveTier1WriterBound() {
 		return nil, ErrUnavailable
 	}
+	// A durable, validated exclusive pilot lock denies all ordinary writes.
+	// Keep the original status/release service reachable across restart,
+	// but never acquire a reconciliation fence while the lock is held.
+	held := func(err error) bool {
+		if !errors.Is(err, admission.ErrGatewaySuccessorExclusion) {
+			return false
+		}
+		lock, release, readErr := c.Store.ReadGatewaySuccessorExclusion(ctx)
+		return readErr == nil && lock != nil && release == nil
+	}
 	fence, err := c.Store.BeginReconciliation(ctx)
-	if err != nil {
+	idle := held(err)
+	if err != nil && !idle {
 		return nil, err
 	}
-	state, err := c.Store.Snapshot(ctx)
-	if err != nil {
-		return nil, err
+	var state admission.SQLiteSnapshot
+	if !idle {
+		state, err = c.Store.Snapshot(ctx)
+		// Acquisition may have won between the initial fence and snapshot.
+		if err != nil {
+			if !held(err) {
+				return nil, err
+			}
+			idle = true
+		}
+	}
+	if idle {
+		state, err = c.Store.ReadSnapshot(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	run, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
@@ -210,11 +235,15 @@ func (c *GuardedDirInventoryReconciler) Start(ctx context.Context) (func(), erro
 		cancel()
 		return nil, admission.ErrReconciliation
 	}
-	c.collect.Lock()
+	if !idle {
+		c.collect.Lock()
+	}
 	go func() {
 		defer close(done)
-		_ = c.refresh(run, fence)
-		c.collect.Unlock()
+		if !idle {
+			_ = c.refresh(run, fence)
+			c.collect.Unlock()
+		}
 		// Give readers a planning window even after a slow collection.
 		// Never queue another barrier while the current one is in flight.
 		timer := time.NewTimer(interval)

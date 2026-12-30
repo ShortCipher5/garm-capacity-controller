@@ -257,6 +257,12 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 		cfg.Pools[f.poolC] = admission.Pool{Budget: budget, Hosts: []string{"host-b"}}
 		cfg.Pools[fourRoutePoolD] = admission.Pool{Budget: budget, Hosts: []string{"host-a"}}
 	}
+	if layout.exclusivePilot {
+		for id, h := range cfg.Hosts {
+			h.Mode = "disabled"
+			cfg.Hosts[id] = h
+		}
+	}
 	if err := admission.InitializeSQLite(f.dbPath, f.idPath, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -873,6 +879,12 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 	for i, route := range f.extraRoutes {
 		brokerPolicy.Repositories[i].Pools = append(brokerPolicy.Repositories[i].Pools, admission.BrokerPoolPolicy{ID: route.pool, MaxRunners: 2})
 		scopes = append(scopes, admission.Tier1ScopePin{GroupID: f.groupID, RepositoryID: route.repo, PoolID: route.pool, Host: route.host, Authority: route.stock, StorageBackend: backend})
+	}
+	if layout.exclusivePilot {
+		brokerPolicy = admission.BrokerPolicy{Repositories: []admission.BrokerRepositoryPolicy{
+			{ID: f.repoA, Weight: 1, Pools: []admission.BrokerPoolPolicy{{ID: f.poolA}}},
+			{ID: f.repoB, Weight: 1, Pools: []admission.BrokerPoolPolicy{{ID: f.poolB}}},
+		}, Groups: []admission.ServerGroup{{ID: f.groupID, Name: "Prospective-DIR-Pilot", Hosts: []string{"host-a", "host-b"}, Repositories: []string{}, Pools: []string{f.poolA, f.poolB}, Limit: admission.Resources{Runners: 1}}}}
 	}
 	if err := store.ReplaceBrokerPolicy(ctx, brokerPolicy); err != nil {
 		t.Fatal(err)
