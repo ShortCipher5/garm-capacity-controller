@@ -22,6 +22,35 @@ func TestGatewaySuccessorPendingRecoveryRequiresExactHistoricalAndFreshLock(t *t
 	lock := w.Prospective.GatewaySuccessorExclusion
 	h := func(c string) string { return strings.Repeat(c, 64) }
 	g := initialControllerURLGeneration{StockID: p.Candidate.GarmID, ControllerUUID: w.Status.ControllerID, BootID: "55555555-5555-4555-8555-555555555555", Namespace: "net:[1]", NamespaceInode: 1, NamespaceDev: 1, NetworkID: h("a"), PassthroughGeneration: h("b"), PIDs: [3]int{10, 11, 12}, Starts: [3]uint64{10, 11, 12}}
+	// Use a real signed initial route fixture and preserve its stock/route
+	// identity through the original and recovered successor generations.
+	originalRoute, ca, certs, evidence, _, _, _, _ := initialURLReviewFixture(t)
+	initialGeneration := g
+	initialGeneration.PassthroughGeneration = h("e")
+	initialGeneration.PIDs = [3]int{2, 3, 4}
+	initialGeneration.Starts = [3]uint64{1, 2, 3}
+	originalRoute.Generation = initialGeneration
+	proof := initialFreshProofFixture(initialGeneration)
+	proofDigest, err := initialFreshProofDigest(proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for role, data := range evidence {
+		var ev initialControllerURLRouteEvidence
+		if err := json.Unmarshal(data, &ev); err != nil {
+			t.Fatal(err)
+		}
+		ev.Generation = initialGeneration
+		evidence[role] = exclusionJSON(ev)
+	}
+	initialRaw, initialSig, _, err := SignOfflineRouteReview(key, exclusionJSON(map[string]any{"generation": initialGeneration, "fresh_empty_stock_evidence_sha256": proofDigest, "fresh_stock_proof": proof}), evidence, certs, ca, nil, nil)
+	if err != nil {
+		t.Fatal("initial review fixture", err)
+	}
+	if err := json.Unmarshal(initialRaw, &originalRoute); err != nil {
+		t.Fatal(err)
+	}
+	r.Original.Initial = hashBytes(initialRaw)
 	r.Original.Generation = g
 	after := g
 	after.PassthroughGeneration = h("c")
@@ -39,7 +68,7 @@ func TestGatewaySuccessorPendingRecoveryRequiresExactHistoricalAndFreshLock(t *t
 	intentPin := hashBytes(exclusionJSON(intent))
 	_, f := enrollmentFixture(t)
 	der, _ := x509.MarshalPKIXPublicKey(key.Public())
-	if e := f.create("initial-controller-urls-intent.json", initialControllerURLIntent{ReviewSHA256: r.Original.Initial, ReviewerSPKISHA256: hashBytes(der)}); e != nil {
+	if e := f.create("initial-controller-urls-intent.json", initialControllerURLIntent{Review: originalRoute, ReviewSHA256: r.Original.Initial, ReviewerSPKISHA256: hashBytes(der)}); e != nil {
 		t.Fatal(e)
 	}
 	for name, data := range map[string][]byte{successorPrefix + "review.json": oldReview, successorPrefix + "review.sig": oldSig, successorPrefix + "writer.json": oldRaw, "controller-url-review-public.pem": pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})} {
@@ -124,6 +153,54 @@ func TestGatewaySuccessorPendingRecoveryRequiresExactHistoricalAndFreshLock(t *t
 	record := admission.GatewaySuccessorExclusionReleaseRecord{GatewaySuccessorExclusionRelease: req, Signature: hex.EncodeToString(signature), ReleasedAt: req.IssuedAt, AuditSequence: lock.AuditSequence + 1}
 	if !admission.ValidateGatewaySuccessorExclusionRelease(*lock, record) {
 		t.Fatal("existing writer release wire refused")
+	}
+	// The ordinary enrolled approval must consume the actual recovered receipt
+	// and the independently signed completed release, without a fabricated
+	// normal completion or any weakening of original audit-prefix checks.
+	released := w
+	releasedProof := *w.Prospective
+	released.Prospective = &releasedProof
+	released.ObservedAt = time.Now().UTC()
+	released.Prospective.ObservedAt = released.ObservedAt
+	released.Status.AuditSequence, released.Prospective.AuditSequence = record.AuditSequence, record.AuditSequence
+	history := []admission.GatewaySuccessorExclusionEpoch{{Lock: *lock, Release: &record}}
+	released.Status.GatewaySuccessorExclusionHistory, released.Prospective.GatewaySuccessorExclusionHistory = history, history
+	released.Status.GatewaySuccessorExclusionRelease, released.Prospective.GatewaySuccessorExclusionRelease = &record, &record
+	released.Prospective.AuditSuffix = append(append([]admission.ProspectivePilotAudit(nil), w.Prospective.AuditSuffix...), admission.ProspectivePilotAudit{Sequence: record.AuditSequence, Kind: admission.GatewaySuccessorExclusionReleasedAudit, LockID: lock.LockID})
+	o := r.Original
+	o.Generation = after
+	o.GatewaySuccessorSHA256 = completed.digest()
+	o.PlanSHA256 = h("a")
+	for role, data := range evidence {
+		var ev initialControllerURLRouteEvidence
+		if err := json.Unmarshal(data, &ev); err != nil {
+			t.Fatal(err)
+		}
+		ev.Generation = after
+		ev.ObservedAt = released.ObservedAt
+		evidence[role] = exclusionJSON(ev)
+	}
+	nextReview, nextSig, err := SignEnrolledReview(key, exclusionJSON(o), exclusionJSON(released), evidence, initialRaw, initialSig)
+	if err != nil {
+		t.Fatal("enrolled signed recovery continuation", err)
+	}
+	for name, data := range map[string][]byte{o.reviewPrefix() + "review.json": nextReview, o.reviewPrefix() + "review.sig": nextSig, o.reviewPrefix() + "writer.json": exclusionJSON(released)} {
+		if err := f.root.WriteFile(name, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for role, data := range evidence {
+		if err := f.root.WriteFile(o.reviewPrefix()+role+"-evidence.json", data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pin, _, err := enrolledApproval(f, o); err != nil || pin != hashBytes(nextReview) {
+		t.Fatal("recovered receipt rejected at enrolled approval", err)
+	}
+	changed := o
+	changed.GatewaySuccessorSHA256 = h("f")
+	if _, _, err := enrolledApproval(f, changed); err == nil {
+		t.Fatal("wrong recovered receipt accepted")
 	}
 	bad := completed
 	bad.RecoverySHA256 = h("7")

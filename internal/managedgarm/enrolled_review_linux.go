@@ -157,8 +157,8 @@ func enrolledApproval(f *bootstrapFiles, o enrolledObservation) (string, time.Ti
 	if o.GatewaySuccessorSHA256 != "" {
 		var current initialCurrentControllerRouteReview
 		var prior gatewaySuccessorReview
-		var receipt gatewaySuccessorReceipt
-		if gatewayrpc.Decode(bytes.NewReader(raw), &current) != nil || current.Pilot == nil || f.read(successorPrefix+"complete.json", &receipt) != nil || receipt.digest() != o.GatewaySuccessorSHA256 {
+		receipt, receiptErr := readGatewaySuccessorCompletion(f)
+		if gatewayrpc.Decode(bytes.NewReader(raw), &current) != nil || current.Pilot == nil || receiptErr != nil || receipt.digest() != o.GatewaySuccessorSHA256 {
 			return "", time.Time{}, ErrBoundary
 		}
 		before, _, e := providerFile(f.root, successorPrefix+"review.json", 1<<20, f.uid, false)
