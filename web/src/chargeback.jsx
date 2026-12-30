@@ -1,10 +1,14 @@
 import React from "react";
+import {QuotaComparison} from "./service-replay.jsx";
+import {Residency} from "./residency.jsx";
 import {ScopedReport} from "./scoped-report.jsx";
 const cost=x=>x==null?"unknown":(x/1e6).toLocaleString(undefined,{maximumFractionDigits:6});
 function Month({v}){
  return <>
  <p>{v.Start} through {v.Through} · {v.Currency} · occupied slot-hours</p>
  <p>Coverage begins {v.CoverageStart}. {v.Unknown} unknown price or reserve segments. Totals cover priced intervals only.</p>
+ <Residency report={v}/>
+ <QuotaComparison/>
  <h2>{cost(v.Spent)} recorded · {cost(v.Reserved)} remaining exposure</h2>
  <p>{v.SuccessfulRuns} successful observed runs · cost per success {cost(v.PerSuccess)} · first half {cost(v.PriorHalf)} · second half {cost(v.RecentHalf)}</p>
  <p>Month-end range {v.Projection?v.Projection.map(cost).join(" to "):"unknown · needs full priced coverage and at least a day"}. Line rounding difference {v.RoundingResidual} micros.</p>
