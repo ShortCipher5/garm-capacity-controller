@@ -41,3 +41,12 @@ class Disruption(unittest.TestCase):
         d["hosts"]["c"]["state"] = "available"
         d["budget"]["ram"] = 11
         self.assertIsNone(review(d)["replacements"])
+
+    def test_minimize_hosts_without_reusing_a_lane(self):
+        d = self.data
+        d["hosts"]["c"]["free"] = dict(cpu=6, ram=12)
+        self.assertEqual(review(d)["minimum_hosts"], 2)
+        d["hosts"]["c"]["lanes"] = 2
+        self.assertEqual(review(d)["minimum_hosts"], 1)
+        d["hosts"]["c"]["free"]["ram"] = 11
+        self.assertEqual(review(d)["minimum_hosts"], 2)

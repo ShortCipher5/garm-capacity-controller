@@ -7,7 +7,7 @@ The second preview should go stale even though the host list is unchanged.
 Keep stable runner IDs across snapshots. Only a complete retirement record can remove a missing registration.
 Charge counts are conservative high water marks across these two observations.
 
-Supply one move per independent physical lane. Each replacement host offers one lane.
+Supply one move per independent physical lane. A replacement host offers one lane unless the fixture declares additional independent `lanes`. The planner minimizes the number of hosts used, charging every move against its lane and host budget. Use Python 3.10 or newer.
 Free resources and the shared budget must already exclude all retained charges.
 The exact search is limited to twelve candidates and moves. A missing assignment
 means no simultaneous fit. Groups count overlapping requests once per host.

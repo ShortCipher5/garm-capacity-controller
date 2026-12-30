@@ -1,42 +1,44 @@
 """Offline maintenance rehearsal. All time fields are minutes in one fixture."""
-from itertools import combinations
 import json
 import sys
 
 
 def replacements(hosts, moves, budget):
-    # Each move needs a distinct lane. Enumerate host subsets in size order,
-    # then match the most constrained move first under all shared budgets.
+    # Keep the cheapest assignment for each set of covered moves. Each
+    # host contributes once, using a distinct lane for every assigned move.
     if len(hosts) > 12 or len(moves) > 12:
         raise ValueError("split the rehearsal into bounded racks")
-    candidates = [[h for h in sorted(hosts) if m["route"] in hosts[h]["routes"]
-                   and all(hosts[h]["free"].get(k, 0) >= n for k, n in m["need"].items())]
-                  for m in moves]
+    if any(type(n) is not int or n < 0 for n in budget.values()):
+        raise ValueError("invalid residual budget")
+    for m in moves:
+        if not m["need"] or any(type(n) is not int or n <= 0 for n in m["need"].values()):
+            raise ValueError("invalid move")
     if any(sum(m["need"].get(k, 0) for m in moves) > budget.get(k, 0)
            for k in set().union(*(m["need"] for m in moves))):
         return None
-    order = sorted(range(len(moves)), key=lambda i: len(candidates[i]))
-    for subset in combinations(sorted(hosts), len(moves)):
-        dead = set()
-
-        def match(free):
-            if not free:
-                return {}
-            if free in dead:
-                return None
-            i = order[len(order) - len(free)]
-            for h in candidates[i]:
-                if h in free:
-                    rest = match(free - {h})
-                    if rest is not None:
-                        return {str(i): h, **rest}
-            dead.add(free)
-            return None
-
-        result = match(frozenset(subset))
-        if result is not None:
-            return result
-    return None
+    best = {0: (0, {})}
+    for name, host in sorted(hosts.items()):
+        lanes = host.get("lanes", 1)
+        if type(lanes) is not int or lanes < 0:
+            raise ValueError("invalid lane count")
+        allowed = sum(1 << i for i, m in enumerate(moves) if m["route"] in host["routes"])
+        options = {}
+        mask = allowed
+        while mask:
+            if mask.bit_count() <= lanes:
+                ids = [i for i in range(len(moves)) if mask & (1 << i)]
+                if all(sum(moves[i]["need"].get(k, 0) for i in ids) <= host["free"].get(k, 0)
+                       for k in budget):
+                    options[mask] = {str(i): name for i in ids}
+            mask = (mask - 1) & allowed
+        for used, (cost, assignment) in list(best.items()):
+            rest = allowed & ~used
+            while rest:
+                target = used | rest
+                if rest in options and (target not in best or best[target][0] > cost + 1):
+                    best[target] = cost + 1, {**assignment, **options[rest]}
+                rest = (rest - 1) & (allowed & ~used)
+    return best.get((1 << len(moves)) - 1, (0, None))[1]
 
 
 def review(f):
@@ -80,6 +82,7 @@ def review(f):
     match = replacements(available, f["moves"], f["budget"])
     return dict(simulation=True, grants_paused=True, inventory=initial["revision"],
                 stale=stale, groups=groups, replacements=match,
+                minimum_hosts=len(set(match.values())) if match is not None else None,
                 proposal_blocked=stale or match is None or any(g["remaining"] < 0 for g in groups.values()),
                 registered=sorted(tracked), idle=[r["id"] for r in tracked.values() if not r.get("job")],
                 running=[r["job"] for r in running], unknown_duration=missing,
