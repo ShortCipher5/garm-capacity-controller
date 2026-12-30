@@ -291,7 +291,8 @@ test("private checklist rechecks identity and access after interrupted onboardin
   for (const row of rows) await panel.getByRole("checkbox", { name: "fixture/" + row.name }).check();
   await panel.getByText("Check and add selected (4)", { exact: true }).click();
   await expect(checklist).toContainText("Onboarding checklist (4)");
-  await page.getByRole("link", { name: "Servers", exact: true }).click();
+  await page.getByRole("navigation", { name: "Fleet navigation" })
+    .getByRole("link", { name: "Servers", exact: true }).click();
   await page.locator("#ssh-target-registration > summary").click();
   const setup = page.getByRole("region", { name: "Install or configure Incus" });
   await setup.getByLabel("Incus setup token").fill("d".repeat(64));
