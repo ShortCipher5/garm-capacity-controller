@@ -44,9 +44,9 @@ type build struct {
 }
 
 type image struct {
-	BaselineRun                                          int64
+	BaselineRun                                           int64
 	BaselineBoot, PreparedBoot, Prepare, Setup, Execution int64
-	FailedStarts, Reuse                                  []int64
+	FailedStarts, Reuse                                   []int64
 }
 
 type fixture struct {
@@ -58,8 +58,8 @@ type fixture struct {
 type measurement struct {
 	cohort
 	Run, Total, Setup, Execution, Uncovered int64
-	Cache                                  string
-	Before, Local, StaleHints              int
+	Cache                                   string
+	Before, Local, StaleHints               int
 }
 
 type comparison struct {
