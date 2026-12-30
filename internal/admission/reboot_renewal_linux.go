@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 )
 
@@ -81,7 +82,7 @@ func (p DIRRenewalPlan) successor() (Tier1ActivationSpec, error) {
 	for i := range next.BirthScopes {
 		b := &next.BirthScopes[i]
 		boot := p.Reboot.Boots[b.Scope.PoolID]
-		if !routeUUID(boot) || b.BootID == boot {
+		if !routeUUID(boot) || boot == p.Original.Spec.BirthScopes[0].BootID || boot == p.Original.Spec.BirthScopes[1].BootID {
 			return next, ErrRenewal
 		}
 		b.BootID = boot
@@ -97,13 +98,16 @@ func (w DIRRenewalWitness) validHistory(p DIRRenewalPlan) bool {
 	if x == nil || p.Reboot == nil || x.Barrier.Plan != p.Digest() || x.Barrier.Epoch <= p.Reboot.Epoch || x.Barrier.Head != p.LastAudit+1+x.Barrier.Epoch-p.Reboot.Epoch || !nonZeroDigest(x.Barrier.Challenge) || !time.Unix(w.Observed, 0).After(x.Barrier.Began) || !freshBirth(time.Unix(w.Observed, 0), x.Barrier.Began) || x.History != p.Reboot.History || len(x.Hosts) != 2 || len(x.RoleReadback) != len(p.Pins) {
 		return false
 	}
-	seen := map[string]bool{w.Plan: true, w.Queue: true, w.Fence: true, w.Installed: true}
+	seen := map[string]bool{w.Plan: true, x.Barrier.Challenge: true, x.History: true}
 	take := func(s string) bool {
 		if !nonZeroDigest(s) || seen[s] {
 			return false
 		}
 		seen[s] = true
 		return true
+	}
+	if !take(w.Queue) || !take(w.Fence) || !take(w.Installed) {
+		return false
 	}
 	domains := []string{"stock", "queues", "originals", "dispatches", "grants", "storage", "retirements", "writers", "registrations", "intake"}
 	if len(x.EmptyHistory) != len(domains) {
@@ -130,6 +134,10 @@ func (w DIRRenewalWitness) validHistory(p DIRRenewalPlan) bool {
 	return true
 }
 func (s *SQLiteStore) RebootPreflight(ctx context.Context, in RebootInput) (RebootPreflight, error) {
+	return renewalRecords(securefiles.ReadRootPublicRecord).preflight(s, ctx, in)
+}
+
+func (records renewalRecords) preflight(s *SQLiteStore, ctx context.Context, in RebootInput) (RebootPreflight, error) {
 	var v RebootPreflight
 	e := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		act, auth, e := s.loadActiveTier1ActivationAndAuthorityTx(tx, false)
@@ -157,7 +165,7 @@ func (s *SQLiteStore) RebootPreflight(ctx context.Context, in RebootInput) (Rebo
 			return e
 		} else if ok {
 			v = RebootPreflight{Route: "fenced_installation", Review: *r.Plan.Reboot, Refusals: []string{}}
-			base, err := rebootBaseline(tx, &p, epoch)
+			base, err := records.rebootBaseline(tx, &p, epoch)
 			p.Readers, p.StockBinary = r.Plan.Readers, r.Plan.StockBinary
 			current := classifyReboot(tx, p, in, c, policy, base)
 			if err != nil || len(current.Refusals) != 0 || fleetHash(current.Review) != fleetHash(v.Review) || r.Plan.PolicySHA != fleetHash(policy) {
@@ -175,11 +183,15 @@ func (s *SQLiteStore) RebootPreflight(ctx context.Context, in RebootInput) (Rebo
 	return v, e
 }
 func (s *SQLiteStore) FenceReboot(ctx context.Context, req DIRRenewalRequest, w DIRRenewalWitness) error {
+	return renewalRecords(securefiles.ReadRootPublicRecord).fenceReboot(s, ctx, req, w)
+}
+
+func (records renewalRecords) fenceReboot(s *SQLiteStore, ctx context.Context, req DIRRenewalRequest, w DIRRenewalWitness) error {
 	if req.Reboot == nil || s.writerAuthorityID != "" || w.Post != nil {
 		return ErrRenewal
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		p, e := s.renewalPlan(tx, req)
+		p, e := records.plan(s, tx, req)
 		if e != nil {
 			return e
 		}
@@ -192,7 +204,7 @@ func (s *SQLiteStore) FenceReboot(ctx context.Context, req DIRRenewalRequest, w 
 			return ErrRenewal
 		}
 		now := s.now().UTC()
-		if p.Authorize(w) != nil {
+		if records.authorize(p, w) != nil {
 			return ErrRenewal
 		}
 		stage := rebootStage{p, w, now}
@@ -233,11 +245,15 @@ func activeChallenge(tx *sql.Tx, p DIRRenewalPlan) (RebootChallenge, error) {
 	return x, nil
 }
 func (s *SQLiteStore) BeginReboot(ctx context.Context, req DIRRenewalRequest) (RebootChallenge, error) {
+	return renewalRecords(securefiles.ReadRootPublicRecord).beginReboot(s, ctx, req)
+}
+
+func (records renewalRecords) beginReboot(s *SQLiteStore, ctx context.Context, req DIRRenewalRequest) (RebootChallenge, error) {
 	var x RebootChallenge
 	if s.writerAuthorityID != "" || req.Reboot == nil {
 		return x, ErrRenewal
 	}
-	p, e := s.PlanReboot(ctx, req)
+	p, e := records.planReboot(s, ctx, req)
 	if e != nil {
 		return x, e
 	}
@@ -269,18 +285,46 @@ func challengeDigest(x RebootChallenge, nonce string) string {
 	return fleetHash([]any{"reboot-barrier/v1", x, nonce})
 }
 func (s *SQLiteStore) PlanReboot(ctx context.Context, req DIRRenewalRequest) (DIRRenewalPlan, error) {
+	return renewalRecords(securefiles.ReadRootPublicRecord).planReboot(s, ctx, req)
+}
+
+func (records renewalRecords) planReboot(s *SQLiteStore, ctx context.Context, req DIRRenewalRequest) (DIRRenewalPlan, error) {
 	var p DIRRenewalPlan
 	if req.Reboot == nil || s.writerAuthorityID != "" {
 		return p, ErrRenewal
 	}
-	e := s.readTransaction(ctx, func(tx *sql.Tx) error { var e error; p, e = s.renewalPlan(tx, req); return e })
+	e := s.readTransaction(ctx, func(tx *sql.Tx) error { var e error; p, e = records.plan(s, tx, req); return e })
 	if e != nil {
 		return DIRRenewalPlan{}, e
 	}
 	return p, nil
 }
 func (stage rebootStage) accepts(w DIRRenewalWitness) bool {
-	return w.Post != nil && w.Fence == stage.Permit.Fence && w.Queue != stage.Permit.Queue && !w.Post.Barrier.Began.Before(stage.At)
+	if w.Post == nil || w.Plan != stage.Permit.Plan || w.Installed != stage.Permit.Installed || w.Fence != stage.Permit.Fence || w.Post.Barrier.Began.Before(stage.At) {
+		return false
+	}
+	// The pre-fence queue receipt cannot stand in for any post-barrier
+	// inspection, even when the new queue receipt itself is distinct.
+	old := stage.Permit.Queue
+	if old == w.Queue || old == w.Installed || old == w.Fence {
+		return false
+	}
+	for _, receipt := range w.Post.EmptyHistory {
+		if receipt == old {
+			return false
+		}
+	}
+	for _, receipt := range w.Post.RoleReadback {
+		if receipt == old {
+			return false
+		}
+	}
+	for _, h := range w.Post.Hosts {
+		if h.Custody == old || h.Handoff == old || h.Seal == old || h.Readback == old {
+			return false
+		}
+	}
+	return true
 }
 func verifyPost(tx *sql.Tx, p DIRRenewalPlan, w DIRRenewalWitness, lanes []DormantBirthLaneEvidence, stock stockidentity.EmptyManagedInventory, now time.Time) error {
 	if p.Reboot == nil {
@@ -305,12 +349,12 @@ func verifyPost(tx *sql.Tx, p DIRRenewalPlan, w DIRRenewalWitness, lanes []Dorma
 	}
 	return nil
 }
-func rebootBaseline(tx *sql.Tx, p *DIRRenewalPlan, epoch int64) (int64, error) {
+func (records renewalRecords) rebootBaseline(tx *sql.Tx, p *DIRRenewalPlan, epoch int64) (int64, error) {
 	r, ok, e := rebootRecord(tx)
 	if e != nil || !ok {
 		return epoch, e
 	}
-	if r.Permit.verify(r.Plan, r.At, true) != nil || p.Authority.Status != "fenced" || !p.Authority.GrantsPaused || p.Authority.LastOperationSeq != r.Plan.Authority.LastOperationSeq || !p.Authority.UpdatedAt.Equal(r.At) || p.Original.PayloadHash != r.Plan.Original.PayloadHash {
+	if records.verify(r.Permit, r.Plan, r.At, true) != nil || p.Authority.Status != "fenced" || !p.Authority.GrantsPaused || p.Authority.LastOperationSeq != r.Plan.Authority.LastOperationSeq || !p.Authority.UpdatedAt.Equal(r.At) || p.Original.PayloadHash != r.Plan.Original.PayloadHash {
 		return 0, ErrRenewal
 	}
 	var extra int64
@@ -329,7 +373,8 @@ func stopRebootIntake(tx *sql.Tx) error {
 	for id, h := range c.Hosts {
 		h.Mode = "disabled"
 		h.Healthy = false
-		h.ObservedAt = time.Time{}
+		// Preserve the last actual observation. The stored configuration
+		// requires its timestamp, and only a new inventory can restore readiness.
 		c.Hosts[id] = h
 	}
 	if validateConfig(c) != nil {

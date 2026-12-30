@@ -132,7 +132,8 @@ func TestDormantBirthMissingEvidenceNeverWritesPolicyOrReady(t *testing.T) {
 	}
 }
 
-func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
+func dormantBirthWriter(t *testing.T, setup *pairedRenewalFixture) (*SQLiteStore, Tier1ActivationRecord, string, string, DormantBirthGroupReceipt) {
+	t.Helper()
 	c, scopes := dormantTestScopes()
 	d := t.TempDir()
 	if e := os.Chmod(d, 0700); e != nil {
@@ -185,6 +186,10 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 	stock, trust, _ := testsupport.NativeTLS(t, mux)
 	last := stockidentity.Configuration{Endpoint: stock.URL, ManagedControllerID: controller,
 		ManagedServerKeyPin: nativeidentity.Fingerprint(stock.Certificate().RawSubjectPublicKeyInfo), TLS: trust}
+	if setup != nil {
+		setup.issue(t, scopes)
+		setup.request.StockBinary = wire.ExecutableSHA256
+	}
 	var evidence []DormantBirthLaneEvidence
 	for i := range scopes {
 		b := &scopes[i]
@@ -250,6 +255,13 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 		request := BrokerPoolProfileRequest{SizeProfile: "small", SourceIdentity: pool.SourceIdentity(),
 			Authority: StockProviderAuthority{Controller: controller, PoolID: b.Scope.PoolID, ProviderName: last.Provider, ClientFingerprint: pin("stock-leaf")},
 			Execution: ExecutionImage{Controller: controller, Flavor: "small", Image: "stock", Arch: "amd64", Type: "container", Fingerprint: pin("image"), Profiles: profiles}}
+		if setup != nil {
+			request.Authority.ClientFingerprint = setup.previous["provider/"+b.Scope.PoolID]
+			setup.stock = last
+			lane := setup.lane(t, *b, cert, comm.TLS, cc, isrv.TLS, ic, ih)
+			lane.Commission = seal
+			evidence[i] = lane
+		}
 		receipt, err := store.PrepareDirBirthScope(ctx, seal, pool, request, policy, b.Scope.BirthClientLeaf)
 		if err != nil {
 			t.Fatalf("prepare birth scope with existing disabled config: %v", err)
@@ -308,6 +320,12 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 	}
 	pin := func(p string) string { return evidenceDigest([]byte("prospective-pilot-fixture/" + p)) }
 	spec := Tier1ActivationSpec{Version: Tier1ActiveActivationVersion, LineageID: tier1ReadLineageFile(t, identity), WriterAuthorityID: pin("writer"), ControllerID: controller, GatewayClientLeaf: pin("gateway"), AllocatorClientLeaf: pin("allocator"), OperatorClientLeaf: pin("operator"), QualificationID: pin("qualification"), BirthScopes: scopes}
+	if setup != nil {
+		spec.WriterAuthorityID = setup.previous["writer"]
+		spec.GatewayClientLeaf = setup.previous["gateway"]
+		spec.AllocatorClientLeaf = setup.previous["allocator"]
+		spec.OperatorClientLeaf = setup.previous["operator"]
+	}
 	act, err := ActivateTier1ActiveLedger(ctx, path, identity, spec)
 	if err != nil {
 		t.Fatal("activate prospective fixture", err)
@@ -319,7 +337,20 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return writer, act, path, identity, r
+}
+
+func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
+	ctx := t.Context()
+	writer, act, path, identity, _ := dormantBirthWriter(t, nil)
 	defer writer.Close()
+	spec := act.Spec
+	scopes := spec.BirthScopes
+	pin := func(p string) string { return evidenceDigest([]byte("prospective-pilot-fixture/" + p)) }
+	p, err := writer.BrokerPolicy(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	fence, err := writer.BeginReconciliation(ctx)
 	if err != nil {
 		t.Fatal(err)

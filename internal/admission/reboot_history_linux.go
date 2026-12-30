@@ -58,7 +58,7 @@ func validateRebootTables(tx *sql.Tx) error {
 			return ErrRenewal
 		}
 		switch name {
-		case "metadata", "audit", "ledger_lineage", "broker_policy", "broker_group_policy", "cancellation_totals", "tier1_active_activations", "tier1_dir_birth_enrollments", "tier1_writer_authority", "tier1_writer_operations", "tier1_reboot_fence", "sqlite_sequence", "fleet_commissioned_host_budgets":
+		case "profiles", "metadata", "audit", "ledger_lineage", "broker_policy", "broker_group_policy", "cancellation_totals", "tier1_active_activations", "tier1_dir_birth_enrollments", "tier1_writer_authority", "tier1_writer_operations", "tier1_reboot_fence", "sqlite_sequence", "fleet_commissioned_host_budgets":
 			continue
 		}
 		var used bool
@@ -74,6 +74,26 @@ func validateRebootTables(tx *sql.Tx) error {
 		return ErrRenewal
 	}
 	return nil
+}
+
+// Preparing a birth records dimensions from a mandatory catalog entry.
+// Admit only the exact original entries, each created once before its seal.
+func rebootProfiles(tx *sql.Tx, births []Tier1BirthScope) (map[string]string, error) {
+	created := map[string]string{}
+	for _, b := range births {
+		var at, updated string
+		size := Resources{Runners: 1}
+		if tx.QueryRow("SELECT cpu,ram,disk,created_at,updated_at FROM profiles WHERE name=?", b.SizeProfile).Scan(&size.CPU, &size.RAM, &size.Disk, &at, &updated) != nil ||
+			size != b.Resources || at == "" || at != updated {
+			return nil, ErrRenewal
+		}
+		created[b.SizeProfile] = at
+	}
+	var count int
+	if tx.QueryRow("SELECT count(*) FROM profiles").Scan(&count) != nil || count != len(created) {
+		return nil, ErrRenewal
+	}
+	return created, nil
 }
 
 type historyEvent struct{ Kind, Key, At string }
@@ -131,6 +151,10 @@ func classifyReboot(tx *sql.Tx, p DIRRenewalPlan, in RebootInput, c Config, poli
 		r.hold("history_bound")
 		return r
 	}
+	profiles, err := rebootProfiles(tx, p.Original.Spec.BirthScopes)
+	if err != nil {
+		r.hold("profile_history")
+	}
 	rows, e := tx.Query("SELECT sequence,kind,request_key,recorded_at FROM audit WHERE sequence<=? ORDER BY sequence", p.LastAudit)
 	if e != nil {
 		r.hold("audit_unavailable")
@@ -160,7 +184,12 @@ func classifyReboot(tx *sql.Tx, p DIRRenewalPlan, in RebootInput, c Config, poli
 			class = "migration"
 		case event.Kind == tier1ActiveMigrationAudit && event.Key == p.Original.Spec.LineageID:
 			class = "migration"
-		case event.Kind == "dir_birth_prepared" && slices.ContainsFunc(p.Original.Spec.BirthScopes, func(b Tier1BirthScope) bool { return event.Key == b.ReceiptSHA256 }):
+		case event.Kind == "profile_upserted" && seq < p.Original.RecordSequence && event.At != "" && profiles[event.Key] == event.At:
+			delete(profiles, event.Key)
+			class = "original_profile"
+		case event.Kind == "dir_birth_prepared" && slices.ContainsFunc(p.Original.Spec.BirthScopes, func(b Tier1BirthScope) bool {
+			return event.Key == b.ReceiptSHA256 && profiles[b.SizeProfile] == ""
+		}):
 			class = "seal"
 		case event.Kind == dormantBirthAudit && event.Key == in.Original.ReceiptSHA256 && in.matchesOriginal(p, baseline):
 			class = "dormant_pair"
@@ -185,7 +214,7 @@ func classifyReboot(tx *sql.Tx, p DIRRenewalPlan, in RebootInput, c Config, poli
 		}
 		v.AuditCounts[class]++
 	}
-	if rows.Close() != nil || rows.Err() != nil || int64(len(events)) != p.LastAudit || opened != epoch || v.AuditCounts["migration"] != 32 || v.AuditCounts["seal"] != 2 || v.AuditCounts["activation"] != 1 || v.AuditCounts["initial_policy"] != 1 || v.AuditCounts["dormant_pair"] != 1 {
+	if rows.Close() != nil || rows.Err() != nil || len(profiles) != 0 || int64(len(events)) != p.LastAudit || opened != epoch || v.AuditCounts["migration"] != 32 || v.AuditCounts["seal"] != 2 || v.AuditCounts["activation"] != 1 || v.AuditCounts["initial_policy"] != 1 || v.AuditCounts["dormant_pair"] != 1 {
 		r.hold("incomplete_audit_chain")
 	}
 	ops, e := tx.Query("SELECT operation_id,generation,role,caller_fingerprint,op_kind,request_digest,expected_sequence,state,response_json,response_hash,coalesce(audit_sequence,0),created_at,completed_at FROM tier1_writer_operations ORDER BY audit_sequence,operation_id LIMIT 65")
