@@ -3,6 +3,7 @@ package adminview
 import (
 	"context"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +19,7 @@ type WaitingJobs struct {
 	Limited bool        `json:"limited"`
 }
 type jobOption struct {
+	Supply   *jobSupply             `json:"supply,omitempty"`
 	Pool     string                 `json:"pool"`
 	Profile  string                 `json:"profile"`
 	State    string                 `json:"state"`
@@ -46,19 +48,36 @@ func (h *Handler) Waiting(scope string) (WaitingJobs, error) {
 		return out, admission.ErrDenied
 	}
 	out.At, out.Until, out.Limited = feed.At, feed.At.Add(ciDisplayLifetime), feed.Coverage == "bounded_partial"
+	ages := map[attemptID]int64{}
 	for _, a := range feed.View.Attempts {
 		if "repository/"+h.jobRepository(a.Source, a.RepoID) != scope {
 			continue
 		}
 		for _, j := range a.Jobs {
 			if j.Status == "queued" {
-				if len(out.Keys) >= 128 {
-					out.Limited = true
-					return out, nil
+				key := attemptID{a.Source, a.RepoID, a.Workflow, a.Run, a.Attempt, j.ID}
+				ages[key] = -1
+				if j.ActiveQueue != nil {
+					if age, err := strconv.ParseInt(j.ActiveQueue.Nanoseconds, 10, 64); err == nil && age >= 0 {
+						ages[key] = age
+					}
 				}
-				out.Keys = append(out.Keys, attemptID{a.Source, a.RepoID, a.Workflow, a.Run, a.Attempt, j.ID})
+				out.Keys = append(out.Keys, key)
 			}
 		}
+	}
+	slices.SortStableFunc(out.Keys, func(a, b attemptID) int {
+		switch {
+		case ages[a] > ages[b]:
+			return -1
+		case ages[a] < ages[b]:
+			return 1
+		}
+		return 0
+	})
+	if len(out.Keys) > 128 {
+		out.Limited = true
+		out.Keys = out.Keys[:128]
 	}
 	return out, nil
 }
@@ -181,6 +200,7 @@ func (h *Handler) Diagnose(ctx context.Context, k JobSelection, scope string) *D
 		x.Limits, ok = v.RouteLimits(row)
 		pending := candidate.Selected
 		denied := !h.forecastRoute(k.Source, k.Repo, k.Workflow, row)
+		x.Supply = explainJobSupply(candidate, row.Status, denied, page.Events, d.PolicyRevision, now)
 		if denied {
 			add("Workflow or rollout permission unavailable")
 		}

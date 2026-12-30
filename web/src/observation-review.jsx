@@ -153,7 +153,7 @@ function Decision({ event }) {
           "Placement",
           "Budget",
           "Reserved",
-          "Idle / prepared",
+          "Registered idle / available / busy / creating / prepared",
           "Constraints",
         ]}
         rows={(d.candidates || []).map((c) => [
@@ -169,7 +169,7 @@ function Decision({ event }) {
                 : "Unknown",
           size(c.capacity),
           size(c.reserved),
-          [c.idle ?? "—", c.prepared ?? "—"].join(" / "),
+          [c.registered_idle ?? "—", c.idle ?? "—", c.busy ?? "—", c.creating ?? "—", c.prepared ?? "—"].join(" / "),
           c.reasons?.join(" · ") || "—",
         ])}
       />

@@ -10,6 +10,10 @@ function Compare({option:x}){
   const reviewable=!["Pending assignment","Evidence unavailable"].includes(x.state);
   return <section>
     <h4>{x.profile} · {x.pool} · {x.state}</h4>
+    {x.supply&&<>
+      <p>Registered idle {x.supply.registered_idle??"unknown"} · matched to this job {x.supply.matched} · busy {x.supply.busy??"unknown"} · creating {x.supply.creating??"unknown"} · prepared {x.supply.prepared??"unknown"}</p>
+      <p>{x.supply.reason} · {x.supply.window}</p>
+    </>}
     {x.p95_target_seconds>0&&<p>p95 queue target {x.p95_target_seconds}s</p>}
     <ol>
       {holds.map(h=><li key={h}>{h}</li>)}
@@ -88,7 +92,7 @@ export function TeamWaiting({role}){
     <button onClick={()=>load()}>Read repository queue</button>
     <p role="status">{msg}</p>
     {page&&<>
-      <p>{page.jobs?.length||0} queued jobs {page.limited&&" · partial coverage"}</p>
+      <p>{page.jobs?.length||0} queued jobs, longest known wait first {page.limited&&" · partial coverage"}</p>
       {page.jobs?.map((key,i)=><p key={i}>Workflow {key.workflow} · run {key.run} · attempt {key.attempt}
         <button onClick={e=>{origin.current=e.currentTarget;load(key)}}>Why is job {key.job} waiting?</button></p>)}
     </>}
