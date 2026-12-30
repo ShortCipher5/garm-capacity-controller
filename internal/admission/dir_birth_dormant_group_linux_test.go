@@ -15,6 +15,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -134,6 +136,17 @@ func TestDormantBirthMissingEvidenceNeverWritesPolicyOrReady(t *testing.T) {
 
 func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 	c, scopes := dormantTestScopes()
+	pk := newRenewalTestPKI(t, scopes)
+	var renewalLanes []renewalTestLane
+	if pk != nil {
+		for i := range scopes {
+			b := &scopes[i]
+			id := b.Scope.PoolID
+			b.Scope.BirthClientLeaf = pk.roles["birth/"+id].old
+			b.Scope.OwnerClientLeaf = pk.roles["owner-client/"+id].old
+			b.Scope.OwnerServerLeaf = pk.roles["owner-server/"+id].old
+		}
+	}
 	d := t.TempDir()
 	if e := os.Chmod(d, 0700); e != nil {
 		t.Fatal(e)
@@ -183,6 +196,9 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 		json.NewEncoder(w).Encode(wire)
 	})
 	stock, trust, _ := testsupport.NativeTLS(t, mux)
+	if pk != nil {
+		stock, trust = pk.tlsPair(mux, "external-server/test-stock", "external-client/test-stock-reader")
+	}
 	last := stockidentity.Configuration{Endpoint: stock.URL, ManagedControllerID: controller,
 		ManagedServerKeyPin: nativeidentity.Fingerprint(stock.Certificate().RawSubjectPublicKeyInfo), TLS: trust}
 	var evidence []DormantBirthLaneEvidence
@@ -192,6 +208,9 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 		// namespace/stock actors here are simulated, not installed evidence.
 		commMux := http.NewServeMux()
 		comm, cc, _ := testsupport.NativeTLS(t, commMux)
+		if pk != nil {
+			comm, cc = pk.tlsPair(commMux, "external-server/test-comm-"+b.Scope.Host, "observer/"+b.Scope.PoolID)
+		}
 		native, _, _ := testsupport.NativeTLS(t, http.NotFoundHandler())
 		cert := native.TLS.Certificates[0]
 		cert.Certificate = cert.Certificate[:1]
@@ -224,6 +243,9 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 		}
 		imux := http.NewServeMux()
 		isrv, ic, _ := testsupport.NativeTLS(t, imux)
+		if pk != nil {
+			isrv, ic = pk.tlsPair(imux, "external-server/test-reader-"+b.Scope.Host, "reader/"+b.Scope.PoolID)
+		}
 		ih, err := dirinventory.Handler(nativeidentity.Fingerprint(ic.Certificates[0].Certificate[0]), func(context.Context) (dirinventory.Observation, error) {
 			return dirinventory.Observation{Host: b.Scope.Host, HostIdentitySHA256: b.Scope.HostIdentitySHA256, BootID: b.BootID, Generations: []dirinventory.Generation{}}, nil
 		})
@@ -250,11 +272,17 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 		request := BrokerPoolProfileRequest{SizeProfile: "small", SourceIdentity: pool.SourceIdentity(),
 			Authority: StockProviderAuthority{Controller: controller, PoolID: b.Scope.PoolID, ProviderName: last.Provider, ClientFingerprint: pin("stock-leaf")},
 			Execution: ExecutionImage{Controller: controller, Flavor: "small", Image: "stock", Arch: "amd64", Type: "container", Fingerprint: pin("image"), Profiles: profiles}}
+		if pk != nil {
+			request.Authority.ClientFingerprint = pk.roles["provider/"+b.Scope.PoolID].old
+		}
 		receipt, err := store.PrepareDirBirthScope(ctx, seal, pool, request, policy, b.Scope.BirthClientLeaf)
 		if err != nil {
 			t.Fatalf("prepare birth scope with existing disabled config: %v", err)
 		}
 		*b = receipt
+		if pk != nil {
+			renewalLanes = append(renewalLanes, renewalTestLane{commission: comm, commissionTLS: cc, physical: isrv, physicalTLS: ic, target: target, scope: receipt})
+		}
 	}
 	observed, err := stockidentity.ObserveEmptyManagedInventory(ctx, last)
 	if err != nil {
@@ -308,6 +336,12 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 	}
 	pin := func(p string) string { return evidenceDigest([]byte("prospective-pilot-fixture/" + p)) }
 	spec := Tier1ActivationSpec{Version: Tier1ActiveActivationVersion, LineageID: tier1ReadLineageFile(t, identity), WriterAuthorityID: pin("writer"), ControllerID: controller, GatewayClientLeaf: pin("gateway"), AllocatorClientLeaf: pin("allocator"), OperatorClientLeaf: pin("operator"), QualificationID: pin("qualification"), BirthScopes: scopes}
+	if pk != nil {
+		spec.WriterAuthorityID = pk.roles["writer"].old
+		spec.GatewayClientLeaf = pk.roles["gateway"].old
+		spec.AllocatorClientLeaf = pk.roles["allocator"].old
+		spec.OperatorClientLeaf = pk.roles["operator"].old
+	}
 	act, err := ActivateTier1ActiveLedger(ctx, path, identity, spec)
 	if err != nil {
 		t.Fatal("activate prospective fixture", err)
@@ -361,6 +395,9 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 		ControllerID: later.Prospective.ControllerID, QualificationID: later.Prospective.QualificationID, ActivationSHA256: later.Prospective.ActivationSHA256,
 		PauseOperationSHA256: later.Prospective.PauseOperationSHA256, PauseOperationSequence: seq, Generation: 1,
 		ReviewKeySHA256: GatewaySuccessorReviewKeySHA256(pub), HeldUntil: time.Now().UTC().Add(time.Minute),
+	}
+	if pk != nil {
+		req.HeldUntil = time.Now().UTC().Add(6 * time.Second)
 	}
 	if _, e := writer.AcquireGatewaySuccessorExclusion(ctx, spec.GatewayClientLeaf, pub, req); e == nil {
 		t.Fatal("gateway acquired operator lock")
@@ -446,6 +483,9 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 	req2 := req
 	req2.OperationID = pin("lock2")
 	req2.HeldUntil = now.Add(time.Minute)
+	if pk != nil {
+		req2.HeldUntil = now.Add(time.Second)
+	}
 	if _, e = writer.AcquireGatewaySuccessorExclusion(ctx, spec.OperatorClientLeaf, pub, req2); e == nil {
 		t.Fatal("reused abandoned plan accepted")
 	}
@@ -468,6 +508,9 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 	if _, e = writer.ReleaseGatewaySuccessorExclusion(ctx, spec.OperatorClientLeaf, rel2, sign(rel2)); e != nil {
 		t.Fatal("completed release", e)
 	}
+	if _, e = writer.BeginReconciliation(ctx); e != nil {
+		t.Fatal("retained incomplete reconciliation", e)
+	}
 	finalStatus, e := writer.InspectActiveTier1Status(ctx)
 	if e != nil || len(finalStatus.GatewaySuccessorExclusionHistory) != 2 {
 		t.Fatal("history missing", e)
@@ -475,6 +518,177 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 	finalProof, e := InspectPausedProspectivePilot(ctx, path, identity, PilotWriterObservation{ObservedAt: time.Now().UTC(), Status: finalStatus})
 	if e != nil || !finalProof.Prospective.ValidAuditSuffix() {
 		t.Fatal("history proof refused", e)
+	}
+	// A completed (not merely aborted or pending) pre-enable exclusion
+	// allows the explicitly reviewed offline certificate plan to preserve
+	// a nonzero reconciliation epoch without mutating original history.
+	// The signed receipt itself is tested independently below.
+	if pk != nil {
+		pk.integrate(ctx, writer, path, identity, *finalProof.Prospective, finalStatus, last, renewalLanes, private, wire.ExecutableSHA256)
+		return
+	}
+	floor := now.Add(48 * time.Hour)
+	priorProof := *finalProof.Prospective
+	priorProof.ObservedAt = now.Add(time.Second)
+	writer.now = func() time.Time { return now.Add(2 * time.Second) }
+	var post DIRRenewalPlan
+	input := DIRRenewalRequest{PostTerminal: &priorProof, PostTerminalIdentityFile: identity, PostTerminalValidThrough: &floor, PostTerminalManagedEvidenceSHA256: pin("managed-stage")}
+	e = writer.readTransaction(ctx, func(tx *sql.Tx) error {
+		ac, au, e := writer.loadActiveTier1ActivationAndAuthorityTx(tx, false)
+		if e != nil {
+			return e
+		}
+		_, ready, epoch, nonce, e := sqliteMetadata(tx)
+		if e != nil || ready || epoch == 0 || nonce == "" {
+			t.Fatal("fixture missing retained reconciliation epoch")
+		}
+		post = DIRRenewalPlan{Original: ac, Authority: au, LastAudit: finalStatus.AuditSequence}
+		if e = writer.bindPostTerminalRenewal(tx, input, &post, epoch, nonce); e != nil {
+			return e
+		}
+		if post.PostTerminalEpoch != epoch || !samePredecessorPrefix(priorProof, *post.PostTerminal) {
+			t.Fatal("offline plan did not preserve prefix/epoch")
+		}
+		mismatch := priorProof
+		mismatch.IdentityInode++
+		bad := input
+		bad.PostTerminal = &mismatch
+		if e = writer.bindPostTerminalRenewal(tx, bad, &post, epoch, nonce); e == nil {
+			t.Fatal("different identity accepted")
+		}
+		bad = input
+		bad.PostTerminalValidThrough = nil
+		if e = writer.bindPostTerminalRenewal(tx, bad, &post, epoch, nonce); e == nil {
+			t.Fatal("missing expiry floor accepted")
+		}
+		if e = writer.bindPostTerminalRenewal(tx, input, &post, 0, ""); e == nil {
+			t.Fatal("missing retained epoch accepted")
+		}
+		return nil
+	})
+	if e != nil {
+		t.Fatal("post-terminal offline plan", e)
+	}
+	post.NextGeneration = 2
+	fencePub, fencePrivate, _ := ed25519.GenerateKey(rand.Reader)
+	post.PostTerminalFencePublicKey = hex.EncodeToString(fencePub)
+	post.PostTerminalTrustPins = []PostTerminalTrustPin{{Role: "upstream-stock-ingress", Endpoint: "172.31.250.3:18443", PreviousConfigCertificatePath: "/fixture/old-anchor.pem", InstalledConfigCertificatePath: "/fixture/new-anchor.pem", PreviousConfigSHA256: pin("old-ingress-config"), InstalledConfigSHA256: pin("new-ingress-config"), IngressExecutableSHA256: pin("ingress-bin"), PreviousIngressExpiresAt: now.Add(-time.Hour), IngressExpiresAt: now.Add(2 * time.Hour), Previous: pin("old-upstream-anchor"), Installed: pin("new-upstream-anchor"), KeySHA256: pin("upstream-anchor-key"), PreviousValidUntil: now.Add(-time.Hour), ValidUntil: floor.Add(time.Hour)}}
+	post.PostTerminalExpiredRoles = []string{"operator", "writer"}
+	post.RecipeSHA, post.InstallationSHA, post.StockBinary = pin("recipe"), pin("install"), pin("stock-bin")
+	roles := renewalRoles(&post.Original.Spec)
+	for _, b := range post.Original.Spec.BirthScopes {
+		roles["external-client/stock-maintenance-"+b.Authority.ProviderName] = nil
+	}
+	roles["external-server/managed-gateway-stock"] = nil
+	post.PostTerminalRoleRoster = map[string]string{}
+	for role, old := range roles {
+		prev := pin("old-" + role)
+		if old != nil {
+			prev = *old
+		}
+		post.PostTerminalRoleRoster[role] = prev
+		post.Pins = append(post.Pins, RenewalPin{Role: role, Previous: prev, Installed: pin("new-" + role), PreviousCA: pin("old-ca"), InstalledCA: pin("new-ca"), ValidUntil: floor.Add(time.Hour), LeafKey: pin("key-" + role), PreviousCAKey: pin("ca-old-key"), InstalledCAKey: pin("ca-new-key")})
+	}
+	slices.SortFunc(post.Pins, func(a, b RenewalPin) int { return strings.Compare(a.Role, b.Role) })
+	for _, cert := range post.Pins {
+		post.PostTerminalRoleSources = append(post.PostTerminalRoleSources,
+			PostTerminalRoleSource{Role: cert.Role, Kind: "leaf", Source: "fixture", SnapshotAlias: "fixture", ConfigField: "/certificate", ConfigSHA256: pin("config"), CertificatePath: "/fixture/leaf.pem", PreviousDER: cert.Previous},
+			PostTerminalRoleSource{Role: cert.Role, Kind: "issuer", Source: "fixture", SnapshotAlias: "fixture", ConfigField: "/ca", ConfigSHA256: pin("config"), CertificatePath: "/fixture/ca.pem", PreviousDER: cert.PreviousCA})
+	}
+	slices.SortFunc(post.PostTerminalRoleSources, func(a, b PostTerminalRoleSource) int { return strings.Compare(a.key(), b.key()) })
+	post.Next, e = post.successor()
+	if e != nil {
+		t.Fatal(e)
+	}
+	w := DIRRenewalWitness{Plan: post.Digest(), Fence: pin("fence"), Queue: pin("queue"), Installed: post.InstallationSHA, Observed: now.Add(2 * time.Second).Unix(), Signature: hex.EncodeToString(make([]byte, 64))}
+	w.PostTerminalSignature = hex.EncodeToString(ed25519.Sign(private, PostTerminalRenewalSigningBytes(w)))
+	w.Signature = hex.EncodeToString(ed25519.Sign(fencePrivate, PostTerminalFenceSigningBytes(w)))
+	receipt := DIRRenewalReceipt{Plan: post, Witness: w, Applied: now.Add(3 * time.Second)}
+	if !receipt.ValidPostTerminalTransition() {
+		t.Fatal("valid original-review transition refused")
+	}
+	badReceipt := receipt
+	badReceipt.Plan.PostTerminalEpoch++
+	if badReceipt.ValidPostTerminalTransition() {
+		t.Fatal("changed epoch accepted")
+	}
+	badReceipt = receipt
+	badReceipt.Witness.PostTerminalSignature = hex.EncodeToString(make([]byte, 64))
+	if badReceipt.ValidPostTerminalTransition() {
+		t.Fatal("unsigned transition accepted")
+	}
+	badReceipt = receipt
+	badReceipt.Applied = now.Add(90 * time.Second)
+	if badReceipt.ValidPostTerminalTransition() {
+		t.Fatal("stale witness accepted")
+	}
+	newProof := priorProof
+	newProof.PostTerminalRenewal = &receipt
+	newProof.RenewalAuditSequence = post.LastAudit + 1
+	newProof.AuditSequence = newProof.RenewalAuditSequence
+	newProof.AuditSuffix = append(slices.Clone(priorProof.AuditSuffix), ProspectivePilotAudit{Sequence: newProof.RenewalAuditSequence, Kind: renewalAudit, LockID: receipt.Digest()})
+	newProof.Generation = 2
+	newProof.AuthorityID = post.Next.WriterAuthorityID
+	newProof.GatewayClientLeafSHA256 = post.Next.GatewayClientLeaf
+	newProof.AllocatorClientLeafSHA256 = post.Next.AllocatorClientLeaf
+	_, newProof.ActivationSHA256, e = canonicalTier1ActivationPayload(post.Next)
+	if e != nil {
+		t.Fatal(e)
+	}
+	newProof.BirthScopes = nil
+	for _, b := range post.Next.BirthScopes {
+		sc := b.Scope
+		newProof.BirthScopes = append(newProof.BirthScopes, ProspectivePilotScope{sc.PoolID, sc.RepositoryID, sc.Host, sc.GroupID, b.Authority.ProviderName, b.Authority.ClientFingerprint, b.ReceiptSHA256, sc.RepositoryNumericID})
+	}
+	newProof.ObservedAt = now.Add(4 * time.Second)
+	if !newProof.ValidAuditSuffix() {
+		t.Fatal("valid successor proof refused")
+	}
+	// Representative production-like encoded footprint: two copies of an
+	// audited 6,000-event prefix and a measured 200-reference source roster.
+	// This is a size probe, not a purported native historical proof.
+	largeReceipt := receipt
+	largeOld := *receipt.Plan.PostTerminal
+	largeOld.AuditSuffix = slices.Clone(largeOld.AuditSuffix)
+	for i := 0; i < 6000; i++ {
+		kind := "reconciliation_started"
+		if i%2 == 1 {
+			kind = GuardedInventoryStockHeld
+		}
+		largeOld.AuditSuffix = append(largeOld.AuditSuffix, ProspectivePilotAudit{Sequence: largeOld.AuditSequence + int64(i) + 1, Kind: kind})
+	}
+	largeReceipt.Plan.PostTerminal = &largeOld
+	largeReceipt.Plan.PostTerminalRoleSources = slices.Clone(largeReceipt.Plan.PostTerminalRoleSources)
+	largeReceipt.Plan.Pins = slices.Clone(largeReceipt.Plan.Pins)
+	for i := 0; i < 110; i++ {
+		role := fmt.Sprintf("external-client/actual-like-role-%d", i)
+		largeReceipt.Plan.Pins = append(largeReceipt.Plan.Pins, RenewalPin{Role: role, Previous: pin(role + "-old"), Installed: pin(role + "-next"), PreviousCA: pin(role + "-old-ca"), InstalledCA: pin(role + "-next-ca"), LeafKey: pin(role + "-key"), PreviousCAKey: pin(role + "-old-ca-key"), InstalledCAKey: pin(role + "-next-ca-key"), ValidUntil: floor})
+	}
+	for i := 0; i < 200; i++ {
+		largeReceipt.Plan.PostTerminalRoleSources = append(largeReceipt.Plan.PostTerminalRoleSources, PostTerminalRoleSource{Role: "external-client/example", Kind: "leaf", Source: "actual-like-fixture", SnapshotAlias: fmt.Sprintf("fixture-role-config-%d", i), ConfigField: "/tls/certificate", ConfigSHA256: pin("old-config"), CertificatePath: "/etc/garm-pilot/example/long-role-scope/tls/example-certificate.pem", PreviousDER: pin("old-der")})
+	}
+	largeProof := newProof
+	largeProof.PostTerminalRenewal = &largeReceipt
+	largeProof.AuditSuffix = slices.Clone(largeOld.AuditSuffix)
+	bigBytes, e := json.Marshal(largeProof)
+	if e != nil || len(bigBytes) > PostTerminalProofMaxBytes {
+		t.Fatalf("bounded production-like proof size=%d, err=%v", len(bigBytes), e)
+	}
+	var decoded ProspectivePilotProof
+	if e = json.Unmarshal(bigBytes, &decoded); e != nil || len(decoded.AuditSuffix) != len(largeProof.AuditSuffix) || len(decoded.PostTerminalRenewal.Plan.Pins) != len(largeReceipt.Plan.Pins) {
+		t.Fatal("representative bounded proof decoding", e)
+	}
+	t.Logf("production-like 6000-event prior/current, %d role pins and 200 extra source references: %d bytes", len(largeReceipt.Plan.Pins), len(bigBytes))
+	badProof := newProof
+	badProof.AuditSuffix = slices.Clone(newProof.AuditSuffix)
+	badProof.AuditSuffix[len(badProof.AuditSuffix)-1].LockID = pin("unbound")
+	if badProof.ValidAuditSuffix() {
+		t.Fatal("unbound renewal event accepted")
+	}
+	badProof = newProof
+	badProof.LedgerInode++
+	if badProof.ValidAuditSuffix() {
+		t.Fatal("new ledger accepted")
 	}
 	req3 := req2
 	req3.OperationID = pin("lock3")

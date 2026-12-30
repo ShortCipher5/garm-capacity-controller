@@ -788,11 +788,34 @@ func currentReviewDeadline(files *bootstrapFiles, intent initialControllerURLInt
 			return time.Time{}, ErrBoundary
 		}
 	} else {
-		writer, err := read(prefix+"writer.json", 1<<20)
+		writer, err := read(prefix+"writer.json", postTerminalWriterLimit(*o))
 		if err != nil {
 			return time.Time{}, ErrBoundary
 		}
 		approval, err := checkPilotWriter(writer, *o, current.IssuedAt)
+		if err != nil {
+			return time.Time{}, ErrBoundary
+		}
+		var trust, signature []byte
+		if postTerminalObservationPinned(*o) {
+			receipt, e := postTerminalReceipt(files, o.PostTerminalRenewalSHA256)
+			if e != nil || receipt.Plan.PostTerminal.GatewaySuccessorExclusion.ReviewKeySHA256 != intent.ReviewerSPKISHA256 {
+				return time.Time{}, ErrBoundary
+			}
+			trust, err = read(prefix+postTerminalUpstreamEvidenceFile, postTerminalUpstreamEvidenceLimit)
+			if err != nil {
+				return time.Time{}, ErrBoundary
+			}
+			signature, err = read(prefix+postTerminalUpstreamSignatureFile, ed25519.SignatureSize)
+			if err != nil {
+				return time.Time{}, ErrBoundary
+			}
+		}
+		deadline, e := applyPostTerminalUpstreamApproval(&approval, trust, signature, writer, current.IssuedAt)
+		if e != nil || current.ExpiresAt.After(deadline) {
+			return time.Time{}, ErrBoundary
+		}
+
 		if err != nil || !enrolledWriterExclusionAllowed(writer, *o) || !restartRouteEvidenceAfterStart(*o, evidence, current.IssuedAt) || current.Pilot == nil || *current.Pilot != approval || current.ExpiresAt.After(approval.WriterObservedAt.Add(15*time.Minute)) {
 			return time.Time{}, ErrBoundary
 		}

@@ -52,14 +52,23 @@ func (p PausedPilotWriterBinding) validate(pair poolPair, lineage string) (strin
 	return hashBytes(b), nil
 }
 func pausedWriterMatches(w admission.PilotWriterObservation, o enrolledObservation) bool {
+	binding, pin := o.PausedWriterBinding, o.PausedWriterSHA256
+	if postTerminalObservationPinned(o) {
+		if !postTerminalWriterValid(w, o) {
+			return false
+		}
+		binding, pin = o.EffectivePausedWriterBinding, o.EffectivePausedWriterSHA256
+	} else if w.Prospective != nil && w.Prospective.PostTerminalRenewal != nil {
+		return false
+	}
 	var p PausedPilotWriterBinding
-	if gatewayrpc.Decode(bytes.NewReader([]byte(o.PausedWriterBinding)), &p) != nil {
+	if gatewayrpc.Decode(bytes.NewReader([]byte(binding)), &p) != nil {
 		return false
 	}
 	d, e := p.validate(o.Pair, o.LineageID)
 	s := w.Status
 	b := w.Prospective
-	if e != nil || d != o.PausedWriterSHA256 || b == nil || len(w.DormantPools) != 0 || s.State != "grants_paused" || !s.Activated || !s.GrantsPaused || s.Generation != p.Generation || s.AuthorityID != p.AuthorityID || s.QualificationID != p.QualificationID || s.ControllerID != o.Generation.ControllerUUID || len(s.GroupCharged) != 1 || len(s.GuardedDirPools) != 0 {
+	if e != nil || d != pin || b == nil || len(w.DormantPools) != 0 || s.State != "grants_paused" || !s.Activated || !s.GrantsPaused || s.Generation != p.Generation || s.AuthorityID != p.AuthorityID || s.QualificationID != p.QualificationID || s.ControllerID != o.Generation.ControllerUUID || len(s.GroupCharged) != 1 || len(s.GuardedDirPools) != 0 {
 		return false
 	}
 	if b.AuthorityID != s.AuthorityID || b.Generation != s.Generation || b.LineageID != s.LineageID || b.ControllerID != s.ControllerID || b.QualificationID != s.QualificationID || b.GatewayClientLeafSHA256 != p.GatewayClientLeafSHA256 || b.AllocatorClientLeafSHA256 != p.AllocatorClientLeafSHA256 || b.ActivationSHA256 != p.ActivationSHA256 || b.PauseOperationSHA256 != p.PauseOperationSHA256 || b.PauseOperationSequence != p.PauseOperationSequence || b.LedgerDevice != p.LedgerDevice || b.LedgerInode != p.LedgerInode || b.IdentityDevice != p.IdentityDevice || b.IdentityInode != p.IdentityInode || b.AuditSequence < s.AuditSequence || s.AuditSequence < p.PauseOperationSequence || !b.ValidAuditSuffix() || b.ObservedAt.Before(w.ObservedAt) || len(b.BirthScopes) != 2 {
@@ -139,7 +148,7 @@ type gatewaySuccessorEffect struct {
 func (p GatewaySuccessorPlan) valid() bool {
 	o := p.Original.Original.Enrollment.Boundary
 	c := p.Candidate
-	if !validSpec(o) || !validSpec(c) || !o.GuardedDirStagedGateway || p.Original.Enable || p.Original.PausedWriter == nil || p.Original.GatewaySuccessorSHA256 != "" || p.Original.GatewaySuccessorRestartFromSHA256 != "" || p.Original.WriterOnlyRoutes || !digest.MatchString(p.ExecutableSHA256) || o.ControllerID == c.ControllerID || o.ControllerImage == c.ControllerImage {
+	if !validSpec(o) || !validSpec(c) || !o.GuardedDirStagedGateway || p.Original.Enable || p.Original.PausedWriter == nil || p.Original.GatewaySuccessorSHA256 != "" || p.Original.GatewaySuccessorRestartFromSHA256 != "" || p.Original.postTerminalPinned() || p.Original.WriterOnlyRoutes || !digest.MatchString(p.ExecutableSHA256) || o.ControllerID == c.ControllerID || o.ControllerImage == c.ControllerImage {
 		return false
 	}
 	c.ControllerID, c.ControllerImage = o.ControllerID, o.ControllerImage
@@ -734,7 +743,7 @@ func ReplaceGatewaySuccessor(ctx context.Context, p GatewaySuccessorPlan, inspec
 func (p EnrolledControllerPlan) currentBoundary(f *bootstrapFiles) (Specification, error) {
 	original := p.Original.Enrollment.Boundary
 	if p.GatewaySuccessorSHA256 == "" {
-		if p.GatewaySuccessorRestartFromSHA256 != "" {
+		if p.GatewaySuccessorRestartFromSHA256 != "" || p.postTerminalPinned() {
 			return Specification{}, ErrBoundary
 		}
 		// Once any successor attempt exists, the old route may not be reused,
@@ -748,6 +757,13 @@ func (p EnrolledControllerPlan) currentBoundary(f *bootstrapFiles) (Specificatio
 	}
 	r, e := p.readSuccessor(f)
 	if e != nil || p.GatewaySuccessorRestartFromSHA256 != "" && p.GatewaySuccessorRestartFromSHA256 != r.Generation.PassthroughGeneration {
+		return Specification{}, ErrBoundary
+	}
+	if p.postTerminalPinned() {
+		if p.GatewaySuccessorRestartFromSHA256 == "" || !digest.MatchString(p.PostTerminalRenewalSHA256) {
+			return Specification{}, ErrBoundary
+		}
+	} else if _, e := f.root.Lstat(postTerminalReceiptName); !os.IsNotExist(e) {
 		return Specification{}, ErrBoundary
 	}
 	return r.Plan.Candidate, nil
@@ -839,6 +855,13 @@ func (p EnrolledControllerPlan) verifySuccessorObservation(ctx context.Context, 
 			return ErrBoundary
 		}
 		o.RestartFirstStartedAt, o.RestartLastStartedAt = first, last
+		if p.postTerminalPinned() {
+			native, e := postTerminalReceipt(f, p.PostTerminalRenewalSHA256)
+			start, e2 := time.Parse(time.RFC3339Nano, first)
+			if e != nil || e2 != nil || !native.Applied.Before(start) {
+				return ErrBoundary
+			}
+		}
 		if validateGatewayRestartHistory(f, *o, nil) != nil {
 			return ErrBoundary
 		}

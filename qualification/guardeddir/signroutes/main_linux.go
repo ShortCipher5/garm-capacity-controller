@@ -2,21 +2,26 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"os"
+	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 )
 
 func main() {
-	if len(os.Args) != 4 || (os.Args[1] != "initial" && os.Args[1] != "current" && os.Args[1] != "enrolled" && os.Args[1] != "gateway-successor" && os.Args[1] != "gateway-successor-exclusion" && os.Args[1] != "gateway-successor-abort" && os.Args[1] != "gateway-successor-release" && os.Args[1] != "gateway-successor-recovery") {
-		fmt.Fprintln(os.Stderr, "usage: signroutes initial|current|enrolled|gateway-successor|gateway-successor-exclusion|gateway-successor-abort|gateway-successor-release|gateway-successor-recovery private-key.pem observation.json")
+	if len(os.Args) != 4 || (os.Args[1] != "initial" && os.Args[1] != "current" && os.Args[1] != "enrolled" && os.Args[1] != "gateway-successor" && os.Args[1] != "gateway-successor-exclusion" && os.Args[1] != "gateway-successor-abort" && os.Args[1] != "gateway-successor-release" && os.Args[1] != "gateway-successor-recovery" && os.Args[1] != "post-terminal-renewal-reviewer" && os.Args[1] != "post-terminal-renewal-fence" && os.Args[1] != "post-terminal-upstream-observer") {
+		fmt.Fprintln(os.Stderr, "usage: signroutes initial|current|enrolled|gateway-successor|gateway-successor-exclusion|gateway-successor-abort|gateway-successor-release|gateway-successor-recovery|post-terminal-renewal-reviewer|post-terminal-renewal-fence|post-terminal-upstream-observer private-key.pem observation.json")
 		os.Exit(2)
 	}
 	if run(os.Args[1], os.Args[2], os.Args[3]) != nil {
@@ -53,9 +58,35 @@ func run(mode, keyPath, reportPath string) error {
 		return managedgarm.ErrBoundary
 	}
 	defer clear(key)
-	report, err := securefiles.Read(reportPath, 1<<20)
+	reportLimit := int64(1 << 20)
+	if mode == "post-terminal-renewal-reviewer" || mode == "post-terminal-renewal-fence" || mode == "post-terminal-upstream-observer" {
+		reportLimit = admission.PostTerminalProofMaxBytes
+	}
+	report, err := securefiles.Read(reportPath, reportLimit)
 	if err != nil {
 		return err
+	}
+	if mode == "post-terminal-renewal-reviewer" || mode == "post-terminal-renewal-fence" {
+		planRaw, e := securefiles.Read("post-terminal-renewal-plan.json", admission.PostTerminalProofMaxBytes)
+		if e != nil {
+			return e
+		}
+		return signPostTerminalWitness(mode, key, planRaw, report)
+	}
+	if mode == "post-terminal-upstream-observer" {
+		receipt, e := securefiles.Read("native-post-terminal-renewal.json", admission.PostTerminalProofMaxBytes)
+		if e != nil {
+			return e
+		}
+		enrolled, e := securefiles.Read("enrolled-observation.json", 16384)
+		if e != nil {
+			return e
+		}
+		sig, e := managedgarm.SignPostTerminalUpstreamObservation(key, report, receipt, enrolled)
+		if e != nil {
+			return e
+		}
+		return write("upstream-stock-ingress-evidence.sig", sig)
 	}
 	if mode == "gateway-successor" || mode == "gateway-successor-exclusion" {
 		writer, e := securefiles.Read("writer.json", 1<<20)
@@ -158,11 +189,31 @@ func run(mode, keyPath, reportPath string) error {
 	}
 	var raw, sig, pub []byte
 	if mode == "enrolled" {
-		writer, errRead := securefiles.Read("writer.json", 1<<20)
+		var binding struct{ PostTerminalRenewalSHA256 string }
+		if json.Unmarshal(report, &binding) != nil {
+			return managedgarm.ErrBoundary
+		}
+		limit := int64(1 << 20)
+		if binding.PostTerminalRenewalSHA256 != "" {
+			limit = admission.PostTerminalProofMaxBytes
+		}
+		writer, errRead := securefiles.Read("writer.json", limit)
 		if errRead != nil {
 			return errRead
 		}
-		raw, sig, err = managedgarm.SignEnrolledReview(key, report, writer, evidence, original, signature)
+		if binding.PostTerminalRenewalSHA256 != "" {
+			trust, e := securefiles.Read(prefix+"upstream-stock-ingress-evidence.json", 128<<10)
+			if e != nil {
+				return e
+			}
+			trustSig, e := securefiles.Read(prefix+"upstream-stock-ingress-evidence.sig", 64)
+			if e != nil {
+				return e
+			}
+			raw, sig, err = managedgarm.SignEnrolledReview(key, report, writer, evidence, original, signature, trust, trustSig)
+		} else {
+			raw, sig, err = managedgarm.SignEnrolledReview(key, report, writer, evidence, original, signature)
+		}
 		if err == nil {
 			der, _ := x509.MarshalPKIXPublicKey(key.Public())
 			pub = pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
@@ -182,4 +233,44 @@ func run(mode, keyPath, reportPath string) error {
 	public, _ := pem.Decode(pub)
 	fmt.Printf("review_sha256 %x\nreviewer_spki_sha256 %x\n", sha256.Sum256(raw), sha256.Sum256(public.Bytes))
 	return nil
+}
+
+// The reviewer and fence authorities use separate offline workstations and
+// private keys. This command writes only a new witness file, never obtains or
+// changes certificates, hosts, native custody, or the original plan.
+func signPostTerminalWitness(mode string, key ed25519.PrivateKey, planRaw, witnessRaw []byte) error {
+	var p admission.DIRRenewalPlan
+	var w admission.DIRRenewalWitness
+	if gatewayrpc.DecodePrivateEvidence(bytes.NewReader(planRaw), &p, admission.PostTerminalProofMaxBytes) != nil || gatewayrpc.Decode(bytes.NewReader(witnessRaw), &w) != nil || p.PostTerminal == nil || p.PostTerminal.GatewaySuccessorExclusion == nil || w.Plan != p.Digest() || w.Signature != "" || w.Observed <= 0 || time.Unix(w.Observed, 0).After(time.Now().UTC()) {
+		return managedgarm.ErrBoundary
+	}
+	pub := hex.EncodeToString(key.Public().(ed25519.PublicKey))
+	var name string
+	switch mode {
+	case "post-terminal-renewal-reviewer":
+		if w.PostTerminalSignature != "" || pub != p.PostTerminal.GatewaySuccessorExclusion.ReviewPublicKey || pub == p.PostTerminalFencePublicKey {
+			return managedgarm.ErrBoundary
+		}
+		w.PostTerminalSignature = hex.EncodeToString(ed25519.Sign(key, admission.PostTerminalRenewalSigningBytes(w)))
+		if !w.ValidPostTerminalReviewer(p) {
+			return managedgarm.ErrBoundary
+		}
+		name = "post-terminal-renewal-reviewed-witness.json"
+	case "post-terminal-renewal-fence":
+		if pub != p.PostTerminalFencePublicKey || pub == p.PostTerminal.GatewaySuccessorExclusion.ReviewPublicKey || !w.ValidPostTerminalReviewer(p) {
+			return managedgarm.ErrBoundary
+		}
+		w.Signature = hex.EncodeToString(ed25519.Sign(key, admission.PostTerminalFenceSigningBytes(w)))
+		if !(admission.DIRRenewalReceipt{Plan: p, Witness: w, Applied: time.Now().UTC()}).ValidPostTerminalTransition() {
+			return managedgarm.ErrBoundary
+		}
+		name = "post-terminal-renewal-fenced-witness.json"
+	default:
+		return managedgarm.ErrBoundary
+	}
+	b, e := json.Marshal(w)
+	if e != nil {
+		return managedgarm.ErrBoundary
+	}
+	return write(name, b)
 }

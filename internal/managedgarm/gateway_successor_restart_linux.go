@@ -47,11 +47,11 @@ func successorObservationMatches(p EnrolledControllerPlan, r gatewaySuccessorRec
 		o.GatewaySuccessorRestartFromSHA256 != p.GatewaySuccessorRestartFromSHA256 ||
 		o.Pair != r.Observation.Original.Pair || o.JournalIdentity != r.Observation.Original.JournalIdentity ||
 		o.Initial != r.Observation.Original.Initial || o.PausedWriterSHA256 != r.Observation.Original.PausedWriterSHA256 ||
-		o.PausedWriterBinding != r.Observation.Original.PausedWriterBinding {
+		o.PausedWriterBinding != r.Observation.Original.PausedWriterBinding || o.PostTerminalRenewalSHA256 != p.PostTerminalRenewalSHA256 {
 		return false
 	}
 	if p.GatewaySuccessorRestartFromSHA256 == "" {
-		return o.Generation == r.Generation && o.RestartFirstStartedAt == "" && o.RestartLastStartedAt == ""
+		return !postTerminalObservationPinned(o) && o.Generation == r.Generation && o.RestartFirstStartedAt == "" && o.RestartLastStartedAt == ""
 	}
 	return p.PausedWriter != nil && p.GatewaySuccessorRestartFromSHA256 == r.Generation.PassthroughGeneration &&
 		freshGatewaySuccessorRestart(r.Generation, o.Generation)
@@ -193,7 +193,7 @@ func observeRestartLifecycle(ctx context.Context, f *bootstrapFiles, d *restartD
 // used with a dormant/non-successor plan.
 func restartReviewTimes(o enrolledObservation, now time.Time) (time.Time, time.Time, bool) {
 	if o.GatewaySuccessorRestartFromSHA256 == "" {
-		return time.Time{}, time.Time{}, o.RestartFirstStartedAt == "" && o.RestartLastStartedAt == ""
+		return time.Time{}, time.Time{}, !postTerminalObservationPinned(o) && o.RestartFirstStartedAt == "" && o.RestartLastStartedAt == ""
 	}
 	first, e := time.Parse(time.RFC3339Nano, o.RestartFirstStartedAt)
 	last, le := time.Parse(time.RFC3339Nano, o.RestartLastStartedAt)
@@ -228,7 +228,7 @@ func restartRouteEvidenceAfterStart(o enrolledObservation, evidence map[string][
 // restart following an earlier full restart). A pending different epoch is
 // held for separate review. This is also an audit-prefix fence: the fresh
 // writer must extend every prior same-successor reviewed proof intact.
-func validateGatewayRestartHistory(f *bootstrapFiles, o enrolledObservation, currentWriter []byte) error {
+func validateGatewayRestartHistory(f *bootstrapFiles, o enrolledObservation, currentWriter []byte, currentApproval ...*pilotApproval) error {
 	if o.GatewaySuccessorRestartFromSHA256 == "" {
 		return nil
 	}
@@ -288,7 +288,7 @@ func validateGatewayRestartHistory(f *bootstrapFiles, o enrolledObservation, cur
 		if old.GatewaySuccessorSHA256 != o.GatewaySuccessorSHA256 || old.Enable ||
 			old.Initial != o.Initial || old.Pair != o.Pair || old.LineageID != o.LineageID ||
 			old.JournalIdentity != o.JournalIdentity || old.PausedWriterSHA256 != o.PausedWriterSHA256 ||
-			old.PausedWriterBinding != o.PausedWriterBinding ||
+			old.PausedWriterBinding != o.PausedWriterBinding || !postTerminalHistoryCompatible(old, o) ||
 			(old.GatewaySuccessorRestartFromSHA256 != "" && old.GatewaySuccessorRestartFromSHA256 != o.GatewaySuccessorRestartFromSHA256) {
 			return ErrBoundary
 		}
@@ -306,6 +306,14 @@ func validateGatewayRestartHistory(f *bootstrapFiles, o enrolledObservation, cur
 		if e != nil || currentWriter != nil && !prospectiveAuditExtends(priorWriter, currentWriter) {
 			return ErrBoundary
 		}
+		if len(currentApproval) > 0 && currentApproval[0] != nil {
+			raw, _, e := providerFile(f.root, old.reviewPrefix()+"review.json", 16384, f.uid, false)
+			var prior initialCurrentControllerRouteReview
+			if e != nil || hashBytes(raw) != complete.ReviewSHA256 || gatewayrpc.Decode(bytes.NewReader(raw), &prior) != nil || prior.Pilot == nil || !monotonePostTerminalLease(*prior.Pilot, *currentApproval[0]) {
+				return ErrBoundary
+			}
+		}
+
 	}
 	return nil
 }
@@ -320,7 +328,7 @@ func historicalRestartRouteProof(f *bootstrapFiles, o enrolledObservation, pin s
 	raw, e := read(o.reviewPrefix()+"review.json", 16384)
 	pub, pe := read("controller-url-review-public.pem", 4096)
 	sig, se := read(o.reviewPrefix()+"review.sig", 64)
-	writer, we := read(o.reviewPrefix()+"writer.json", 1<<20)
+	writer, we := read(o.reviewPrefix()+"writer.json", postTerminalWriterLimit(o))
 	if e != nil || pe != nil || se != nil || we != nil || hashBytes(raw) != pin ||
 		f.read("initial-controller-urls-intent.json", &intent) != nil || o.Initial != intent.ReviewSHA256 ||
 		gatewayrpc.Decode(bytes.NewReader(raw), &review) != nil || review.Pilot == nil || review.IssuedAt.After(time.Now().UTC()) {
@@ -338,6 +346,25 @@ func historicalRestartRouteProof(f *bootstrapFiles, o enrolledObservation, pin s
 	// committed. Verify its historical signature and scoped evidence at
 	// issuance, never reuse its expired authority for the new generation.
 	approval, e := checkPilotWriter(writer, o, review.IssuedAt)
+	if e != nil {
+		return nil, ErrBoundary
+	}
+	var trust, signature []byte
+	if postTerminalObservationPinned(o) {
+		trust, e = read(o.reviewPrefix()+postTerminalUpstreamEvidenceFile, postTerminalUpstreamEvidenceLimit)
+		if e != nil {
+			return nil, ErrBoundary
+		}
+		signature, e = read(o.reviewPrefix()+postTerminalUpstreamSignatureFile, 64)
+		if e != nil {
+			return nil, ErrBoundary
+		}
+	}
+	deadline, e := applyPostTerminalUpstreamApproval(&approval, trust, signature, writer, review.IssuedAt)
+	if e != nil || review.ExpiresAt.After(deadline) {
+		return nil, ErrBoundary
+	}
+
 	if e != nil || *review.Pilot != approval ||
 		!enrolledWriterExclusionAllowed(writer, o) ||
 		!restartRouteEvidenceAfterStart(o, evidence, review.IssuedAt) ||

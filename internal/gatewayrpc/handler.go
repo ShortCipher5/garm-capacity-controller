@@ -293,8 +293,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // Strict decoding rejects duplicate/unknown/case-folded struct keys recursively.
 // RawMessage extraspecs are still rejected by the facade's policy boundary.
 func Decode(reader io.Reader, target any) error {
-	data, err := io.ReadAll(io.LimitReader(reader, MaximumRequestBytes+1))
-	if err != nil || len(data) > MaximumRequestBytes {
+	return decodeBounded(reader, target, MaximumRequestBytes)
+}
+
+// DecodePrivateEvidence preserves the exact-key, duplicate rejection and
+// trailing framing checks for an explicit local/offline reviewed evidence
+// input that includes two audit prefixes. Never use for an RPC request;
+// all HTTP configuration and request limits remain unchanged.
+func DecodePrivateEvidence(reader io.Reader, target any, maximum int64) error {
+	if maximum <= 0 || maximum > 4<<20 {
+		return ErrConfiguration
+	}
+	return decodeBounded(reader, target, maximum)
+}
+func decodeBounded(reader io.Reader, target any, maximum int64) error {
+	data, err := io.ReadAll(io.LimitReader(reader, maximum+1))
+	if err != nil || int64(len(data)) > maximum {
 		return ErrConfiguration
 	}
 	if err := exactKeys(data, reflect.TypeOf(target)); err != nil {

@@ -1,0 +1,494 @@
+# Held pilot: same-boot post-terminal certificate recovery
+
+This is a **pre-enable** recovery route for an independently fenced, never-used
+DIR pair whose gateway successor and writer exclusion release have already
+completed. It is not ordinary dormant renewal, reboot renewal, live writer
+handover, production rotation, or recovery of a graph with any workload history.
+[Original dormant renewal](dormant-dir-renewal.md), [reboot renewal](rebooted-dir-renewal.md)
+and [gateway successor](../deploy/guarded-dir/GATEWAY_SUCCESSOR.md) retain their
+original rules. Keep all plans, inventories, receipts and certificates private.
+No procedure on this page is authorization to act on a host.
+
+## Preflight and independent custody
+
+1. Hold both pools disabled, both hosts and every dispatch/grant/queue ingress
+   fenced, including webhook, broker, allocator and reconciliation paths.
+   Stop the old writer and all alternative writers under separately reviewed
+   physical isolation before an offline transition. Observe actual process
+   and namespace absence, not merely a Docker running flag. A staged candidate
+   gateway may be retained but stopped; the retired original never starts.
+2. Independently verify a sole canonical active ledger and identity, immutable
+   first birth seals, original activation, completed gateway successor (including
+   observation recovery if used) and exact completed exclusion lock release.
+   Record original and current generation, audit head, reconciliation epoch/nonce
+   and policy revision. Take a consistent backup with independent identity,
+   checkpoint and immutable source/stock evidence. Verify original physical
+   media, same host boot, retained Docker root and database device/inode, current
+   canonical state, original container IDs and image/definition digests, empty
+   custody/owner/storage/handoff records, complete queue/archive history,
+   zero workload/registration/reservation/grant/retirement/unknown-operation
+   effects. An attempted-but-incomplete reconciliation is not successful
+   readiness; preserve its original epoch, nonce and audit suffix, do not reset.
+3. Review every historical pending/effect/terminal receipt. A missing signed
+   predecessor, unresolved effect, active lock, ambiguous custody, changed
+   identity, prior enable or actual workload history must hold. Persist all
+   historical evidence byte-for-byte. Do not replay original gateway
+   replacement, release, initial stock transition, activation or first birth.
+4. The original gateway reviewer and independent offline fence authority
+   must authenticate the exact same reviewed transition. The authority's
+   existing independently held anchor(s) and the prior platform/fence
+   protections must be independently verified outside the writer restore
+   domain. Never issue approvals, new authority or a certificate from the
+   request operator's own unverified assertion. Do not copy private keys.
+
+## Complete role certificate inventory
+
+Prepare the complete private native renewal package as described in the
+[dormant renewal guide](dormant-dir-renewal.md#prepare-the-private-package).
+Native minimum for two original pools is 20 unique logical TLS leaf identities.
+For each, record original and new leaf DER and SPKI, issuer DER and SPKI,
+validity, strict scope/EKU/SANs, independently observed original and actual
+installed config snapshots, and every reference/destination. Deduplicate copies
+of the same original leaf under its single existing role; do not duplicate it
+under an external alias or reuse a key between roles. Include unchanged roles
+and all issuer identities.
+
+| Native role | Original evidence |
+| --- | --- |
+| writer, gateway, allocator, operator | Exact original writer authority and activation leaf pins; gateway/allocator here mean clients of the writer, not managed-stock gateway server. |
+| birth/POOL, owner-client/POOL, owner-server/POOL, provider/POOL | Original two birth scopes, first host seals, writer activation and stock provider scope. Each provider/POOL is the original writer-authorized provider client leaf. Verify its exact DER and configured pin; a separately staged managed-stock provider client may differ from the historical sealed stock client and must then have its own transport identity. |
+| guardian/POOL, custody/POOL, observer/POOL, reader/POOL | Independently reviewed existing per-host server/client certificates, respective actual configuration and commissioning/inventory evidence; observer is commissioning client, reader is physical inventory client. |
+
+For external-only roles, assemble an exact, closed inventory from independently
+measured original deployed and approved-held configurations, explicit native
+services, host files, and sealed stock inputs. The minimum list above is not
+proof of transport completeness. Include all actual distinct certificates
+represented by the following classes; one certificate copied to several
+positions is one identity with multiple independently reviewed references.
+Use native external aliases (`external-client/NAME` or `external-server/NAME`)
+only for transport identities, never to give a new ledger principal access.
+
+* Each lane's keeper/anchor, custody lease and reader, custodian owner, owner
+  capsule, fence owner and readers (writer, exclusion and egress), exclusion
+  authority and its owner client, intake server and owner/reader/commissioner,
+  egress continuity server and its intake/writer readers, relay and stock-reader
+  roles, native lane commissioning/inventory servers if distinct, and all
+  actual writer/provider/host peers. Include mediation CAs separately as
+  trust issuers; they are not service leaves and cannot be reclassified as one.
+  Review the installed topology, not just the example config templates.
+* The two retained stock maintenance clients:
+  `external-client/stock-maintenance-<ProviderName>`.
+  Their corresponding historical sealed stock clients are only the already
+  enrolled `provider/POOL` if their exact DER and original authorization match.
+  When stock facade clients and sealed clients differ, enumerate both without
+  inventing equivalence or duplicating an identical certificate. The separately
+  retained gateway TLS server leaf uses
+  `external-server/managed-gateway-stock`. Include managed-stock facade server,
+  reader/observer clients, all actual mTLS ingress/relay peers and any separate
+  GitHub-reader client identity. The managed-source server SPKI pin remains
+  unchanged only when its original service key and approved scope remain exact.
+* For the independent metadata/callback/webhook routes use actual historical
+  distinct DER groups. If metadata and callback shared a certificate, use
+  `external-server/managed-route-metadata-callback` once; if distinct, use
+  distinct aliases for metadata and callback. Use
+  `external-server/managed-route-webhook` for its separate certificate when
+  applicable. Retain a valid unchanged certificate only with the same leaf and
+  trust evidence. If a historical route uses a different chain shape than the
+  native direct self-signed issuer + leaf contract, hold for a specifically
+  reviewed trust transition; do not present an invented issuer or skip the role.
+* Stock's own `api-cert.pem` is a separate stock TLS trust anchor; the
+  [stock native verifier](../internal/managedgarm/stock_tls_linux.go) uses its
+  exact raw DER pin and normal verified chain at 127.0.0.1. Inspect its public
+  certificate's actual expiry, self-signature, DER, SPKI and exact independently
+  measured historic binding. If still valid through the planned window, retain
+  this exact unchanged anchor. If expired or mismatched, **hold** until the
+  specifically reviewed native stock-trust successor is implemented and
+  independently qualified. It cannot be disguised as an ordinary two-certificate
+  role chain.
+
+### Independently measured role manifest
+
+A signed set of role labels is insufficient proof of coverage. Before staging,
+independently enumerate actual certificate and trust references in each host's
+installed native service configurations, held (not yet installed) recipes,
+retained sealed stock inputs and the physical relay's active and pending
+configurations. Walk structured certificate/CA fields deliberately, never
+private-key fields or unrelated credentials. Report unknown or absent paths
+rather than manufacturing files. For each entry record the authenticated
+host/boot and source config identity/digest, exact field and absolute target
+path, old DER/SPKI and issuer identity, expected role/direction, reviewed
+successor reference and DER, expiry, and every copy or consumer. Deduplicate
+by old DER **across both VMs and the physical relay**, retaining all source
+references. Distinct DERs need independent identities even if subjects or
+basenames match. Validate historical peer-specific pin and scope separately
+from any leaf's public signature. An actual site can have many more roles than
+the 20-role native minimum; for instance, a two-host inventory can contain
+tens of distinct reader, custody, keeper, proof, relay, fence, intake and
+commissioning identities. Do not omit these from the independently reviewed
+closure.
+
+Bind the exact role-to-old-DER map as `post_terminal_role_roster` in the
+native config and bind the full role/config reference closure against the
+same independently reviewed plan/witness. Measure source membership as well as paths: every manifest reference must
+resolve to an exact host identity, original source JSON byte SHA-256, and a
+structured field path (for example a JSON Pointer including any array index)
+whose source value equals the recorded certificate/CA/peer pin reference.
+Compare against an independent inventory of every relevant installed and
+approved-held source JSON and every applicable reference in those files; both
+directions must match. Read prior and approved successor values from the exact
+native source, not a supplied projection or reconstructed JSON. Verify that
+every named DER is represented by actual source membership and that each
+reference is present in the role/authority, trust-anchor, or unchanged-trust
+set; reject extras, gaps, duplicate references and ambiguous aliases. The
+native config's role digest is not a substitute for this independently
+authenticated source closure.
+
+A user-supplied optional external
+role is not proof that a role is authorized or that other roles are absent.
+Review each added alias against the measured source; reject any missing
+consumer, role, file, unverified held recipe, unknown trust-chain shape or
+inconsistent duplicate. Keep this private site evidence out of the repository.
+If this inventory is not complete, native renewal remains held even when all
+supplied role entries individually validate.
+
+Every role file must use the exact original namespace, subject, issuer domain,
+EKUs, SANs, service public key, permissions and routes. Native renewal rejects
+new or reused identities, changed scope, incomplete minimum roles and
+conflicting issuer domains. Use the original independent CAs and service keys
+where supported, with original key custody intact. If a CA or key is missing,
+hold; do not invent an identity, merge issuer domains or relax trust. Ordinary
+rewritten DER fields do not constitute authorization to change a signed
+historical receipt. Enumerate all external roles explicitly and compare the
+proposed role/config set against the independent original site inventory
+before any signature. Reject omitted, invented, missing or ambiguous roles,
+stale DER, unknown config paths, duplicate key identities and old-to-new
+authorization scope changes.
+
+The pre-enable gateway configuration may be **absent by design**. Do not
+fabricate an old installed gateway JSON to pass role-file validation. A
+genuine retained, previously measured approved-held recipe is distinguishable
+from an installed file; a missing original needs the explicitly reviewed
+absence/staged-intent path, not an unrelated predecessor. Keep gateway
+installation held until its independent new-generation commissioning gate.
+
+## Stock seal and route generations
+
+The original initial provider transition recorded four separate stock and
+maintenance TLS leaf pins, the gateway server pin and the immutable measured
+provider tree. Native source
+[initial provider installation](../internal/managedgarm/initial_provider_install_linux.go)
+defines the exact base file set (garm.toml, api-cert.pem, api-key.pem),
+two provider JSONs and four ca/cert/key triples. The original stage files
+are fs-verity protected. The
+[retained media check](../internal/managedgarm/retained_media_linux.go) binds
+the historical original base digest/inodes and stock database identity, and
+[enrolled continuation](../internal/managedgarm/enrolled_controller_linux.go)
+checks the running /etc/garm mount, the retained config set, exact container
+definitions and executable against that measured seal.
+
+Preserve the exact historical sealed stock map, including the valid
+self-signed stock API anchor and valid sealed maintenance/client/gateway TLS
+identities, wherever they outlast the reviewed window and their original
+consumer and pin match. A new admission generation is not by itself a reason
+to rotate immutable stock files. Bind the canonical measured map with
+`post_terminal_managed_evidence_sha256`. If one of these *sealed* roles
+actually requires rotation, neither changing a PEM in place nor changing
+Docker's stored definition recovers the generation; hold for explicit
+native stock-seal successor qualification. No archive/exchange is necessary
+when all original sealed bytes are valid and unchanged.
+
+The physical relay may have a **separate upstream stock ingress trust
+anchor**, independently measured in the original relay configuration fields
+`StockCertificate`, `StockFingerprint`, and `Upstream`. Its identity is
+not the sealed stock API server certificate and must not be inferred from
+that certificate. If this self-signed anchor has expired, preserve the
+historical exact DER and immutable prior relay config; require a separately
+reviewed native same-key trust successor preserving subject, SAN, EKU, basic
+constraints and approved endpoint, validating self-signature and future
+lifetime, and binding old/new DER, exact original and successor relay config
+and fresh measured leaf served by the original ingress peer. Do not pass an
+expired self-signed CA as an ordinary issuer-separated leaf, relax certificate
+verification or change the sealed API anchor. Keep old and new explicit
+fingerprints, and use the native successor mode to install a private new
+relay config only after independently confirmed physical exclusion;
+read back the exact new configuration and route peer before accepting it.
+### Physical parent observation and portable review
+
+The pilot's external relay process and root-owned relay configuration may
+live on the physical parent while the managed supervisor runs inside VM B.
+Do not ask the B supervisor to open the parent's `/proc` or local files, and
+do not treat a pathname/hash supplied by B as independent measurement of the
+physical process. Never add a writable cross-host mount or supervisor
+privilege escalation to obtain those observations.
+
+Export the exact public, native signed renewal plan/applied receipt and
+successor peer observation from the isolated B supervisor under the ordinary
+independent custody boundary. Verify the native applied-transition root
+markers, old/new config digests, trust DER/SPKI and validity horizon against
+this public artifact; private signing keys and credential material remain
+in their respective custody domains. On the physical parent use an
+independently operated read-only observer to re-measure the real original
+retained relay artifacts, exact root-owned original and installed JSON files
+(including file identity and restrictive ownership/mode), native executable
+and PID identity, original boot/generation, socket ownership and listener's
+network namespace. Check the exact measured executable and command-line
+configuration reference; reject a process that loaded a different config or
+whose listener/peer is not the reviewed original one. Verify actual fresh
+TLS to the original B ingress endpoint with the reviewed new exact DER and
+same SPKI, chain/self-signature as applicable, validity and hostname/SAN
+verification, and the same physical route. No write or job-dispatch probe is
+needed.
+
+Compare the separately signed old and installed config bytes and structured
+values. The following fields must be identical: `Controller`,
+`PublicListen`, `PrivateListen`, `PrivatePeers`, `Scopes` (including
+each exact ID, Owner, Name and SecretFile reference), `Pending`, and
+`Upstream`. All unrecognized changes fail closed. Permit only the specific
+independently reviewed `StockCertificate` and `StockFingerprint` successor
+and any separately signed same-role credential path change (never a change
+of its authority/scope); keep unchanged valid public/private certificate,
+CA and key references intact. Don't read, export, or hash key contents in
+the portable observation. Compare the complete reference set and expiry
+with the native applied receipt. Record exact old/current JSON digest,
+measured process/boot/socket and actual TLS endpoint/DER/SPKI, UTC
+observation time, controller/peer generation, signed native plan/receipt
+identity and the effective execution lease horizon. The original
+independently enrolled reviewer signs this observation in its established
+trust domain, separately from the operator and fence authority. Transfer only
+the signed public observation and its public evidence back to B. The B
+supervisor must verify its exact signature, identity, time/freshness,
+native applied root markers, pinned old/new digest and endpoint/pin against
+its own retained evidence before accepting the route; do not accept a
+self-asserted local JSON receipt as remote measurement.
+
+### Append-only execution lease continuation
+
+A short relay execution lease can expire even when all service certificates
+remain valid, so distinguish that timer from TLS trust expiry. Preserve the
+original native reviewed plan, old/new config hashes, signed physical
+observation and prior lease records byte-for-byte. A later continuation can
+advance only the exact `ExpiresAt` field, bounded strictly by the reviewed
+native validity horizon, current certificate/CA expiry and the separately
+approved operation window. No changes to certificate/key/CA references,
+fingerprints, peer paths, endpoints, scopes, private/public listener
+configuration, authority or the native plan/receipt are allowed in this
+lease-only operation. Preserve the original TLS/config identity through
+the signed predecessor digest; independently measure the candidate
+config's exact new byte digest and structural equality of all fields except
+`ExpiresAt`. Require the actual predecessor lease receipt and monotonic
+expiry advancement, prevent replay/parallel successors, and preserve every
+historical receipt append-only with previous and new hashes. If parent relay
+restart/generation changes, require a new measured physical report with the
+actual root-owned config/process/PID/socket/TLS and scope evidence, signed
+by the independently enrolled original reviewer, and accepted by B through
+the same native trust/freshness/pin verification. A lease-only report cannot
+authorize changing trust pins, reopening pools, writer grants or job routes.
+
+The intended split command interface is as follows; verify it against the
+actual reviewed binary/source and reject absent or incompatible commands.
+The command names do not establish installed qualification.
+
+1. B retains the exact native applied root markers, native receipt and
+   canonical prior Prospective proof. The fixed retained administration files
+   are `supervisor-admin/native-post-terminal-renewal.json` and
+   `supervisor-admin/native-post-terminal-prior-writer.json`. B first exports
+   its actual enrolled observation and the portable, public native receipt.
+2. On the physical parent run the reviewed read-only
+   `capacity-managed-garm inspect-post-terminal-upstream-trust <input JSON>`.
+   Its fields are `NativeReceipt` (portable receipt object), `Observation`
+   (actual B enrolled report object), `PreviousConfig` (the historic
+   pre-renewal JSON), `InitialConfig` (the exact first renewed config archive
+   pinned by the native reviewed receipt), `InstalledConfig` (the actual
+   running config; equal to initial or reviewed expiry-only successor), and
+   `IngressPID` (the actual physical root process). Only the physical parent
+   inspects its root-owned local files, executable, public/private listeners,
+   socket owners and actual B TLS peer; the native B evidence is portable,
+   not an invitation to access B's private filesystem.
+3. Send only public proof to the isolated original reviewer. Under the
+   original reviewer's existing independent custody,
+   `signroutes post-terminal-upstream-observer <reviewer-key> <physical report>`
+   reads the portable `native-post-terminal-renewal.json` and
+   `enrolled-observation.json`, and emits
+   `upstream-stock-ingress-evidence.sig`. No signing key is transferred.
+   The original route reviewer uses the historical route evidence and
+   current writer authority plus
+   `controller-url-current-upstream-stock-ingress-evidence.json` and the
+   matching `.sig` when performing the reviewed `signroutes enrolled`
+   step.
+4. B receives the exact signed report under
+   `pilot-<planSHA>-upstream-stock-ingress-evidence.json` and matching
+   `.sig` names. B validates the original reviewer signature and the
+   current physical report's exact relation to its native markers, enrolled
+   report, previous plan/receipt, current config hash and effective expiry.
+   Keep the first native signed renewed config archived exactly forever.
+   The continued route receipt records the current lease config hash/expiry
+   and disallows expiry regression. Each later installed config is an
+   immutable sibling with only `ExpiresAt` advanced monotonically within
+   the native horizon and certificate validity, at most 24 hours from the
+   current observation.
+
+Do not assume any in-VM local inspector proves remote physical state. If
+portable evidence verification, exact append-only lease handling or any
+independently enrolled reviewer prerequisite is not implemented and tested,
+keep this stage held.
+
+A new on-disk trust file without a matching live measured peer is not proof.
+If the actual upstream source, signer/key custody, retained peer generation,
+or coherent native transition is unavailable, keep this recovery held.
+
+This transition is separate from route acceptance. Retain the original
+signed metadata/callback/webhook review as history. Collect fresh actual
+TLS/SAN/DER, private-only metadata/callback, public HMAC-only webhook,
+admin exclusion and original route identity evidence under the new process
+generation and authorized renewed leaves. A retained old review is not current
+route evidence, and no real webhook event/runner workload is needed here.
+
+## Authorization, installation and readback
+
+Use the native `dir-renewal --mode post-terminal-plan` and
+`post-terminal-apply` in that order, with `--source`, `--identity-file` and
+`--config`; apply also requires `--witness`. There is deliberately no
+authorizable draft without actual staged role and ingress configuration.
+The config must include the retained independently observed original
+`post_terminal` ProspectivePilotProof (not a forged current RPC result),
+`post_terminal_role_roster`, measured `post_terminal_managed_evidence_sha256`
+and `post_terminal_valid_through`. Exact structured
+`post_terminal_role_sources` rows identify role, kind (`leaf` or `issuer`),
+source host/service, exact installed_files snapshot_alias, config_sha256,
+config_field (JSON pointer), absolute certificate_path and previous_der_sha256.
+A relative reference requires an explicit independently measured config_base_dir;
+no traversal or inferred base. Native CLI strictly parses the exact old snapshot
+and verifies the actual certificate path at that field, not only its digest. Every role must have matching leaf and issuer evidence;
+each source config digest must match an exact old configuration snapshot in
+the installation package. Both the original reviewer and independent fence
+signatures bind these records and require actual inventory closure.
+
+Provide the separate `post_terminal_trust_anchors` one-element entry
+(`role: upstream-stock-ingress`) with exact measured private endpoint,
+`ingress_executable_sha256`, old/new public PEM paths (`previous` and
+`installed`), prior/current configured certificate paths and exact prior/current
+config snapshot paths (`previous_config`, `installed_config`).
+The same snapshots must be supplied as the
+`external-trust/upstream-stock-ingress` installed_files role. Native checks the
+old expired and new signed same-key self-signed certificate, exact previous
+and installed config hashes, unchanged endpoint/controller/other fields,
+and only the three explicit root substitutions
+`StockCertificate`, `StockFingerprint`, and the bounded fresh
+`ExpiresAt` (canonical UTC, maximum 24 hours). Keep the old recipe immutable.
+The installed ingress binary hash is independently measured before signing
+and checked against the fresh actual ingress process by managed review.
+Choose a reviewed UTC horizon strictly beyond 24
+hours through 30 days; all included new and unchanged leaf and CA expiries
+must strictly outlast it. Preserve original and fence trust keys as
+independent pre-enrolled authority, not as certificate service keys. Original
+gateway reviewer signs the native post-terminal witness first and dedicated
+offline fence authority signs the exact witness including that original
+review signature. Native apply then requires fresh stock and actual physical
+fence/read-only observations after the witness.
+
+For the pre-plan independent stock-seal measurement use only the reviewed
+`capacity-managed-garm inspect-post-terminal-managed-evidence <enrolled-plan.json>`
+with the original exact retained candidate boundary, no post-terminal receipt
+pin yet, and the four retained containers all stopped. It reads the retained
+daemon socket; when an expired daemon needs restoration this is a separately
+approved bounded daemon-only step, not authorization to start any container.
+Prepare the actual read-only stock/host observation routes while every
+mutating route, pool and grant remains independently fenced.
+
+Native `post-terminal-plan` outputs an envelope including `plan`,
+`plan_sha256` and host reviews. Transfer only the exact decoded `plan` object
+as a private `post-terminal-renewal-plan.json` to each isolated signing
+workstation; compare the returned plan digest, never hash/rewrite the
+historical source files. After the complete recipe, installation, host
+reviews and exact evidence have been independently approved, publish the
+no-overwrite plan floor through the actual custodian. Do not start the
+30-second witnessed freshness timer while waiting for an external approval.
+Prepare the native witness (exact plan digest, distinct verified fence and
+empty queue receipt hashes, measured installation SHA, current observed UTC
+Unix seconds) and execute the preapproved bounded batch:
+`signroutes post-terminal-renewal-reviewer <original-reviewer-key> <witness.json>`
+writes `post-terminal-renewal-reviewed-witness.json`. Transfer only that
+reviewed witness to the separately controlled fence signer; there
+`signroutes post-terminal-renewal-fence <fence-key> <reviewed-witness.json>`
+writes `post-terminal-renewal-fenced-witness.json`. Transfer that exact signed
+file back to the native ledger operator for `post-terminal-apply --witness`.
+All fresh stock/host observations and the apply must fit the existing
+30-second fence window. Keep original and fence keys separate and local to
+their own authority. After successful native readback publish the exact
+receipt digest as the one-way sealed marker under independently controlled
+root custody; do not start new writer on an unsealed receipt. If the
+required independent authorities cannot complete the prepared bounded batch,
+hold and obtain fresh evidence rather than bypassing time checks.
+
+The explicit post-terminal private evidence limit is 4 MiB including JSON
+framing; legacy gateway RPC and unrelated private evidence limits stay 1 MiB.
+The larger bounded input is for the duplicated historical/current audit
+prefix and actual complete role census, not for arbitrary unbounded data.
+
+The approved native post-terminal renewal mode must produce an exact plan,
+reviewed original offline WAL proof and canonical role/certificate/config
+mapping, and verify both independent fence and original gateway-review
+authority. The witness must bind the exact former terminal successor and
+lock release, audit prefix, paused state, zero-work history, unchanged
+scope and reviewed new generation. Publish original independently controlled
+root-only no-overwrite plan/host approval records; install only the reviewed
+successor credentials/configs after the fence. Never overwrite a historical
+sealed receipt, update the original authority/pause claims in place, restart
+the old writer or proceed without the valid fresh proof. Respect the
+native host commissioning one-shot successor and independent stock-seal
+generation gates. Use the approved mode's exact host readback and live
+read-only, disabled-pair observations; no work/enable routes. If a mutation
+result is lost, inspect native readback before any retry.
+
+Verify the committed original-to-new authority and certificate-generation
+mapping, unchanged ledger identity, retained original audit/receipt chain,
+the new effective activation, exact native paused proof and independent seal. B supervisor must read and validate the real root-owned
+fixed native records: /etc/garm-tier1-fence-ed25519, the no-overwrite
+/etc/garm-tier1-renewal-<lineage> plan floor and
+/etc/garm-tier1-sealed-<lineage> exact receipt. A portable signed receipt is not
+proof of native commit without those records.
+
+The physical ingress process is on the physical host, not in the B VM
+supervisor namespace. Do not try to inspect its PID from B or copy the B
+private administration directory to the physical host. The physical
+read-only inspector receives only the necessary verified public proof and
+exact historical/current config references; a fresh actual physical process,
+TLS and route observation is signed by the already independently enrolled
+original reviewer, distinct from the native fence key. B independently
+checks the exact signed report and bounded freshness against its own
+native applied receipt, fresh measured B process generation and route
+identity. No unsigned cross-host metadata can authorize continuation.
+
+No network listener for ordinary job admission, pool enable or grant resume
+is authorized. The restarted successor and all current role endpoints must
+fail closed against stale keys/pins; independent fresh new-generation proof
+and stock/route readback must precede any later separately approved live
+pilot. Missing role proof, unsupported trust-chain shapes, unavailable
+independent custody or missing retained predecessor keep the recovery held.
+Source and fixtures alone are not installed qualification.
+
+## Prevent repeated expiry
+
+Before a bounded commissioning stage, compute the earliest expiry of every
+retained and renewed leaf and issuer, including the stock anchor and any
+approved-held transport about to become active. Require it to outlast the
+entire independently approved operation, expected review/signature/recovery
+window and explicit contingency margin; do not choose a certificate lifetime
+equal to the two-hour daemon runtime. If coverage is incomplete, earliest
+expiry insufficient, or the validity evidence is stale, hold before starting
+the timer.
+
+Use the native signed certificate-health inventory and isolated expiry timer
+from the [existing guide](dormant-dir-renewal.md#optional-signed-certificate-coverage).
+A daily warning is insufficient as the only safeguard for short-lived pilot
+certificates: check before every stage and schedule planned renewal well ahead
+of expiry (for example, at least 24 hours for a multi-day pilot). The signed
+inventory's complete role set, issuer set and freshness must be independently
+reviewed. The monitor observes and warns only; automatic issuance or pin
+changes remain out of scope.
+
+Production requires a separate durable rotation design for used/live hosts,
+including bounded predecessor overlap, verified handover and revocation,
+trust-store rollovers, recovery without current mTLS, and automatic
+operator-visible warnings. This narrow never-used, pre-enable recovery is not
+that design and must never be used to claim production readiness.
