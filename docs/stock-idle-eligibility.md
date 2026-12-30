@@ -123,3 +123,11 @@ requires its existing commission seal and every other identity and custody
 check. Only withdrawal tolerates the low headroom. The inventory hold
 continues until a fresh post-barrier observation succeeds. Suspended
 approvals block new preparation work and permit confirmed cleanup.
+
+## Diagnose one waiting job
+
+Open the repository queue in descending known wait order and select the oldest job. A stock decision now records registered idle, busy and creating counts separately from prepared storage and planner-available idle. Older records lack these counts. An exact idle match is a planner correlation only. Workflow permission and commissioned route come first, followed by scope status, complete supply and the job match. A route can be a cold fit even with no idle runner.
+
+For each candidate, compare one requested job against the preceding minute of stock decisions for the same policy, pool, host, group and profile. A shortfall persisting for 15 seconds with observations at most 30 seconds apart is sustained. A stale match or missing observation cannot clear a warning. A fresh match can. Gaps interrupt continuity. This is a bounded diagnosis, with no persisted alarm or inferred recovery outside the window.
+
+At d10bb61 the idle count in the archive described planner availability. In the synthetic scope fixture a visible registration can have zero planner availability, while another lane has zero idle and a cold fit. The supply window fixture contrasts a stale match and a data gap with fresh recovery. Verification and installed behavior remain pending. Stock minimum idle on workflow-bound pools stays zero.

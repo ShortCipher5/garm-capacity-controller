@@ -140,6 +140,9 @@ type Candidate struct {
 	Reasons        []string   `json:"reasons,omitempty"`
 	Capacity       *Resources `json:"capacity,omitempty"`
 	Reserved       *Resources `json:"reserved,omitempty"`
+	RegisteredIdle *int64     `json:"registered_idle,omitempty"`
+	Busy           *int64     `json:"busy,omitempty"`
+	Creating       *int64     `json:"creating,omitempty"`
 	Prepared       *int64     `json:"prepared,omitempty"`
 	Idle           *int64     `json:"idle,omitempty"`
 	Assignments    []string   `json:"assignments,omitempty"`
@@ -198,7 +201,7 @@ func (d *Decision) valid() bool {
 	seen := map[[3]string]bool{}
 	for _, c := range d.Candidates {
 		key := [3]string{c.Server, c.Pool, c.Profile}
-		if !validText(c.Group) || !c.Requested.valid() || seen[key] || c.Server == "" || c.Pool == "" || !validText(c.Server) || !validText(c.Pool) || !validText(c.Profile) || !validList(c.Reasons) || !validList(c.Assignments) || !c.Capacity.valid() || !c.Reserved.valid() || !validCounts(c.Prepared, c.Idle, c.Rank) || c.Rank != nil && *c.Rank == 0 {
+		if !validText(c.Group) || !c.Requested.valid() || seen[key] || c.Server == "" || c.Pool == "" || !validText(c.Server) || !validText(c.Pool) || !validText(c.Profile) || !validList(c.Reasons) || !validList(c.Assignments) || !c.Capacity.valid() || !c.Reserved.valid() || !validCounts(c.Prepared, c.Idle, c.Rank, c.RegisteredIdle, c.Busy, c.Creating) || c.Rank != nil && *c.Rank == 0 {
 			return false
 		}
 		seen[key] = true

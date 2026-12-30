@@ -41,6 +41,10 @@ func (r LaneReview) Events(view tier1writer.PlanningStateResponse, obs garmapi.D
 	var out []observations.Event
 	used := map[string]capacitybroker.Resources{}
 	assignments := map[string][]string{}
+	supply := map[string]garmapi.RunnerSupply{}
+	for _, row := range obs.Supply {
+		supply[row.PoolID] = row
+	}
 	prepared := map[string]int64{}
 	for _, p := range view.State.DirPreparations {
 		if p.State == "prepared" {
@@ -120,6 +124,9 @@ func (r LaneReview) Events(view tier1writer.PlanningStateResponse, obs garmapi.D
 			}
 			p := r.Snapshot.Pools[pool]
 			c := observations.Candidate{Group: route.Group, Requested: recordedSize(p.Size), Server: route.Host, Pool: pool, Profile: p.SizeProfile, Capacity: recordedSize(r.Snapshot.Hosts[route.Host].Budget), Reserved: recordedSize(used[route.Host]), Assignments: assignments[route.Host]}
+			if row, ok := supply[pool]; ok {
+				c.RegisteredIdle, c.Busy, c.Creating = &row.Idle, &row.Busy, &row.Creating
+			}
 			if view.PreparationPools[pool] == route.Host {
 				n := prepared[pool]
 				c.Prepared = &n
