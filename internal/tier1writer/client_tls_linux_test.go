@@ -226,7 +226,7 @@ func TestManagedWriterRelayTLSIdentity(t *testing.T) {
 	untrusted.RootCAs = newWriterTestPKI(t).roots
 	for _, bad := range []struct {
 		config ClientConfig
-		role *tls.Config
+		role   *tls.Config
 	}{{wrongName, gatewayTLS}, {wrongLeaf, gatewayTLS}, {direct, gatewayTLS}, {cfg, untrusted}} {
 		if err := status(bad.config, bad.role); !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("unverified TLS relay reached HTTP or gave unexpected error: %v", err)

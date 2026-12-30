@@ -98,10 +98,9 @@ func (h *Handler) serveProfiles(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// profileReadAuthenticated accepts the read credential or, when management is
-// enabled, the strictly stronger write credential.
+// Profile reads use the listener read credential, as specified in the operator API.
 func (h *Handler) profileReadAuthenticated(r *http.Request) bool {
-	return adminAuthenticated(r, h.tokenHash) || (h.management && adminAuthenticated(r, h.writeHash))
+	return adminAuthenticated(r, h.tokenHash)
 }
 
 func (h *Handler) profileWriteAuthenticated(w http.ResponseWriter, r *http.Request) bool {
