@@ -60,7 +60,7 @@ func TestSupplyWindowsNeedFreshRecovery(t *testing.T) {
 		t.Fatalf("older match overrode current evidence: %+v", s)
 	}
 	events = append(events, event(delay, 1))
-	if s := describe(match); s.Matched != 0 || s.Window != "Data gap" {
+	if s := describe(match); s.Matched != 0 || s.Window != "Sustained provisioning delay · data gap, refresh required" {
 		t.Fatalf("%+v", s)
 	}
 }
