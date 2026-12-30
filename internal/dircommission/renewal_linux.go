@@ -28,7 +28,7 @@ func (r HostCommissionRenewal) review(reboot bool) string {
 	}
 	roles := map[string]int{r.WriterLeaf: 4}
 	for _, c := range []InitialHostCommission{r.Previous, r.Next} {
-		if !c.Scope.Valid() || !digest(c.ServerSPKI) || c.BootID == "" {
+		if !c.Scope.Valid() || !digest(c.ServerSPKI) || c.ServerSPKI == c.Scope.NativeServerKey || !uuid(c.BootID) {
 			return ""
 		}
 		for i, leaf := range []string{c.Scope.BirthClientLeaf, c.Scope.OwnerClientLeaf, c.Scope.OwnerServerLeaf, c.ObserverLeaf} {
@@ -41,7 +41,12 @@ func (r HostCommissionRenewal) review(reboot bool) string {
 	domain := "dir-host-commission-renewal/v1\x00"
 	allowed := r.Previous
 	if reboot {
-		if !uuid(allowed.BootID) || !uuid(r.Next.BootID) || allowed.BootID == r.Next.BootID {
+		// Match the paired writer's reboot requirement even when a host
+		// independently validates the review before ledger application.
+		if allowed.BootID == r.Next.BootID || allowed.ObserverLeaf == r.Next.ObserverLeaf ||
+			allowed.Scope.BirthClientLeaf == r.Next.Scope.BirthClientLeaf ||
+			allowed.Scope.OwnerClientLeaf == r.Next.Scope.OwnerClientLeaf ||
+			allowed.Scope.OwnerServerLeaf == r.Next.Scope.OwnerServerLeaf {
 			return ""
 		}
 		domain = "dir-host-commission-reboot/v1\x00"
