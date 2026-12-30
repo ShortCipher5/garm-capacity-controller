@@ -119,3 +119,27 @@ test("standalone monitor declines an active writer evaluator even if the report 
  assert.throws(()=>checkEvaluator({},"writer"),/active writer/);
  assert.doesNotThrow(()=>checkEvaluator({}));
 });
+
+test("producer freshness can be shorter than the overview and disk validity windows",()=>{
+  const now=Date.now(), at=new Date(now).toISOString();
+  const host={id:"one",observed_at:at,observation_fresh:true,last_observed_healthy:true,
+    backend_binding_status:"bound_observation",budget:{runners:1},allocated:{runners:0},
+    runner_disk_health:[{storage_pool:"fixture",state:"current",
+      observed_at:new Date(now-31000).toISOString(),expires_at:new Date(now+30000).toISOString(),
+      total_inodes:"100",available_inodes:"95",total_bytes:"100",available_bytes:"95"}]};
+  const data={mode:"experimental-ledger",observed_at:at,global:host,states:{},hosts:[host]};
+  function read(observed_unix_ms){
+    const samples=new Map([["one",{observed_unix_ms,cpu_nonidle_bp:100}]]);
+    const facts=evaluate(data,null,samples,rules({staleSeconds:30}),now);
+    return rule=>facts.find(f=>f.rule===rule).value;
+  }
+  const late=read(now-31000);
+  assert.equal(late("CPU"),null);
+  assert.equal(late("Bytes"),null);
+  assert.equal(late("storage feed"),true);
+  assert.equal(late("OS feed"),true);
+  host.runner_disk_health[0].observed_at=at;
+  const fresh=read(now);
+  assert.equal(fresh("CPU"),false);
+  assert.equal(fresh("Bytes"),false);
+});

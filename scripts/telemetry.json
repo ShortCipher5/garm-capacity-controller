@@ -1,0 +1,96 @@
+{
+  "revision": 1,
+  "gap": 4,
+  "rules": [
+    {
+      "threshold": 80,
+      "duration": 0
+    },
+    {
+      "threshold": 80,
+      "duration": 2
+    }
+  ],
+  "incidents": [
+    [
+      10,
+      24
+    ],
+    [
+      30,
+      40
+    ]
+  ],
+  "events": [
+    {
+      "role": "observer",
+      "id": 0,
+      "at": 1,
+      "value": 91,
+      "ingested": 1
+    },
+    {
+      "role": "observer",
+      "id": 1,
+      "at": 2,
+      "value": 0,
+      "ingested": 2
+    },
+    {
+      "role": "observer",
+      "id": 2,
+      "at": 10,
+      "value": 83,
+      "ingested": 10
+    },
+    {
+      "role": "observer",
+      "id": 3,
+      "at": 12,
+      "value": 90,
+      "ingested": 12
+    },
+    {
+      "role": "observer",
+      "id": 4,
+      "at": 13,
+      "value": 1,
+      "ingested": 20
+    },
+    {
+      "role": "observer",
+      "id": 5,
+      "at": 21,
+      "value": 0,
+      "ingested": 21
+    },
+    {
+      "role": "observer",
+      "id": 6,
+      "at": 22,
+      "value": 89,
+      "ingested": 22
+    },
+    {
+      "role": "observer",
+      "id": 7,
+      "at": 23,
+      "value": 0,
+      "ingested": 23
+    },
+    {
+      "role": "observer",
+      "id": 8,
+      "at": 31,
+      "value": 82,
+      "ingested": 31
+    },
+    {
+      "role": "observer",
+      "id": 9,
+      "at": 33,
+      "value": 85,
+      "ingested": 33
+    }
+  ]
+}
