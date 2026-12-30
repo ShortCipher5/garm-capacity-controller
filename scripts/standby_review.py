@@ -119,7 +119,9 @@ def simulate(f, jobs, schedule, targets, slots):
     # preparing, waiting for transfer, executing or in synthetic cleanup.
     state = [None] * slots
     waits, queue = defaultdict(list), []
-    hits = rejected = wasted = idle = attempts = 0
+    hits = rejected = wasted = attempts = 0
+    occupancy = Counter(dict.fromkeys(("free", "preparing", "prepared", "starting",
+                                       "busy", "cleanup"), 0))
     units = f["size"]
     lead, boot, ttl = f["lead"], f["boot"], f["ttl"]
     arrivals = defaultdict(list)
@@ -133,7 +135,7 @@ def simulate(f, jobs, schedule, targets, slots):
             if owner and (minute >= end or not enabled):
                 wasted += 1
                 # Only hypothetical slots have a fixed cleanup duration.
-                state[i] = ("", 0, minute + f["cleanup"])
+                state[i] = ("", minute, minute + f["cleanup"])
             elif not owner and minute >= end:
                 state[i] = None
         queue.extend(arrivals[minute])
@@ -151,7 +153,7 @@ def simulate(f, jobs, schedule, targets, slots):
                 waiting.append((at, team, duration))
                 continue
             waits[team].append(start-at)
-            state[slot] = ("", 0, start+duration+f["cleanup"])
+            state[slot] = ("", start, start+duration+f["cleanup"])
         queue = waiting
         if enabled and not queue:
             for owner in targets:
@@ -162,9 +164,24 @@ def simulate(f, jobs, schedule, targets, slots):
                     rejected += 1
                     continue
                 state[state.index(None)] = (owner, minute+lead, minute+lead+ttl)
-        idle += sum(1 for x in state if x and x[0] and x[1] <= minute)
+        for item in state:
+            if item is None:
+                occupancy["free"] += 1
+                continue
+            owner, ready, end = item
+            if owner:
+                occupancy["preparing" if minute < ready else "prepared"] += 1
+            elif minute < ready:
+                occupancy["starting"] += 1
+            elif minute < end - f["cleanup"]:
+                occupancy["busy"] += 1
+            else:
+                occupancy["cleanup"] += 1
+    idle = occupancy["prepared"]
     all_waits = [n for values in waits.values() for n in values]
     return dict(arrivals=len(jobs), modeled_starts=len(all_waits), waiting=len(queue),
+                slot_minutes=occupancy, registered_minutes=occupancy["busy"],
+                eligible_registered_idle_minutes=0,
                 p95_wait=tail(all_waits), p95_by_team={team: tail(waits[team]) for team in f["teams"]},
                 waiting_by_team=Counter(team for _, team, _ in queue),
                 total_queue=sum(all_waits), hits=hits, unused_returns=wasted,
