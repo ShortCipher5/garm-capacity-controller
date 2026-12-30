@@ -72,16 +72,16 @@ prepare an exact **create request only**, export the original root-daemon
 container inspect into a private file, then render from the observed complete
 Config and HostConfig rather than reconstructing flags:
 
-    jq --arg candidate '<sha256:approved-image-id>'       '.[0] | .Config + {Image:$candidate,HostConfig:.HostConfig}'       original-gateway-inspect.json > candidate-create.json
+    jq --arg candidate '<sha256:approved-image-id>'       '.[0] | (.Config | del(.Hostname)) + {Image:$candidate,HostConfig:.HostConfig}'       original-gateway-inspect.json > candidate-create.json
 
-This preserves the explicit old Config.Hostname, inherited labels, arguments,
+Docker rejects explicit hostname in `container:<id>` networking; omit only Hostname. The dormant Docker-generated hostname must equal the new candidate ID’s first 12 characters; on start Docker must inherit the exact original stock hostname and domainname. This preserves domainname, inherited labels, arguments,
 environment, user, working directory and all HostConfig limits, namespace
 mode and bind paths. Review both JSONs including no auto-restart, no auto-
 remove, original read-only config mount, and no published ports. Submit the
 create request only through the independently authorized root-owned daemon
 using its local Unix socket and a distinct name (no start). Re-inspect the
 created candidate; the supervisor will compare complete Config/HostConfig
-other than Image and reject mismatches. Never fabricate an inspect response
+other than Image and the precisely validated generated-to-inherited hostname transition, and reject all other mismatches. The full-definition signature commits to the exact dormant hostname and verifies the exact inherited hostname after start. Never fabricate an inspect response
 or remove a retained original. Names need not be reused.
 
 ## One-shot authorization

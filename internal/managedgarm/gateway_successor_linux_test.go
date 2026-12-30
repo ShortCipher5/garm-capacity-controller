@@ -122,6 +122,113 @@ func TestGatewaySuccessorPausedWriterAndIndependentSignature(t *testing.T) {
 		t.Fatal("unbound writer accepted")
 	}
 }
+func TestSharedGatewaySuccessorDockerHostnameTransition(t *testing.T) {
+	stockID, candidateID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	makeDefinition := func(hostname, image string) successorFullDefinition {
+		host, _ := json.Marshal(hostname)
+		img, _ := json.Marshal(image)
+		mode, _ := json.Marshal("container:" + stockID)
+		return successorFullDefinition{
+			Config:     map[string]json.RawMessage{"Image": img, "Hostname": host, "Domainname": json.RawMessage(`"example.test"`), "Env": json.RawMessage(`["PATH=/bin"]`), "User": json.RawMessage(`"65532:65532"`)},
+			HostConfig: map[string]json.RawMessage{"NetworkMode": mode, "RestartPolicy": json.RawMessage(`{"Name":"no","MaximumRetryCount":0}`), "AutoRemove": json.RawMessage(`false`), "Binds": json.RawMessage(`["/old:/config:ro"]`)},
+		}
+	}
+	candidate := container{ID: candidateID}
+	candidate.State.Status, candidate.State.StartedAt = "created", "0001-01-01T00:00:00Z"
+	old, next, stock := makeDefinition("stock-host", "old"), makeDefinition(candidateID[:12], "new"), makeDefinition("stock-host", "stock")
+	want, err := checkedSharedGatewayDefinitions(old, next, stock, stockID, candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(successorFullDefinition{Config: map[string]json.RawMessage{"Hostname": next.Config["Hostname"], "Domainname": next.Config["Domainname"], "Env": next.Config["Env"], "User": next.Config["User"]}, HostConfig: next.HostConfig})
+	if want != hashBytes(raw) {
+		t.Fatal("signed hash is not the actual dormant definition")
+	}
+	running := candidate
+	running.State.Status, running.State.StartedAt, running.State.Running, running.State.Pid = "running", "2026-12-30T01:00:00Z", true, 1234
+	got, err := checkedSharedGatewayDefinitions(old, makeDefinition("stock-host", "new"), stock, stockID, running)
+	if err != nil || got != want {
+		t.Fatal("exact inherited hostname not stable", err)
+	}
+	for _, name := range []string{"arbitrary", "stock-host", "missing", "wrong-network", "wrong-stock", "domain", "env", "user", "mount", "privileged", "already-started", "wrong-phase", "paused", "running-own", "running-domain", "running-env"} {
+		t.Run(name, func(t *testing.T) {
+			a, b, c := makeDefinition("stock-host", "old"), makeDefinition(candidateID[:12], "new"), makeDefinition("stock-host", "stock")
+			row := candidate
+			switch name {
+			case "arbitrary":
+				b.Config["Hostname"] = json.RawMessage(`"other"`)
+			case "stock-host":
+				b.Config["Hostname"] = json.RawMessage(`"stock-host"`)
+			case "missing":
+				delete(b.Config, "Hostname")
+			case "wrong-network":
+				a.HostConfig["NetworkMode"], b.HostConfig["NetworkMode"] = json.RawMessage(`"container:wrong"`), json.RawMessage(`"container:wrong"`)
+			case "wrong-stock":
+				c.Config["Hostname"] = json.RawMessage(`"other"`)
+			case "domain":
+				b.Config["Domainname"] = json.RawMessage(`"other"`)
+			case "env":
+				b.Config["Env"] = json.RawMessage(`["LD_PRELOAD=x"]`)
+			case "user":
+				b.Config["User"] = json.RawMessage(`"0"`)
+			case "mount":
+				b.HostConfig["Binds"] = json.RawMessage(`["/:/host"]`)
+			case "privileged":
+				b.HostConfig["Privileged"] = json.RawMessage(`true`)
+			case "already-started":
+				row.State.StartedAt = "2026-12-30T01:00:00Z"
+			case "wrong-phase":
+				row.State.Status = "exited"
+			case "paused":
+				row.State.Paused = true
+			case "running-own":
+				row = running
+			case "running-domain":
+				row = running
+				b = makeDefinition("stock-host", "new")
+				b.Config["Domainname"] = json.RawMessage(`""`)
+			case "running-env":
+				row = running
+				b = makeDefinition("stock-host", "new")
+				b.Config["Env"] = json.RawMessage(`["LD_PRELOAD=x"]`)
+			}
+			if _, err := checkedSharedGatewayDefinitions(a, b, c, stockID, row); err == nil {
+				t.Fatal("invalid candidate accepted")
+			}
+		})
+	}
+}
+
+func TestGatewayCandidateRawStateRequiresPristineCreate(t *testing.T) {
+	c := container{}
+	c.State.Status, c.State.StartedAt = "created", "0001-01-01T00:00:00Z"
+	zero, one := 0, 1
+	valid := json.RawMessage(`{"Error":"","ExitCode":0,"FinishedAt":"0001-01-01T00:00:00Z"}`)
+	if checkGatewayCandidateRawState(valid, &zero, c) != nil {
+		t.Fatal("pristine created rejected")
+	}
+	for _, state := range []string{`{}`, `{"Error":"","ExitCode":0}`, `{"Error":"","FinishedAt":"0001-01-01T00:00:00Z"}`, `{"ExitCode":0,"FinishedAt":"0001-01-01T00:00:00Z"}`, `{"Error":"failed start","ExitCode":0,"FinishedAt":"0001-01-01T00:00:00Z"}`, `{"Error":"","ExitCode":128,"FinishedAt":"0001-01-01T00:00:00Z"}`, `{"Error":"","ExitCode":0,"FinishedAt":"2026-12-30T01:00:00Z"}`} {
+		if checkGatewayCandidateRawState(json.RawMessage(state), &zero, c) == nil {
+			t.Fatal("invalid raw state accepted", state)
+		}
+	}
+	for _, count := range []*int{nil, &one} {
+		if checkGatewayCandidateRawState(valid, count, c) == nil {
+			t.Fatal("missing or nonzero restart count accepted")
+		}
+	}
+	c.State.Running, c.State.Status, c.State.StartedAt = true, "running", "2026-12-30T01:00:00.123456789Z"
+	if checkGatewayCandidateRawState(valid, &zero, c) != nil {
+		t.Fatal("valid running state rejected")
+	}
+	for _, at := range []string{"", "invalid", "0001-01-01T00:00:00Z"} {
+		c.State.StartedAt = at
+		if checkGatewayCandidateRawState(valid, &zero, c) == nil {
+			t.Fatal("invalid running timestamp accepted", at)
+		}
+	}
+}
+
 func TestGatewaySuccessorDefinitionsAndOneShotEffects(t *testing.T) {
 	for _, mode := range []string{"exact", "mount", "restart", "remove", "privileged", "env"} {
 		mk := func(image string) successorFullDefinition {
