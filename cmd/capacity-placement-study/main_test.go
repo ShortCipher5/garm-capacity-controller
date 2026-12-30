@@ -71,7 +71,7 @@ func TestEnumerateSmallFleets(t *testing.T) {
 					b := capacitybroker.Host{Budget: R{4, 4, 4, 2}, AcceptNew: true, HeavyCPU: 2, HeavyMax: int64(mask & 2)}
 					f := capacitybroker.PlacementStudy{Revision: "enum", Global: R{8, 8, 8, 4}, Pool: R{8, 8, 8, 4},
 						Hosts: []capacitybroker.StudyHost{{ID: "a", Host: a}, {ID: "b", Host: b}},
-						Held: []capacitybroker.StudyCharge{{Host: "b", Size: R{2, 2, 2, 1}}}, Jobs: []capacitybroker.StudyJob{j}, Probe: probe}
+						Held:  []capacitybroker.StudyCharge{{Host: "b", Size: R{2, 2, 2, 1}}}, Jobs: []capacitybroker.StudyJob{j}, Probe: probe}
 					var want []string
 					if mask&1 != 0 && cpu >= 2 && ram >= 2 && disk >= 2 {
 						want = append(want, "a")
