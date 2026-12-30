@@ -27,6 +27,17 @@ func checkPilotWriter(raw []byte, o enrolledObservation, now time.Time) (pilotAp
 	// Require the complete canonical exporter shape, including explicit zeros.
 	canonical, err := json.Marshal(w)
 	st := w.Status
+	first, last, validRestart := restartReviewTimes(o, now)
+	if !validRestart {
+		return pilotApproval{}, ErrBoundary
+	}
+	if o.GatewaySuccessorRestartFromSHA256 != "" {
+		if w.Prospective == nil || w.Prospective.GatewaySuccessorExclusionRelease == nil ||
+			w.Prospective.GatewaySuccessorExclusionRelease.ReleasedAt.After(first) ||
+			w.ObservedAt.Before(last) || w.Prospective.ObservedAt.Before(last) {
+			return pilotApproval{}, ErrBoundary
+		}
+	}
 	if err != nil || !bytes.Equal(canonical, compact.Bytes()) || !digest.MatchString(o.PlanSHA256) || !digest.MatchString(o.LineageID) || st.LineageID != o.LineageID || w.ObservedAt.After(now) || now.Sub(w.ObservedAt) > 15*time.Minute || st.PendingOperationCount != 0 || st.UnresolvedCreateCount != 0 || st.UnresolvedDispatchCount != 0 || st.UnresolvedRetirementCount != 0 || st.HeldChargeCount != 0 || st.ActiveGrantCount != 0 || st.HandoverPending || st.Fenced || st.PendingHandover != nil {
 		return pilotApproval{}, ErrBoundary
 	}
@@ -77,7 +88,7 @@ func enrolledWriterExclusionAllowed(raw []byte, o enrolledObservation) bool {
 		return false
 	}
 	if w.Prospective == nil || len(w.Prospective.GatewaySuccessorExclusionHistory) == 0 {
-		return true
+		return o.GatewaySuccessorRestartFromSHA256 == ""
 	}
 	r := w.Prospective.GatewaySuccessorExclusionRelease
 	return r != nil && r.Outcome == "completed" && o.GatewaySuccessorSHA256 != "" && r.ReceiptSHA256 == o.GatewaySuccessorSHA256
@@ -91,7 +102,7 @@ func SignEnrolledReview(key ed25519.PrivateKey, report, writer []byte, evidence 
 		return nil, nil, ErrBoundary
 	}
 	approval, err := checkPilotWriter(writer, o, time.Now().UTC())
-	if err != nil || !enrolledWriterExclusionAllowed(writer, o) {
+	if err != nil || !enrolledWriterExclusionAllowed(writer, o) || !restartRouteEvidenceAfterStart(o, evidence, time.Now().UTC()) {
 		return nil, nil, ErrBoundary
 	}
 	route, _ := json.Marshal(map[string]any{"generation": o.Generation, "initial_review_sha256": o.Initial})
@@ -168,6 +179,11 @@ func enrolledApproval(f *bootstrapFiles, o enrolledObservation) (string, time.Ti
 		oldWriter, _, e := providerFile(f.root, successorPrefix+"writer.json", 1<<20, f.uid, false)
 		newWriter, _, ne := providerFile(f.root, o.reviewPrefix()+"writer.json", 1<<20, f.uid, false)
 		if e != nil || ne != nil || hashBytes(oldWriter) != prior.WriterSHA256 || hashBytes(newWriter) != current.Pilot.WriterSHA256 || !prospectiveAuditExtends(oldWriter, newWriter) {
+			return "", time.Time{}, ErrBoundary
+		}
+		if o.GatewaySuccessorRestartFromSHA256 != "" &&
+			(prior.Exclusion == nil || o.GatewaySuccessorRestartFromSHA256 != receipt.Generation.PassthroughGeneration ||
+				!freshGatewaySuccessorRestart(receipt.Generation, o.Generation)) {
 			return "", time.Time{}, ErrBoundary
 		}
 		if prior.Exclusion != nil {
