@@ -62,7 +62,17 @@ type investmentBook struct {
 	Site     string             `json:"site"`
 	Reports  []investmentReport `json:"reports"`
 }
+// Every scenario replays the same population. LowerBounds is a subset
+// of Modeled. Omission reasons are disjoint and contain no identities.
+type replayPopulation struct {
+	Considered  int            `json:"considered"`
+	Modeled     int            `json:"modeled"`
+	LowerBounds int            `json:"lower_bounds"`
+	Omitted     map[string]int `json:"omitted"`
+}
+
 type investmentReport struct {
+	Population       *replayPopulation  `json:"population,omitempty"`
 	Ledger           string             `json:"ledger,omitempty"`
 	At               time.Time          `json:"at"`
 	Feed             time.Time          `json:"feed,omitzero"`
@@ -80,6 +90,7 @@ type investmentReport struct {
 	Decision         string             `json:"decision"`
 }
 type investmentResult struct {
+	Population   *replayPopulation `json:"population,omitempty"`
 	Name         string           `json:"name"`
 	Monthly      *int64           `json:"monthly_cents,omitempty"`
 	High         *int64           `json:"plus_20_percent_cents,omitempty"`
@@ -225,7 +236,16 @@ func canModelSmaller(j ciRecordedJob, current, target admission.Resources) bool 
 	return true
 }
 func (h *Handler) investmentJobs(ctx context.Context, r *investmentReport, v admission.ForecastLedger, f reportTiming) []replayWork {
-	seen := map[attemptID]bool{}
+	population := &replayPopulation{Omitted: map[string]int{}}
+	r.Population = population
+	omit := func(reason string) {
+		population.Omitted[reason]++
+		r.Missing++
+	}
+	counts := map[attemptID]int{}
+	for _, j := range f.Recorded.Jobs {
+		counts[recordedID(j)]++
+	}
 	days, late := map[string]bool{}, map[string]bool{}
 	var jobs []replayWork
 	for _, a := range f.View.Attempts {
@@ -246,22 +266,30 @@ func (h *Handler) investmentJobs(ctx context.Context, r *investmentReport, v adm
 		if !start.IsZero() && start.Before(v.At.Add(-7*24*time.Hour)) {
 			continue
 		}
-		if seen[key] || start.IsZero() || !end.After(start) || released.Before(end) || released.After(v.At) || reserved.IsZero() || reserved.After(start) || j.Conclusion == "" {
-			r.Missing++
+		population.Considered++
+		switch {
+		case counts[key] > 1:
+			omit("duplicate_identity")
+			continue
+		case start.IsZero() || !end.After(start) || j.Conclusion == "":
+			omit("execution")
+			continue
+		case reserved.IsZero() || reserved.After(start):
+			omit("reservation")
+			continue
+		case released.Before(end) || released.After(v.At):
+			omit("retirement")
 			continue
 		}
-		seen[key] = true
 		if r.Cost != nil && !r.Cost.add(r.Inputs, v, j, end.Sub(start)) {
 			r.Cost = nil
 		}
-		if queued.IsZero() {
+		lowerBound := queued.IsZero()
+		if lowerBound {
 			queued = j.Timeline["first_queued_observed_at"]
-			if !queued.IsZero() {
-				r.Missing++
-			}
 		}
 		if queued.IsZero() || queued.After(reserved) || queued.Before(v.At.Add(-7*24*time.Hour)) {
-			r.Missing++
+			omit("arrival")
 			continue
 		}
 		x := replayWork{Key: key, Arrival: queued, Setup: start.Sub(reserved), Runtime: end.Sub(start), Retire: released.Sub(end), Host: j.Server, Profile: j.Profile}
@@ -272,7 +300,7 @@ func (h *Handler) investmentJobs(ctx context.Context, r *investmentReport, v adm
 			}
 		}
 		if x.Pool == "" || h.forecastRoute == nil {
-			r.Missing++
+			omit("profile_or_route")
 			continue
 		}
 		for _, sc := range v.Scopes.Scopes {
@@ -288,6 +316,11 @@ func (h *Handler) investmentJobs(ctx context.Context, r *investmentReport, v adm
 			}
 		}
 		if len(x.Routes) == 0 {
+			omit("no_eligible_route")
+			continue
+		}
+		if lowerBound {
+			population.LowerBounds++
 			r.Missing++
 		}
 		day := queued.UTC().Format(time.DateOnly)
@@ -304,6 +337,10 @@ func (h *Handler) investmentJobs(ctx context.Context, r *investmentReport, v adm
 		return jobs[i].Arrival.Before(jobs[j].Arrival)
 	})
 	r.Jobs, r.Days, r.ObservedLateDays = len(jobs), len(days), len(late)
+	population.Modeled = len(jobs)
+	if r.Missing > 0 {
+		r.Decision = "Defer ranking. Missing or approximate evidence may hide demand on the busiest routes. Costs describe the configured fleet."
+	}
 	r.Demand = investmentDigest(jobs)
 	return jobs
 }
@@ -367,6 +404,10 @@ func duplicateTemplate(v admission.ForecastLedger, source string) (admission.For
 // Replay one fixed trace in arrival order. No estimated release is carried
 // outside this projection. Unresolved real charges remain throughout.
 func replayInvestment(ctx context.Context, v admission.ForecastLedger, c PlanningConfig, jobs []replayWork, name string, outage, slow bool) investmentResult {
+	return traceInvestment(ctx, v, c, jobs, name, outage, slow, nil)
+}
+
+func traceInvestment(ctx context.Context, v admission.ForecastLedger, c PlanningConfig, jobs []replayWork, name string, outage, slow bool, trace projectionTrace) investmentResult {
 	res := investmentResult{Name: name, Tails: map[string]int64{}}
 	copied := map[string]admission.FleetScopeRow{}
 	if name == "add" {
@@ -447,7 +488,12 @@ func replayInvestment(ctx context.Context, v admission.ForecastLedger, c Plannin
 			}
 			chosen := admission.FleetScopeRow{}
 			for _, sc := range routes {
-				if !down(sc.Host) && v.ForecastConstraint(sc, charges) == "" {
+				if down(sc.Host) {
+					continue
+				}
+				reason := v.ForecastConstraint(sc, charges)
+				trace.block(j.Key, reason)
+				if reason == "" {
 					chosen = sc
 					break
 				}
@@ -471,6 +517,7 @@ func replayInvestment(ctx context.Context, v admission.ForecastLedger, c Plannin
 				}
 				start := now.Add(j.Setup)
 				end := start.Add(runtime + j.Retire)
+				trace.place(j.Key, chosen.PoolID, start.Sub(j.Arrival), end.Sub(j.Arrival))
 				active = append(active, struct {
 					charge admission.OutstandingCharge
 					end    time.Time
@@ -555,6 +602,7 @@ func (h *Handler) investment(ctx context.Context, feed reportTiming, c PlanningC
 		if ctx.Err() != nil {
 			return r, ctx.Err()
 		}
+		x.Population = r.Population
 		x.OutageMisses = o.Late + o.Unserved
 		x.SlowMisses = s.Late + s.Unserved
 		if r.Cost != nil && (name != "add" || c.Extra > 0) {
@@ -567,7 +615,7 @@ func (h *Handler) investment(ctx context.Context, feed reportTiming, c PlanningC
 			}
 			hi, lo := (price*6+4)/5, price*4/5
 			x.Monthly, x.High, x.Low = &price, &hi, &lo
-			if hi <= c.Budget && x.OutageMisses+x.SlowMisses+x.Late+x.Unserved == 0 && price < best && (name != "smaller" || x.Changes > 0) {
+			if len(r.Gaps) == 0 && hi <= c.Budget && x.OutageMisses+x.SlowMisses+x.Late+x.Unserved == 0 && price < best && (name != "smaller" || x.Changes > 0) {
 				best, choice = price, name
 			}
 		}

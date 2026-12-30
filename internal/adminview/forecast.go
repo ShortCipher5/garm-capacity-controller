@@ -319,6 +319,31 @@ func occupancies(v admission.ForecastLedger, feed reportTiming, upper bool) []pr
 // Project only witnessed, comparable workloads. A zero end retains the charge
 // throughout the simulation. Nothing in this model changes an actual lease.
 func simulateQueue(ctx context.Context, v admission.ForecastLedger, feed reportTiming, jobs []predictedJob, upper bool) {
+	traceQueue(ctx, v, feed, jobs, upper, nil)
+}
+
+// Optional in-memory instrumentation for synthetic differential replay.
+// Private attempt keys never enter a report.
+type projectionStep struct {
+	lane, blocked  string
+	start, release time.Duration
+}
+
+type projectionTrace map[attemptID]projectionStep
+
+func (trace projectionTrace) block(key attemptID, reason string) {
+	if trace != nil && reason != "" && trace[key].blocked == "" {
+		trace[key] = projectionStep{blocked: reason}
+	}
+}
+
+func (trace projectionTrace) place(key attemptID, lane string, start, release time.Duration) {
+	if trace != nil {
+		trace[key] = projectionStep{lane, trace[key].blocked, start, release}
+	}
+}
+
+func traceQueue(ctx context.Context, v admission.ForecastLedger, feed reportTiming, jobs []predictedJob, upper bool, trace projectionTrace) {
 	charges := occupancies(v, feed, upper)
 	var now time.Duration
 	done := make([]bool, len(jobs))
@@ -399,6 +424,7 @@ func simulateQueue(ctx context.Context, v admission.ForecastLedger, feed reportT
 				active = append(active, c.charge)
 			}
 			reason := v.ForecastConstraint(p.route, active)
+			trace.block(p.row.Key, reason)
 			if reason == "" {
 				start := now + prep + percentileDuration(p.times.setup, upper)
 				end := start + percentileDuration(p.times.execution, upper) + percentileDuration(p.times.retirement, upper)
@@ -427,6 +453,7 @@ func simulateQueue(ctx context.Context, v admission.ForecastLedger, feed reportT
 				}
 				profile := v.Profiles[p.route.PoolID]
 				charges = append(remaining, projectedCharge{admission.OutstandingCharge{Host: p.route.Host, Pool: p.route.PoolID, Size: profile.Resources}, end})
+				trace.place(p.row.Key, p.route.PoolID, start, end)
 				done[i], placed = true, true
 				break
 			}

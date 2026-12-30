@@ -33,6 +33,9 @@ export function PlanningReport({history,error}){
   <p><strong>{r!==history.at(-1)?"Historical decision · ":""}{r.decision}</strong></p>
   {r.gaps?.map(g=><p key={g}>{g}</p>)}
   <p>{r.jobs} jobs over {r.days} days · {r.observed_late_days} observed days above {c.target_seconds} s · {r.waiting} waiting · {r.missing} evidence gaps · policy {r.policy_revision}</p>
+  {r.population&&<p>All scenarios and stresses use {r.population.modeled} of {r.population.considered} records
+    ({r.population.lower_bounds} modeled from first sightings).
+    {Object.entries(r.population.omitted).map(([why,n])=><span key={why}> · omitted {n} for {why.replaceAll("_"," ")}</span>)}</p>}
   <p>Duplicate {c.duplicate_host} · withdraw {c.withdraw_host} · test maintenance on {c.maintenance_host} · monthly budget {c.budget_cents?money(c.budget_cents):"unavailable"}</p>
   {r.scenarios?.length>0&&<>
    <p>Simulation uses the same arrivals, setup and retirement durations across scenarios. An outage and 20% longer runtimes are separate stresses. Misses include unserved jobs. Costs show ±20% sensitivity.</p>
