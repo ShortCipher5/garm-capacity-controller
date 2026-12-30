@@ -142,6 +142,9 @@ func verifyWriterOnlyGateway(spec Specification, p EnrolledControllerPlan, o enr
 			return ErrBoundary
 		}
 		defer f.root.Close()
+		if verifyReviewedHeldGatewayInstallation(f, p, root, raw) != nil {
+			return ErrBoundary
+		}
 		effective, e := verifyPostTerminalStock(f, p, time.Now().UTC())
 		if e != nil {
 			return ErrBoundary

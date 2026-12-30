@@ -54,6 +54,7 @@ type postTerminalUpstreamEvidence struct {
 	IngressStart                                                                                  uint64
 	IngressExecutableSHA256, PublicListenerIdentity, PrivateListenerIdentity                      string
 	ObservedAt                                                                                    time.Time
+	PublicWebhook                                                                                 *publicWebhookObservation `json:",omitempty"`
 }
 type postTerminalIngressConfig struct {
 	Controller, PublicListen, PublicCertificate, PublicKey, PrivateListen, PrivateCertificate, PrivateKey, PrivateCA, PrivateCAFingerprint, Upstream, StockCertificate, StockFingerprint string
@@ -236,13 +237,17 @@ func InspectPostTerminalUpstreamTrust(ctx context.Context, in PostTerminalUpstre
 	}
 	state := conn.(*tls.Conn).ConnectionState()
 	conn.Close()
+	publicWebhook, e := observePublicWebhook(ctx, r.Plan, cfg, time.Now().UTC())
+	if e != nil {
+		return nil, ErrBoundary
+	}
 	again, pub2, priv2, e := process()
 	initial2, active2, _, expiry2, ce := readConfigs()
 	if e != nil || ce != nil || again != start || pub2 != pub || priv2 != priv || !bytes.Equal(initial, initial2) || !bytes.Equal(active, active2) || !expiry.Equal(expiry2) {
 		return nil, ErrBoundary
 	}
 	observed := time.Now().UTC()
-	out := postTerminalUpstreamEvidence{Version: "managed-post-terminal-upstream-trust/v1", NativeRenewalSHA256: r.Digest(), GatewaySuccessorSHA256: o.GatewaySuccessorSHA256, EnrolledObservationSHA256: stockRenewalDigest(o), Endpoint: endpoint.String(), Generation: o.Generation, PreviousConfigSHA256: pin.PreviousConfigSHA256, InstalledConfigSHA256: hashBytes(active), PreviousConfigPath: in.PreviousConfig, InitialConfigPath: in.InitialConfig, InstalledConfigPath: in.InstalledConfig, InitialConfig: initial, ActiveConfig: active, LeaseExpiresAt: expiry, PreviousLeafSHA256: pin.Previous, CurrentLeafSHA256: pin.Installed, KeySHA256: pin.KeySHA256, LeafDER: state.PeerCertificates[0].Raw, IngressPID: in.IngressPID, IngressStart: start, IngressExecutableSHA256: pin.IngressExecutableSHA256, PublicListenerIdentity: pub, PrivateListenerIdentity: priv, ObservedAt: observed}
+	out := postTerminalUpstreamEvidence{Version: "managed-post-terminal-upstream-trust/v1", NativeRenewalSHA256: r.Digest(), GatewaySuccessorSHA256: o.GatewaySuccessorSHA256, EnrolledObservationSHA256: stockRenewalDigest(o), Endpoint: endpoint.String(), Generation: o.Generation, PreviousConfigSHA256: pin.PreviousConfigSHA256, InstalledConfigSHA256: hashBytes(active), PreviousConfigPath: in.PreviousConfig, InitialConfigPath: in.InitialConfig, InstalledConfigPath: in.InstalledConfig, InitialConfig: initial, ActiveConfig: active, LeaseExpiresAt: expiry, PreviousLeafSHA256: pin.Previous, CurrentLeafSHA256: pin.Installed, KeySHA256: pin.KeySHA256, LeafDER: state.PeerCertificates[0].Raw, IngressPID: in.IngressPID, IngressStart: start, IngressExecutableSHA256: pin.IngressExecutableSHA256, PublicListenerIdentity: pub, PrivateListenerIdentity: priv, ObservedAt: observed, PublicWebhook: publicWebhook}
 	raw, e := json.Marshal(out)
 	if e != nil || !validPostTerminalUpstreamEvidence(raw, o, r, observed) {
 		return nil, ErrBoundary
@@ -273,7 +278,7 @@ func validPostTerminalUpstreamEvidence(raw []byte, o enrolledObservation, r admi
 	if err != nil || json.Compact(&compact, raw) != nil || !bytes.Equal(canonical, compact.Bytes()) {
 		return false
 	}
-	return validPostTerminalUpstreamPin(e, o, r.Plan.PostTerminalTrustPins[0], r.Digest(), r.Applied, now)
+	return validPostTerminalUpstreamPin(e, o, r.Plan.PostTerminalTrustPins[0], r.Digest(), r.Applied, now) && validPhysicalPublicWebhook(e.PublicWebhook, r.Plan, now)
 }
 
 func validPostTerminalUpstreamPin(e postTerminalUpstreamEvidence, o enrolledObservation, pin admission.PostTerminalTrustPin, renewal string, applied, now time.Time) bool {

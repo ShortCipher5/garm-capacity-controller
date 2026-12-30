@@ -173,7 +173,7 @@ type renewalTestLane struct {
 	scope         Tier1BirthScope
 }
 
-func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, path, identity string, prior ProspectivePilotProof, priorStatus Tier1ActiveStatusReport, stockCfg stockidentity.Configuration, lanes []renewalTestLane, reviewer ed25519.PrivateKey, stockBinary string) {
+func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, path, identity string, prior ProspectivePilotProof, priorStatus Tier1ActiveStatusReport, stockCfg stockidentity.Configuration, lanes []renewalTestLane, reviewer ed25519.PrivateKey, stockBinary string, public *publicWebhookFixture) {
 	p.t.Helper()
 	t := p.t
 	// The preceding fixture has a synthetic clock for lock expiry. Actual
@@ -192,6 +192,9 @@ func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, pat
 	p.trust.PreviousConfig = filepath.Join(p.dir, "old-ingress-config.json")
 	p.trust.InstalledConfig = filepath.Join(p.dir, "next-ingress-config.json")
 	doc := map[string]any{"Controller": prior.ControllerID, "PublicListen": "192.0.2.1:443", "PrivateListen": "127.0.0.1:8443", "Upstream": p.trust.Endpoint, "StockCertificate": p.trust.PreviousConfigCertificatePath, "StockFingerprint": evidenceDigest(oldAnchor.Raw), "Pending": true, "ExpiresAt": time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)}
+	if public != nil {
+		doc["PublicCertificate"] = public.chain.SourceCertificatePath
+	}
 	raw, _ := json.Marshal(doc)
 	if e := os.WriteFile(p.trust.PreviousConfig, raw, 0600); e != nil {
 		t.Fatal(e)
@@ -210,6 +213,23 @@ func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, pat
 		req.Certificates = append(req.Certificates, r.cert)
 		req.PostTerminalRoleRoster[name] = r.old
 		req.PostTerminalRoleSources = append(req.PostTerminalRoleSources, PostTerminalRoleSource{Role: name, Kind: "leaf", Source: "fixture", SnapshotAlias: "fixture", ConfigField: "/certificate", ConfigSHA256: evidenceDigest([]byte("config")), CertificatePath: r.cert.Previous, PreviousDER: r.old}, PostTerminalRoleSource{Role: name, Kind: "issuer", Source: "fixture", SnapshotAlias: "fixture", ConfigField: "/ca", ConfigSHA256: evidenceDigest([]byte("config")), CertificatePath: r.cert.PreviousCA, PreviousDER: evidenceDigest(p.ca.Raw)})
+	}
+	if public != nil {
+		input, cert := public.write(t, p.dir)
+		oldConfig, err := os.ReadFile(p.trust.PreviousConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.PostTerminalPublicWebhook = &input
+		req.Certificates = append(req.Certificates, cert)
+		leaf := public.review.RouteLeafSHA256["webhook"]
+		req.PostTerminalRoleRoster[PublicWebhookRenewalRole] = leaf
+		req.PostTerminalRoleSources = append(req.PostTerminalRoleSources, PostTerminalRoleSource{Role: PublicWebhookRenewalRole, Kind: "leaf", Source: input.SourceHost, SnapshotAlias: "external-trust/upstream-stock-ingress", ConfigField: "/PublicCertificate", ConfigSHA256: evidenceDigest(oldConfig), CertificatePath: input.SourceCertificatePath, PreviousDER: leaf})
+		bad := req
+		bad.PostTerminalPublicWebhook = nil
+		if _, err := writer.PlanPostTerminalRenewal(ctx, bad); err == nil {
+			t.Fatal("missing public chain accepted")
+		}
 	}
 	for _, l := range lanes {
 		req.Readers[l.scope.Scope.PoolID] = RenewalInventoryPin{EndpointSHA: evidenceDigest([]byte(l.target.Endpoint)), ServerSPKI: l.target.ServerSPKI}
@@ -230,6 +250,9 @@ func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, pat
 	plan, e := writer.PlanPostTerminalRenewal(ctx, req)
 	if e != nil {
 		t.Fatal("actual plan", e)
+	}
+	if public != nil && plan.PostTerminalPublicWebhookChain == nil {
+		t.Fatal("public chain omitted from native plan")
 	}
 	p.marker("/etc/garm-tier1-renewal-"+prior.LineageID, plan.Digest())
 	w := DIRRenewalWitness{Plan: plan.Digest(), Fence: evidenceDigest([]byte("fenced test only")), Queue: evidenceDigest([]byte("empty test only")), Installed: plan.InstallationSHA, Observed: time.Now().Unix()}

@@ -218,6 +218,9 @@ func (p EnrolledControllerPlan) measure(ctx context.Context, s *Session, f *boot
 		if err != nil {
 			return zero, ErrBoundary
 		}
+		if verifyReviewedHeldGatewayInstallation(f, p, root, gateway) != nil {
+			return zero, ErrBoundary
+		}
 		gatewayDigest = hashBytes(gateway)
 	}
 	pausedDigest, pausedBinding := "", ""

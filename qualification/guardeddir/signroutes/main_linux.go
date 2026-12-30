@@ -20,8 +20,8 @@ import (
 )
 
 func main() {
-	if len(os.Args) != 4 || (os.Args[1] != "initial" && os.Args[1] != "current" && os.Args[1] != "enrolled" && os.Args[1] != "gateway-successor" && os.Args[1] != "gateway-successor-exclusion" && os.Args[1] != "gateway-successor-abort" && os.Args[1] != "gateway-successor-release" && os.Args[1] != "gateway-successor-recovery" && os.Args[1] != "post-terminal-renewal-reviewer" && os.Args[1] != "post-terminal-renewal-fence" && os.Args[1] != "post-terminal-upstream-observer") {
-		fmt.Fprintln(os.Stderr, "usage: signroutes initial|current|enrolled|gateway-successor|gateway-successor-exclusion|gateway-successor-abort|gateway-successor-release|gateway-successor-recovery|post-terminal-renewal-reviewer|post-terminal-renewal-fence|post-terminal-upstream-observer private-key.pem observation.json")
+	if len(os.Args) != 4 || (os.Args[1] != "initial" && os.Args[1] != "current" && os.Args[1] != "enrolled" && os.Args[1] != "gateway-successor" && os.Args[1] != "gateway-successor-exclusion" && os.Args[1] != "gateway-successor-abort" && os.Args[1] != "gateway-successor-release" && os.Args[1] != "gateway-successor-recovery" && os.Args[1] != "post-terminal-renewal-reviewer" && os.Args[1] != "post-terminal-renewal-fence" && os.Args[1] != "post-terminal-upstream-observer" && os.Args[1] != "post-terminal-held-gateway-review") {
+		fmt.Fprintln(os.Stderr, "usage: signroutes initial|current|enrolled|gateway-successor|gateway-successor-exclusion|gateway-successor-abort|gateway-successor-release|gateway-successor-recovery|post-terminal-renewal-reviewer|post-terminal-renewal-fence|post-terminal-upstream-observer|post-terminal-held-gateway-review private-key.pem observation.json")
 		os.Exit(2)
 	}
 	if run(os.Args[1], os.Args[2], os.Args[3]) != nil {
@@ -72,6 +72,50 @@ func run(mode, keyPath, reportPath string) error {
 			return e
 		}
 		return signPostTerminalWitness(mode, key, planRaw, report)
+	}
+	if mode == "post-terminal-held-gateway-review" {
+		proof, e := securefiles.Read("post-terminal-prior-writer.json", admission.PostTerminalProofMaxBytes)
+		if e != nil {
+			return e
+		}
+		var prior admission.ProspectivePilotProof
+		var review admission.PostTerminalHeldGatewayReview
+		if gatewayrpc.DecodePrivateEvidence(bytes.NewReader(proof), &prior, admission.PostTerminalProofMaxBytes) != nil ||
+			gatewayrpc.Decode(bytes.NewReader(report), &review) != nil || review.Signature != "" ||
+			prior.GatewaySuccessorExclusion == nil || hex.EncodeToString(key.Public().(ed25519.PublicKey)) != prior.GatewaySuccessorExclusion.ReviewPublicKey {
+			return managedgarm.ErrBoundary
+		}
+		// An independent reviewer must hold and inspect the exact original
+		// and new files and actual measurement outputs before signing.
+		for name, wanted := range map[string]string{
+			"held-gateway-original-plan.json":        review.HeldPlanSHA256,
+			"held-gateway-prior-review-packet.json":  review.PriorReviewPacketSHA256,
+			"held-gateway-staged-config.json":        review.SuccessorConfigSHA256,
+			"held-gateway-sealed-stock-receipt.json": review.SealedStockReceiptSHA256,
+			"held-gateway-unit-inventory.txt":        review.UnitInventorySHA256,
+			"held-gateway-process-inventory.txt":     review.ProcessInventorySHA256,
+			"held-gateway-socket-inventory.txt":      review.SocketInventorySHA256,
+		} {
+			raw, e := securefiles.Read(name, 1<<20)
+			if e != nil || len(raw) == 0 || fmt.Sprintf("%x", sha256.Sum256(raw)) != wanted {
+				return managedgarm.ErrBoundary
+			}
+		}
+		refs, e := securefiles.Read("held-gateway-role-sources.json", admission.PostTerminalProofMaxBytes)
+		var sources []admission.PostTerminalRoleSource
+		if e != nil || gatewayrpc.DecodePrivateEvidence(bytes.NewReader(refs), &sources, admission.PostTerminalProofMaxBytes) != nil ||
+			len(sources) == 0 || admission.PostTerminalRoleSourcesDigest(sources) != review.RoleSourcesSHA256 {
+			return managedgarm.ErrBoundary
+		}
+		review.Signature = hex.EncodeToString(ed25519.Sign(key, admission.PostTerminalHeldGatewaySigningBytes(review)))
+		if !admission.VerifyPostTerminalHeldGatewayReview(review, prior, time.Now().UTC()) {
+			return managedgarm.ErrBoundary
+		}
+		raw, e := json.Marshal(review)
+		if e != nil {
+			return e
+		}
+		return write("post-terminal-held-gateway-reviewed.json", raw)
 	}
 	if mode == "post-terminal-upstream-observer" {
 		receipt, e := securefiles.Read("native-post-terminal-renewal.json", admission.PostTerminalProofMaxBytes)

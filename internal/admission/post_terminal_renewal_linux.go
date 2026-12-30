@@ -128,6 +128,13 @@ func (s *SQLiteStore) bindPostTerminalRenewal(tx *sql.Tx, req DIRRenewalRequest,
 		p.PostTerminalRoleRoster[k] = v
 	}
 	p.PostTerminalRoleSources = slices.Clone(req.PostTerminalRoleSources)
+	if req.PostTerminalHeldGateway != nil {
+		if !VerifyPostTerminalHeldGatewayReview(*req.PostTerminalHeldGateway, *prior, s.now().UTC()) || !req.PostTerminalHeldGateway.CheckLocalAbsence() {
+			return ErrRenewal
+		}
+		r := *req.PostTerminalHeldGateway
+		p.PostTerminalHeldGateway = &r
+	}
 	slices.SortFunc(p.PostTerminalRoleSources, func(a, b PostTerminalRoleSource) int { return strings.Compare(a.key(), b.key()) })
 	return nil
 }
@@ -168,10 +175,11 @@ type PostTerminalRoleSource struct {
 	ConfigSHA256    string `json:"config_sha256"`
 	CertificatePath string `json:"certificate_path"`
 	PreviousDER     string `json:"previous_der_sha256"`
+	Reference       string `json:"reference,omitempty"`
 }
 
 func (r PostTerminalRoleSource) key() string {
-	return r.Role + "\x00" + r.Kind + "\x00" + r.Source + "\x00" + r.SnapshotAlias + "\x00" + r.ConfigField + "\x00" + r.ConfigSHA256 + "\x00" + r.CertificatePath
+	return r.Role + "\x00" + r.Kind + "\x00" + r.Source + "\x00" + r.SnapshotAlias + "\x00" + r.ConfigField + "\x00" + r.ConfigSHA256 + "\x00" + r.CertificatePath + "\x00" + r.Reference
 }
 func validRoleSourceField(s string) bool {
 	if !strings.HasPrefix(s, "/") || len(s) > 4096 || strings.ContainsRune(s, 0) {
@@ -188,7 +196,12 @@ func validRoleSourceField(s string) bool {
 	return true
 }
 func (p DIRRenewalPlan) validPostTerminalRoleSources() bool {
-	if len(p.PostTerminalRoleSources) < 2*len(p.Pins) || len(p.PostTerminalRoleSources) > 4096 {
+	wantedCoverage := 2 * len(p.Pins)
+	public := p.PostTerminalPublicWebhookChain
+	if public != nil {
+		wantedCoverage-- // System public trust is independently reviewed, not a fabricated service issuer config field.
+	}
+	if len(p.PostTerminalRoleSources) < wantedCoverage || len(p.PostTerminalRoleSources) > 4096 {
 		return false
 	}
 	pins := map[string]RenewalPin{}
@@ -197,12 +210,28 @@ func (p DIRRenewalPlan) validPostTerminalRoleSources() bool {
 	}
 	coverage := map[string]bool{}
 	previous := ""
+	publicSource := false
 	for _, ref := range p.PostTerminalRoleSources {
 		pin, ok := pins[ref.Role]
 		key := ref.key()
 		if !ok || key <= previous || !bindingName(ref.Source) || !bindingName(ref.SnapshotAlias) || !validRoleSourceField(ref.ConfigField) || ref.ConfigBaseDir != "" && (!filepath.IsAbs(ref.ConfigBaseDir) || filepath.Clean(ref.ConfigBaseDir) != ref.ConfigBaseDir) || !nonZeroDigest(ref.ConfigSHA256) || !filepath.IsAbs(ref.CertificatePath) ||
 			filepath.Clean(ref.CertificatePath) != ref.CertificatePath || len(ref.CertificatePath) >= 4096 || strings.ContainsRune(ref.CertificatePath, 0) {
 			return false
+		}
+		if ref.Reference != "" {
+			if ref.Reference != "sealed-gateway-pin" || p.PostTerminalHeldGateway == nil || ref.SnapshotAlias != "sealed-stock-gateway" || ref.ConfigSHA256 != p.PostTerminalHeldGateway.SealedStockReceiptSHA256 || ref.ConfigBaseDir != "" || HeldGatewayPinField(ref.Role) == "" || ref.ConfigField != HeldGatewayPinField(ref.Role) {
+				return false
+			}
+		}
+		if ref.Role == PublicWebhookRenewalRole && public != nil {
+			if ref.Kind != "leaf" || ref.Reference != "" {
+				return false
+			}
+			if ref.Source == public.SourceHost && ref.SnapshotAlias == "external-trust/upstream-stock-ingress" &&
+				ref.ConfigField == "/PublicCertificate" && ref.ConfigBaseDir == "" &&
+				ref.ConfigSHA256 == public.PreviousConfigSHA256 && ref.CertificatePath == public.SourceCertificatePath {
+				publicSource = true
+			}
 		}
 		switch ref.Kind {
 		case "leaf":
@@ -219,7 +248,7 @@ func (p DIRRenewalPlan) validPostTerminalRoleSources() bool {
 		coverage[ref.Role+"\x00"+ref.Kind] = true
 		previous = key
 	}
-	return len(coverage) == len(pins)*2
+	return len(coverage) == wantedCoverage && (public == nil || publicSource)
 }
 
 // PostTerminalRenewalSigningBytes is signed by the original gateway review
@@ -233,12 +262,12 @@ func PostTerminalRenewalSigningBytes(w DIRRenewalWitness) []byte {
 
 func (w DIRRenewalWitness) validPostTerminalSignature(p DIRRenewalPlan) bool {
 	if p.PostTerminal == nil {
-		return w.PostTerminalSignature == "" && p.PostTerminalPriorSHA256 == "" && p.PostTerminalEpoch == 0 && p.PostTerminalNonceSHA256 == "" && p.PostTerminalValidThrough == nil && len(p.PostTerminalExpiredRoles) == 0 && p.PostTerminalManagedEvidenceSHA256 == "" && p.PostTerminalFencePublicKey == "" && len(p.PostTerminalRoleRoster) == 0 && len(p.PostTerminalRoleSources) == 0 && len(p.PostTerminalTrustPins) == 0
+		return w.PostTerminalSignature == "" && p.PostTerminalPriorSHA256 == "" && p.PostTerminalEpoch == 0 && p.PostTerminalNonceSHA256 == "" && p.PostTerminalValidThrough == nil && len(p.PostTerminalExpiredRoles) == 0 && p.PostTerminalManagedEvidenceSHA256 == "" && p.PostTerminalFencePublicKey == "" && len(p.PostTerminalRoleRoster) == 0 && len(p.PostTerminalRoleSources) == 0 && p.PostTerminalHeldGateway == nil && len(p.PostTerminalTrustPins) == 0 && p.PostTerminalPublicWebhookChain == nil
 	}
 	old := p.PostTerminal
 	if !old.completedOriginalRelease() || p.Reboot != nil || w.Post != nil || w.Plan != p.Digest() ||
 		!nonZeroDigest(p.PostTerminalPriorSHA256) || p.PostTerminalEpoch <= 0 || !nonZeroDigest(p.PostTerminalNonceSHA256) || !nonZeroDigest(p.PostTerminalManagedEvidenceSHA256) || p.PostTerminalValidThrough == nil || !slices.Contains(p.PostTerminalExpiredRoles, "writer") || !slices.Contains(p.PostTerminalExpiredRoles, "operator") ||
-		!p.validPostTerminalRoleRoster() || !p.validPostTerminalTrustPins(time.Unix(w.Observed, 0)) || p.LastAudit != old.AuditSequence || p.Authority.Generation != 1 || p.NextGeneration != 2 || !p.Authority.GrantsPaused ||
+		!p.validPostTerminalRoleRoster() || !p.validHeldGateway(time.Unix(w.Observed, 0)) || !p.validPublicWebhookChain(time.Unix(w.Observed, 0)) || !p.validPostTerminalTrustPins(time.Unix(w.Observed, 0)) || p.LastAudit != old.AuditSequence || p.Authority.Generation != 1 || p.NextGeneration != 2 || !p.Authority.GrantsPaused ||
 		p.Authority.Status != "active" || p.Authority.AuthorityID != old.AuthorityID || p.Authority.LastOperationSeq != old.PauseOperationSequence ||
 		p.Original.PayloadHash != old.ActivationSHA256 || p.Original.RecordSequence <= 0 || p.Original.RecordSequence >= old.PauseOperationSequence || p.Original.Spec.LineageID != old.LineageID ||
 		p.Original.Spec.WriterAuthorityID != old.AuthorityID || p.Original.Spec.ControllerID != old.ControllerID ||
@@ -285,7 +314,7 @@ func (r DIRRenewalReceipt) ValidPostTerminalTransition() bool {
 		!r.Applied.After(p.PostTerminal.GatewaySuccessorExclusionRelease.ReleasedAt) {
 		return false
 	}
-	if !p.PostTerminalValidThrough.After(r.Applied.Add(24 * time.Hour)) {
+	if !p.PostTerminalValidThrough.After(r.Applied.Add(24*time.Hour)) || !p.validPublicWebhookChain(r.Applied) {
 		return false
 	}
 	fenceSig, e := hex.DecodeString(w.Signature)

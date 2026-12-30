@@ -505,6 +505,12 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 	rel2.OperationID = pin("release2")
 	rel2.Outcome = "completed"
 	rel2.IssuedAt = now
+	var publicFixture *publicWebhookFixture
+	if pk != nil && os.Getenv("GARM_TEST_PUBLIC_WEBHOOK_CHAIN") == "1" {
+		f := publicWebhookTestFixture(t, lock2.ControllerID, lock2.LineageID, lock2.PlanSHA256, private, now)
+		publicFixture = &f
+		rel2.ReceiptSHA256 = evidenceDigest(f.chain.OriginalSuccessorReceipt)
+	}
 	if _, e = writer.ReleaseGatewaySuccessorExclusion(ctx, spec.OperatorClientLeaf, rel2, sign(rel2)); e != nil {
 		t.Fatal("completed release", e)
 	}
@@ -524,7 +530,7 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 	// a nonzero reconciliation epoch without mutating original history.
 	// The signed receipt itself is tested independently below.
 	if pk != nil {
-		pk.integrate(ctx, writer, path, identity, *finalProof.Prospective, finalStatus, last, renewalLanes, private, wire.ExecutableSHA256)
+		pk.integrate(ctx, writer, path, identity, *finalProof.Prospective, finalStatus, last, renewalLanes, private, wire.ExecutableSHA256, publicFixture)
 		return
 	}
 	floor := now.Add(48 * time.Hour)
@@ -580,6 +586,8 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 		roles["external-client/stock-maintenance-"+b.Authority.ProviderName] = nil
 	}
 	roles["external-server/managed-gateway-stock"] = nil
+	roles["external-server/fixture-proxy"] = nil
+	roles["external-client/fixture-stock-reader"] = nil
 	post.PostTerminalRoleRoster = map[string]string{}
 	for role, old := range roles {
 		prev := pin("old-" + role)
@@ -606,6 +614,84 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 	receipt := DIRRenewalReceipt{Plan: post, Witness: w, Applied: now.Add(3 * time.Second)}
 	if !receipt.ValidPostTerminalTransition() {
 		t.Fatal("valid original-review transition refused")
+	}
+	// A genuine held recipe needs fresh independent review in addition to
+	// both ordinary transition signatures. Preserve prior receipt encoding.
+	held := post
+	held.Pins = slices.Clone(post.Pins)
+	held.PostTerminalRoleSources = slices.Clone(post.PostTerminalRoleSources)
+	for i := range held.Pins {
+		pin := &held.Pins[i]
+		pin.InstalledCA, pin.InstalledCAKey = pin.PreviousCA, pin.PreviousCAKey
+		if strings.HasPrefix(pin.Role, "provider/") || strings.HasPrefix(pin.Role, "external-client/stock-maintenance-") || pin.Role == "external-server/managed-gateway-stock" {
+			pin.Installed = pin.Previous
+		}
+	}
+	held.Next, e = held.successor()
+	if e != nil {
+		t.Fatal(e)
+	}
+	base := "/fixture/control/deployment"
+	for _, pin := range held.Pins {
+		if pin.Role == "external-server/managed-gateway-stock" {
+			held.PostTerminalRoleSources = append(held.PostTerminalRoleSources,
+				PostTerminalRoleSource{Role: pin.Role, Kind: "leaf", Source: "fixture", SnapshotAlias: "sealed-stock-gateway", ConfigField: HeldGatewayPinField(pin.Role), ConfigSHA256: pinDigestForFixture("sealed"), CertificatePath: base + "/supervisor-admin/initial-provider-tls/gateway-server-cert.pem", PreviousDER: pin.Previous, Reference: "sealed-gateway-pin"},
+				PostTerminalRoleSource{Role: pin.Role, Kind: "issuer", Source: "fixture", SnapshotAlias: "sealed-stock-gateway", ConfigField: HeldGatewayPinField(pin.Role), ConfigSHA256: pinDigestForFixture("sealed"), CertificatePath: base + "/garm-config/provider-fixture-ca.pem", PreviousDER: pin.PreviousCA, Reference: "sealed-gateway-pin"})
+		}
+	}
+	slices.SortFunc(held.PostTerminalRoleSources, func(a, b PostTerminalRoleSource) int { return strings.Compare(a.key(), b.key()) })
+	b := held.Original.Spec.BirthScopes[0]
+	review := PostTerminalHeldGatewayReview{
+		Version: "held-gateway-review/v1", PriorWriterProofSHA256: held.PostTerminalPriorSHA256,
+		PriorReviewPacketSHA256: pin("historical held packet"), HeldPlanSHA256: pin("held recipe"),
+		SealedStockReceiptSHA256: pinDigestForFixture("sealed"), SuccessorConfigSHA256: pin("staged gateway"), RoleSourcesSHA256: PostTerminalRoleSourcesDigest(held.PostTerminalRoleSources),
+		Host: b.Scope.Host, BootID: b.BootID, ConfigDirectory: base + "/controller-config", ConfigDirectoryDevice: 1, ConfigDirectoryInode: 2,
+		SealedLeafSource:    HeldGatewayPublicFile{Path: base + "/supervisor-admin/initial-provider-tls/gateway-server-cert.pem", Device: 1, Inode: 3, PEMSHA256: pin("leaf PEM")},
+		SealedIssuerSource:  HeldGatewayPublicFile{Path: base + "/garm-config/provider-fixture-ca.pem", Device: 1, Inode: 4, PEMSHA256: pin("issuer PEM")},
+		UnitInventorySHA256: pin("units"), ProcessInventorySHA256: pin("processes"), SocketInventorySHA256: pin("sockets"),
+		NativeGatewayUnits: []string{}, NativeGatewayProcesses: []string{}, NativeGatewaySockets: []string{},
+		OriginalWriterEndpoint: "https://172.31.254.2:9440", WriterRelayEndpoint: "https://172.31.248.1:19440", WriterRelayTLSServerName: "172.31.254.2", ManagedStockEndpoint: "https://127.0.0.1:9445", ManagedStockServerSPKI: pin("key-external-server/fixture-proxy"), ManagedStockServerRole: "external-server/fixture-proxy", NativeListen: "127.0.0.1:9443", ObservedUnix: w.Observed,
+	}
+	for _, item := range []struct{ base, role string }{
+		{"/active_tier1_writer/gateway_tls", "gateway"}, {"/active_tier1_writer/allocator_tls", "allocator"}, {"/server_tls", "external-server/managed-gateway-stock"}, {"/garm/tls", "external-client/fixture-stock-reader"},
+	} {
+		review.TLSReferences = append(review.TLSReferences, HeldGatewayTLSReference{Field: item.base + "/certificate", Role: item.role, Kind: "leaf", ConfigPath: "/run/controlplane/config/cert.pem", StagedPublicPEM: "/fixture/staged-cert.pem"}, HeldGatewayTLSReference{Field: item.base + "/ca", Role: item.role, Kind: "issuer", ConfigPath: "/run/controlplane/config/ca.pem", StagedPublicPEM: "/fixture/staged-ca.pem"})
+	}
+	review.Signature = hex.EncodeToString(ed25519.Sign(private, PostTerminalHeldGatewaySigningBytes(review)))
+	if !VerifyPostTerminalHeldGatewayReview(review, priorProof, time.Unix(w.Observed, 0)) {
+		t.Fatal("signed fresh held review rejected")
+	}
+	held.PostTerminalHeldGateway = &review
+	signHeld := func(plan DIRRenewalPlan) DIRRenewalReceipt {
+		hw := w
+		hw.Plan = plan.Digest()
+		hw.PostTerminalSignature = hex.EncodeToString(ed25519.Sign(private, PostTerminalRenewalSigningBytes(hw)))
+		hw.Signature = hex.EncodeToString(ed25519.Sign(fencePrivate, PostTerminalFenceSigningBytes(hw)))
+		return DIRRenewalReceipt{Plan: plan, Witness: hw, Applied: receipt.Applied}
+	}
+	if !signHeld(held).ValidPostTerminalTransition() {
+		t.Fatal("actual prior proof plus signed held review rejected")
+	}
+	changed := review
+	changed.HeldPlanSHA256 = pin("forged held recipe")
+	alteredHeld := held
+	alteredHeld.PostTerminalHeldGateway = &changed
+	if signHeld(alteredHeld).ValidPostTerminalTransition() {
+		t.Fatal("newly asserted held predecessor accepted even with transition signatures")
+	}
+	stale := review
+	stale.ObservedUnix -= 3600
+	stale.Signature = hex.EncodeToString(ed25519.Sign(private, PostTerminalHeldGatewaySigningBytes(stale)))
+	alteredHeld.PostTerminalHeldGateway = &stale
+	if signHeld(alteredHeld).ValidPostTerminalTransition() {
+		t.Fatal("stale held review accepted")
+	}
+	changed = review
+	changed.NativeGatewayProcesses = []string{"capacity-gateway"}
+	changed.Signature = hex.EncodeToString(ed25519.Sign(private, PostTerminalHeldGatewaySigningBytes(changed)))
+	alteredHeld.PostTerminalHeldGateway = &changed
+	if signHeld(alteredHeld).ValidPostTerminalTransition() {
+		t.Fatal("present gateway accepted")
 	}
 	badReceipt := receipt
 	badReceipt.Plan.PostTerminalEpoch++
@@ -707,3 +793,5 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 	}
 
 }
+
+func pinDigestForFixture(s string) string { return evidenceDigest([]byte(s)) }
