@@ -44,6 +44,11 @@ class Standby(unittest.TestCase):
         self.assertEqual(spike["policies"]["protected"]["hits"], 2)
         self.assertGreater(spike["policies"]["protected"]["rejected"], 0)
         for item in spike["policies"].values():
+            self.assertEqual(sum(item["slot_minutes"].values()),
+                             self.f["held_out"][0]["minutes"] * result["available_synthetic_slots"])
+            self.assertEqual(item["slot_minutes"]["prepared"], item["idle_minutes"])
+            self.assertEqual(item["registered_minutes"], item["slot_minutes"]["busy"])
+            self.assertEqual(item["eligible_registered_idle_minutes"], 0)
             self.assertEqual(item["modeled_starts"], 5)
             self.assertEqual(set(item["p95_by_team"]), {"A", "B"})
             self.assertEqual(item["idle_resource_minutes"]["millicpu"], item["idle_minutes"] * 1000)
