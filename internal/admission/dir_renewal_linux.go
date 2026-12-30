@@ -144,10 +144,6 @@ func (records renewalRecords) fenceKey() (ed25519.PublicKey, string, error) {
 	return key, id, nil
 }
 
-func (w DIRRenewalWitness) verify(plan DIRRenewalPlan, now time.Time, historical bool) error {
-	return renewalRecords(securefiles.ReadRootPublicRecord).verify(w, plan, now, historical)
-}
-
 func (records renewalRecords) verify(w DIRRenewalWitness, plan DIRRenewalPlan, now time.Time, historical bool) error {
 	if w.Post != nil && !w.validHistory(plan) {
 		return ErrRenewal
@@ -275,10 +271,6 @@ type DIRRenewalRequest struct {
 	StockBinary     string                         `json:"stock_binary_sha256"`
 	RecipeSHA       string                         `json:"recipe_sha256"`
 	InstallationSHA string                         `json:"installation_sha256"`
-}
-
-func (s *SQLiteStore) renewalPlan(tx *sql.Tx, req DIRRenewalRequest) (DIRRenewalPlan, error) {
-	return renewalRecords(securefiles.ReadRootPublicRecord).plan(s, tx, req)
 }
 
 func (records renewalRecords) plan(s *SQLiteStore, tx *sql.Tx, req DIRRenewalRequest) (DIRRenewalPlan, error) {
