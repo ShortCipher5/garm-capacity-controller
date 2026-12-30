@@ -161,6 +161,10 @@ func validateListenAddr(addr string) error {
 }
 
 func validateServeConfig(cfg writerServeConfig) error {
+	if cfg.GatewaySuccessorReviewPublicKey != "" && !isHex32(cfg.GatewaySuccessorReviewPublicKey) {
+		return errConfig
+	}
+
 	if len(cfg.DirLaneProvisioners) > 0 && (!cfg.guardedDirEnabled || cfg.GuardedDirRollout == nil) {
 		return errConfig
 	}

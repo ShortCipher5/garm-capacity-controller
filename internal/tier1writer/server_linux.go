@@ -20,6 +20,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 )
 
 const maxRequestBytes = 256 << 10
@@ -747,9 +748,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "role_forbidden", "operator role required")
 			return
 		}
+		if r.Header.Get("Content-Type") != "application/json" {
+			writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON payload")
+			return
+		}
 		if r.URL.Path == RouteGatewaySuccessorExclusionAcquire {
 			var req admission.GatewaySuccessorExclusionRequest
-			if _, err := decodeStrictJSON(w, r, &req); err != nil {
+			if err := gatewayrpc.Decode(http.MaxBytesReader(w, r.Body, maxRequestBytes), &req); err != nil {
 				writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON payload")
 				return
 			}
@@ -762,7 +767,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var req GatewaySuccessorExclusionReleaseRequest
-		if _, err := decodeStrictJSON(w, r, &req); err != nil {
+		if err := gatewayrpc.Decode(http.MaxBytesReader(w, r.Body, maxRequestBytes), &req); err != nil {
 			writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON payload")
 			return
 		}

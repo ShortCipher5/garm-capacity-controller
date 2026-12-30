@@ -43,10 +43,10 @@ type GatewaySuccessorExclusionRequest struct {
 	HeldUntil                                                                                                                               time.Time
 }
 type GatewaySuccessorExclusion struct {
-	GatewaySuccessorExclusionRequest
-	LockID, ReviewPublicKey string
-	AcquiredAt              time.Time
-	AuditSequence           int64
+	GatewaySuccessorExclusionRequest `json:"Request"`
+	LockID, ReviewPublicKey          string
+	AcquiredAt                       time.Time
+	AuditSequence                    int64
 }
 type GatewaySuccessorExclusionRelease struct {
 	LockID, PlanSHA256, LineageID, AuthorityID, ControllerID, QualificationID, OperationID, Outcome, EvidenceSHA256, ReceiptSHA256 string
@@ -55,10 +55,10 @@ type GatewaySuccessorExclusionRelease struct {
 	IssuedAt                                                                                                                       time.Time
 }
 type GatewaySuccessorExclusionReleaseRecord struct {
-	GatewaySuccessorExclusionRelease
-	Signature     string
-	ReleasedAt    time.Time
-	AuditSequence int64
+	GatewaySuccessorExclusionRelease `json:"Release"`
+	Signature                        string
+	ReleasedAt                       time.Time
+	AuditSequence                    int64
 }
 
 type GatewaySuccessorExclusionEpoch struct {
@@ -337,6 +337,11 @@ func (s *SQLiteStore) ReleaseGatewaySuccessorExclusion(ctx context.Context, call
 		}
 		if !nativeAuditMatches(tx, out.AuditSequence, GatewaySuccessorExclusionReleasedAudit, l.LockID) {
 			return ErrGatewaySuccessorExclusion
+		}
+		// Do not expose a pre-exclusion READY epoch on release. The next
+		// guarded collector must acquire a new fence and verify both hosts.
+		if _, e = tx.Exec("UPDATE metadata SET ready=0,nonce='' WHERE id=1"); e != nil {
+			return e
 		}
 		b, _ := json.Marshal(out)
 		_, e = tx.Exec("INSERT INTO gateway_successor_exclusion_release(lock_id,sequence,payload) VALUES(?,?,?)", out.LockID, out.AuditSequence, string(b))

@@ -34,7 +34,7 @@ operation journal and authority are preserved. All ordinary SQL writer
 transactions and non-status RPCs are denied while held, including background
 reconciliation, because zero-work pilot safety is more important than
 readiness. The writer can restart and serve authenticated status and the
-native read-only proof; expiration, an uncertain commit, clock passage or
+native read-only proof; the guarded inventory reconciler starts idle while the verified lock is held, and obtains a new fence only after release. Release closes pre-lock readiness so no stale epoch becomes eligible; expiration, an uncertain commit, clock passage or
 ordinary credentials never release a lock. After a signed release, ordinary
 writer activity may continue. The old v33 exact authority catalog rejects the
 additional immutable marker even after release. Do not remove it.
