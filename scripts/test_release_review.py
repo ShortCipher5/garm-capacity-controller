@@ -68,6 +68,14 @@ class ReleaseReview(unittest.TestCase):
         self.assertIn("writer invalid or missing package", r["rollback_holds"])
         self.assertIn("fallback missing required setting role", r["rollback_holds"])
 
+    def test_fallback_setting_drift(self):
+        f = clean()
+        f["retained_schema"] = 32
+        f["fallback"]["settings"]["role"] = "other-fixture"
+        result = compare(f)
+        self.assertEqual(result["rollback_holds"], ["fallback differs from reviewed setting role"])
+        self.assertNotIn("other-fixture", json.dumps(result))
+
     def test_blank_rehearsal(self):
         a = compare(clean())
         self.assertEqual(a, compare(clean()))
