@@ -56,18 +56,29 @@ type RenewalInventoryPin struct {
 	ServerSPKI  string `json:"server_spki_sha256"`
 }
 type DIRRenewalPlan struct {
-	Original        Tier1ActivationRecord          `json:"original"`
-	Authority       Tier1WriterAuthorityState      `json:"authority"`
-	LastAudit       int64                          `json:"last_audit"`
-	PolicySHA       string                         `json:"policy_sha256"`
-	Readers         map[string]RenewalInventoryPin `json:"physical_readers"`
-	StockBinary     string                         `json:"stock_binary_sha256"`
-	RecipeSHA       string                         `json:"recipe_sha256"`
-	InstallationSHA string                         `json:"installation_sha256"`
-	Pins            []RenewalPin                   `json:"pins"`
-	Next            Tier1ActivationSpec            `json:"next"`
-	NextGeneration  uint64                         `json:"next_generation"`
-	Reboot          *RebootReview                  `json:"reboot,omitempty"`
+	Original                          Tier1ActivationRecord          `json:"original"`
+	Authority                         Tier1WriterAuthorityState      `json:"authority"`
+	LastAudit                         int64                          `json:"last_audit"`
+	PolicySHA                         string                         `json:"policy_sha256"`
+	Readers                           map[string]RenewalInventoryPin `json:"physical_readers"`
+	StockBinary                       string                         `json:"stock_binary_sha256"`
+	RecipeSHA                         string                         `json:"recipe_sha256"`
+	InstallationSHA                   string                         `json:"installation_sha256"`
+	Pins                              []RenewalPin                   `json:"pins"`
+	Next                              Tier1ActivationSpec            `json:"next"`
+	NextGeneration                    uint64                         `json:"next_generation"`
+	Reboot                            *RebootReview                  `json:"reboot,omitempty"`
+	PostTerminal                      *ProspectivePilotProof         `json:"post_terminal,omitempty"`
+	PostTerminalPriorSHA256           string                         `json:"post_terminal_prior_sha256,omitempty"`
+	PostTerminalEpoch                 int64                          `json:"post_terminal_epoch,omitempty"`
+	PostTerminalNonceSHA256           string                         `json:"post_terminal_nonce_sha256,omitempty"`
+	PostTerminalValidThrough          *time.Time                     `json:"post_terminal_valid_through,omitempty"`
+	PostTerminalManagedEvidenceSHA256 string                         `json:"post_terminal_managed_evidence_sha256,omitempty"`
+	PostTerminalRoleRoster            map[string]string              `json:"post_terminal_role_roster,omitempty"`
+	PostTerminalRoleSources           []PostTerminalRoleSource       `json:"post_terminal_role_sources,omitempty"`
+	PostTerminalTrustPins             []PostTerminalTrustPin         `json:"post_terminal_trust_pins,omitempty"`
+	PostTerminalFencePublicKey        string                         `json:"post_terminal_fence_public_key,omitempty"`
+	PostTerminalExpiredRoles          []string                       `json:"post_terminal_expired_roles,omitempty"`
 }
 
 func (p DIRRenewalPlan) Digest() string {
@@ -79,13 +90,14 @@ func (p DIRRenewalPlan) Digest() string {
 }
 
 type DIRRenewalWitness struct {
-	Plan      string          `json:"plan_sha256"`
-	Fence     string          `json:"fence_receipt_sha256"`
-	Queue     string          `json:"empty_queue_receipt_sha256"`
-	Installed string          `json:"verified_installation_sha256"`
-	Observed  int64           `json:"observed_unix"`
-	Signature string          `json:"signature_hex"`
-	Post      *RebootEvidence `json:"post_barrier,omitempty"`
+	Plan                  string          `json:"plan_sha256"`
+	Fence                 string          `json:"fence_receipt_sha256"`
+	Queue                 string          `json:"empty_queue_receipt_sha256"`
+	Installed             string          `json:"verified_installation_sha256"`
+	Observed              int64           `json:"observed_unix"`
+	Signature             string          `json:"signature_hex"`
+	Post                  *RebootEvidence `json:"post_barrier,omitempty"`
+	PostTerminalSignature string          `json:"post_terminal_signature,omitempty"`
 }
 
 type DIRRenewalReceipt struct {
@@ -140,7 +152,7 @@ func renewalFenceKey() (ed25519.PublicKey, string, error) {
 }
 
 func (w DIRRenewalWitness) verify(plan DIRRenewalPlan, now time.Time, historical bool) error {
-	if w.Post != nil && !w.validHistory(plan) {
+	if w.Post != nil && !w.validHistory(plan) || !w.validPostTerminalSignature(plan) {
 		return ErrRenewal
 	}
 	if w.Plan != plan.Digest() || !nonZeroDigest(w.Plan) || !nonZeroDigest(w.Fence) || !nonZeroDigest(w.Queue) || w.Fence == w.Queue ||
@@ -152,7 +164,7 @@ func (w DIRRenewalWitness) verify(plan DIRRenewalPlan, now time.Time, historical
 		return ErrRenewal
 	}
 	key, fence, err := renewalFenceKey()
-	if err != nil || key == nil {
+	if err != nil || key == nil || plan.PostTerminal != nil && plan.PostTerminalFencePublicKey != hex.EncodeToString(key) {
 		return ErrRenewal
 	}
 	// An earlier sealed receipt can be read in its exact original form.
@@ -160,7 +172,7 @@ func (w DIRRenewalWitness) verify(plan DIRRenewalPlan, now time.Time, historical
 	if !historical || slices.ContainsFunc(plan.Pins, func(p RenewalPin) bool {
 		return p.LeafKey != "" || p.PreviousCAKey != "" || p.InstalledCAKey != ""
 	}) {
-		if !separateRenewalKeys(plan.Pins, fence) {
+		if !separateRenewalKeys(plan.Pins, fence) || plan.PostTerminal != nil && (fence == plan.PostTerminal.GatewaySuccessorExclusion.ReviewKeySHA256 || !separateRenewalKeys(plan.Pins, plan.PostTerminal.GatewaySuccessorExclusion.ReviewKeySHA256)) {
 			return ErrRenewal
 		}
 	}
@@ -200,7 +212,7 @@ func readRenewal(tx *sql.Tx) (DIRRenewalReceipt, bool, error) {
 	} else if r.Witness.Post != nil {
 		return r, false, ErrRenewal
 	}
-	if e != nil || string(canonical) != raw || expected != seq || p.Authority.Generation != 1 || p.NextGeneration != 2 ||
+	if e != nil || string(canonical) != raw || expected != seq || p.PostTerminal != nil && !r.ValidPostTerminalTransition() || p.Authority.Generation != 1 || p.NextGeneration != 2 ||
 		p.Authority.AuthorityID != p.Original.Spec.WriterAuthorityID || p.Next.WriterAuthorityID == p.Authority.AuthorityID ||
 		r.Witness.Plan != p.Digest() {
 		return r, false, ErrRenewal
@@ -260,12 +272,19 @@ func checkRenewalFloor(tx *sql.Tx, lineage string, serving bool) error {
 }
 
 type DIRRenewalRequest struct {
-	Reboot          *RebootInput                   `json:"reboot,omitempty"`
-	Certificates    []RenewalCertificate           `json:"certificates"`
-	Readers         map[string]RenewalInventoryPin `json:"physical_readers"`
-	StockBinary     string                         `json:"stock_binary_sha256"`
-	RecipeSHA       string                         `json:"recipe_sha256"`
-	InstallationSHA string                         `json:"installation_sha256"`
+	Reboot                            *RebootInput                   `json:"reboot,omitempty"`
+	PostTerminal                      *ProspectivePilotProof         `json:"post_terminal,omitempty"`
+	PostTerminalIdentityFile          string                         `json:"-"`
+	PostTerminalValidThrough          *time.Time                     `json:"post_terminal_valid_through,omitempty"`
+	PostTerminalManagedEvidenceSHA256 string                         `json:"post_terminal_managed_evidence_sha256,omitempty"`
+	PostTerminalRoleRoster            map[string]string              `json:"post_terminal_role_roster,omitempty"`
+	PostTerminalRoleSources           []PostTerminalRoleSource       `json:"post_terminal_role_sources,omitempty"`
+	PostTerminalTrustAnchors          []PostTerminalTrustAnchor      `json:"post_terminal_trust_anchors,omitempty"`
+	Certificates                      []RenewalCertificate           `json:"certificates"`
+	Readers                           map[string]RenewalInventoryPin `json:"physical_readers"`
+	StockBinary                       string                         `json:"stock_binary_sha256"`
+	RecipeSHA                         string                         `json:"recipe_sha256"`
+	InstallationSHA                   string                         `json:"installation_sha256"`
 }
 
 func (s *SQLiteStore) renewalPlan(tx *sql.Tx, req DIRRenewalRequest) (DIRRenewalPlan, error) {
@@ -308,7 +327,7 @@ func (s *SQLiteStore) renewalPlan(tx *sql.Tx, req DIRRenewalRequest) (DIRRenewal
 		return p, ErrRenewal
 	}
 	if req.Reboot == nil {
-		if exists || ready || epoch != 0 || nonce != "" || policy.Revision != 1 {
+		if exists || ready || policy.Revision != 1 || req.PostTerminal == nil && (epoch != 0 || nonce != "") {
 			return p, ErrRenewal
 		}
 		wanted, e := dormantTwoLanePolicy(c, act.Spec.BirthScopes)
@@ -320,7 +339,15 @@ func (s *SQLiteStore) renewalPlan(tx *sql.Tx, req DIRRenewalRequest) (DIRRenewal
 		if e != nil || !bytes.Equal(a, b) {
 			return p, ErrRenewal
 		}
+		if req.PostTerminal != nil {
+			if err := s.bindPostTerminalRenewal(tx, req, &p, epoch, nonce); err != nil {
+				return p, err
+			}
+		}
 	} else {
+		if req.PostTerminal != nil {
+			return p, ErrRenewal
+		}
 		originalEpoch, e := rebootBaseline(tx, &p, epoch)
 		if e != nil {
 			return p, e
@@ -351,10 +378,34 @@ func (s *SQLiteStore) renewalPlan(tx *sql.Tx, req DIRRenewalRequest) (DIRRenewal
 		if err != nil {
 			return p, ErrRenewal
 		}
+		if p.PostTerminal != nil {
+			prior, err := readRenewalCertificate(cert.Previous)
+			if err != nil || !pin.ValidUntil.After(*p.PostTerminalValidThrough) {
+				return p, ErrRenewal
+			}
+			if !now.Before(prior.NotAfter) {
+				if pin.Previous == pin.Installed {
+					return p, ErrRenewal
+				}
+				p.PostTerminalExpiredRoles = append(p.PostTerminalExpiredRoles, cert.Role)
+			}
+		}
 		p.Pins = append(p.Pins, pin)
 	}
-	_, fence, err := renewalFenceKey()
-	if err != nil || !separateRenewalKeys(p.Pins, fence) {
+	fencePublic, fence, err := renewalFenceKey()
+	if err != nil || !separateRenewalKeys(p.Pins, fence) || p.PostTerminal != nil && (!slices.Contains(p.PostTerminalExpiredRoles, "writer") || !slices.Contains(p.PostTerminalExpiredRoles, "operator") || fence == p.PostTerminal.GatewaySuccessorExclusion.ReviewKeySHA256 || !separateRenewalKeys(p.Pins, p.PostTerminal.GatewaySuccessorExclusion.ReviewKeySHA256)) {
+		return p, ErrRenewal
+	}
+	if p.PostTerminal != nil {
+		if len(fencePublic) != ed25519.PublicKeySize {
+			return p, ErrRenewal
+		}
+		p.PostTerminalFencePublicKey = hex.EncodeToString(fencePublic)
+		if err := bindPostTerminalTrustAnchors(req, &p, now, fence); err != nil {
+			return p, err
+		}
+	}
+	if p.PostTerminal != nil && !p.validPostTerminalRoleRoster() {
 		return p, ErrRenewal
 	}
 	p.Next, err = p.successor()
@@ -366,7 +417,7 @@ func (s *SQLiteStore) renewalPlan(tx *sql.Tx, req DIRRenewalRequest) (DIRRenewal
 
 func (s *SQLiteStore) PlanDormantRenewal(ctx context.Context, req DIRRenewalRequest) (DIRRenewalPlan, error) {
 	var p DIRRenewalPlan
-	if req.Reboot != nil {
+	if req.Reboot != nil || req.PostTerminal != nil {
 		return p, ErrRenewal
 	}
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
@@ -442,7 +493,7 @@ func (r DIRRenewalReceipt) Digest() string {
 // ApplyDormantRenewal re-derives the reviewed plan inside BEGIN IMMEDIATE.
 // No RPC runs while the writer transaction is held.
 func (s *SQLiteStore) ApplyDormantRenewal(ctx context.Context, req DIRRenewalRequest, w DIRRenewalWitness, lanes []DormantBirthLaneEvidence, stock stockidentity.EmptyManagedInventory) error {
-	if req.Reboot != nil {
+	if req.Reboot != nil || req.PostTerminal != nil {
 		return ErrRenewal
 	}
 	return s.applyRenewal(ctx, req, w, lanes, stock)
@@ -465,7 +516,7 @@ func (s *SQLiteStore) applyRenewal(ctx context.Context, req DIRRenewalRequest, w
 			return err
 		}
 		now := s.now().UTC()
-		if p.Authorize(w) != nil || p.verifyEmpty(lanes, stock, now) != nil {
+		if p.Authorize(w) != nil || p.verifyEmpty(lanes, stock, now) != nil || !p.postTerminalObservationFresh(w, lanes, stock) {
 			return ErrRenewal
 		}
 		if verifyPost(tx, p, w, lanes, stock, now) != nil {

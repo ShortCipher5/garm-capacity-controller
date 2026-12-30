@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 )
@@ -134,6 +135,25 @@ func verifyWriterOnlyGateway(spec Specification, p EnrolledControllerPlan, o enr
 	raw, hostInfo, e := providerFile(root, "gateway.json", 1<<20, 65532, false)
 	if e != nil || hashBytes(raw) != o.GatewayConfigSHA256 {
 		return ErrBoundary
+	}
+	if p.postTerminalPinned() {
+		f, e := openBootstrapFiles(spec.AdminSecretDirectory, 0)
+		if e != nil {
+			return ErrBoundary
+		}
+		defer f.root.Close()
+		effective, e := verifyPostTerminalStock(f, p, time.Now().UTC())
+		if e != nil {
+			return ErrBoundary
+		}
+		effectiveSHA, e := effective.validate(o.Pair, p.LineageID)
+		b, be := json.Marshal(effective)
+		if e != nil || be != nil || effectiveSHA != o.EffectivePausedWriterSHA256 || string(b) != o.EffectivePausedWriterBinding {
+			return ErrBoundary
+		}
+		// Use a local copy exclusively for current config validation; the historic
+		// plan and original gateway-successor receipt stay bound to the old writer.
+		p.PausedWriter = &effective
 	}
 	files, e := decodeWriterOnlyGatewayConfig(raw, p, o.Pair)
 	if e != nil {

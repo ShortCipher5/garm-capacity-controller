@@ -24,16 +24,30 @@ import (
 )
 
 type renewalConfig struct {
-	Reboot       *admission.RebootInput         `json:"reboot,omitempty"`
-	Certificates []admission.RenewalCertificate `json:"certificates"`
-	Recipe       dormantBirthGroupConfig        `json:"recipe"`
+	Reboot                            *admission.RebootInput              `json:"reboot,omitempty"`
+	PostTerminal                      *admission.ProspectivePilotProof    `json:"post_terminal,omitempty"`
+	PostTerminalValidThrough          *time.Time                          `json:"post_terminal_valid_through,omitempty"`
+	PostTerminalManagedEvidenceSHA256 string                              `json:"post_terminal_managed_evidence_sha256,omitempty"`
+	PostTerminalRoleRoster            map[string]string                   `json:"post_terminal_role_roster,omitempty"`
+	PostTerminalRoleSources           []admission.PostTerminalRoleSource  `json:"post_terminal_role_sources,omitempty"`
+	PostTerminalTrustAnchors          []admission.PostTerminalTrustAnchor `json:"post_terminal_trust_anchors,omitempty"`
+	Certificates                      []admission.RenewalCertificate      `json:"certificates"`
+	Recipe                            dormantBirthGroupConfig             `json:"recipe"`
 	// Exact private snapshots returned by each independently managed role.
 	Files map[string]roleFiles `json:"installed_files"`
 }
 
-func privateJSON(path string, target any) bool {
-	b, err := securefiles.Read(path, 1<<20)
-	return err == nil && gatewayrpc.Decode(bytes.NewReader(b), target) == nil
+func privateJSON(path string, target any) bool { return privateJSONBound(path, target, 1<<20) }
+
+func privateJSONBound(path string, target any, limit int64) bool {
+	b, err := securefiles.Read(path, limit)
+	if err != nil {
+		return false
+	}
+	if limit > 1<<20 {
+		return gatewayrpc.DecodePrivateEvidence(bytes.NewReader(b), target, limit) == nil
+	}
+	return gatewayrpc.Decode(bytes.NewReader(b), target) == nil
 }
 
 func renewalHash(v any) string {
@@ -45,7 +59,7 @@ func renewalHash(v any) string {
 }
 
 func (c renewalConfig) request() (admission.DIRRenewalRequest, error) {
-	req := admission.DIRRenewalRequest{Reboot: c.Reboot, Certificates: c.Certificates, RecipeSHA: renewalHash(c.Recipe)}
+	req := admission.DIRRenewalRequest{Reboot: c.Reboot, PostTerminal: c.PostTerminal, PostTerminalValidThrough: c.PostTerminalValidThrough, PostTerminalManagedEvidenceSHA256: c.PostTerminalManagedEvidenceSHA256, PostTerminalRoleRoster: c.PostTerminalRoleRoster, PostTerminalRoleSources: c.PostTerminalRoleSources, PostTerminalTrustAnchors: c.PostTerminalTrustAnchors, Certificates: c.Certificates, RecipeSHA: renewalHash(c.Recipe)}
 	req.StockBinary = c.Recipe.StockGarm022SHA256
 	req.Readers = map[string]admission.RenewalInventoryPin{}
 	for _, l := range c.Recipe.Lanes {
@@ -59,6 +73,16 @@ func (c renewalConfig) request() (admission.DIRRenewalRequest, error) {
 			return req, admission.ErrRenewal
 		}
 	}
+	if c.PostTerminal != nil {
+		if len(c.PostTerminalTrustAnchors) != 1 {
+			return req, admission.ErrRenewal
+		}
+		files := c.Files["external-trust/upstream-stock-ingress"]
+		a := c.PostTerminalTrustAnchors[0]
+		if files.Previous == "" || files.Installed == "" || files.Previous != a.PreviousConfig || files.Installed != a.InstalledConfig {
+			return req, admission.ErrRenewal
+		}
+	}
 	hashes := map[string][2]string{}
 	for name, file := range c.Files {
 		previous, e := securefiles.Read(file.Previous, 1<<20)
@@ -68,6 +92,10 @@ func (c renewalConfig) request() (admission.DIRRenewalRequest, error) {
 		}
 		hashes[name] = [2]string{fmt.Sprintf("%x", sha256.Sum256(previous)), fmt.Sprintf("%x", sha256.Sum256(raw))}
 	}
+	if c.PostTerminal != nil && !c.verifyRoleSourceSnapshots(hashes) {
+		return req, admission.ErrRenewal
+	}
+
 	req.InstallationSHA = renewalHash(hashes)
 	return req, nil
 }
@@ -77,11 +105,11 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 	f.SetOutput(io.Discard)
 	source := f.String("source", "", "active ledger")
 	id := f.String("identity-file", "", "independent identity")
-	mode := f.String("mode", "", "draft, plan, apply, readback or reboot-{preflight,draft,plan,fence,apply}")
+	mode := f.String("mode", "", "draft, plan, apply, readback, post-terminal-{draft,plan,apply} or reboot-{preflight,draft,plan,fence,apply}")
 	config := f.String("config", "", "private role and observation config")
 	witness := f.String("witness", "", "signed current fence and empty queue")
 	if f.Parse(args) != nil || f.NArg() != 0 || *source == "" || *id == "" ||
-		!slices.Contains([]string{"draft", "plan", "apply", "readback", "reboot-preflight", "reboot-draft", "reboot-plan", "reboot-fence", "reboot-apply"}, *mode) || (*mode == "apply" || *mode == "reboot-apply" || *mode == "reboot-fence") != (*witness != "") || (*mode == "readback") != (*config == "") {
+		!slices.Contains([]string{"draft", "plan", "apply", "readback", "reboot-preflight", "reboot-draft", "reboot-plan", "reboot-fence", "reboot-apply", "post-terminal-draft", "post-terminal-plan", "post-terminal-apply"}, *mode) || (*mode == "apply" || *mode == "post-terminal-apply" || *mode == "reboot-apply" || *mode == "reboot-fence") != (*witness != "") || (*mode == "readback") != (*config == "") {
 		fmt.Fprintln(diagnostics, "invalid dir-renewal arguments, see --help")
 		return 2
 	}
@@ -95,9 +123,14 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 	}
 	defer store.Close()
 	action, reboot := strings.CutPrefix(*mode, "reboot-")
+	action, postTerminal := strings.CutPrefix(action, "post-terminal-")
 	if action != "readback" {
 		var cfg renewalConfig
-		if !privateJSON(*config, &cfg) || reboot != (cfg.Reboot != nil) {
+		limit := int64(1 << 20)
+		if postTerminal {
+			limit = admission.PostTerminalProofMaxBytes
+		}
+		if !privateJSONBound(*config, &cfg, limit) || reboot != (cfg.Reboot != nil) || postTerminal != (cfg.PostTerminal != nil) || postTerminal != (cfg.PostTerminalValidThrough != nil) {
 			return fail("private configuration")
 		}
 		if action == "preflight" {
@@ -109,6 +142,9 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 		}
 		var draft map[string]any
 		if action == "draft" {
+			if postTerminal {
+				return fail("post-terminal requires actual staged ingress and role configurations")
+			}
 			// Use the old files for both reads. Never emit an authorizable plan
 			// before the operator has staged and reviewed the actual new files.
 			draft = map[string]any{}
@@ -121,7 +157,11 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 		if err != nil {
 			return fail("role configuration set")
 		}
+		req.PostTerminalIdentityFile = *id
 		build := store.PlanDormantRenewal
+		if postTerminal {
+			build = store.PlanPostTerminalRenewal
+		}
 		if reboot {
 			build = store.PlanReboot
 			if action == "apply" {
@@ -187,6 +227,9 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 		}
 		deadline := time.Now().Add(30 * time.Second)
 		apply := store.ApplyDormantRenewal
+		if postTerminal {
+			apply = store.ApplyPostTerminalRenewal
+		}
 		if reboot {
 			apply = store.ApplyRebootRenewal
 			if _, e := os.Lstat(*witness); !os.IsNotExist(e) {
@@ -226,6 +269,7 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 			return fail(step)
 		}
 		req, err = cfg.request()
+		req.PostTerminalIdentityFile = *id
 		if err != nil || req.InstallationSHA != plan.InstallationSHA || cfg.checkFiles(plan, nil) != nil {
 			return fail("installation changed")
 		}

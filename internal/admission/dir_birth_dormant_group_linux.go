@@ -197,6 +197,12 @@ func dormantBirthHistoryClear(tx *sql.Tx) error {
 }
 
 func requireUnusedBirthLedger(tx *sql.Tx, activated bool) error {
+	return requireUnusedBirthLedgerExceptReviewedRenewal(tx, activated, false)
+}
+
+// The sole exception is called only after the immutable exact renewal receipt
+// and single committed handover are independently validated.
+func requireUnusedBirthLedgerExceptReviewedRenewal(tx *sql.Tx, activated, reviewedRenewal bool) error {
 	required := []string{"host_bindings", "native_domain_bindings", "broker_pool_profiles", "reservations", "inventory", "broker_grants", "broker_grant_batches", "releases"}
 	optional := []string{"tier1_active_scope_expansions", "guarded_dir_charges",
 		"guarded_dir_lane_reservations", "dir_birth_native_domains", "tier1_dir_birth_promotions", "broker_grant_archives",
@@ -209,6 +215,9 @@ func requireUnusedBirthLedger(tx *sql.Tx, activated bool) error {
 	}
 	for i, tables := range [][]string{required, optional} {
 		for _, table := range tables {
+			if table == "tier1_writer_handovers" && reviewedRenewal {
+				continue
+			}
 			var exists bool
 			if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)", table).Scan(&exists); err != nil || !exists && i == 0 {
 				return ErrTier1NotActivated

@@ -12,16 +12,19 @@ import (
 )
 
 type pilotApproval struct {
-	Observation         enrolledObservation
-	WriterSHA256        string
-	WriterObservedAt    time.Time
-	WriterAuditSequence int64 `json:",omitempty"`
+	Observation                 enrolledObservation
+	WriterSHA256                string
+	WriterObservedAt            time.Time
+	WriterAuditSequence         int64  `json:",omitempty"`
+	UpstreamTrustEvidenceSHA256 string `json:",omitempty"`
+	UpstreamLeaseConfigSHA256   string `json:",omitempty"`
+	UpstreamLeaseExpiresAt      string `json:",omitempty"`
 }
 
 func checkPilotWriter(raw []byte, o enrolledObservation, now time.Time) (pilotApproval, error) {
 	var w admission.PilotWriterObservation
 	var compact bytes.Buffer
-	if gatewayrpc.Decode(bytes.NewReader(raw), &w) != nil || json.Compact(&compact, raw) != nil {
+	if decodeEnrolledWriter(raw, &w) != nil || json.Compact(&compact, raw) != nil {
 		return pilotApproval{}, ErrBoundary
 	}
 	// Require the complete canonical exporter shape, including explicit zeros.
@@ -84,7 +87,7 @@ func checkPilotWriter(raw []byte, o enrolledObservation, now time.Time) (pilotAp
 // successor receipt; the supervisor additionally checks the prior signed lock.
 func enrolledWriterExclusionAllowed(raw []byte, o enrolledObservation) bool {
 	var w admission.PilotWriterObservation
-	if gatewayrpc.Decode(bytes.NewReader(raw), &w) != nil {
+	if decodeEnrolledWriter(raw, &w) != nil {
 		return false
 	}
 	if w.Prospective == nil || len(w.Prospective.GatewaySuccessorExclusionHistory) == 0 {
@@ -96,13 +99,24 @@ func enrolledWriterExclusionAllowed(raw []byte, o enrolledObservation) bool {
 
 // SignEnrolledReview is isolated reviewer code. The reviewer receives the
 // status directly from independent ledger custody, never through stock.
-func SignEnrolledReview(key ed25519.PrivateKey, report, writer []byte, evidence map[string][]byte, original, signature []byte) ([]byte, []byte, error) {
+func SignEnrolledReview(key ed25519.PrivateKey, report, writer []byte, evidence map[string][]byte, original, signature []byte, upstream ...[]byte) ([]byte, []byte, error) {
 	var o enrolledObservation
 	if gatewayrpc.Decode(bytes.NewReader(report), &o) != nil {
 		return nil, nil, ErrBoundary
 	}
 	approval, err := checkPilotWriter(writer, o, time.Now().UTC())
 	if err != nil || !enrolledWriterExclusionAllowed(writer, o) || !restartRouteEvidenceAfterStart(o, evidence, time.Now().UTC()) {
+		return nil, nil, ErrBoundary
+	}
+	var trust, trustSig []byte
+	if len(upstream) != 0 && len(upstream) != 2 {
+		return nil, nil, ErrBoundary
+	}
+	if len(upstream) == 2 {
+		trust, trustSig = upstream[0], upstream[1]
+	}
+	deadline, err := applyPostTerminalUpstreamApproval(&approval, trust, trustSig, writer, time.Now().UTC())
+	if err != nil {
 		return nil, nil, ErrBoundary
 	}
 	route, _ := json.Marshal(map[string]any{"generation": o.Generation, "initial_review_sha256": o.Initial})
@@ -112,7 +126,7 @@ func SignEnrolledReview(key ed25519.PrivateKey, report, writer []byte, evidence 
 		return nil, nil, ErrBoundary
 	}
 	current.Pilot = &approval
-	current.ExpiresAt = approval.WriterObservedAt.Add(15 * time.Minute)
+	current.ExpiresAt = deadline
 	if !current.ExpiresAt.After(current.IssuedAt) {
 		return nil, nil, ErrBoundary
 	}
@@ -129,13 +143,33 @@ func (o enrolledObservation) reviewPrefix() string { return "pilot-" + o.PlanSHA
 // The previous bytes were committed under the original reviewer signature.
 func prospectiveAuditExtends(oldRaw, newRaw []byte) bool {
 	var old, next admission.PilotWriterObservation
-	if gatewayrpc.Decode(bytes.NewReader(oldRaw), &old) != nil || gatewayrpc.Decode(bytes.NewReader(newRaw), &next) != nil || old.Prospective == nil || next.Prospective == nil {
+	if decodeEnrolledWriter(oldRaw, &old) != nil || decodeEnrolledWriter(newRaw, &next) != nil || old.Prospective == nil || next.Prospective == nil {
 		return false
 	}
 	a, b := old.Prospective, next.Prospective
-	if !a.ValidAuditSuffix() || !b.ValidAuditSuffix() || a.PauseOperationSequence != b.PauseOperationSequence || a.OpenReconciliationAtPauseSequence != b.OpenReconciliationAtPauseSequence || a.PauseOperationSHA256 != b.PauseOperationSHA256 || a.ActivationSHA256 != b.ActivationSHA256 || b.AuditSequence < a.AuditSequence || len(b.AuditSuffix) < len(a.AuditSuffix) {
+	if !a.ValidAuditSuffix() || !b.ValidAuditSuffix() || a.PauseOperationSequence != b.PauseOperationSequence || a.OpenReconciliationAtPauseSequence != b.OpenReconciliationAtPauseSequence || a.PauseOperationSHA256 != b.PauseOperationSHA256 || b.AuditSequence < a.AuditSequence || len(b.AuditSuffix) < len(a.AuditSuffix) {
 		return false
 	}
+	if a.PostTerminalRenewal == nil && b.PostTerminalRenewal == nil {
+		if a.ActivationSHA256 != b.ActivationSHA256 {
+			return false
+		}
+	} else if a.PostTerminalRenewal != nil {
+		if b.PostTerminalRenewal == nil || a.PostTerminalRenewal.Digest() != b.PostTerminalRenewal.Digest() || a.ActivationSHA256 != b.ActivationSHA256 {
+			return false
+		}
+	} else {
+		predecessor := b.PostTerminalRenewal.Plan.PostTerminal
+		if predecessor == nil || predecessor.ActivationSHA256 != a.ActivationSHA256 || predecessor.AuthorityID != a.AuthorityID || predecessor.Generation != a.Generation || predecessor.AuditSequence < a.AuditSequence || len(predecessor.AuditSuffix) < len(a.AuditSuffix) {
+			return false
+		}
+		for i, event := range a.AuditSuffix {
+			if predecessor.AuditSuffix[i] != event {
+				return false
+			}
+		}
+	}
+
 	if len(b.GatewaySuccessorExclusionHistory) < len(a.GatewaySuccessorExclusionHistory) {
 		return false
 	}
@@ -177,18 +211,18 @@ func enrolledApproval(f *bootstrapFiles, o enrolledObservation) (string, time.Ti
 			return "", time.Time{}, ErrBoundary
 		}
 		oldWriter, _, e := providerFile(f.root, successorPrefix+"writer.json", 1<<20, f.uid, false)
-		newWriter, _, ne := providerFile(f.root, o.reviewPrefix()+"writer.json", 1<<20, f.uid, false)
+		newWriter, _, ne := providerFile(f.root, o.reviewPrefix()+"writer.json", postTerminalWriterLimit(o), f.uid, false)
 		if e != nil || ne != nil || hashBytes(oldWriter) != prior.WriterSHA256 || hashBytes(newWriter) != current.Pilot.WriterSHA256 || !prospectiveAuditExtends(oldWriter, newWriter) {
 			return "", time.Time{}, ErrBoundary
 		}
 		if o.GatewaySuccessorRestartFromSHA256 != "" &&
 			(prior.Exclusion == nil || o.GatewaySuccessorRestartFromSHA256 != receipt.Generation.PassthroughGeneration ||
-				!freshGatewaySuccessorRestart(receipt.Generation, o.Generation) || validateGatewayRestartHistory(f, o, newWriter) != nil) {
+				!freshGatewaySuccessorRestart(receipt.Generation, o.Generation) || validateGatewayRestartHistory(f, o, newWriter, current.Pilot) != nil) {
 			return "", time.Time{}, ErrBoundary
 		}
 		if prior.Exclusion != nil {
 			var currentWriter admission.PilotWriterObservation
-			if gatewayrpc.Decode(bytes.NewReader(newWriter), &currentWriter) != nil || currentWriter.Prospective == nil ||
+			if decodeEnrolledWriter(newWriter, &currentWriter) != nil || currentWriter.Prospective == nil ||
 				!reflect.DeepEqual(currentWriter.Prospective.GatewaySuccessorExclusion, prior.Exclusion) || currentWriter.Prospective.GatewaySuccessorExclusionRelease == nil ||
 				currentWriter.Prospective.GatewaySuccessorExclusionRelease.Outcome != "completed" || currentWriter.Prospective.GatewaySuccessorExclusionRelease.ReceiptSHA256 != receipt.digest() ||
 				currentWriter.Prospective.GatewaySuccessorExclusionRelease.LockID != prior.Exclusion.LockID ||
@@ -210,12 +244,22 @@ func enrolledApproval(f *bootstrapFiles, o enrolledObservation) (string, time.Ti
 			if e != nil || hashBytes(old) != complete.ReviewSHA256 || gatewayrpc.Decode(bytes.NewReader(old), &priorRoute) != nil || priorRoute.Pilot == nil || current.Pilot.WriterAuditSequence < priorRoute.Pilot.WriterAuditSequence {
 				return "", time.Time{}, ErrBoundary
 			}
-			recoveryWriter, _, e := providerFile(f.root, record.Observation.reviewPrefix()+"writer.json", 1<<20, f.uid, false)
-			if e != nil || hashBytes(recoveryWriter) != priorRoute.Pilot.WriterSHA256 || !prospectiveAuditExtends(recoveryWriter, newWriter) {
+			recoveryWriter, _, e := providerFile(f.root, record.Observation.reviewPrefix()+"writer.json", postTerminalWriterLimit(record.Observation), f.uid, false)
+			if e != nil || hashBytes(recoveryWriter) != priorRoute.Pilot.WriterSHA256 || !prospectiveAuditExtends(recoveryWriter, newWriter) || !monotonePostTerminalLease(*priorRoute.Pilot, *current.Pilot) {
 				return "", time.Time{}, ErrBoundary
 			}
 
 		}
 	}
 	return hashBytes(raw), end, nil
+}
+
+func decodeEnrolledWriter(raw []byte, w *admission.PilotWriterObservation) error {
+	if len(raw) <= gatewayrpc.MaximumRequestBytes {
+		return gatewayrpc.Decode(bytes.NewReader(raw), w)
+	}
+	if gatewayrpc.DecodePrivateEvidence(bytes.NewReader(raw), w, admission.PostTerminalProofMaxBytes) != nil || w.Prospective == nil || w.Prospective.PostTerminalRenewal == nil || !w.Prospective.PostTerminalRenewal.ValidPostTerminalTransition() {
+		return ErrBoundary
+	}
+	return nil
 }

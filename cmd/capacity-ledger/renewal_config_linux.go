@@ -8,9 +8,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
@@ -124,6 +127,9 @@ func (c renewalConfig) checkFiles(p admission.DIRRenewalPlan, draft map[string]a
 		}
 		hashes[role] = [2]string{fmt.Sprintf("%x", sha256.Sum256(prev)), fmt.Sprintf("%x", sha256.Sum256(installed))}
 		expected, e := roleDocument(prev, changes)
+		if role == "external-trust/upstream-stock-ingress" {
+			expected, e = postTerminalTrustRecipe(prev, p)
+		}
 		if draft != nil {
 			if e != nil || !bytes.Equal(prev, installed) {
 				return admission.ErrRenewal
@@ -145,6 +151,100 @@ func (c renewalConfig) checkFiles(p admission.DIRRenewalPlan, draft map[string]a
 	return nil
 }
 
+// A matching digest alone does not prove that a claimed leaf/CA path
+// is referenced by the old configuration. Cite each exact snapshot alias,
+// digest, and JSON field. No arbitrary scope/path substitutions.
+func (c renewalConfig) verifyRoleSourceSnapshots(hashes map[string][2]string) bool {
+	docs := map[string]any{}
+	for _, ref := range c.PostTerminalRoleSources {
+		pair, ok := hashes[ref.SnapshotAlias]
+		if !ok || pair[0] != ref.ConfigSHA256 {
+			return false
+		}
+		doc, ok := docs[ref.SnapshotAlias]
+		if !ok {
+			raw, e := securefiles.Read(c.Files[ref.SnapshotAlias].Previous, 1<<20)
+			if e != nil || fmt.Sprintf("%x", sha256.Sum256(raw)) != pair[0] {
+				return false
+			}
+			doc, e = roleDocument(raw, nil)
+			if e != nil {
+				return false
+			}
+			docs[ref.SnapshotAlias] = doc
+		}
+		if !roleSourceValue(doc, ref) {
+			return false
+		}
+	}
+	return len(c.PostTerminalRoleSources) > 0
+}
+
+func roleSourceValue(doc any, ref admission.PostTerminalRoleSource) bool {
+	if !strings.HasPrefix(ref.ConfigField, "/") {
+		return false
+	}
+	value := doc
+	for _, segment := range strings.Split(strings.TrimPrefix(ref.ConfigField, "/"), "/") {
+		for i := 0; i < len(segment); i++ {
+			if segment[i] == '~' {
+				if i+1 >= len(segment) || segment[i+1] != '0' && segment[i+1] != '1' {
+					return false
+				}
+				i++
+			}
+		}
+		segment = strings.ReplaceAll(strings.ReplaceAll(segment, "~1", "/"), "~0", "~")
+		switch v := value.(type) {
+		case map[string]any:
+			var ok bool
+			value, ok = v[segment]
+			if !ok {
+				return false
+			}
+		case []any:
+			index, e := strconv.Atoi(segment)
+			if e != nil || strconv.Itoa(index) != segment || index < 0 || index >= len(v) {
+				return false
+			}
+			value = v[index]
+		default:
+			return false
+		}
+	}
+	raw, ok := value.(string)
+	if !ok || raw == "" || strings.ContainsRune(raw, 0) {
+		return false
+	}
+	if filepath.IsAbs(raw) {
+		return ref.ConfigBaseDir == "" && filepath.Clean(raw) == raw && raw == ref.CertificatePath
+	}
+	if ref.ConfigBaseDir == "" || !filepath.IsAbs(ref.ConfigBaseDir) || filepath.Clean(ref.ConfigBaseDir) != ref.ConfigBaseDir || filepath.Clean(raw) != raw || raw == ".." || strings.HasPrefix(raw, "../") {
+		return false
+	}
+	joined := filepath.Join(ref.ConfigBaseDir, raw)
+	return joined == ref.CertificatePath
+}
+
+// Exact ingress trust recipe transition is disjoint from the service pin
+// rewrite: only the two named root JSON fields may change. Endpoint, scope,
+// listeners, private routes, and everything else remain byte-value identical.
+func postTerminalTrustRecipe(previous []byte, p admission.DIRRenewalPlan) (any, error) {
+	if p.PostTerminal == nil || len(p.PostTerminalTrustPins) != 1 {
+		return nil, admission.ErrRenewal
+	}
+	pin := p.PostTerminalTrustPins[0]
+	doc, e := roleDocument(previous, nil)
+	obj, ok := doc.(map[string]any)
+	if e != nil || !ok || obj["StockCertificate"] != pin.PreviousConfigCertificatePath || obj["StockFingerprint"] != pin.Previous || obj["Upstream"] != pin.Endpoint || obj["ExpiresAt"] != pin.PreviousIngressExpiresAt.UTC().Format(time.RFC3339) {
+		return nil, admission.ErrRenewal
+	}
+	obj["ExpiresAt"] = pin.IngressExpiresAt.UTC().Format(time.RFC3339)
+	obj["StockCertificate"] = pin.InstalledConfigCertificatePath
+	obj["StockFingerprint"] = pin.Installed
+	return obj, nil
+}
+
 // Review both service configurations against the enrolled paired activation.
 // A syntactically correct pair of unrelated snapshots cannot stand in for them.
 func (c renewalConfig) serviceScope(role string, raw []byte, p admission.DIRRenewalPlan, next bool) bool {
@@ -164,6 +264,23 @@ func (c renewalConfig) serviceScope(role string, raw []byte, p admission.DIRRene
 		return ""
 	}
 	switch role {
+	case "external-trust/upstream-stock-ingress":
+		if p.PostTerminal == nil || len(p.PostTerminalTrustPins) != 1 {
+			return false
+		}
+		pin := p.PostTerminalTrustPins[0]
+		sha := fmt.Sprintf("%x", sha256.Sum256(raw))
+		if !next && sha != pin.PreviousConfigSHA256 || next && sha != pin.InstalledConfigSHA256 {
+			return false
+		}
+		var config struct{ Controller, Upstream, StockCertificate, StockFingerprint string }
+		if json.Unmarshal(raw, &config) != nil || config.Controller != spec.ControllerID || config.Upstream != pin.Endpoint {
+			return false
+		}
+		if next {
+			return config.StockCertificate == pin.InstalledConfigCertificatePath && config.StockFingerprint == pin.Installed
+		}
+		return config.StockCertificate == pin.PreviousConfigCertificatePath && config.StockFingerprint == pin.Previous
 	case "writer":
 		var w struct {
 			Controller string                               `json:"controller"`

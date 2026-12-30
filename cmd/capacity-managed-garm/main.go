@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
@@ -20,7 +21,11 @@ func run(args []string) error {
 	if managedgarm.ValidateSupervisorFilePath(args[1]) != nil {
 		return managedgarm.ErrBoundary
 	}
-	b, e := securefiles.Read(args[1], 16384)
+	limit := int64(16384)
+	if args[0] == "inspect-post-terminal-upstream-trust" {
+		limit = admission.PostTerminalProofMaxBytes
+	}
+	b, e := securefiles.Read(args[1], limit)
 	if e != nil {
 		return managedgarm.ErrBoundary
 	}
@@ -62,6 +67,30 @@ func run(args []string) error {
 			fmt.Println(string(raw))
 		}
 		return err
+	case "inspect-post-terminal-upstream-trust":
+		var input managedgarm.PostTerminalUpstreamInspection
+		if gatewayrpc.DecodePrivateEvidence(bytes.NewReader(b), &input, admission.PostTerminalProofMaxBytes) != nil {
+			return managedgarm.ErrBoundary
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+		defer cancel()
+		raw, e := managedgarm.InspectPostTerminalUpstreamTrust(ctx, input)
+		if e == nil {
+			fmt.Println(string(raw))
+		}
+		return e
+	case "inspect-post-terminal-managed-evidence":
+		var plan managedgarm.EnrolledControllerPlan
+		if gatewayrpc.Decode(bytes.NewReader(b), &plan) != nil {
+			return managedgarm.ErrBoundary
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		raw, e := managedgarm.InspectPostTerminalManagedEvidence(ctx, plan)
+		if e == nil {
+			fmt.Println(string(raw))
+		}
+		return e
 	case "inspect-enrolled-controller", "resume-enrolled-controller", "enable-enrolled-pools":
 		var plan managedgarm.EnrolledControllerPlan
 		inspect := args[0] == "inspect-enrolled-controller"
@@ -189,7 +218,7 @@ func main() {
 		os.Exit(1)
 	}
 	// Both generation reports are consumed as a single JSON document.
-	if os.Args[1] != "inspect-gateway-successor" && os.Args[1] != "replace-gateway-successor" && os.Args[1] != "abort-gateway-successor" && os.Args[1] != "inspect-gateway-successor-terminal" && os.Args[1] != "inspect-gateway-successor-recovery" && os.Args[1] != "recover-gateway-successor" && os.Args[1] != "inspect-enrolled-controller" && os.Args[1] != "inspect-initial-controller-url-generation" && os.Args[1] != "inspect-current-controller-url-generation" {
+	if os.Args[1] != "inspect-post-terminal-upstream-trust" && os.Args[1] != "inspect-post-terminal-managed-evidence" && os.Args[1] != "inspect-gateway-successor" && os.Args[1] != "replace-gateway-successor" && os.Args[1] != "abort-gateway-successor" && os.Args[1] != "inspect-gateway-successor-terminal" && os.Args[1] != "inspect-gateway-successor-recovery" && os.Args[1] != "recover-gateway-successor" && os.Args[1] != "inspect-enrolled-controller" && os.Args[1] != "inspect-initial-controller-url-generation" && os.Args[1] != "inspect-current-controller-url-generation" {
 		fmt.Println("managed boundary step completed; writer activation remains disabled")
 	}
 }
