@@ -257,7 +257,8 @@ func readRecoveryHistory(ctx context.Context, path, expected string, prefix int6
 			return ErrRuntimeLineage
 		}
 		if reader.expectedSchemaVersion() == sqliteTier1ActiveVersion {
-			if tx.QueryRow("SELECT generation FROM tier1_writer_authority WHERE id=1").Scan(&h.generation) != nil || h.generation == 0 {
+			// An unactivated v33 copy has neither activation nor authority.
+			if tx.QueryRow("SELECT COALESCE((SELECT generation FROM tier1_writer_authority WHERE id=1),0)").Scan(&h.generation) != nil {
 				return ErrRuntimeLineage
 			}
 		}
