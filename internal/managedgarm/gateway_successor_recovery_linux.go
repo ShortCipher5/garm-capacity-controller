@@ -186,6 +186,21 @@ func pendingGatewayLifecycle(ctx context.Context, d *restartDocker, p GatewaySuc
 // is intentionally generation-revoked; no replacement relay or Docker effect
 // is performed here. The immutable stock identity and original settings
 // journal are independently rebound to the current authenticated stock.
+// Only the no-effect recovery path may measure the retained firewall after
+// the original relay expires. The caller has independently verified the
+// historical signed effect review; its exact immutable plan pins the config.
+// This does not renew the relay, authorize a listener or permit any role route.
+func observeHistoricalRetainedStockFirewall(ctx context.Context, p GatewaySuccessorPlan, review gatewaySuccessorReview, measure func(context.Context, StockEgressConfig, initialControllerURLGeneration, time.Time) (string, error)) (string, error) {
+	c := p.Original.Relay.Config
+	g := review.Observation.Original.Generation
+	at := review.IssuedAt
+	if review.Observation.PlanSHA256 != p.digest() || at.IsZero() || at.After(time.Now().UTC()) || !at.Before(review.ExpiresAt) ||
+		c.WriterEndpoint != "" || c.OwnerAEndpoint != "" || c.OwnerBEndpoint != "" || c.IngressPeer != "" || c.Boundary.GarmID != g.StockID || c.NetworkID != g.NetworkID || c.validateAt(at) != nil {
+		return "", ErrBoundary
+	}
+	return measure(ctx, c, g, at)
+}
+
 func observePendingGatewaySuccessor(ctx context.Context, p GatewaySuccessorPlan, f *bootstrapFiles, j *pilotJournal, s *Session, d *restartDocker) (gatewaySuccessorRecoveryObservation, error) {
 	var z gatewaySuccessorRecoveryObservation
 	intent, ih, e := pendingGatewaySuccessor(f, p)
@@ -240,7 +255,7 @@ func observePendingGatewaySuccessor(ctx context.Context, p GatewaySuccessorPlan,
 		if e != nil || start != g.Starts[1] {
 			return ErrBoundary
 		}
-		if firewall, e := observeRetainedStockFirewall(ctx, p.Original.Relay.Config, o.Original.Generation); e != nil || firewall != o.StockOnlyFirewallSHA256 {
+		if firewall, e := observeHistoricalRetainedStockFirewall(ctx, p, review, observeRetainedStockFirewallAt); e != nil || firewall != o.StockOnlyFirewallSHA256 {
 			return ErrBoundary
 		}
 		return nil

@@ -377,6 +377,10 @@ func gatewaySuccessorHistorical(f *bootstrapFiles, p GatewaySuccessorPlan) (init
 // when neither gateway may be running. Never manufacture a complete three-way
 // observation or reuse a stale namespace file descriptor.
 func observeRetainedStockFirewall(ctx context.Context, c StockEgressConfig, g initialControllerURLGeneration) (string, error) {
+	return observeRetainedStockFirewallAt(ctx, c, g, time.Now().UTC())
+}
+
+func observeRetainedStockFirewallAt(ctx context.Context, c StockEgressConfig, g initialControllerURLGeneration, at time.Time) (string, error) {
 	if c.WriterEndpoint != "" || c.OwnerAEndpoint != "" || c.OwnerBEndpoint != "" || c.IngressPeer != "" || c.Boundary.GarmID != g.StockID || c.NetworkID != g.NetworkID {
 		return "", ErrBoundary
 	}
@@ -405,7 +409,7 @@ func observeRetainedStockFirewall(ctx context.Context, c StockEgressConfig, g in
 		return "", ErrBoundary
 	}
 	partial := Observation{at: time.Now().UTC(), garmPID: g.PIDs[0], processStart: g.Starts[0], namespace: g.Namespace, namespaceDev: g.NamespaceDev, namespaceIno: g.NamespaceInode}
-	hash, e := observeStockEgressPolicy(ctx, c, partial)
+	hash, e := observeStockEgressPolicyAt(ctx, c, partial, at)
 	if e != nil || !digest.MatchString(hash) || verify() != nil {
 		return "", ErrBoundary
 	}

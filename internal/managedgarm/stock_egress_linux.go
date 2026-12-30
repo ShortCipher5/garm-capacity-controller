@@ -41,11 +41,15 @@ type StockEgressConfig struct {
 }
 
 func (c StockEgressConfig) validate() error {
+	return c.validateAt(time.Now().UTC())
+}
+
+func (c StockEgressConfig) validateAt(at time.Time) error {
 	l, e := netip.ParseAddrPort(c.Listen)
 	p, pe := netip.ParseAddr(c.Peer)
 	b, be := netip.ParsePrefix(c.BridgeCIDR)
 	d, de := netip.ParseAddr(c.DestinationIPv4)
-	if !digest.MatchString(c.NetworkID) || !c.validEssentialRoutes() || !c.validExpiry(time.Now().UTC()) || e != nil || pe != nil || be != nil || de != nil || l.String() != c.Listen || p.String() != c.Peer || b.String() != c.BridgeCIDR || d.String() != c.DestinationIPv4 || !l.Addr().Is4() || !p.Is4() || !b.Addr().Is4() || !l.Addr().IsPrivate() || !p.IsPrivate() || !b.Addr().IsPrivate() || !b.Contains(l.Addr()) || !b.Contains(p) || b != b.Masked() || b.Bits() < 24 || b.Bits() > 30 || l.Port() == 0 || p == l.Addr() || !stockPublicIPv4(d) || !validSpec(c.Boundary) || !c.Boundary.RequireUnpublishedIngress || !c.Boundary.GuardedDirStagedGateway {
+	if !digest.MatchString(c.NetworkID) || !c.validEssentialRoutes() || !c.validExpiry(at) || e != nil || pe != nil || be != nil || de != nil || l.String() != c.Listen || p.String() != c.Peer || b.String() != c.BridgeCIDR || d.String() != c.DestinationIPv4 || !l.Addr().Is4() || !p.Is4() || !b.Addr().Is4() || !l.Addr().IsPrivate() || !p.IsPrivate() || !b.Addr().IsPrivate() || !b.Contains(l.Addr()) || !b.Contains(p) || b != b.Masked() || b.Bits() < 24 || b.Bits() > 30 || l.Port() == 0 || p == l.Addr() || !stockPublicIPv4(d) || !validSpec(c.Boundary) || !c.Boundary.RequireUnpublishedIngress || !c.Boundary.GuardedDirStagedGateway {
 		return ErrBoundary
 	}
 	// Neither end can be the subnet/network or directed broadcast address.

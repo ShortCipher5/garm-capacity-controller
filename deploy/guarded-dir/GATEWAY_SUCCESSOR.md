@@ -350,7 +350,7 @@ the running candidate could not receive its start acknowledgement, keep the
 original writer exclusion held. Never manually add an acknowledgement, repeat
 a Docker command, renew the original effect authorization, or change the
 original signed files. Never attempt recovery if retained stock and ingress
-have restarted or changed. An expired-but-unreleased writer exclusion is
+have restarted or changed. The original relay configuration may also have expired: the recovery measures its unchanged stock-only bridge, namespace and firewall using the historical signed review time for configuration validation only. No expiry is rewritten and no relay or role-route authority is granted. All live relay and effect operations still require a currently valid configuration. An expired-but-unreleased writer exclusion is
 still held; the original signed effect review is checked at its historical
 issuance time exclusively for this readback.
 

@@ -52,6 +52,16 @@ func TestGatewaySuccessorPendingRecoveryRequiresExactHistoricalAndFreshLock(t *t
 	}
 	r.Original.Initial = hashBytes(initialRaw)
 	r.Original.Generation = g
+	// The original relay also expired after the original reviewed effect:
+	// no fake renewal, and only read-only firewall measurement may continue.
+	c := reviewStockConfig(t)
+	c.Boundary = p.Original.Original.Enrollment.Boundary
+	c.NetworkID = g.NetworkID
+	c.ExpiresAt = lock.AcquiredAt.Add(17 * time.Minute).UTC().Truncate(time.Second).Format(time.RFC3339)
+	p.Original.Relay.Config = c
+	r.PlanSHA256 = p.digest()
+	lock.PlanSHA256 = r.PlanSHA256
+	w.Status.GatewaySuccessorExclusionHistory[0].Lock = *lock
 	after := g
 	after.PassthroughGeneration = h("c")
 	after.PIDs[1], after.Starts[1] = 13, 13
@@ -98,8 +108,54 @@ func TestGatewaySuccessorPendingRecoveryRequiresExactHistoricalAndFreshLock(t *t
 	if _, _, e := verifyGatewaySuccessorReview(f, r, time.Now().UTC()); e == nil {
 		t.Fatal("expired original effect authorized")
 	}
-	if _, _, e := historicalGatewaySuccessorReview(f, intent); e != nil {
+	historical, _, e := historicalGatewaySuccessorReview(f, intent)
+	if e != nil {
 		t.Fatal("historical original signature refused", e)
+	}
+	if c.validate() == nil {
+		t.Fatal("expired original relay accepted for live operations")
+	}
+	called := 0
+	measure := func(_ context.Context, config StockEgressConfig, generation initialControllerURLGeneration, at time.Time) (string, error) {
+		called++
+		if config != c || generation != g || !at.Equal(review.IssuedAt) || config.validateAt(at) != nil || config.validate() == nil {
+			t.Fatal("wrong config/generation/time or renewed live permission")
+		}
+		// Exercise the same exact nft policy validator on the unmodified
+		// historical relay config; root/Docker/netns observation remains a
+		// separate physical qualification.
+		want, err := stockExpectedFirewall(config)
+		if err != nil || stockFirewallPolicy(exclusionJSON(map[string]any{"nftables": want}), config) != nil {
+			t.Fatal("exact original firewall refused", err)
+		}
+		return r.StockOnlyFirewallSHA256, nil
+	}
+	if pin, e := observeHistoricalRetainedStockFirewall(context.Background(), p, historical, measure); e != nil || pin != r.StockOnlyFirewallSHA256 || called != 1 {
+		t.Fatal("expired historical relay refused for recovery observation", e)
+	}
+	for _, change := range []func(*GatewaySuccessorPlan){
+		func(p *GatewaySuccessorPlan) { p.Original.Relay.Config.WriterEndpoint = "172.28.1.1:19440" },
+		func(p *GatewaySuccessorPlan) { p.Original.Relay.Config.NetworkID = h("f") },
+		func(p *GatewaySuccessorPlan) {
+			p.Original.Relay.Config.ExpiresAt = historical.IssuedAt.UTC().Truncate(time.Second).Format(time.RFC3339)
+		},
+		func(p *GatewaySuccessorPlan) {
+			p.Original.Relay.Config.ExpiresAt = historical.IssuedAt.Add(25 * time.Hour).UTC().Truncate(time.Second).Format(time.RFC3339)
+		},
+		func(p *GatewaySuccessorPlan) { p.Original.Relay.Config.DestinationIPv4 = "127.0.0.1" },
+	} {
+		bad := p
+		change(&bad)
+		// Simulate a matching plan pin, so structural checks are independently
+		// exercised even if an earlier signer made a malformed report.
+		badReview := historical
+		badReview.Observation.PlanSHA256 = bad.digest()
+		if _, e := observeHistoricalRetainedStockFirewall(context.Background(), bad, badReview, measure); e == nil || called != 1 {
+			t.Fatal("invalid historical config reached observation")
+		}
+	}
+	if _, e := observeHistoricalRetainedStockFirewall(context.Background(), p, gatewaySuccessorReview{}, measure); e == nil || called != 1 {
+		t.Fatal("unbound historical review reached observation")
 	}
 	obs := gatewaySuccessorRecoveryObservation{Version: successorRecoveryVersion, PlanSHA256: p.digest(), IntentSHA256: intentPin, OriginalReviewSHA256: intent.ReviewSHA256, OriginalReview: review, OriginalReviewSignature: oldSig, Generation: after, OldFinishedAt: review.IssuedAt.Add(time.Second), CandidateStartedAt: review.IssuedAt.Add(2 * time.Second)}
 	for _, mutate := range []func(*gatewaySuccessorRecoveryObservation){func(o *gatewaySuccessorRecoveryObservation) { o.CandidateStartedAt = review.ExpiresAt }, func(o *gatewaySuccessorRecoveryObservation) { o.OldFinishedAt = review.IssuedAt.Add(-time.Second) }, func(o *gatewaySuccessorRecoveryObservation) { o.Generation.PIDs[0]++ }, func(o *gatewaySuccessorRecoveryObservation) { o.Generation.Starts[2]++ }, func(o *gatewaySuccessorRecoveryObservation) { o.OriginalReviewSHA256 = h("f") }} {
