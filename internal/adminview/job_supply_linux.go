@@ -82,14 +82,16 @@ func explainJobSupply(c observations.Candidate, scope string, denied bool, event
 				x.until = samples[i].until
 			}
 		}
-		if i == len(samples) && (x.class == "data gap" || !x.until.After(now)) {
+		// A late delivery can refer to an older snapshot. Never combine
+		// that decision's match with a newer, contradictory observation.
+		if i == len(samples) && (x.class == "data gap" || !x.until.After(now) || current == "matched" && x.class != current) {
 			out.Matched = 0
 			current = "data gap"
 			out.Reason = "Latest supply evidence incomplete or expired"
 		}
 		if x.class == "matched" || x.class == "data gap" {
 			class = ""
-			if x.class == "matched" && x.until.After(now) {
+			if x.class == "matched" && x.until.After(now) && scope == "placements_enabled" && !denied && !slices.Contains(c.Reasons, "Workflow outside commissioned route") {
 				warning = ""
 			}
 			continue
@@ -101,6 +103,11 @@ func explainJobSupply(c observations.Candidate, scope string, denied bool, event
 		if x.at.Sub(since) >= 15*time.Second {
 			warning = "Sustained " + class
 		}
+	}
+	if len(samples) == 0 && current == "matched" {
+		out.Matched = 0
+		out.Reason = "No valid snapshot confirms the match"
+		current = "data gap"
 	}
 	switch {
 	case warning != "":
