@@ -430,6 +430,41 @@ func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLit
 	return entry, nil
 }
 
+// Preflight and startup must agree on all repository pins, including pins
+// supplied only by a protected enrollment bundle.
+func checkGuardedJobCoverage(cfg writerServeConfig, sources *demandobserver.FleetJobSources) error {
+	covered := map[string]bool{}
+	for _, entry := range cfg.GuardedDir {
+		a := entry.Route.Allocation
+		if !entry.LaneTemplateOnly && !a.Staged() {
+			continue
+		}
+		covered[a.RepositoryID] = true
+	}
+	// A pre-approved repository can be staged in a protected bundle instead
+	// of the startup template list. It still needs an exact locator and pin.
+	if len(covered) < len(cfg.GuardedDirJobs.Repositories) {
+		bundles, err := loadFleetEnrollmentBundles(cfg.FleetDashboard)
+		if err != nil {
+			return err
+		}
+		for _, b := range bundles {
+			if entry := b.LaneTemplate; entry != nil && entry.LaneTemplateOnly && entry.Provider != nil && entry.Route.Allocation.Controller == cfg.Controller && exactJobReader(sources.Reader(entry.Route.Allocation.RepositoryID), *entry) {
+				covered[entry.Route.Allocation.RepositoryID] = true
+			}
+		}
+	}
+	if len(covered) == 0 || len(covered) != len(cfg.GuardedDirJobs.Repositories) {
+		return errWriterJobLifecycle
+	}
+	for _, pin := range cfg.GuardedDirJobs.Repositories {
+		if !covered[pin.GarmID] {
+			return errWriterJobLifecycle
+		}
+	}
+	return nil
+}
+
 func startWriterGuardedDirJobs(parent context.Context, server *tier1writer.Server, cfg writerServeConfig, sources *demandobserver.FleetJobSources) (func(), error) {
 	store := server.Store()
 	active, authority, err := store.LookupTier1Activation(parent)
@@ -439,7 +474,6 @@ func startWriterGuardedDirJobs(parent context.Context, server *tier1writer.Serve
 	if cfg.GuardedDirJobs == nil || sources == nil {
 		return nil, errWriterJobLifecycle
 	}
-	covered := map[string]bool{}
 	for _, entry := range cfg.GuardedDir {
 		a := entry.Route.Allocation
 		if !entry.LaneTemplateOnly && !a.Staged() {
@@ -450,28 +484,9 @@ func startWriterGuardedDirJobs(parent context.Context, server *tier1writer.Serve
 				return nil, errWriterJobLifecycle
 			}
 		}
-		covered[a.RepositoryID] = true
 	}
-	// A pre-approved repository can be staged in a protected bundle instead
-	// of the startup template list. It still needs an exact locator and pin.
-	if len(covered) < len(cfg.GuardedDirJobs.Repositories) {
-		bundles, err := loadFleetEnrollmentBundles(cfg.FleetDashboard)
-		if err != nil {
-			return nil, err
-		}
-		for _, b := range bundles {
-			if entry := b.LaneTemplate; entry != nil && entry.LaneTemplateOnly && entry.Provider != nil && entry.Route.Allocation.Controller == cfg.Controller && exactJobReader(sources.Reader(entry.Route.Allocation.RepositoryID), *entry) {
-				covered[entry.Route.Allocation.RepositoryID] = true
-			}
-		}
-	}
-	if len(covered) == 0 || len(covered) != len(cfg.GuardedDirJobs.Repositories) {
-		return nil, errWriterJobLifecycle
-	}
-	for _, pin := range cfg.GuardedDirJobs.Repositories {
-		if !covered[pin.GarmID] {
-			return nil, errWriterJobLifecycle
-		}
+	if err := checkGuardedJobCoverage(cfg, sources); err != nil {
+		return nil, err
 	}
 	life, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
@@ -566,6 +581,9 @@ func checkGuardedDirClients(ctx context.Context, cfg writerServeConfig) error {
 			}
 			return fmt.Errorf("%w: guarded route %d custody, fence, intake, continuity or signer", errConfig, i)
 		}
+	}
+	if jobs != nil && checkGuardedJobCoverage(cfg, jobs) != nil {
+		return fmt.Errorf("%w: guarded job repository coverage", errWriterJobLifecycle)
 	}
 	identities, servers := map[string]bool{}, map[string]bool{}
 	for host, inventory := range cfg.GuardedDirInventory {
