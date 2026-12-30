@@ -1,6 +1,8 @@
 package admission
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -177,6 +179,38 @@ func TestRebootRenewalWitness(t *testing.T) {
 		change(&w)
 		if w.validHistory(p) && stage.accepts(w) {
 			t.Fatalf("accepted %s", name)
+		}
+	}
+}
+
+func TestRebootRenewalIntake(t *testing.T) {
+	ctx := t.Context()
+	store := sqliteFixtureStore(t, fixture(time.Now()), true)
+	before := sqliteSnapshot(t, store)
+	if !before.Ready {
+		t.Fatal("fixture needs a complete inventory")
+	}
+	interrupted := errors.New("interrupted before commit")
+	err := store.transaction(ctx, func(tx *sql.Tx) error {
+		if err := stopRebootIntake(tx); err != nil {
+			return err
+		}
+		return interrupted
+	})
+	if !errors.Is(err, interrupted) || !sqliteSnapshot(t, store).Ready {
+		t.Fatalf("partial reboot transaction escaped rollback %v", err)
+	}
+	if err := store.transaction(ctx, stopRebootIntake); err != nil {
+		t.Fatal(err)
+	}
+	after := sqliteSnapshot(t, store)
+	if after.Ready || len(after.Config.Hosts) != len(before.Config.Hosts) {
+		t.Fatal("reboot left intake ready or lost hosts")
+	}
+	for id, h := range after.Config.Hosts {
+		old := before.Config.Hosts[id]
+		if h.Healthy || h.Mode != "disabled" || h.Budget != old.Budget || !h.ObservedAt.Equal(old.ObservedAt) {
+			t.Fatal("reboot refreshed evidence, changed capacity or left placement enabled")
 		}
 	}
 }
