@@ -1,0 +1,23 @@
+{
+  "Revision": "mixed-v1",
+  "Global": [8000, 16384, 32768, 8],
+  "Pool": [8000, 16384, 32768, 8],
+  "Hosts": [
+    {"ID":"b","Budget":[4000,8192,16384,4],"AcceptNew":true,"HeavyCPU":2000,"HeavyMax":1,"Rack":"east","Storage":"shared","PressureBP":4000},
+    {"ID":"a","Budget":[4000,8192,16384,4],"AcceptNew":true,"HeavyCPU":2000,"HeavyMax":1,"Rack":"west","Storage":"shared","PressureBP":4000},
+    {"ID":"c","Budget":[2000,2048,2048,2],"AcceptNew":false}
+  ],
+  "Held": [
+    {"Host":"a","Size":[1000,1024,1024,1]},
+    {"Host":"b","Size":[1000,1024,1024,1]}
+  ],
+  "Jobs": [
+    {"ID":"s1","Family":"compile","Size":[1000,1024,1024,1],"Allowed":["a","b"]},
+    {"ID":"l1","Family":"link","Size":[3000,2048,4096,1],"Allowed":["a"],"Large":true},
+    {"ID":"s2","Family":"compile","Size":[1000,1024,1024,1],"Allowed":["a","b"],"Arrival":1,"Prefer":"a"},
+    {"ID":"s3","Family":"compile","Size":[1000,1024,1024,1],"Allowed":["a","b"],"Arrival":2},
+    {"ID":"s4","Family":"compile","Size":[1000,1024,1024,1],"Allowed":["a","b"],"Arrival":3},
+    {"ID":"s5","Family":"compile","Size":[1000,1024,1024,1],"Allowed":["a","b"],"Arrival":4}
+  ],
+  "Probe":{"ID":"next","Family":"link","Size":[3000,2048,4096,1],"Allowed":["a","b","c"],"Large":true}
+}
