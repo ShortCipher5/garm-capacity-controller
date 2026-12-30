@@ -1,4 +1,5 @@
 import React from "react";
+import {WeeklyService} from "./weekly-service.jsx";
 import {ScopedReport} from "./scoped-report.jsx";
 
 const ratio=(n,d)=>d?n+" / "+d+" ("+(100*n/d).toFixed(1)+"%)":"unavailable";
@@ -10,6 +11,7 @@ function Edition({x,preview=false}){
  <p>{f.From} up to {f.End} · {f.Hours} of {f.Expected} hourly samples, {f.Partial} partial</p>
  <p>{f.Completed} observed completions · failed {ratio(f.Failures,f.Completed)} · repeated attempts {ratio(f.Retries,f.Attempts)}</p>
  <p>Queue p95 in seconds {known(f.P95)} from {f.WaitSamples} waits · breaches {ratio(f.Breaches,f.Targets)}</p>
+ <WeeklyService review={f.Service}/>
  <p>Sampled utilisation {f.Utilization==null?"unavailable":f.Utilization.toFixed(1)+"%"} · last charged slots {known(f.Outstanding)}</p>
  {x.Key.startsWith("fleet/")&&<p>Incidents opened {known(f.Opened)} · recovered {known(f.Recovered)} · trust exceptions within 14 days {known(f.Trust)}</p>}
  {x.Key.includes("/monthly/")&&<p>Cost {f.Micros==null?"unavailable":(f.Micros/1e6)+" "+f.Currency} · {f.CostRevision}</p>}

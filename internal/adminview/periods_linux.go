@@ -108,6 +108,8 @@ func (p PeriodSchedule) window(now time.Time) (time.Time, time.Time) {
 }
 
 type periodJob struct {
+	Objective *observedObjective `json:",omitempty"`
+
 	At                    int64
 	Repo, Attempt, Result string
 	Retry                 bool
@@ -121,6 +123,8 @@ type periodGauge struct {
 	Partial     bool
 }
 type periodFacts struct {
+	Service *weeklyService `json:",omitempty"`
+
 	From, End                                                                                        time.Time
 	Hours, Expected, Partial, Completed, Failures, Retries, Attempts, WaitSamples, Targets, Breaches int
 	P95                                                                                              *int64
@@ -175,6 +179,26 @@ func (w *reportWorker) loadPeriods(site string) (periodBook, error) {
 func (e periodEdition) digest() string {
 	return notify.Hash([]any{e.Pin, e.Key, e.Replaces, e.Facts, e.Changes})
 }
+
+// A completion may outlive the live page that supplied queued_at. Only
+// recover an exact wait from the same attempt and authorized queued rule.
+func (x *periodJob) retainObjective(j ciRecordedJob, sample targetSample) {
+	o := periodObjective(x.Repo, j, sample)
+	if x.Objective == nil {
+		x.Objective = o
+	} else if x.Objective.Queued == nil && o.Queued != nil {
+		// A transiently unavailable target book can recover on a later poll.
+		// Keep the observations made before the end of the reporting week.
+		x.Objective.Queued, x.Objective.Assigned = o.Queued, o.Assigned
+	}
+	if x.Objective.Queued != nil {
+		x.Target = x.Objective.Queued.Maximum
+		if x.Wait < 0 && o.Queued != nil && *o.Queued == *x.Objective.Queued && sample.Basis == "observed_endpoints" && sample.Wait >= 0 {
+			x.Wait = sample.Wait
+		}
+	}
+}
+
 func (h *Handler) observePeriods(b *periodBook, schedules []PeriodSchedule, v admission.ForecastLedger, f reportTiming) {
 	now := v.At
 	keep := now.AddDate(0, -4, 0).Unix()
@@ -190,6 +214,14 @@ func (h *Handler) observePeriods(b *periodBook, schedules []PeriodSchedule, v ad
 	}
 	usable := h.jobRepository != nil && now.Before(f.Recorded.Expires)
 	if usable {
+		samples := map[string]targetSample{}
+		if h.reports != nil {
+			if targets, err := h.reports.targetHistory(); err == nil {
+				for _, sample := range targets.Samples {
+					samples[investmentDigest(sample.Key)] = sample
+				}
+			}
+		}
 		for _, j := range f.Recorded.Jobs {
 			at, _ := time.Parse(time.RFC3339Nano, j.CompletedAt)
 			repo := h.jobRepository(j.Source, j.Repository)
@@ -205,16 +237,23 @@ func (h *Handler) observePeriods(b *periodBook, schedules []PeriodSchedule, v ad
 				x.Wait = waitSeconds(start.Sub(q))
 			}
 			if old, ok := b.Jobs[id]; ok {
-				x.Target = old.Target
+				// Re-observation after an ownership transfer cannot move the
+				// original attempt to another delegated report.
+				if old.Repo != repo {
+					continue
+				}
+				x.Target, x.Objective = old.Target, old.Objective
 				if x.Wait < 0 {
 					x.Wait = old.Wait
 				}
 			} else if target, ok := v.Policy.Targets.Resolve(j.GroupID, repo, j.Workflow); ok {
 				x.Target = target.Max
 			}
+			x.retainObjective(j, samples[id])
 			b.Jobs[id] = x
 		}
 	}
+	observeClosingClasses(b, schedules, v)
 	if h.incidents != nil {
 		for _, r := range h.incidents.Report().Rows {
 			var cleared time.Time
@@ -354,6 +393,9 @@ func (h *Handler) compilePeriod(ctx context.Context, p PeriodSchedule, b periodB
 		if a.Trust == nil || a.Opened == nil {
 			a.Missing = append(a.Missing, "Trust or incident feed unavailable")
 		}
+	}
+	if p.Period == "weekly" {
+		a.Service = weekReview(b.Jobs, p.Scope, from, to)
 	}
 	if p.Period == "monthly" {
 		scope := p.Scope
