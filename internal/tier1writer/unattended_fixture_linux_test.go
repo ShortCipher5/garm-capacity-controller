@@ -76,6 +76,7 @@ type UnattendedHost struct {
 	current           atomic.Pointer[turnoverDirOwner]
 	enableProof       atomic.Bool
 	holdCommission    atomic.Bool
+	loseObservations  atomic.Bool
 	enrolled          atomic.Bool
 	reportedPolicy    atomic.Value
 	signedPolicy      atomic.Value
@@ -222,6 +223,10 @@ func newUnattendedFixture(t *testing.T, layout fixtureLayout, size ...admission.
 		pin.Allocation = nativeidentity.DirAllocation{Controller: f.controllerID, GroupID: f.groupID, Host: host, GARMPoolID: pool, RepositoryID: repo}
 		h.SetCustodyPolicy(pin.ExclusionPolicySHA256, pin.ExclusionPolicySHA256)
 		cs, ct, _ := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if h.loseObservations.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			send := func(value any) {
 				raw, _ := json.Marshal(value)
 				w.Header().Set("Content-Type", "application/json")
@@ -541,6 +546,12 @@ func (h *UnattendedHost) Allocate(ctx context.Context, spec dircustody.AllocateS
 func (h *UnattendedHost) SetCustodyPolicy(reported, signed string) {
 	h.reportedPolicy.Store(reported)
 	h.signedPolicy.Store(signed)
+}
+
+// LoseObservations disconnects the fake host custody service, including
+// status, leases and original storage receipts. No writer state changes.
+func (h *UnattendedHost) LoseObservations(lost bool) {
+	h.loseObservations.Store(lost)
 }
 
 func (h *UnattendedHost) HoldCommission(held bool) {
