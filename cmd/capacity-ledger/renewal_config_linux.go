@@ -126,8 +126,20 @@ func (c renewalConfig) checkFiles(p admission.DIRRenewalPlan, draft map[string]a
 			return err
 		}
 		hashes[role] = [2]string{fmt.Sprintf("%x", sha256.Sum256(prev)), fmt.Sprintf("%x", sha256.Sum256(installed))}
+		if role == "gateway" && p.PostTerminalHeldGateway != nil {
+			if draft != nil || !c.checkHeldGatewayFiles(prev, installed, p) {
+				return admission.ErrRenewal
+			}
+			continue
+		}
+		if role == "central-held" && p.PostTerminalHeldGateway != nil {
+			if draft != nil || !c.checkHeldCentralCustodyManifest(prev, installed, p) {
+				return admission.ErrRenewal
+			}
+			continue
+		}
 		expected, e := roleDocument(prev, changes)
-		if role == "external-trust/upstream-stock-ingress" {
+		if role == "external-trust/upstream-stock-ingress" || (role == admission.PublicWebhookRenewalRole && p.PostTerminalPublicWebhookChain != nil) {
 			expected, e = postTerminalTrustRecipe(prev, p)
 		}
 		if draft != nil {
@@ -173,6 +185,12 @@ func (c renewalConfig) verifyRoleSourceSnapshots(hashes map[string][2]string) bo
 			}
 			docs[ref.SnapshotAlias] = doc
 		}
+		if ref.Reference != "" {
+			if !c.heldGatewayPinSource(doc, ref) {
+				return false
+			}
+			continue
+		}
 		if !roleSourceValue(doc, ref) {
 			return false
 		}
@@ -180,16 +198,16 @@ func (c renewalConfig) verifyRoleSourceSnapshots(hashes map[string][2]string) bo
 	return len(c.PostTerminalRoleSources) > 0
 }
 
-func roleSourceValue(doc any, ref admission.PostTerminalRoleSource) bool {
-	if !strings.HasPrefix(ref.ConfigField, "/") {
-		return false
+func sourceValue(doc any, field string) (string, bool) {
+	if !strings.HasPrefix(field, "/") {
+		return "", false
 	}
 	value := doc
-	for _, segment := range strings.Split(strings.TrimPrefix(ref.ConfigField, "/"), "/") {
+	for _, segment := range strings.Split(strings.TrimPrefix(field, "/"), "/") {
 		for i := 0; i < len(segment); i++ {
 			if segment[i] == '~' {
 				if i+1 >= len(segment) || segment[i+1] != '0' && segment[i+1] != '1' {
-					return false
+					return "", false
 				}
 				i++
 			}
@@ -200,20 +218,28 @@ func roleSourceValue(doc any, ref admission.PostTerminalRoleSource) bool {
 			var ok bool
 			value, ok = v[segment]
 			if !ok {
-				return false
+				return "", false
 			}
 		case []any:
 			index, e := strconv.Atoi(segment)
 			if e != nil || strconv.Itoa(index) != segment || index < 0 || index >= len(v) {
-				return false
+				return "", false
 			}
 			value = v[index]
 		default:
-			return false
+			return "", false
 		}
 	}
 	raw, ok := value.(string)
 	if !ok || raw == "" || strings.ContainsRune(raw, 0) {
+		return "", false
+	}
+	return raw, true
+}
+
+func roleSourceValue(doc any, ref admission.PostTerminalRoleSource) bool {
+	raw, ok := sourceValue(doc, ref.ConfigField)
+	if !ok {
 		return false
 	}
 	if filepath.IsAbs(raw) {
@@ -264,11 +290,14 @@ func (c renewalConfig) serviceScope(role string, raw []byte, p admission.DIRRene
 		return ""
 	}
 	switch role {
-	case "external-trust/upstream-stock-ingress":
+	case "external-trust/upstream-stock-ingress", admission.PublicWebhookRenewalRole:
 		if p.PostTerminal == nil || len(p.PostTerminalTrustPins) != 1 {
 			return false
 		}
 		pin := p.PostTerminalTrustPins[0]
+		if role == admission.PublicWebhookRenewalRole && p.PostTerminalPublicWebhookChain == nil {
+			return false
+		}
 		sha := fmt.Sprintf("%x", sha256.Sum256(raw))
 		if !next && sha != pin.PreviousConfigSHA256 || next && sha != pin.InstalledConfigSHA256 {
 			return false

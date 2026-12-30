@@ -93,9 +93,9 @@ only for transport identities, never to give a new ledger principal access.
   distinct aliases for metadata and callback. Use
   `external-server/managed-route-webhook` for its separate certificate when
   applicable. Retain a valid unchanged certificate only with the same leaf and
-  trust evidence. If a historical route uses a different chain shape than the
-  native direct self-signed issuer + leaf contract, hold for a specifically
-  reviewed trust transition; do not present an invented issuer or skip the role.
+  trust evidence. The narrowly typed unchanged public fullchain below is the only exception
+  to the existing direct self-signed issuer + leaf contract; all other
+  different or changed chain shapes remain held. Never invent an issuer.
 * Stock's own `api-cert.pem` is a separate stock TLS trust anchor; the
   [stock native verifier](../internal/managedgarm/stock_tls_linux.go) uses its
   exact raw DER pin and normal verified chain at 127.0.0.1. Inspect its public
@@ -170,6 +170,105 @@ genuine retained, previously measured approved-held recipe is distinguishable
 from an installed file; a missing original needs the explicitly reviewed
 absence/staged-intent path, not an unrelated predecessor. Keep gateway
 installation held until its independent new-generation commissioning gate.
+
+### A genuinely absent native gateway
+
+Use the ordinary previous/installed gateway snapshot path whenever a native
+configuration actually existed. For the held-only pre-enable state, the
+optional `post_terminal_held_gateway` config contains `review` (the original
+independent reviewer's signed `held-gateway-review/v1`) and
+`prior_review_packet` (the exact prospective packet). This exception is not
+an installation or service-start operation. Do not reconstruct an old
+`active_tier1_writer` object.
+
+Independently observe the actual B host and boot, retained controller-config
+directory identity and ownership, actual absence of `gateway.json`, and
+a complete native-gateway service, process and socket inventory. The review
+binds hash/identity of the authentic previously held plan and prospective-only
+packet, prior native writer proof, the three complete inventories, the staged
+generation-2 config, all actual role references, and the measured fixed
+sealed stock receipt/certificates. A prospective packet alone is not signed
+authority. The actual reviewer must review the site and retain the measurement
+outputs; an empty caller-authored list is not evidence. The native ledger
+rechecks same boot, exact directory device/inode/UID/GID/mode, no installed
+config or native gateway process on plan and apply.
+
+For this specific branch only:
+
+* `installed_files.gateway.previous` is the authentic held recipe, with its
+  explicit missing-activation fields and original writer/allocator/gateway/
+  operator leaves, two pools/provider scopes, resource/image policies, and
+  allocator/test repository scope. `installed` is the actual **separately
+  staged** generation-2 native configuration; do not install it in
+  controller-config yet. Preserve original managed-stock **server SPKI**,
+  exact original direct writer endpoint and original pool and allocator policy.
+  Review `original_writer_endpoint` against the measured original writer
+  `listen`, `writer_relay_endpoint` as the exact distinct private IPv4:19440
+  commissioned relay URL, and `writer_relay_tls_server_name` as the original
+  direct private writer IP, never disabling hostname verification. The exact
+  relay is checked against the separately commissioned managed relay binding.
+  `installed_files.central-held` must reference the same original immutable
+  custody manifest bytes on both sides; its signed role-source fields still
+  identify the original DER/path and separate successor certs are checked.
+  Keep the separately held gateway-stock-reader client identity distinct.
+  It is measured via actual held central-service TLS configuration.
+* `installed_files.sealed-stock-gateway.previous` is the actual root private
+  `supervisor-admin/initial-provider-transition-intent.json` under that
+  deployment, and `installed` has the exact same bytes. The review records
+  the exact fixed-stage public gateway certificate and a measured original
+  sealed provider CA path, device/inode/UID/GID, and public PEM SHA256. The
+  role `external-server/managed-gateway-stock` uses one leaf and one issuer
+  role-source row with `reference: "sealed-gateway-pin"`,
+  `snapshot_alias: "sealed-stock-gateway"`, and
+  `config_field: "/Stage/GatewayServerLeafSHA256"`; each row names its
+  original actual public PEM path and DER. This exact typed seal reference
+  is the only non-path reference in the held-mode exception; the server
+  leaf, provider and maintenance leaves, and their CAs remain unchanged.
+  Other roles still require genuine source paths. Use private root-owned
+  public copies for the ordinary cert loader while retaining independently
+  measured original file identity; the sealed-source verifier checks actual
+  original mode/UID/inode and public DER against those copies.
+* Specify all eight actual future TLS public references (gateway client,
+  allocator client, stock reader client and gateway server, leaf and issuer),
+  with JSON fields, exact `/run/controlplane/config/` destination paths,
+  role identities, and root-private staged public PEM paths. No private key
+  file is read for this review. The new gateway is restricted to the original
+  writer-only loopback endpoints, paired scopes and managed proxy. The future
+  managed supervisor checks exact reviewed gateway config bytes, retained
+  directory identity, and every installed actual public leaf/issuer pin
+  before continuing the separately authorized gateway commissioning. The
+  waiting managed gateway can begin reading its configuration immediately
+  on appearance; this subsequent supervisor check is not a pre-launch check.
+  Therefore, keep `gateway.json` absent and the service/listener stopped
+  until the exact native renewal receipt is committed and independently
+  sealed, and until an independent operator verifies the staged config digest,
+  actual destination directory identity and installed public certificate DERs
+  against the signed review. Stage all TLS files first. Only as a separate
+  approved operation, atomically publish the exact verified config with
+  no-overwrite semantics (never a replacing rename), then perform the managed
+  supervisor readback. A mismatch, premature presence or uncertain outcome
+  holds the stage; do not publish or retry blindly.
+* On the original independent authority workstation, stage private
+  `post-terminal-prior-writer.json` (exact prior proof object), the four
+  exact public-evidence JSON snapshots named
+  `held-gateway-original-plan.json`, `held-gateway-prior-review-packet.json`,
+  `held-gateway-staged-config.json`, `held-gateway-sealed-stock-receipt.json`,
+  the actual measurement outputs
+  `held-gateway-unit-inventory.txt`, `held-gateway-process-inventory.txt`,
+  `held-gateway-socket-inventory.txt` and
+  `held-gateway-role-sources.json` (exact role-source array).
+  Run `signroutes post-terminal-held-gateway-review private-key.pem unsigned-review.json`.
+  The signer verifies the original reviewer identity and exact actual evidence
+  hashes, emits a new `post-terminal-held-gateway-reviewed.json`, and never
+  modifies the old proof. The reviewer must inspect all actual inventory
+  outputs before signing; file hashes alone do not prove their provenance.
+  Feed that signed review into the native renewal config and retain all
+  evidence. This review is valid for at most 15 minutes at native witness time,
+  **separate from** the existing 30-second live fence/stock/host witness.
+  Both original reviewer and distinct fence authority still sign the final
+  complete native renewal plan. Any evidence change, expiry, present
+  gateway, or uncertain historical/custody role holds.
+
 
 ## Stock seal and route generations
 
@@ -492,3 +591,38 @@ including bounded predecessor overlap, verified handover and revocation,
 trust-store rollovers, recovery without current mTLS, and automatic
 operator-visible warnings. This narrow never-used, pre-enable recovery is not
 that design and must never be used to claim production readiness.
+
+### Unchanged historical public webhook chain
+
+Only the exact original public webhook alias can use
+`post_terminal_public_webhook` in the native certificate package.
+This is retention, not public or private CA rotation.
+
+* Stage private (0600) copies of the exact original successor receipt,
+  original signed controller URL review, raw original review signature,
+  webhook reachability evidence, signed CA bundle, and historical webhook
+  certificate bundle. Set the corresponding `original_successor_receipt`,
+  `original_route_review`, `original_route_signature`,
+  `original_webhook_evidence`, `original_route_ca_bundle`, and
+  `original_route_certificate` path fields.
+* The previous/installed certificate copies must be byte-identical to that
+  original bundle. The previous/installed CA copies must contain exactly
+  the same one self-signed public trust root, already present in that
+  historically signed CA bundle. Set `source_host`, `source_certificate_path`
+  (the exact historical and current physical ingress `PublicCertificate`),
+  and `system_trust_root_path` (the real regular root-owned
+  `/usr/share/ca-certificates/.../*.crt` system certificate). The role's files
+  and leaf source point to the existing physical ingress config with source
+  field `/PublicCertificate`; do not fabricate a service issuer field.
+* Native plan, apply and dual witness paths bind the exact old release to
+  the original signed review and its distinct webhook DER/endpoint evidence.
+  Full ordered chain and HTTPS SAN/server-auth validation must pass at the
+  original review, current observation and reviewed lifetime horizon.
+  All private roles and stock trust pins retain their original checks.
+* At the subsequent separately authorized physical listener observation,
+  the attestor checks the actual unchanged bundle, measured system root and
+  membership in the installed CA bundle, then performs a normal TLS-only
+  handshake with exact peer DER order and verified historical hostname.
+  This does not send a webhook, enable a pool, or authorize starting a
+  stopped listener. The native stage cannot claim fresh physical endpoint
+  evidence before that separately held observation passes.

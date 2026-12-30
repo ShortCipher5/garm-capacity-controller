@@ -30,7 +30,9 @@ type renewalConfig struct {
 	PostTerminalManagedEvidenceSHA256 string                              `json:"post_terminal_managed_evidence_sha256,omitempty"`
 	PostTerminalRoleRoster            map[string]string                   `json:"post_terminal_role_roster,omitempty"`
 	PostTerminalRoleSources           []admission.PostTerminalRoleSource  `json:"post_terminal_role_sources,omitempty"`
+	PostTerminalHeldGateway           *heldGatewayConfig                  `json:"post_terminal_held_gateway,omitempty"`
 	PostTerminalTrustAnchors          []admission.PostTerminalTrustAnchor `json:"post_terminal_trust_anchors,omitempty"`
+	PostTerminalPublicWebhook         *admission.PublicWebhookChainInput  `json:"post_terminal_public_webhook,omitempty"`
 	Certificates                      []admission.RenewalCertificate      `json:"certificates"`
 	Recipe                            dormantBirthGroupConfig             `json:"recipe"`
 	// Exact private snapshots returned by each independently managed role.
@@ -59,7 +61,13 @@ func renewalHash(v any) string {
 }
 
 func (c renewalConfig) request() (admission.DIRRenewalRequest, error) {
-	req := admission.DIRRenewalRequest{Reboot: c.Reboot, PostTerminal: c.PostTerminal, PostTerminalValidThrough: c.PostTerminalValidThrough, PostTerminalManagedEvidenceSHA256: c.PostTerminalManagedEvidenceSHA256, PostTerminalRoleRoster: c.PostTerminalRoleRoster, PostTerminalRoleSources: c.PostTerminalRoleSources, PostTerminalTrustAnchors: c.PostTerminalTrustAnchors, Certificates: c.Certificates, RecipeSHA: renewalHash(c.Recipe)}
+	req := admission.DIRRenewalRequest{Reboot: c.Reboot, PostTerminal: c.PostTerminal, PostTerminalValidThrough: c.PostTerminalValidThrough, PostTerminalManagedEvidenceSHA256: c.PostTerminalManagedEvidenceSHA256, PostTerminalRoleRoster: c.PostTerminalRoleRoster, PostTerminalRoleSources: c.PostTerminalRoleSources, PostTerminalTrustAnchors: c.PostTerminalTrustAnchors, PostTerminalPublicWebhook: c.PostTerminalPublicWebhook, Certificates: c.Certificates, RecipeSHA: renewalHash(c.Recipe)}
+	if c.PostTerminalHeldGateway != nil {
+		if c.PostTerminal == nil || !c.verifyHeldGatewayPackage() {
+			return req, admission.ErrRenewal
+		}
+		req.PostTerminalHeldGateway = &c.PostTerminalHeldGateway.Review
+	}
 	req.StockBinary = c.Recipe.StockGarm022SHA256
 	req.Readers = map[string]admission.RenewalInventoryPin{}
 	for _, l := range c.Recipe.Lanes {
@@ -73,6 +81,9 @@ func (c renewalConfig) request() (admission.DIRRenewalRequest, error) {
 			return req, admission.ErrRenewal
 		}
 	}
+	if c.PostTerminalPublicWebhook != nil && c.PostTerminal == nil {
+		return req, admission.ErrRenewal
+	}
 	if c.PostTerminal != nil {
 		if len(c.PostTerminalTrustAnchors) != 1 {
 			return req, admission.ErrRenewal
@@ -80,6 +91,9 @@ func (c renewalConfig) request() (admission.DIRRenewalRequest, error) {
 		files := c.Files["external-trust/upstream-stock-ingress"]
 		a := c.PostTerminalTrustAnchors[0]
 		if files.Previous == "" || files.Installed == "" || files.Previous != a.PreviousConfig || files.Installed != a.InstalledConfig {
+			return req, admission.ErrRenewal
+		}
+		if c.PostTerminalPublicWebhook != nil && c.Files[admission.PublicWebhookRenewalRole] != files {
 			return req, admission.ErrRenewal
 		}
 	}

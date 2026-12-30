@@ -5,9 +5,14 @@ package managedgarm
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -171,6 +176,12 @@ func verifyPostTerminalStock(f *bootstrapFiles, p EnrolledControllerPlan, at tim
 	var hist initialProviderJournal
 	if e != nil || initial.ReviewerSPKISHA256 != old.GatewaySuccessorExclusion.ReviewKeySHA256 || f.read("initial-provider-transition-intent.json", &hist) != nil || hist.Stage == nil || hist.Evidence == nil || hist.Evidence.ReviewSHA256 != initial.ReviewSHA256 || hist.Evidence.ReviewSHA256 != terminal.Observation.Original.Initial || validateSealedConfigSet(hist.Stage.Sealed, hist.Stage.Names) != nil {
 		return zero, ErrBoundary
+	}
+	if held := receipt.Plan.PostTerminalHeldGateway; held != nil {
+		raw, _, e := providerFile(f.root, "initial-provider-transition-intent.json", 1<<20, f.uid, false)
+		if e != nil || hashBytes(raw) != held.SealedStockReceiptSHA256 {
+			return zero, ErrBoundary
+		}
 	}
 	seals, e := measureStockConfiguration(hist.Spec)
 	if e != nil || !reflect.DeepEqual(seals, hist.Stage.Sealed) || stockRenewalDigest(seals) != receipt.Plan.PostTerminalManagedEvidenceSHA256 {
@@ -352,4 +363,70 @@ func validPostTerminalStoppedContainer(c restartLifecycleState, def successorFul
 	start, e := time.Parse(time.RFC3339Nano, c.State.StartedAt)
 	finish, fe := time.Parse(time.RFC3339Nano, c.State.FinishedAt)
 	return e == nil && fe == nil && !start.IsZero() && !finish.Before(start) && !finish.After(now)
+}
+
+// Only a held-gateway renewal has a first, specifically reviewed generation-2
+// native recipe. Authorize that exact file and its mounted public credentials,
+// not an arbitrary config that happens to satisfy the generic writer-only
+// schema. The exact native receipt/platform seal is verified first.
+func verifyReviewedHeldGatewayInstallation(f *bootstrapFiles, p EnrolledControllerPlan, root *os.Root, raw []byte) error {
+	if !p.postTerminalPinned() {
+		return nil
+	}
+	receipt, e := postTerminalReceipt(f, p.PostTerminalRenewalSHA256)
+	if e != nil {
+		return ErrBoundary
+	}
+	review := receipt.Plan.PostTerminalHeldGateway
+	if review == nil {
+		return nil
+	}
+	return matchReviewedHeldGatewayInstallation(receipt.Plan, root, raw, 65532)
+}
+
+func matchReviewedHeldGatewayInstallation(plan admission.DIRRenewalPlan, root *os.Root, raw []byte, owner uint32) error {
+	r := plan.PostTerminalHeldGateway
+	if r == nil || root == nil || r.ConfigDirectoryUID != owner || hashBytes(raw) != r.SuccessorConfigSHA256 || root.Name() != r.ConfigDirectory {
+		return ErrBoundary
+	}
+	info, e := root.Stat(".")
+	if e != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		return ErrBoundary
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || uint64(stat.Dev) != r.ConfigDirectoryDevice || stat.Ino != r.ConfigDirectoryInode || stat.Uid != r.ConfigDirectoryUID || stat.Gid != r.ConfigDirectoryGID {
+		return ErrBoundary
+	}
+	for _, ref := range r.TLSReferences {
+		name, ok := strings.CutPrefix(ref.ConfigPath, "/run/controlplane/config/")
+		if !ok || name == "" || !filepath.IsLocal(name) || filepath.Clean(name) != name {
+			return ErrBoundary
+		}
+		raw, _, e := providerFile(root, name, 64<<10, owner, false)
+		if e != nil {
+			return ErrBoundary
+		}
+		block, rem := pem.Decode(raw)
+		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 || len(bytes.TrimSpace(rem)) != 0 {
+			return ErrBoundary
+		}
+		cert, e := x509.ParseCertificate(block.Bytes)
+		if e != nil {
+			return ErrBoundary
+		}
+		pin := ""
+		for _, role := range plan.Pins {
+			if role.Role == ref.Role {
+				if ref.Kind == "leaf" {
+					pin = role.Installed
+				} else if ref.Kind == "issuer" {
+					pin = role.InstalledCA
+				}
+			}
+		}
+		if pin == "" || hashBytes(cert.Raw) != pin {
+			return ErrBoundary
+		}
+	}
+	return nil
 }

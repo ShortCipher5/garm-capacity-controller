@@ -33,6 +33,7 @@ type PostTerminalTrustPin struct {
 	PreviousConfigSHA256, InstalledConfigSHA256, IngressExecutableSHA256    string
 	PreviousIngressExpiresAt, IngressExpiresAt                              time.Time
 	PreviousValidUntil, ValidUntil                                          time.Time
+	PublicCertificate                                                       string `json:",omitempty"`
 }
 
 func bindPostTerminalTrustAnchors(req DIRRenewalRequest, p *DIRRenewalPlan, now time.Time, fence string) error {
@@ -57,7 +58,17 @@ func bindPostTerminalTrustAnchors(req DIRRenewalRequest, p *DIRRenewalPlan, now 
 	if e != nil {
 		return e
 	}
-	p.PostTerminalTrustPins = []PostTerminalTrustPin{{Role: a.Role, Endpoint: a.Endpoint, IngressExecutableSHA256: a.IngressExecutableSHA256, PreviousIngressExpiresAt: oldExpires, IngressExpiresAt: newExpires, PreviousConfigSHA256: previousConfigSHA, InstalledConfigSHA256: installedConfigSHA, PreviousConfigCertificatePath: a.PreviousConfigCertificatePath, InstalledConfigCertificatePath: a.InstalledConfigCertificatePath, Previous: evidenceDigest(old.Raw), Installed: evidenceDigest(next.Raw), KeySHA256: renewalKeyDigest(old.PublicKey), PreviousValidUntil: old.NotAfter.UTC(), ValidUntil: next.NotAfter.UTC()}}
+	oldConfig, oldErr := securefiles.Read(a.PreviousConfig, 1<<20)
+	newConfig, newErr := securefiles.Read(a.InstalledConfig, 1<<20)
+	if oldErr != nil || newErr != nil || evidenceDigest(oldConfig) != previousConfigSHA || evidenceDigest(newConfig) != installedConfigSHA {
+		return ErrRenewal
+	}
+	public, publicOK := physicalPublicCertificate(oldConfig)
+	nextPublic, nextPublicOK := physicalPublicCertificate(newConfig)
+	if !publicOK || !nextPublicOK || public != nextPublic {
+		return ErrRenewal
+	}
+	p.PostTerminalTrustPins = []PostTerminalTrustPin{{PublicCertificate: public, Role: a.Role, Endpoint: a.Endpoint, IngressExecutableSHA256: a.IngressExecutableSHA256, PreviousIngressExpiresAt: oldExpires, IngressExpiresAt: newExpires, PreviousConfigSHA256: previousConfigSHA, InstalledConfigSHA256: installedConfigSHA, PreviousConfigCertificatePath: a.PreviousConfigCertificatePath, InstalledConfigCertificatePath: a.InstalledConfigCertificatePath, Previous: evidenceDigest(old.Raw), Installed: evidenceDigest(next.Raw), KeySHA256: renewalKeyDigest(old.PublicKey), PreviousValidUntil: old.NotAfter.UTC(), ValidUntil: next.NotAfter.UTC()}}
 	if !p.validPostTerminalTrustPins(now) || p.PostTerminalTrustPins[0].KeySHA256 == fence {
 		return ErrRenewal
 	}
@@ -70,7 +81,7 @@ func (p DIRRenewalPlan) validPostTerminalTrustPins(at time.Time) bool {
 	}
 	a := p.PostTerminalTrustPins[0]
 	fence, _ := hex.DecodeString(p.PostTerminalFencePublicKey)
-	if a.Role != "upstream-stock-ingress" || !validPostTerminalUpstream(a.Endpoint, a.PreviousConfigCertificatePath, a.InstalledConfigCertificatePath) || !nonZeroDigest(a.Previous) || !nonZeroDigest(a.Installed) || a.Installed == a.Previous ||
+	if a.Role != "upstream-stock-ingress" || (a.PublicCertificate != "" && !measuredPublicPath(a.PublicCertificate)) || !validPostTerminalUpstream(a.Endpoint, a.PreviousConfigCertificatePath, a.InstalledConfigCertificatePath) || !nonZeroDigest(a.Previous) || !nonZeroDigest(a.Installed) || a.Installed == a.Previous ||
 		!nonZeroDigest(a.IngressExecutableSHA256) || a.PreviousIngressExpiresAt.IsZero() || a.PreviousIngressExpiresAt.After(at) || !pilotingress.ValidExpiry(at, a.IngressExpiresAt) || !nonZeroDigest(a.PreviousConfigSHA256) || !nonZeroDigest(a.InstalledConfigSHA256) || a.PreviousConfigSHA256 == a.InstalledConfigSHA256 || !nonZeroDigest(a.KeySHA256) || a.KeySHA256 == p.PostTerminal.GatewaySuccessorExclusion.ReviewKeySHA256 ||
 		a.KeySHA256 == GatewaySuccessorReviewKeySHA256(ed25519.PublicKey(fence)) || a.PreviousValidUntil.IsZero() ||
 		at.Before(a.PreviousValidUntil) || !a.ValidUntil.After(*p.PostTerminalValidThrough) {
