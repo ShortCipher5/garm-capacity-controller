@@ -10,6 +10,31 @@ def clean():
 
 
 class ReleaseReview(unittest.TestCase):
+    def test_incomplete_manifests_never_establish_compatibility(self):
+        f = clean()
+        for bundle in ("previous", "candidate"):
+            del f[bundle]["writer"]["schemas"]
+            f[bundle]["gateway"]["reads"] = [True]
+            del f[bundle]["observer"]["settings"]
+        r = compare(f)
+        self.assertIn("schemas", r["drift"]["writer"])
+        self.assertIn("reads", r["drift"]["gateway"])
+        self.assertIn("required setting interval", r["drift"]["observer"])
+        self.assertTrue(all(r["calls"].values()))
+        self.assertEqual(set(r["checks"]["installed"].values()), {"repeat"})
+
+    def test_fallback_requires_identity_and_settings(self):
+        f = clean()
+        f["retained_schema"] = 32
+        self.assertFalse(compare(f)["rollback_holds"])
+        del f["fallback"]["package"]
+        f["fallback"]["settings"] = None
+        f["candidate"]["gateway"] = None
+        r = compare(f)
+        self.assertIsNone(r["artifacts"]["candidate"]["gateway"])
+        self.assertIn("writer invalid or missing package", r["rollback_holds"])
+        self.assertIn("fallback missing required setting role", r["rollback_holds"])
+
     def test_blank_rehearsal(self):
         a = compare(clean())
         self.assertEqual(a, compare(clean()))

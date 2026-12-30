@@ -12,9 +12,43 @@ DEPENDENCIES = {
 }
 
 
+def version(value):
+    return type(value) is int and value > 0
+
+
+def manifest_errors(role, artifact):
+    if not isinstance(artifact, dict) or not artifact:
+        return ["missing artifact"]
+    errors = []
+    package = artifact.get("package")
+    if not isinstance(package, str) or not package.strip():
+        errors.append("package")
+    fields = ["interface", "revision"]
+    lists = []
+    if role in ("gateway", "writer"):
+        fields.append("sends")
+        lists.append("reads")
+    if role == "writer":
+        lists.append("schemas")
+    errors.extend(key for key in fields if not version(artifact.get(key)))
+    for key in lists:
+        values = artifact.get(key)
+        if not isinstance(values, list) or not values or not all(map(version, values)):
+            errors.append(key)
+    return errors
+
+
+def settings(artifact):
+    values = artifact.get("settings")
+    return values if isinstance(values, dict) else {}
+
+
 def pair(gateway, writer):
-    if not gateway or not writer:
-        return ["missing gateway or writer artifact"]
+    errors = [role + " invalid or missing " + key
+              for role, artifact in (("gateway", gateway), ("writer", writer))
+              for key in manifest_errors(role, artifact)]
+    if errors:
+        return errors
     holds = []
     if gateway.get("sends") not in writer.get("reads", []) or not gateway.get("sends"):
         holds.append("writer cannot read request revision; retain previous gateway")
@@ -48,17 +82,16 @@ def compare(f):
     drift = {}
     for role in ROLES:
         a, b = old.get(role), new.get(role)
-        if not a or not b:
+        if not isinstance(a, dict) or not isinstance(b, dict) or not a or not b:
             drift[role] = ["missing artifact"]
             continue
-        changes = [k for k in ("package", "interface", "revision")
-                   if not a.get(k) or a[k] != b.get(k)]
+        invalid = set(manifest_errors(role, a) + manifest_errors(role, b))
+        changes = [k for k in ("package", "interface", "revision", "reads", "sends", "schemas")
+                   if k in invalid or a.get(k) != b.get(k)]
         for key in required[role]:
-            if key not in a["settings"] or a["settings"][key] != b["settings"].get(key) or b["settings"].get(key) is None:
+            before, after = settings(a).get(key), settings(b).get(key)
+            if after is None or type(before) is not type(after) or before != after:
                 changes.append("required setting " + key)
-        for key in ("reads", "sends", "schemas"):
-            if a.get(key) != b.get(key):
-                changes.append(key)
         drift[role] = changes
     delta = {mode: {name: "repeat" if any(drift[r] for r in deps) else "unchanged"
                     for name, deps in checks.items()} for mode, checks in DEPENDENCIES.items()}
@@ -67,11 +100,14 @@ def compare(f):
              for g, gw in bundles.items() for w, wr in bundles.items()}
     fallback = f.get("fallback")
     rollback = []
-    if not fallback:
+    if not isinstance(fallback, dict) or not fallback:
         rollback.append("fallback missing")
     else:
-        if f["retained_schema"] not in fallback.get("schemas", []):
+        if not version(f.get("retained_schema")) or "schemas" in manifest_errors("writer", fallback) or f["retained_schema"] not in fallback["schemas"]:
             rollback.append("fallback cannot read retained schema")
+        for key in required["writer"]:
+            if settings(fallback).get(key) is None:
+                rollback.append("fallback missing required setting " + key)
         rollback.extend(pair(old.get("gateway"), fallback))
     growth = {}
     if any(type(n) is not int or n < 0 for n in [f["days"], f["per_day"], *(
@@ -87,9 +123,10 @@ def compare(f):
                               retained_bytes=retained * row["bytes"] + row["pinned_bytes"],
                               pinned_bytes=row["pinned_bytes"])
     return dict(fixture_revision=f["revision"], drift=drift,
-                artifacts={name: {r: bundle.get(r, {}).get("package") for r in ROLES}
+                artifacts={name: {r: bundle[r].get("package") if isinstance(bundle.get(r), dict)
+                                  and isinstance(bundle[r].get("package"), str) else None for r in ROLES}
                            for name, bundle in bundles.items()},
-                checks=delta, calls=calls, fallback_present=bool(fallback),
+                checks=delta, calls=calls, fallback_present=isinstance(fallback, dict) and bool(fallback),
                 rollback_holds=rollback, incident=timeline(f["events"]), growth=growth,
                 holds=["independent installed evidence required", "no provisioning authority"],
                 installed_acceptance=False, provisioning=False)
