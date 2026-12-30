@@ -94,7 +94,7 @@ func serviceOutcome(wait int64, class *serviceClass) string {
 
 type weeklyService struct {
 	Observed, Covered, Met, Reclassified, UnknownClose int
-	Rows                                              []weeklyRow
+	Rows                                               []weeklyRow
 }
 
 func weekReview(jobs map[string]periodJob, scope string, from, end time.Time) *weeklyService {

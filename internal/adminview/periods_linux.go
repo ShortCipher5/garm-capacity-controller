@@ -179,6 +179,7 @@ func (w *reportWorker) loadPeriods(site string) (periodBook, error) {
 func (e periodEdition) digest() string {
 	return notify.Hash([]any{e.Pin, e.Key, e.Replaces, e.Facts, e.Changes})
 }
+
 // A completion may outlive the live page that supplied queued_at. Only
 // recover an exact wait from the same attempt and authorized queued rule.
 func (x *periodJob) retainObjective(j ciRecordedJob, sample targetSample) {
