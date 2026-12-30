@@ -2,7 +2,11 @@ import {test} from "./fixtures.js";
 import {expect} from "@playwright/test";
 
 test("queue focus survives return and a revoked refresh clears details",async ({page})=>{
-  const valid_until=new Date(Date.now()+60000).toISOString();
+  const now=Date.now();
+  await page.clock.install({time:new Date(now)});
+  await page.clock.pauseAt(new Date(now+5000));
+  const valid_until=new Date(now+60000).toISOString();
+  const detailUntil=new Date(now+10000).toISOString();
   const key={workflow:"41",job:"55",attempt:"1",run:"9"};
   const view={role:"developer",generation:1,revision:3,scope:"repository/synthetic",
     history:[],charged:{runners:2,cpu_millis:20,ram_mib:30},pools:[{pool:"synthetic",held:1,charged:{runners:2}}]};
@@ -16,7 +20,7 @@ test("queue focus survives return and a revoked refresh clears details",async ({
     if(path.endsWith("/team"))return route.fulfill(denied?{status:403}:{json:view});
     if(path.endsWith("/team-waiting")){
       if(route.request().method()==="GET")return route.fulfill({json:{valid_until,jobs:[key]}});
-      return route.fulfill(gone?{status:404}:{json:{valid_until,key,state:"waiting",observed_at:new Date().toISOString()}});
+      return route.fulfill(gone?{status:404}:{json:{valid_until:detailUntil,key,state:"waiting",observed_at:new Date().toISOString()}});
     }
     return route.abort();
   });
@@ -32,6 +36,13 @@ test("queue focus survives return and a revoked refresh clears details",async ({
   await expect(page.getByRole("region",{name:"Responsible team"})).toBeFocused();
   await page.getByText("Return to job",{exact:true}).press("Enter");
   await page.getByText("Return to waiting jobs").press("Enter");
+  await expect(job).toBeFocused();
+  await expect(filter).toHaveValue("41");
+  await job.press("Enter");
+  await page.getByRole("button",{name:"Responsible team"}).press("Enter");
+  await expect(page.getByRole("region",{name:"Responsible team"})).toBeFocused();
+  await page.clock.fastForward(6000);
+  await expect(page.getByRole("region",{name:"Responsible team"})).toHaveCount(0);
   await expect(job).toBeFocused();
   await expect(filter).toHaveValue("41");
   gone=true;
