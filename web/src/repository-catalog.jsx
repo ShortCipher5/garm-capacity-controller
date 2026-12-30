@@ -1,3 +1,4 @@
+import {InstallationReview} from "./installation-review.jsx";
 import {PrivatePlan} from "./private-plan.jsx";
 import {RepositoryJourney} from "./repository-journey.jsx";
 import {checklistFields,reviewChecklist} from "./repository-journey.js";
@@ -148,6 +149,7 @@ export function RepositoryCatalog({ read, scenario = undefined }) {
 
   return <section id="github-repository-catalog" className="card management" aria-busy={busy}>
     <h2 id="catalog-start">GitHub repository catalog</h2>
+    <InstallationReview/>
     <p className="muted">Choose repositories from one configured GitHub App installation. Registration is unavailable. Use stock GARM for registration and verify the result in Servers.</p>
     <p>Open <a href="https://github.com/settings/installations" target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">personal GitHub App settings</a> or the owning organization’s Installed GitHub Apps and choose Configure. Save the selected repositories and refresh here. Removing access does not drain runners or unlink pools.</p>
     <button type="button" className="secondary" disabled={busy} onClick={() => void request(undefined)}>

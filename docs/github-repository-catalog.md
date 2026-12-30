@@ -141,3 +141,19 @@ detachment for each affected pool, check surviving routes, then manage native
 removal in GARM and remove GitHub access. Unexpected loss of access, a
 missing row or an unavailable read never releases a charge. Restore reviewed
 access or escalate for reconciliation before continuing.
+
+### Rehearse installation replacement
+
+Open Repository catalog and expand **Rehearse installation replacement offline**.
+The editable fixture contains two fictional accounts with the same visible
+repository name. Compare the current and candidate catalogs, then cancel.
+No registration request or checklist update occurs. Only a matching immutable
+owner and repository can carry discovery intent forward. Historical counts
+stay on the original ID. A proposal never restores approval.
+
+For the first original, change the fixture revision without changing the
+four evidence versions. Compare again to inspect the first expired check.
+Export one redacted JSON receipt per original. The second operator needs
+the same fixture revision and must independently associate the receipt
+with the intended review. The receipt contains no repository reference
+and cannot act as a registration or writer credential.
