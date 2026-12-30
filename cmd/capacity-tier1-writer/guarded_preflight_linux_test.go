@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 )
 
 func TestGuardedPreflightPrivateCustody(t *testing.T) {
@@ -59,4 +61,25 @@ func TestGuardedPreflightPrivateCustody(t *testing.T) {
 	check(true)
 	second.ReaderTLS = second.LeaseTLS
 	check(false)
+}
+
+func TestGuardedPreflightRepositoryCoverage(t *testing.T) {
+	cfg := fixtureGuardedDirServeConfig()
+	cfg.GuardedDir[0].LaneTemplateOnly = true
+	id := cfg.GuardedDir[0].Route.Allocation.RepositoryID
+	cfg.GuardedDirJobs = &writerJobLifecycleConfig{
+		Repositories: []demandobserver.CIHealthRepositoryPin{{GarmID: id, GitHubID: 101}},
+	}
+	if err := checkGuardedJobCoverage(cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	pins := cfg.GuardedDirJobs.Repositories
+	cfg.GuardedDirJobs.Repositories = append(pins, demandobserver.CIHealthRepositoryPin{GarmID: "uncovered", GitHubID: 102})
+	if err := checkGuardedJobCoverage(cfg, nil); !errors.Is(err, errWriterJobLifecycle) {
+		t.Fatal("extra repository passed without a route or enrollment bundle", err)
+	}
+	cfg.GuardedDirJobs.Repositories = cfg.GuardedDirJobs.Repositories[1:]
+	if err := checkGuardedJobCoverage(cfg, nil); !errors.Is(err, errWriterJobLifecycle) {
+		t.Fatal("wrong repository passed with the same pin count", err)
+	}
 }
