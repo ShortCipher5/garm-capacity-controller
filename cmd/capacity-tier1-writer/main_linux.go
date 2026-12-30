@@ -82,8 +82,9 @@ type writerPoolConfig struct {
 }
 
 type writerServeConfig struct {
-	FleetDashboard        *writerFleetDashboardConfig `json:"fleet_dashboard,omitempty"`
-	fleetDashboardEnabled bool
+	GatewaySuccessorReviewPublicKey string                      `json:"gateway_successor_review_public_key,omitempty"`
+	FleetDashboard                  *writerFleetDashboardConfig `json:"fleet_dashboard,omitempty"`
+	fleetDashboardEnabled           bool
 
 	siteAssignments          bool
 	jobUsageEnabled          bool
@@ -434,11 +435,16 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 	if err != nil {
 		return err
 	}
+	reviewKey, e := hex.DecodeString(cfg.GatewaySuccessorReviewPublicKey)
+	if e != nil || len(reviewKey) != 0 && (len(reviewKey) != 32 || hex.EncodeToString(reviewKey) != cfg.GatewaySuccessorReviewPublicKey) {
+		return errConfig
+	}
 	srv, err := tier1writer.NewServer(ctx, tier1writer.ServerConfig{
-		DirLaneProvisioners: cfg.DirLaneProvisioners,
-		Database:            cfg.Database,
-		IdentityFile:        cfg.IdentityFile,
-		ServerTLS:           serverTLS,
+		GatewaySuccessorReviewPublicKey: reviewKey,
+		DirLaneProvisioners:             cfg.DirLaneProvisioners,
+		Database:                        cfg.Database,
+		IdentityFile:                    cfg.IdentityFile,
+		ServerTLS:                       serverTLS,
 	})
 	if err != nil {
 		return err
@@ -699,6 +705,45 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			admission.Tier1ActiveStatusReport
 			RetirementCustodyReady bool `json:"retirement_custody_ready"`
 		}{st.Tier1ActiveStatusReport, st.RetirementCustodyReady})
+
+	case "acquire-gateway-successor-exclusion", "release-gateway-successor-exclusion":
+		cfgPath := fs.String("config", "", "private operator client configuration file")
+		request := fs.String("request", "", "private typed JSON request")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 || *cfgPath == "" || *request == "" {
+			return errConfig
+		}
+		raw, err := securefiles.Read(*request, 1<<20)
+		if err != nil {
+			return err
+		}
+		client, err := loadOperatorClient(*cfgPath)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+		if sub == "acquire-gateway-successor-exclusion" {
+			var req admission.GatewaySuccessorExclusionRequest
+			if gatewayrpc.Decode(bytes.NewReader(raw), &req) != nil {
+				return errConfig
+			}
+			out, err := client.AcquireGatewaySuccessorExclusion(ctx, req)
+			if err != nil {
+				return err
+			}
+			return printJSON(stdout, out)
+		}
+		var req tier1writer.GatewaySuccessorExclusionReleaseRequest
+		if gatewayrpc.Decode(bytes.NewReader(raw), &req) != nil {
+			return errConfig
+		}
+		out, err := client.ReleaseGatewaySuccessorExclusion(ctx, req)
+		if err != nil {
+			return err
+		}
+		return printJSON(stdout, out)
 
 	case "pause", "resume":
 		cfgPath := fs.String("config", "", "private operator client configuration file")

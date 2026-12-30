@@ -360,3 +360,14 @@ func ClientLeafFingerprint(tlsCfg *tls.Config) string {
 	}
 	return LeafFingerprint(leaf)
 }
+
+func (c *Client) AcquireGatewaySuccessorExclusion(ctx context.Context, req admission.GatewaySuccessorExclusionRequest) (admission.GatewaySuccessorExclusion, error) {
+	var out admission.GatewaySuccessorExclusion
+	err := c.doJSON(ctx, http.MethodPost, RouteGatewaySuccessorExclusionAcquire, req, &out)
+	return out, err
+}
+func (c *Client) ReleaseGatewaySuccessorExclusion(ctx context.Context, req GatewaySuccessorExclusionReleaseRequest) (admission.GatewaySuccessorExclusionReleaseRecord, error) {
+	var out admission.GatewaySuccessorExclusionReleaseRecord
+	err := c.doJSON(ctx, http.MethodPost, RouteGatewaySuccessorExclusionRelease, req, &out)
+	return out, err
+}

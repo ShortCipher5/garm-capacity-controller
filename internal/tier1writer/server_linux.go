@@ -5,6 +5,7 @@ package tier1writer
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
@@ -26,9 +27,10 @@ const maxRequestBytes = 256 << 10
 // ServerConfig configures the separately operated Tier 1 production writer
 // service. It owns the sole writable canonical v33 active ledger handle.
 type ServerConfig struct {
-	Database     string
-	IdentityFile string
-	ServerTLS    *tls.Config
+	GatewaySuccessorReviewPublicKey ed25519.PublicKey
+	Database                        string
+	IdentityFile                    string
+	ServerTLS                       *tls.Config
 	// DirLaneProvisioners pins the certificate leaf SHA-256 fingerprints of lane
 	// provisioner identities allowed to use the runtime lane-attach
 	// replenishment route. Nil or empty keeps the route refused (default
@@ -40,19 +42,21 @@ type ServerConfig struct {
 // v33 Tier 1 ledger. Every mutation passes through one BEGIN IMMEDIATE
 // transaction enforcing generation, role, scope, operation ID, digest, and CAS.
 type Server struct {
-	laneApproval        sync.RWMutex
-	suspendedDirPools   map[string]bool
-	mu                  sync.Mutex
-	store               *admission.SQLiteStore
-	nativeStock         *gateway.NativeStock
-	siteAssignments     *garmapi.DemandClient
-	placementPressure   PlacementPressureReader
-	guardedDir          map[string]GuardedDirWriterEnrollment
-	dirLaneTemplates    map[laneTemplateKey]GuardedDirWriterEnrollment
-	dirLaneProvisioners map[string]struct{}
-	serverLeafFP        string
-	tlsConfig           *tls.Config
-	expectedLineageID   string
+	gatewayExclusionRPC             sync.RWMutex
+	gatewaySuccessorReviewPublicKey ed25519.PublicKey
+	laneApproval                    sync.RWMutex
+	suspendedDirPools               map[string]bool
+	mu                              sync.Mutex
+	store                           *admission.SQLiteStore
+	nativeStock                     *gateway.NativeStock
+	siteAssignments                 *garmapi.DemandClient
+	placementPressure               PlacementPressureReader
+	guardedDir                      map[string]GuardedDirWriterEnrollment
+	dirLaneTemplates                map[laneTemplateKey]GuardedDirWriterEnrollment
+	dirLaneProvisioners             map[string]struct{}
+	serverLeafFP                    string
+	tlsConfig                       *tls.Config
+	expectedLineageID               string
 }
 
 // LeafFingerprint returns the lowercase SHA-256 fingerprint of a leaf certificate.
@@ -143,12 +147,17 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 		}
 		provisioners[fp] = struct{}{}
 	}
+	if len(cfg.GatewaySuccessorReviewPublicKey) != 0 && len(cfg.GatewaySuccessorReviewPublicKey) != ed25519.PublicKeySize {
+		_ = store.Close()
+		return nil, ErrUnavailable
+	}
 	return &Server{
-		store:               store,
-		serverLeafFP:        serverFP,
-		tlsConfig:           tlsCfg,
-		expectedLineageID:   act.Spec.LineageID,
-		dirLaneProvisioners: provisioners,
+		gatewaySuccessorReviewPublicKey: append(ed25519.PublicKey(nil), cfg.GatewaySuccessorReviewPublicKey...),
+		store:                           store,
+		serverLeafFP:                    serverFP,
+		tlsConfig:                       tlsCfg,
+		expectedLineageID:               act.Spec.LineageID,
+		dirLaneProvisioners:             provisioners,
 	}, nil
 }
 
@@ -304,6 +313,10 @@ func writeError(w http.ResponseWriter, status int, code, msg string) {
 }
 
 func mapAdmissionError(w http.ResponseWriter, err error) {
+	if errors.Is(err, admission.ErrGatewaySuccessorExclusion) {
+		writeError(w, http.StatusConflict, "gateway_successor_exclusion", "gateway successor exclusive operation held")
+		return
+	}
 	switch {
 	case errors.Is(err, admission.ErrDirLaneUpgradeRequired):
 		writeError(w, http.StatusConflict, "legacy_lane_reconciliation_required", "unbound legacy lane retained; reconcile its original host and ledger")
@@ -359,6 +372,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Lock acquisition/release are serialized against all in-flight RPCs,
+	// including native side effects that precede a final SQL transaction.
+	special := r.URL.Path == RouteGatewaySuccessorExclusionAcquire || r.URL.Path == RouteGatewaySuccessorExclusionRelease
+	if special {
+		s.gatewayExclusionRPC.Lock()
+		defer s.gatewayExclusionRPC.Unlock()
+	} else {
+		s.gatewayExclusionRPC.RLock()
+		defer s.gatewayExclusionRPC.RUnlock()
+	}
 	role, peerFP, act, auth, status := s.authenticate(r.Context(), r)
 	if status != http.StatusOK {
 		writeError(w, status, "auth_refused", "peer or writer authority rejected")
@@ -370,6 +393,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	lock, release, err := s.store.ReadGatewaySuccessorExclusion(r.Context())
+	if err != nil {
+		mapAdmissionError(w, err)
+		return
+	}
+	if lock != nil && release == nil && !special && r.URL.Path != RouteStatus {
+		writeError(w, http.StatusConflict, "gateway_successor_exclusion", "gateway successor exclusive operation held")
+		return
+	}
 	if role == admission.Tier1RoleBirth {
 		switch r.URL.Path {
 		case RouteReadPreparation, RouteReportPreparation, RoutePlanningState, RouteGuardedDirLaneAuthority, RouteGuardedDirLaneStatus, RouteGuardedDirLaneReserve, RouteGuardedDirLaneAttach, RouteGuardedDirLaneRelease, RouteGuardedDirLaneTerminal:
@@ -705,6 +737,41 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			MutationReceipt: MutationReceipt{OperationID: req.OperationID, Generation: req.Generation, Replayed: replayed, AuditSequence: seq},
 			Plan:            plan,
 		})
+
+	case RouteGatewaySuccessorExclusionAcquire, RouteGatewaySuccessorExclusionRelease:
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
+			return
+		}
+		if role != admission.Tier1RoleOperator {
+			writeError(w, http.StatusForbidden, "role_forbidden", "operator role required")
+			return
+		}
+		if r.URL.Path == RouteGatewaySuccessorExclusionAcquire {
+			var req admission.GatewaySuccessorExclusionRequest
+			if _, err := decodeStrictJSON(w, r, &req); err != nil {
+				writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON payload")
+				return
+			}
+			out, err := s.store.AcquireGatewaySuccessorExclusion(r.Context(), peerFP, s.gatewaySuccessorReviewPublicKey, req)
+			if err != nil {
+				mapAdmissionError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, out)
+			return
+		}
+		var req GatewaySuccessorExclusionReleaseRequest
+		if _, err := decodeStrictJSON(w, r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON payload")
+			return
+		}
+		out, err := s.store.ReleaseGatewaySuccessorExclusion(r.Context(), peerFP, req.Release, req.Signature)
+		if err != nil {
+			mapAdmissionError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
 
 	case RouteOperatorPause, RouteOperatorResume:
 		if r.Method != http.MethodPost {

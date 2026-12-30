@@ -694,6 +694,14 @@ func beginSQLiteWrite(ctx context.Context, attempts int, begin func() (*sql.Tx, 
 }
 
 func (s *SQLiteStore) runTransaction(ctx context.Context, fn func(*sql.Tx) error, observation bool, attempts int, final ...func() error) error {
+	return s.runTransactionMode(ctx, fn, observation, attempts, false, final...)
+}
+
+func (s *SQLiteStore) gatewayExclusionTransaction(ctx context.Context, fn func(*sql.Tx) error) error {
+	return s.runTransactionMode(ctx, fn, false, 1, true)
+}
+
+func (s *SQLiteStore) runTransactionMode(ctx context.Context, fn func(*sql.Tx) error, observation bool, attempts int, exclusionOperation bool, final ...func() error) error {
 	started := time.Now()
 	tx, err := beginSQLiteWrite(ctx, attempts, func() (*sql.Tx, error) {
 		if err := s.runtimePathCheck(); err != nil {
@@ -729,7 +737,16 @@ func (s *SQLiteStore) runTransaction(ctx context.Context, fn func(*sql.Tx) error
 			return err
 		}
 	}
-	meter := s.ActiveTier1WriterBound() && !observation
+	if s.ActiveTier1WriterBound() && !exclusionOperation {
+		lock, release, err := readGatewaySuccessorExclusionTx(tx)
+		if err != nil {
+			return err
+		}
+		if lock != nil && release == nil {
+			return ErrGatewaySuccessorExclusion
+		}
+	}
+	meter := s.ActiveTier1WriterBound() && !observation && !exclusionOperation
 	var changes int64
 	if meter && tx.QueryRow("SELECT total_changes()").Scan(&changes) != nil {
 		return ErrDenied

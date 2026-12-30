@@ -4,11 +4,16 @@ package admission
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -348,6 +353,138 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 	if err != nil || lastStatus.AuditSequence != later.Prospective.AuditSequence {
 		t.Fatal("read-only observer advanced audit", err)
 	}
+	// Acquire a durable exclusion against the original exact pause and
+	// prospective proof. Nothing else can mutate during it, including at expiry.
+	pub, private, _ := ed25519.GenerateKey(rand.Reader)
+	req := GatewaySuccessorExclusionRequest{
+		OperationID: pin("lock1"), PlanSHA256: pin("plan1"), LineageID: later.Prospective.LineageID, AuthorityID: later.Prospective.AuthorityID,
+		ControllerID: later.Prospective.ControllerID, QualificationID: later.Prospective.QualificationID, ActivationSHA256: later.Prospective.ActivationSHA256,
+		PauseOperationSHA256: later.Prospective.PauseOperationSHA256, PauseOperationSequence: seq, Generation: 1,
+		ReviewKeySHA256: GatewaySuccessorReviewKeySHA256(pub), HeldUntil: time.Now().UTC().Add(time.Minute),
+	}
+	if _, e := writer.AcquireGatewaySuccessorExclusion(ctx, spec.GatewayClientLeaf, pub, req); e == nil {
+		t.Fatal("gateway acquired operator lock")
+	}
+	wrong := req
+	wrong.PlanSHA256 = "invalid"
+	if _, e := writer.AcquireGatewaySuccessorExclusion(ctx, spec.OperatorClientLeaf, pub, wrong); e == nil {
+		t.Fatal("invalid plan accepted")
+	}
+	wrong = req
+	wrong.PauseOperationSHA256 = pin("wrong-pause")
+	if _, e := writer.AcquireGatewaySuccessorExclusion(ctx, spec.OperatorClientLeaf, pub, wrong); e == nil {
+		t.Fatal("wrong pause accepted")
+	}
+	lock, e := writer.AcquireGatewaySuccessorExclusion(ctx, spec.OperatorClientLeaf, pub, req)
+	if e != nil {
+		t.Fatal("acquire", e)
+	}
+	replayed, e := writer.AcquireGatewaySuccessorExclusion(ctx, spec.OperatorClientLeaf, pub, req)
+	if e != nil || replayed != lock {
+		t.Fatal("exact acquisition replay", e)
+	}
+	if _, e = writer.BeginReconciliation(ctx); !errors.Is(e, ErrGatewaySuccessorExclusion) {
+		t.Fatal("reconciliation bypass", e)
+	}
+	if _, _, _, e = writer.SetActiveTier1GrantsPaused(ctx, Tier1WriterEnvelope{OperationID: pin("blocked-resume"), Generation: 1, Role: Tier1RoleOperator, CallerFingerprint: spec.OperatorClientLeaf, RequestDigest: pin("resume-request")}, false); !errors.Is(e, ErrGatewaySuccessorExclusion) {
+		t.Fatal("resume bypass", e)
+	}
+	if _, _, e = writer.ReplaceActiveBrokerPolicy(ctx, Tier1WriterEnvelope{OperationID: pin("blocked-policy"), Generation: 1, Role: Tier1RoleOperator, CallerFingerprint: spec.OperatorClientLeaf}, p); !errors.Is(e, ErrGatewaySuccessorExclusion) {
+		t.Fatal("policy write bypass", e)
+	}
+	if e = writer.transaction(ctx, func(*sql.Tx) error { t.Fatal("direct write body reached"); return nil }); !errors.Is(e, ErrGatewaySuccessorExclusion) {
+		t.Fatal("direct transaction bypass", e)
+	}
+	lockedStatus, e := writer.InspectActiveTier1Status(ctx)
+	if e != nil || lockedStatus.GatewaySuccessorExclusion == nil || *lockedStatus.GatewaySuccessorExclusion != lock {
+		t.Fatal("status lock omitted", e)
+	}
+	lockedProof, e := InspectPausedProspectivePilot(ctx, path, identity, PilotWriterObservation{ObservedAt: time.Now().UTC(), Status: lockedStatus})
+	if e != nil || !lockedProof.Prospective.ValidAuditSuffix() || *lockedProof.Prospective.GatewaySuccessorExclusion != lock {
+		t.Fatal("lock proof refused", e)
+	}
+	checkOld := func() {
+		if bin := os.Getenv("GARM_OLD_EXCLUSION_SCHEMA_TEST_BINARY"); bin != "" {
+			cmd := exec.Command(bin, "-test.run=^TestOldWriterRejectsExclusionLedger$", "-test.v")
+			cmd.Env = append(os.Environ(), "GARM_OLD_EXCLUSION_LEDGER="+path, "GARM_OLD_EXCLUSION_IDENTITY="+identity)
+			if data, e := cmd.CombinedOutput(); e != nil {
+				t.Fatalf("old exact writer rejection: %v %s", e, data)
+			} else {
+				t.Logf("old exact writer rejection: %s", data)
+			}
+		}
+	}
+	checkOld()
+	// New writer restart preserves the held exclusion; it has no timeout unlock.
+	if e = writer.Close(); e != nil {
+		t.Fatal(e)
+	}
+	writer, e = OpenActiveTier1UnactivatedSQLite(ctx, path, identity)
+	if e != nil {
+		t.Fatal("new writer reopen", e)
+	}
+	defer writer.Close()
+	now := req.HeldUntil.Add(time.Second)
+	rel := GatewaySuccessorExclusionRelease{LockID: lock.LockID, PlanSHA256: lock.PlanSHA256, LineageID: lock.LineageID, AuthorityID: lock.AuthorityID, ControllerID: lock.ControllerID, QualificationID: lock.QualificationID, Generation: 1, AcquisitionSequence: lock.AuditSequence, OperationID: pin("release1"), Outcome: "aborted-before-intent", EvidenceSHA256: pin("terminal-evidence"), ReceiptSHA256: pin("abandon-marker"), IssuedAt: now}
+	sign := func(r GatewaySuccessorExclusionRelease) string {
+		return hex.EncodeToString(ed25519.Sign(private, GatewaySuccessorExclusionReleaseSigningBytes(r)))
+	}
+	if _, e = writer.ReleaseGatewaySuccessorExclusion(ctx, spec.OperatorClientLeaf, rel, sign(rel)); e == nil {
+		t.Fatal("early release accepted")
+	}
+	writer.now = func() time.Time { return now }
+	if _, e = writer.BeginReconciliation(ctx); !errors.Is(e, ErrGatewaySuccessorExclusion) {
+		t.Fatal("expiry unlocked", e)
+	}
+	if _, e = writer.ReleaseGatewaySuccessorExclusion(ctx, spec.OperatorClientLeaf, rel, hex.EncodeToString(make([]byte, 64))); e == nil {
+		t.Fatal("unsigned release accepted")
+	}
+	released, e := writer.ReleaseGatewaySuccessorExclusion(ctx, spec.OperatorClientLeaf, rel, sign(rel))
+	if e != nil || released.AuditSequence != lock.AuditSequence+1 {
+		t.Fatal("signed abort release", e)
+	}
+	req2 := req
+	req2.OperationID = pin("lock2")
+	req2.HeldUntil = now.Add(time.Minute)
+	if _, e = writer.AcquireGatewaySuccessorExclusion(ctx, spec.OperatorClientLeaf, pub, req2); e == nil {
+		t.Fatal("reused abandoned plan accepted")
+	}
+	req2.PlanSHA256 = pin("plan2")
+	lock2, e := writer.AcquireGatewaySuccessorExclusion(ctx, spec.OperatorClientLeaf, pub, req2)
+	if e != nil || lock2.LockID == lock.LockID {
+		t.Fatal("new epoch after abort", e)
+	}
+	if _, e = writer.ReleaseGatewaySuccessorExclusion(ctx, spec.OperatorClientLeaf, rel, sign(rel)); e == nil {
+		t.Fatal("stale earlier release unlocked latest")
+	}
+	now = req2.HeldUntil.Add(time.Second)
+	rel2 := rel
+	rel2.LockID = lock2.LockID
+	rel2.PlanSHA256 = lock2.PlanSHA256
+	rel2.AcquisitionSequence = lock2.AuditSequence
+	rel2.OperationID = pin("release2")
+	rel2.Outcome = "completed"
+	rel2.IssuedAt = now
+	if _, e = writer.ReleaseGatewaySuccessorExclusion(ctx, spec.OperatorClientLeaf, rel2, sign(rel2)); e != nil {
+		t.Fatal("completed release", e)
+	}
+	finalStatus, e := writer.InspectActiveTier1Status(ctx)
+	if e != nil || len(finalStatus.GatewaySuccessorExclusionHistory) != 2 {
+		t.Fatal("history missing", e)
+	}
+	finalProof, e := InspectPausedProspectivePilot(ctx, path, identity, PilotWriterObservation{ObservedAt: time.Now().UTC(), Status: finalStatus})
+	if e != nil || !finalProof.Prospective.ValidAuditSuffix() {
+		t.Fatal("history proof refused", e)
+	}
+	req3 := req2
+	req3.OperationID = pin("lock3")
+	req3.PlanSHA256 = pin("plan3")
+	req3.HeldUntil = now.Add(time.Minute)
+	if _, e = writer.AcquireGatewaySuccessorExclusion(ctx, spec.OperatorClientLeaf, pub, req3); e == nil {
+		t.Fatal("new lock after completed effect")
+	}
+	checkOld()
+	writer.now = time.Now
 	if _, _, _, err = writer.SetActiveTier1GrantsPaused(ctx, Tier1WriterEnvelope{OperationID: pin("resume"), Generation: 1, Role: Tier1RoleOperator, CallerFingerprint: spec.OperatorClientLeaf, RequestDigest: pin("resume-request")}, false); err != nil {
 		t.Fatal(err)
 	}
