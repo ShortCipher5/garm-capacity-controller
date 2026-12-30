@@ -4,7 +4,7 @@ import {expect} from "@playwright/test";
 test("queue focus survives return and a revoked refresh clears details",async ({page})=>{
   const now=Date.now();
   await page.clock.install({time:new Date(now)});
-  await page.clock.pauseAt(new Date(now+5000));
+
   const valid_until=new Date(now+60000).toISOString();
   const detailUntil=new Date(now+10000).toISOString();
   const key={workflow:"41",job:"55",attempt:"1",run:"9"};
@@ -25,6 +25,8 @@ test("queue focus survives return and a revoked refresh clears details",async ({
     return route.abort();
   });
   await page.goto("/#team");
+  await expect(page.getByText("Read current access",{exact:true})).toBeVisible();
+  await page.clock.pauseAt(new Date(now+5000));
   await page.getByText("Read current access",{exact:true}).click();
   const queue=page.getByText("Read repository queue");
   await queue.click();
