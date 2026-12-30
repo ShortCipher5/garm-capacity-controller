@@ -1,4 +1,5 @@
 import React,{useRef,useEffect,useState} from "react";
+import {sameTeam} from "./team-support.js";
 import {control} from "./control.js";
 import {TraceLink} from "./trace-link.jsx";
 
@@ -60,44 +61,73 @@ export function Diagnosis({value:v,role=undefined}){
   </article>
 }
 
-export function TeamWaiting({role}){
+export function TeamWaiting({team,revoked}){
+  const role=team.role;
+  const [filter,filterBy]=useState(""),[responsible,explain]=useState(false);
+  const list=useRef(null),teamPanel=useRef(null),jumpButton=useRef(null);
+  useEffect(()=>{if(responsible)teamPanel.current?.focus()},[responsible]);
   const [page,show]=useState(null),[v,select]=useState(null),[msg,status]=useState("");
   const request=useRef(null),origin=useRef(null),detail=useRef(null);
   useEffect(()=>()=>request.current?.abort(),[]);
   useEffect(()=>{
     if(!page)return;
-    const timer=setTimeout(()=>{show(null);select(null);status("Refresh the queue to confirm current access.")},Math.max(0,Date.parse(page.valid_until)-Date.now()));
+    const timer=setTimeout(()=>{request.current?.abort();show(null);select(null);status("Refresh the queue to confirm current access.")},Math.max(0,Date.parse(page.valid_until)-Date.now()));
     return ()=>clearTimeout(timer)
   },[page]);
   useEffect(()=>{if(v)detail.current?.focus()},[v]);
+  async function showTeam(){
+    request.current?.abort();
+    const c=request.current=new AbortController();
+    try{
+      const current=await control("team","",null,c.signal);
+      if(c.signal.aborted)return;
+      if(!sameTeam(team,current)||!(Date.now()<Date.parse(v.valid_until))){revoked();return}
+      explain(true);
+    }catch{if(!c.signal.aborted)revoked()}
+  }
   async function load(job){
     request.current?.abort();
     const c=request.current=new AbortController();
-    select(null);if(!job)show(null);status("Reading queue…");
+    explain(false);select(null);if(!job)show(null);status("Reading queue…");
     try{
-      const data=await control("team-waiting","",job,c.signal);
+      let data;
+      try{data=await control("team-waiting","",job,c.signal)}
+      catch{data=null}
+      if(c.signal.aborted)return;
+      const current=await control("team","",null,c.signal);
+      if(c.signal.aborted)return;
+      if(!sameTeam(team,current)){revoked();return}
+      if(!data){show(null);status("Queue changed. Read the queue again.");list.current?.focus();return}
       if(c.signal.aborted)return;
       if(!(Date.now()<Date.parse(data.valid_until)))throw Error();
       if(job)select(data);else show(data);
       status("");
-    }catch{if(!c.signal.aborted){show(null);status("Queue unavailable. Refresh access and job evidence.")}}
+    }catch{if(!c.signal.aborted)revoked()}
   }
   useEffect(()=>{
+    if(!["developer","repository_admin"].includes(role))return;
     const jump=e=>{origin.current=e.detail.origin;load(e.detail.key)};
     window.addEventListener("team-job",jump);
     return ()=>window.removeEventListener("team-job",jump)
   },[]);
   if(!["developer","repository_admin"].includes(role))return null;
   return <section><h2>Waiting jobs</h2>
-    <button onClick={()=>load()}>Read repository queue</button>
+    <button ref={list} onClick={()=>load()}>Read repository queue</button>
     <p role="status">{msg}</p>
     {page&&<>
       <p>{page.jobs?.length||0} queued jobs, longest known wait first {page.limited&&" · partial coverage"}</p>
-      {page.jobs?.map((key,i)=><p key={i}>Workflow {key.workflow} · run {key.run} · attempt {key.attempt}
+      <label>Filter by workflow<input value={filter} onChange={e=>filterBy(e.target.value)}/></label>
+      {page.jobs?.filter(k=>String(k.workflow).includes(filter)).map((key,i)=><p key={i}>Workflow {key.workflow} · run {key.run} · attempt {key.attempt}
         <button onClick={e=>{origin.current=e.currentTarget;load(key)}}>Why is job {key.job} waiting?</button></p>)}
     </>}
     {v&&<div ref={detail} tabIndex={-1}><Diagnosis value={v} role={role}/>
-      <button onClick={()=>{select(null);origin.current?.focus()}}>Return to waiting jobs</button>
+      <button ref={jumpButton} onClick={showTeam}>Responsible team</button>
+      {responsible&&<section tabIndex={-1} ref={teamPanel} aria-label="Responsible team">
+        <h4>Repository administrators for {team.scope}</h4>
+        <p>Review routing with this repository’s administrator. Fleet operators decide limit changes.</p>
+        <button onClick={()=>{explain(false);jumpButton.current?.focus()}}>Return to job</button>
+      </section>}
+      <button onClick={()=>{request.current?.abort();select(null);(origin.current?.isConnected?origin.current:list.current)?.focus()}}>Return to waiting jobs</button>
     </div>}
   </section>
 }

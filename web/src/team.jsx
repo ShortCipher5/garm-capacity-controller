@@ -1,4 +1,5 @@
 import {writeScope,uncertainWrite} from "./write-recovery.js";
+import {supportEvidence,sameTeam} from "./team-support.js";
 import {Find} from "./find.jsx";
 import {TeamWaiting} from "./diagnosis.jsx";
 import Requests from "./requests.jsx";
@@ -48,6 +49,19 @@ function Actions({v,review}){
   </section>
 }
 
+function Support({view,send}){
+  const [fields,set]=useState({usage:false,holds:true});
+  const evidence=supportEvidence(view,fields);
+  return <details><summary>Prepare support evidence</summary>
+    <p>Only the selected totals are included. Names, addresses, credentials, identifiers and history are excluded. Review the exact fields before sharing.</p>
+    <label><input type="checkbox" checked={fields.holds} onChange={e=>set({...fields,holds:e.target.checked})}/>Unresolved or retiring count</label>
+    <label><input type="checkbox" checked={fields.usage} onChange={e=>set({...fields,usage:e.target.checked})}/>Charged resources</label>
+    <pre>{JSON.stringify(evidence,null,2)}</pre>
+    {["Download","Copy"].map(action=><button key={action} disabled={!fields.usage&&!fields.holds}
+      onClick={()=>send({fields,evidence,action})}>{action} reviewed totals</button>)}
+  </details>
+}
+
 export default function Team(){
   const token=useRef(null), pending=useRef(null);
   const [retry,remember]=useState(null);
@@ -67,9 +81,13 @@ export default function Team(){
     const timer=setTimeout(()=>{reset();if(token.current)token.current.value="";status("Refresh to confirm current access.")},Math.max(0,Math.min(600000,v.expires_unix?v.expires_unix*1000-Date.now():600000)));
     return ()=>clearTimeout(timer);
   },[v]);
-  async function run(body,download=false){
+  function revoked(){
+    reset();status("Access changed. Read current access again.");
+  }
+  async function run(body,download=false,support=undefined){
     if(busy)return;
     const c=pending.current=new AbortController();
+    if(!body){show(null);stage(null);remember(null)}
     setBusy(true);status("");
     try{
       const cap=!body&&await discover(token.current.value,c.signal,"team");
@@ -77,11 +95,22 @@ export default function Team(){
       const result=await control("team",token.current.value,body,c.signal);
       if(c.signal.aborted)return;
       if(!body){
-        if(cap.generation!==result.generation||Date.now()>=Date.parse(cap.valid_until)||
+        if(cap.generation!==result.generation||!(Date.now()<Date.parse(cap.valid_until))||
+           (result.expires_unix && result.expires_unix*1000<=Date.now())||
            (cap.role==="fleet_operator"?"fleet_admin":cap.role)!==result.role)throw Error();
-        scope.current=writeScope(cap,result);
+        const next=writeScope(cap,result);
+        if(support && (!sameTeam(v,result)||scope.current!==next||
+            JSON.stringify(supportEvidence(result,support.fields))!==JSON.stringify(support.evidence))){
+          revoked();return;
+        }
+        scope.current=next;
         stage(null);show(result);
         status(uncertainWrite(uncertain.current,scope.current,result));
+        if(support){
+          if(support.action==="Copy")await navigator.clipboard.writeText(JSON.stringify(support.evidence,null,2));
+          else downloadJSON("support",support.evidence);
+          if(!c.signal.aborted)status("Reviewed totals prepared.");
+        }
         if(download)downloadJSON("team-usage",result);
       }else if(!body.review){
         if(!result.review||result.operation!==body.operation)throw Error();
@@ -112,6 +141,10 @@ export default function Team(){
       {v.role!=="fleet_admin"&&!draft&&<Find key={v.generation+v.scope+v.revision} team/>}
       {["developer","repository_admin"].includes(v.role)&&<p><a href="/#workflow-detail" target="_blank" rel="noreferrer">Compare workflow performance</a> · <a href="/#chargeback" target="_blank" rel="noreferrer">Monthly charges</a> · <a href="/#summaries" target="_blank" rel="noreferrer">Scheduled summaries</a></p>}
       <h2>Usage on commissioned pools</h2>
+      {v.role!=="fleet_admin"&&<p>Changing fleet limits requires a fleet administrator.</p>}
+      {["developer","auditor"].includes(v.role)&&<p>Read-only access. A repository administrator can request capacity. A server operator can request maintenance.</p>}
+      {v.pools.some(p=>p.held>0)&&<p>Unresolved or retiring records still consume capacity. Reconciliation must confirm release.</p>}
+      <Support view={v} send={s=>run(undefined,false,s)}/>
       <p>{v.charged.runners} charged slots · {v.charged.cpu_millis} mCPU · {v.charged.ram_mib} MiB memory · {v.charged.disk_mib||0} MiB disk</p>
       {v.pools.map(p=><p key={p.pool}>{p.pool} · {p.charged.runners} slots · {p.held} unresolved or retiring records</p>)}
       <button onClick={()=>run(undefined,true)}>Refresh and export scope</button>
@@ -119,7 +152,7 @@ export default function Team(){
         <pre>{JSON.stringify(draft,null,2)}</pre>
         <button onClick={()=>run(draft)}>Confirm reviewed change</button>
         <button onClick={()=>stage(null)}>Discard draft</button>
-      </section>:<><TeamWaiting role={v.role}/><Requests v={v} review={review}/><Actions key={v.revision} v={v} review={review}/></>}
+      </section>:<><TeamWaiting team={v} revoked={revoked}/><Requests v={v} review={review}/><Actions key={v.revision} v={v} review={review}/></>}
       <h2>Recent scope history</h2>
       {v.history.map(r=><details key={r.operation}><summary>{r.at} · {r.action?.kind||r.kind} · {r.scope}</summary><pre>{JSON.stringify(r,null,2)}</pre></details>)}
     </fieldset>}

@@ -125,3 +125,14 @@ The operator may inspect linked originals. Delegates receive no unrelated
 identities, owner records or infrastructure controls. Wait ranges are
 additional estimates with sample counts. Neither expiry nor predicted
 completion releases any runner.
+
+On Team access, read the repository queue and filter by workflow. Open a
+waiting job and choose **Responsible team** to recheck current access and
+focus the scoped administrator guidance. Return to the job and then to
+the filtered list. Missing jobs clear the list. A changed or denied team
+read clears editors and details. A new access read discards drafts.
+
+Use **Prepare support evidence** for an aggregate-only report. Choose the
+counts to include and inspect the JSON. Copy and download both recheck the
+scope and selected values. A change requires a fresh review. The separate
+scope export contains authorized detail and is unsuitable for general support.
