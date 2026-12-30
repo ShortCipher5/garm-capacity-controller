@@ -120,6 +120,7 @@ type gatewaySuccessorReview struct {
 	WriterSHA256                          string
 	WriterAuditSequence                   int64
 	Custody                               gatewaySuccessorCustody
+	Exclusion                             *admission.GatewaySuccessorExclusion `json:",omitempty"`
 	WriterObservedAt, IssuedAt, ExpiresAt time.Time
 }
 type gatewaySuccessorReceipt struct {
@@ -423,6 +424,14 @@ func observeGatewaySuccessor(ctx context.Context, p GatewaySuccessorPlan, s *Ses
 
 func verifyGatewaySuccessorReview(f *bootstrapFiles, o gatewaySuccessorObservation, at time.Time) (gatewaySuccessorReview, string, error) {
 	var review gatewaySuccessorReview
+	// The plan's abort fence is permanent across signed review renewal,
+	// writer release and subsequent lock acquisition.
+	if !digest.MatchString(o.PlanSHA256) {
+		return review, "", ErrBoundary
+	}
+	if _, err := f.root.Lstat(gatewaySuccessorAbortName(o.PlanSHA256)); !os.IsNotExist(err) {
+		return review, "", ErrBoundary
+	}
 	var initial initialControllerURLIntent
 	read := func(name string, n int64) ([]byte, error) {
 		b, _, e := providerFile(f.root, name, n, f.uid, false)
@@ -445,7 +454,15 @@ func verifyGatewaySuccessorReview(f *bootstrapFiles, o gatewaySuccessorObservati
 		return review, "", ErrBoundary
 	}
 	a, e := checkPilotWriter(w, o.Original, review.IssuedAt)
-	if e != nil || a.WriterSHA256 != review.WriterSHA256 || !a.WriterObservedAt.Equal(review.WriterObservedAt) || a.WriterAuditSequence != review.WriterAuditSequence || !review.Custody.NoConcurrentWriterOperations || review.Custody.WriterSHA256 != review.WriterSHA256 || review.Custody.HeldUntil.Before(review.ExpiresAt) {
+	if e != nil || a.WriterSHA256 != review.WriterSHA256 || !a.WriterObservedAt.Equal(review.WriterObservedAt) || a.WriterAuditSequence != review.WriterAuditSequence {
+		return review, "", ErrBoundary
+	}
+	if review.Exclusion != nil {
+		lock, e := checkedGatewaySuccessorExclusion(w, o, initial.ReviewerSPKISHA256, review.IssuedAt, review.ExpiresAt)
+		if e != nil || !reflect.DeepEqual(lock, review.Exclusion) || !verifyRetainedAbortHistory(f, w, key) || review.Custody != (gatewaySuccessorCustody{}) || !at.Before(lock.HeldUntil) {
+			return review, "", ErrBoundary
+		}
+	} else if !legacySuccessorCustody(w, review) {
 		return review, "", ErrBoundary
 	}
 	return review, hashBytes(raw), nil
@@ -456,7 +473,7 @@ func verifyGatewaySuccessorReview(f *bootstrapFiles, o gatewaySuccessorObservati
 // observations; signing does not replace that review.
 func SignGatewaySuccessorReview(key ed25519.PrivateKey, report, writer, custodyRaw []byte) ([]byte, []byte, error) {
 	var o gatewaySuccessorObservation
-	if len(key) != ed25519.PrivateKeySize || gatewayrpc.Decode(bytes.NewReader(report), &o) != nil || o.Version != "managed-gateway-successor/v1" || !validSpec(o.Candidate) || !digest.MatchString(o.PlanSHA256) || !digest.MatchString(o.CandidateDefinitionSHA256) || !digest.MatchString(o.OriginalDefinitionSHA256) || !digest.MatchString(o.FullDefinitionSHA256) || !digest.MatchString(o.HistoricalIntentSHA256) || !digest.MatchString(o.StockOnlyFirewallSHA256) || !digest.MatchString(o.ExecutableSHA256) || !digest.MatchString(o.HistoricalReceiptSHA256) || o.Original.Enable || o.Original.PausedWriterSHA256 == "" {
+	if len(key) != ed25519.PrivateKeySize || gatewayrpc.Decode(bytes.NewReader(report), &o) != nil || !validSuccessorObservation(o) {
 		return nil, nil, ErrBoundary
 	}
 	now := time.Now().UTC()
@@ -469,7 +486,11 @@ func SignGatewaySuccessorReview(key ed25519.PrivateKey, report, writer, custodyR
 	if gatewayrpc.Decode(bytes.NewReader(custodyRaw), &custody) != nil || !custody.NoConcurrentWriterOperations || custody.WriterSHA256 != a.WriterSHA256 || custody.HeldUntil.Before(expires) {
 		return nil, nil, ErrBoundary
 	}
-	raw, e := json.Marshal(gatewaySuccessorReview{Observation: o, WriterSHA256: a.WriterSHA256, WriterAuditSequence: a.WriterAuditSequence, Custody: custody, WriterObservedAt: a.WriterObservedAt, IssuedAt: now, ExpiresAt: expires})
+	review := gatewaySuccessorReview{Observation: o, WriterSHA256: a.WriterSHA256, WriterAuditSequence: a.WriterAuditSequence, Custody: custody, WriterObservedAt: a.WriterObservedAt, IssuedAt: now, ExpiresAt: expires}
+	if !legacySuccessorCustody(writer, review) {
+		return nil, nil, ErrBoundary
+	}
+	raw, e := json.Marshal(review)
 	if e != nil {
 		return nil, nil, ErrBoundary
 	}
@@ -521,6 +542,9 @@ func ReplaceGatewaySuccessor(ctx context.Context, p GatewaySuccessorPlan, inspec
 		return nil, ErrBoundary
 	}
 	defer l.Close()
+	if _, e := f.root.Lstat(gatewaySuccessorAbortName(p.digest())); !os.IsNotExist(e) {
+		return nil, ErrBoundary
+	}
 	for _, suffix := range []string{"intent.json", "0-pending.json", "0-ack.json", "1-pending.json", "1-ack.json", "complete.json"} {
 		if _, e := f.root.Lstat(successorPrefix + suffix); !os.IsNotExist(e) {
 			return nil, ErrBoundary
@@ -566,6 +590,9 @@ func ReplaceGatewaySuccessor(ctx context.Context, p GatewaySuccessorPlan, inspec
 	}
 	next, e := observeGatewaySuccessor(ctx, p, s, f, j, d)
 	if e != nil || next != o {
+		return nil, ErrBoundary
+	}
+	if _, p2, e := verifyGatewaySuccessorReview(f, o, time.Now().UTC()); e != nil || p2 != pin {
 		return nil, ErrBoundary
 	}
 	if f.create(successorPrefix+"intent.json", gatewaySuccessorReceipt{Plan: p, Observation: o, ReviewSHA256: pin}) != nil {

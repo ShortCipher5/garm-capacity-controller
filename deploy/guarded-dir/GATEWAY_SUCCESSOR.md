@@ -212,3 +212,124 @@ evidence; keep both pools disabled until the owner approves that separate
 operation. No pool enablement, admission resume, job dispatch or production
 deployment follows merely from successor completion. Live scaling and
 retirement qualification remain separate acceptance stages.
+
+## Alternative: native, durable writer operation exclusion
+
+The original independently exclusive credential custody procedure above
+remains unchanged. A separate lock-only review may be used on the same
+isolated two-repository, zero-work pilot if exclusive operator-key custody
+cannot be established. This is operation exclusion at the authenticated
+original writer/SQLite authority boundary; it is not hostile root or physical
+administrator isolation, and is not proof that a shared Komodo account is
+independently controlled. The technical reviewer still directly observes the
+actual writer, original WAL, E topology, original media/boot and exact
+candidate artifact. It must not merely sign an operator-supplied narrative.
+
+Before using this alternative, independently review and explicitly authorize
+the measured new native writer and supervisor binaries, same original
+writer storage/identity/authority/generation and the writer's private
+configuration. Independently verify there is no outstanding previously
+authorized enrolled-route/enable effect review and that no unrelated E
+transition is permitted concurrently. E cannot infer a newly acquired
+writer lock from a previously signed no-lock observation before successor
+intent; do not execute any such earlier review. The writer's actual native
+exclusion is still enforced independently of the E operator. Set `gateway_successor_review_public_key` to precisely the
+hexadecimal raw Ed25519 public key from the original retained route reviewer
+SPKI; the supervisor independently enforces the historical SPKI digest.
+No private reviewer key or operator credential is transferred to E. No
+writer route is added during the stock-only successor window. An old writer
+must not be concurrently reachable or used after the durable new exclusion
+catalog is created. The native lock state is durable on the original ledger
+and old authority-catalog readers fail closed, not silently downgrade.
+
+1. With the original active writer's grants durably paused, both stock pools
+   disabled and zero work, obtain the exact native gateway successor typed
+   plan digest from `inspect-gateway-successor`. Keep the plan immutable.
+   Prepare an authenticated original operator request containing
+   `OperationID`, `PlanSHA256`, `LineageID`, `AuthorityID`,
+   `ControllerID` (the original stock controller UUID), `QualificationID`,
+   `ActivationSHA256`, `PauseOperationSHA256`, `ReviewKeySHA256` (original
+   DER SPKI SHA256), `Generation`, `PauseOperationSequence` and
+   `HeldUntil`. Use a unique digest for the operation ID; window is at most
+   thirty minutes and must cover the fifteen-minute successor review.
+   Acquire via the new native authenticated operator command:
+
+       capacity-tier1-writer acquire-gateway-successor-exclusion -config <original-operator-config> -request <private-request.json>
+
+   Acquire is a distinct, separately owner-authorized operation. The writer
+   validates original active paused prospective state inside the same
+   transaction as the durable lock acquisition. No normal writer operation
+   or reconciliation mutation can cross the held lock. Time expiry never
+   reopens the writer.
+2. Independently obtain fresh direct authenticated `status --pilot-observation`
+   and the original read-only WAL prospective exporter as above. Both expose
+   exact active lock and append-only history; the exporter verifies the
+   acquisition marker and previous safe abort/release history.
+   After actual independent technical review, sign with:
+
+       signroutes gateway-successor-exclusion <original-private-reviewer-key> <observation.json>
+
+   Use the same `writer.json` and transfer the same three signed-review
+   input/output files to E. This review embeds the native lock, not a
+   credential-custody assertion; its legacy custody field is explicitly
+   empty. Supervisor validation binds the exact plan, original pause,
+   authority/generation/lineage and reviewer SPKI; it checks the same
+   signed fresh lock at intent, before and after each Docker effect and
+   final readback. Because the writer has no pre-terminal release path and E
+   has no writer route, this is verification of the immutable exclusion
+   proof for the entire signed window, not a live remote status poll.
+3. Only with separate owner authorization run the native replacement. If
+   either effect is unknown or any journal is incomplete, the writer remains
+   held even after expiry. Never issue a release based on a timeout.
+4. If no intent or pending/ack/completion exists, and the review or relay
+   expired, the owner can authorize a **native abort** of the exact plan.
+   Obtain new direct authenticated lock status and physically read-only
+   original WAL proof. Independently observe that the original and candidate
+   have not been altered or started through another path. No live stock
+   route or previously issued effect review is necessary. Use the exact
+   typed plan, not the original observations, and sign:
+
+       signroutes gateway-successor-abort <original-private-reviewer-key> <same-plan.json>
+
+   Transfer the three plan-scoped `native-gateway-successor-abort-<plan-sha>-{review.json,review.sig,writer.json}`
+   files privately to the original supervisor admin directory. Then:
+
+       capacity-managed-garm abort-gateway-successor <same-plan.json>
+
+   This holds the same exclusive provider-transition lock as the effect
+   evaluator; it refuses every intent or ambiguous journal, verifies
+   retained enrollment/history and actual Docker definitions if daemon
+   available, and exclusively creates a permanent plan-bound abort fence.
+   The fence rejects even a still-valid stale effect review. Never remove
+   or overwrite it. No Docker effect, route change or service start occurs.
+5. After **either** immutable native completion or irrevocable abort, wait
+   until the exact lock's HeldUntil (never earlier). Independently retrieve
+   the fresh native terminal export directly from E, verify its retained
+   signed authorization, actual terminal journal and actual host state:
+
+       capacity-managed-garm inspect-gateway-successor-terminal <same-plan.json> > terminal.json
+       signroutes gateway-successor-release <original-private-reviewer-key> terminal.json
+
+   Use the emitted `gateway-successor-release.json` and detached
+   `gateway-successor-release.sig` (64 raw signature bytes). The exact
+   operator request is a JSON object with `Release` containing the emitted
+   release object and `Signature` containing the lowercase hex encoding of
+   the detached signature. Submit only with separate explicit owner
+   authorization:
+
+       capacity-tier1-writer release-gateway-successor-exclusion -config <original-operator-config> -request <private-release-request.json>
+
+   The writer verifies original reviewer signature, exact current lock,
+   original authority/generation and terminal evidence/receipt digests,
+   elapsed window and one-shot release. An expired lock is **not** an
+   authorization to reopen. Any unknown outcome remains held.
+   Verify actual authenticated status and original WAL append-only history
+   after release. Grants remain paused. After abort, a distinct new plan
+   may be independently reviewed and a new lock epoch acquired, retaining
+   all prior abort/release records. After successful completion, no further
+   successor lock is permitted for the original gateway effect. The enrolled
+   route review must include the exact independently signed completed release
+   whose receipt digest matches the committed gateway successor; it may
+   proceed only then, using fresh status/route evidence as above.
+   Pool enablement, grant resume, workload dispatch and production remain
+   separately authorized.

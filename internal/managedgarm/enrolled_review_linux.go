@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
+	"reflect"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -55,9 +56,31 @@ func checkPilotWriter(raw []byte, o enrolledObservation, now time.Time) (pilotAp
 	}
 	approval := pilotApproval{Observation: o, WriterSHA256: hashBytes(raw), WriterObservedAt: w.ObservedAt}
 	if w.Prospective != nil {
-		approval.WriterAuditSequence = w.Prospective.AuditSequence
+		p := w.Prospective
+		if !reflect.DeepEqual(st.GatewaySuccessorExclusionHistory, p.GatewaySuccessorExclusionHistory) || !reflect.DeepEqual(st.GatewaySuccessorExclusion, p.GatewaySuccessorExclusion) || !reflect.DeepEqual(st.GatewaySuccessorExclusionRelease, p.GatewaySuccessorExclusionRelease) {
+			return pilotApproval{}, ErrBoundary
+		}
+		approval.WriterAuditSequence = p.AuditSequence
+	} else if len(st.GatewaySuccessorExclusionHistory) != 0 || st.GatewaySuccessorExclusion != nil || st.GatewaySuccessorExclusionRelease != nil {
+		return pilotApproval{}, ErrBoundary
 	}
 	return approval, nil
+}
+
+// No ordinary enrolled route may advance while the native successor lock is
+// held. After an aborted plan, admission remains paused and only a separately
+// acquired successor epoch may advance. Completed release must bind the actual
+// successor receipt; the supervisor additionally checks the prior signed lock.
+func enrolledWriterExclusionAllowed(raw []byte, o enrolledObservation) bool {
+	var w admission.PilotWriterObservation
+	if gatewayrpc.Decode(bytes.NewReader(raw), &w) != nil {
+		return false
+	}
+	if w.Prospective == nil || len(w.Prospective.GatewaySuccessorExclusionHistory) == 0 {
+		return true
+	}
+	r := w.Prospective.GatewaySuccessorExclusionRelease
+	return r != nil && r.Outcome == "completed" && o.GatewaySuccessorSHA256 != "" && r.ReceiptSHA256 == o.GatewaySuccessorSHA256
 }
 
 // SignEnrolledReview is isolated reviewer code. The reviewer receives the
@@ -68,8 +91,8 @@ func SignEnrolledReview(key ed25519.PrivateKey, report, writer []byte, evidence 
 		return nil, nil, ErrBoundary
 	}
 	approval, err := checkPilotWriter(writer, o, time.Now().UTC())
-	if err != nil {
-		return nil, nil, err
+	if err != nil || !enrolledWriterExclusionAllowed(writer, o) {
+		return nil, nil, ErrBoundary
 	}
 	route, _ := json.Marshal(map[string]any{"generation": o.Generation, "initial_review_sha256": o.Initial})
 	raw, _, _, err := SignOfflineRouteReview(key, route, evidence, nil, nil, original, signature)
@@ -101,6 +124,15 @@ func prospectiveAuditExtends(oldRaw, newRaw []byte) bool {
 	a, b := old.Prospective, next.Prospective
 	if !a.ValidAuditSuffix() || !b.ValidAuditSuffix() || a.PauseOperationSequence != b.PauseOperationSequence || a.OpenReconciliationAtPauseSequence != b.OpenReconciliationAtPauseSequence || a.PauseOperationSHA256 != b.PauseOperationSHA256 || a.ActivationSHA256 != b.ActivationSHA256 || b.AuditSequence < a.AuditSequence || len(b.AuditSuffix) < len(a.AuditSuffix) {
 		return false
+	}
+	if len(b.GatewaySuccessorExclusionHistory) < len(a.GatewaySuccessorExclusionHistory) {
+		return false
+	}
+	for i, epoch := range a.GatewaySuccessorExclusionHistory {
+		next := b.GatewaySuccessorExclusionHistory[i]
+		if !reflect.DeepEqual(epoch.Lock, next.Lock) || (epoch.Release != nil && !reflect.DeepEqual(epoch.Release, next.Release)) {
+			return false
+		}
 	}
 	for i, event := range a.AuditSuffix {
 		if event != b.AuditSuffix[i] {
@@ -137,6 +169,16 @@ func enrolledApproval(f *bootstrapFiles, o enrolledObservation) (string, time.Ti
 		newWriter, _, ne := providerFile(f.root, o.reviewPrefix()+"writer.json", 1<<20, f.uid, false)
 		if e != nil || ne != nil || hashBytes(oldWriter) != prior.WriterSHA256 || hashBytes(newWriter) != current.Pilot.WriterSHA256 || !prospectiveAuditExtends(oldWriter, newWriter) {
 			return "", time.Time{}, ErrBoundary
+		}
+		if prior.Exclusion != nil {
+			var currentWriter admission.PilotWriterObservation
+			if gatewayrpc.Decode(bytes.NewReader(newWriter), &currentWriter) != nil || currentWriter.Prospective == nil ||
+				!reflect.DeepEqual(currentWriter.Prospective.GatewaySuccessorExclusion, prior.Exclusion) || currentWriter.Prospective.GatewaySuccessorExclusionRelease == nil ||
+				currentWriter.Prospective.GatewaySuccessorExclusionRelease.Outcome != "completed" || currentWriter.Prospective.GatewaySuccessorExclusionRelease.ReceiptSHA256 != receipt.digest() ||
+				currentWriter.Prospective.GatewaySuccessorExclusionRelease.LockID != prior.Exclusion.LockID ||
+				currentWriter.Prospective.GatewaySuccessorExclusionRelease.PlanSHA256 != receipt.Plan.digest() {
+				return "", time.Time{}, ErrBoundary
+			}
 		}
 		// The enable phase must not regress beyond the already signed recovery
 		// review. That historical review need not still be within its TTL;
