@@ -279,6 +279,16 @@ func caseImpact(r RequestCase, v ForecastLedger, in TeamInputs, m MaintenanceRec
 		x.Reason = "maintenance controls unavailable or busy"
 	}
 	x.Digest = fleetHash([]any{"request-impact/v1", x, in, v.Scopes, v.Policy, v.Config, v.Charges, m.Operation})
+	if r.Kind == "maintenance" && x.Reason == "" {
+		// Approval itself appends an audit row. Bind the durable approval to
+		// the inventory and alternatives, then bind each command to its head.
+		mc := MaintenanceCommand{Generation: r.Generation, Action: "preview", Hosts: []string{strings.TrimPrefix(r.Scope, "host/")}, Start: time.Unix(r.Start, 0).UTC(), End: time.Unix(r.Until, 0).UTC()}
+		preview, err := maintenancePreview(v, in.Routes, mc, m.Operation)
+		if err != nil || preview.Preview == nil {
+			x.Reason = "maintenance window or route coverage unavailable"
+		}
+		x.Digest = fleetHash([]any{"maintenance-impact/v2", x, v.InventoryEpoch, preview.Routes})
+	}
 	return x
 }
 
@@ -528,6 +538,9 @@ func (s *SQLiteStore) requestChange(ctx context.Context, leaf string, c TeamChan
 		digest = fleetHash([]any{teamReview(a.Spec, leaf, c), r, state, reason})
 		if admin {
 			digest = fleetHash([]any{digest, caseImpact(r, ledger, in, m), m.State})
+			if r.Kind == "maintenance" && (state == "approved" || state == "applied") {
+				digest = fleetHash([]any{digest, ledger.Head})
+			}
 		}
 		if c.Review == "" {
 			return nil

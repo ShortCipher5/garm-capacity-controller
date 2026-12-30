@@ -9,12 +9,14 @@ import (
 // ForecastLedger is detached reporting input. No simulated completion or
 // estimated preparation is written back to the source ledger.
 type ForecastLedger struct {
+	InventoryEpoch int64
 	Head           int64
 	At             time.Time
 	Config         Config
 	Policy         BrokerPolicy
 	Scopes         FleetScopes
 	Profiles       map[string]BrokerPoolProfile
+	birthSizes     map[string]Resources
 	Fair           map[string]FairStatus
 	Charges        []OutstandingCharge
 	Concurrent     bool
@@ -57,7 +59,7 @@ func (s *SQLiteStore) forecastLedgerTx(ctx context.Context, tx *sql.Tx, v *Forec
 		return err
 	}
 	v.Concurrent = act.Spec.ConcurrentDirPools
-	if v.Config, v.Ready, _, _, err = sqliteMetadata(tx); err != nil {
+	if v.Config, v.Ready, v.InventoryEpoch, _, err = sqliteMetadata(tx); err != nil {
 		return err
 	}
 	hold, err := guardedInventoryHold(tx)
@@ -72,6 +74,14 @@ func (s *SQLiteStore) forecastLedgerTx(ctx context.Context, tx *sql.Tx, v *Forec
 	}
 	if v.Profiles, err = sqliteBrokerPoolProfiles(tx); err != nil {
 		return err
+	}
+	// Pending lanes have sealed requirements but no active pool profile.
+	// Keep these separate so forecasts cannot offer them as live capacity.
+	v.birthSizes = make(map[string]Resources)
+	for _, b := range act.Spec.BirthScopes {
+		if _, pending := act.Spec.PendingBirthScope(b.Scope.PoolID); pending {
+			v.birthSizes[b.Scope.PoolID] = b.Resources
+		}
 	}
 	v.Fair = fairStatuses(tx, v.Config, v.At)
 	view := OutstandingView{ObservedAt: v.At}
