@@ -74,7 +74,18 @@ export function TeamWaiting({team,revoked}){
     const timer=setTimeout(()=>{request.current?.abort();show(null);select(null);status("Refresh the queue to confirm current access.")},Math.max(0,Date.parse(page.valid_until)-Date.now()));
     return ()=>clearTimeout(timer)
   },[page]);
-  useEffect(()=>{if(v)detail.current?.focus()},[v]);
+  useEffect(()=>{
+    if(!v)return;
+    detail.current?.focus();
+    const timer=setTimeout(()=>{
+      request.current?.abort();
+      if(detail.current?.contains(document.activeElement)){
+        (origin.current?.isConnected?origin.current:list.current)?.focus();
+      }
+      explain(false);select(null);status("Queue evidence expired. Refresh this job before comparing limits.");
+    },Math.max(0,Date.parse(v.valid_until)-Date.now()));
+    return ()=>clearTimeout(timer);
+  },[v]);
   async function showTeam(){
     request.current?.abort();
     const c=request.current=new AbortController();
@@ -117,7 +128,7 @@ export function TeamWaiting({team,revoked}){
     {page&&<>
       <p>{page.jobs?.length||0} queued jobs, longest known wait first {page.limited&&" · partial coverage"}</p>
       <label>Filter by workflow<input value={filter} onChange={e=>filterBy(e.target.value)}/></label>
-      {page.jobs?.filter(k=>String(k.workflow).includes(filter)).map((key,i)=><p key={i}>Workflow {key.workflow} · run {key.run} · attempt {key.attempt}
+      {page.jobs?.filter(k=>String(k.workflow).includes(filter)).map(key=><p key={JSON.stringify(key)}>Workflow {key.workflow} · run {key.run} · attempt {key.attempt}
         <button onClick={e=>{origin.current=e.currentTarget;load(key)}}>Why is job {key.job} waiting?</button></p>)}
     </>}
     {v&&<div ref={detail} tabIndex={-1}><Diagnosis value={v} role={role}/>
