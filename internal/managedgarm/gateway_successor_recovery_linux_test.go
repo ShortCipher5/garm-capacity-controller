@@ -359,6 +359,44 @@ func TestGatewaySuccessorPendingRecoveryRequiresExactHistoricalAndFreshLock(t *t
 	if e := commitRecovery(f, restartRecord, hashBytes(restartReview), check); e == nil {
 		t.Fatal("restart receipt replay accepted")
 	}
+	// A second full pre-enable restart must extend all previously
+	// completed restart observations and the original writer history.
+	second := restarted
+	second.PlanSHA256 = h("9")
+	second.Generation.PassthroughGeneration = h("8")
+	second.Generation.Namespace, second.Generation.NamespaceInode = "net:[33]", 33
+	second.Generation.PIDs, second.Generation.Starts = [3]int{31, 32, 33}, [3]uint64{31, 32, 33}
+	if e := validateGatewayRestartHistory(f, second, exclusionJSON(released)); e != nil {
+		t.Fatal("new full epoch did not preserve prior signed continuation", e)
+	}
+	partial := second
+	partial.Generation.PIDs[0], partial.Generation.Starts[0] = restarted.Generation.PIDs[0], restarted.Generation.Starts[0]
+	if e := validateGatewayRestartHistory(f, partial, exclusionJSON(released)); e == nil {
+		t.Fatal("partial restart after completed restart accepted")
+	}
+	// Backward audit replay and tampering with the earlier terminal
+	// continuation are refused after a newer generation has been observed.
+	if e := validateGatewayRestartHistory(f, second, exclusionJSON(w)); e == nil {
+		t.Fatal("prior release audit prefix rollback accepted")
+	}
+	if e := f.root.WriteFile(restarted.reviewPrefix()+"review.sig", make([]byte, 64), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e := validateGatewayRestartHistory(f, second, nil); e == nil {
+		t.Fatal("tampered historical route signature accepted")
+	}
+	if e := f.root.WriteFile(restarted.reviewPrefix()+"review.sig", restartSig, 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e := f.root.Remove(restarted.prefix() + "-complete.json"); e != nil {
+		t.Fatal(e)
+	}
+	if e := validateGatewayRestartHistory(f, second, nil); e == nil {
+		t.Fatal("new generation skipped pending earlier continuation")
+	}
+	if e := f.create(restarted.prefix()+"-complete.json", recoveryCompletion{restartRecord.digest(), hashBytes(restartReview)}); e != nil {
+		t.Fatal(e)
+	}
 	afterBytes, err := f.root.ReadFile(successorRecoveryPrefix + "complete.json")
 	if err != nil || string(before) != string(afterBytes) {
 		t.Fatal("historical completion was changed")
