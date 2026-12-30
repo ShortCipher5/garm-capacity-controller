@@ -28,3 +28,11 @@ The cold policy has no preparation. The global policy requests one unregistered 
 In the weekday release spike the first A and B jobs can both consume protected preparations. Only one can hit the global reserve. Cold service pays five minutes before execution. The quiet spring trace has 60 scheduled minutes and no possible reuse. The fall trace has 120 scheduled minutes despite three elapsed hours in the corresponding wall-clock interval. Compare each team's tail delay, unused returns and rejected candidates with total idle exposure. No projected service enters observed history.
 
 Idle prices are low and high cost per idle minute. Boot values are bounded savings per successful reuse in the same units. Required hits round idle cost divided by savings up to an integer, tested against the optimistic ceiling of one hit per arrival. Unknown costs withhold the conclusion. A possible break-even can still fail due to eligibility, timing or displacement. No installed timing, DST environment or test execution has been verified here.
+
+The replay partitions available slot minutes into free, preparing, prepared,
+starting, busy and cleanup. Unresolved historical charges are excluded from
+available slots throughout. Registration is modeled only during execution,
+with immediate assignment and deregistration at completion. Eligible
+registered idle minutes are therefore zero. Prepared minutes represent
+unregistered transfer candidates. These assumptions cannot establish actual
+registration or physical retirement.
