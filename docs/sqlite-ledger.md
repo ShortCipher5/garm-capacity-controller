@@ -64,3 +64,25 @@ Schema five adds an immutable [original CREATE observation journal](create-obser
 It accepts only authenticated typed observations matching original dispatch and
 binding provenance, never releases allocation or promotes an unknown outcome.
 Owned older schemas migrate conservatively; unknown future versions are refused.
+
+## Disposable integrity rehearsals
+
+Collect the Git revision, Linux and SQLite versions, storage type and verbose
+test output together. These cases require CGO and the pinned driver.
+
+* #1216 compares clean admission with page exhaustion before and after each
+  reservation and audit insert, plus a separate commit veto. Reopen every
+  copy and compare the audit and charges, including an unknown reservation.
+  The SQLite page ceiling exercises SQLITE_FULL without filling a host disk.
+* #1218 compares the same 32 admissions with and without a read-only snapshot
+  held through all writes. Record WAL bytes, outstanding frames and mean and
+  maximum admission latency. The reader ends after the fixed batch. Require
+  full checkpoint recovery and all receipts. Timing varies with the machine.
+* #1220 interrupts each v2 through v32 migration audit on independent v1
+  inputs, and the separate v33 audit on an initialized v32 ledger. Require
+  unchanged schema, policy, journal and unresolved charges before retry,
+  then one migration receipt and unchanged aggregate charges on success.
+
+These regression fixtures have deferred execution. They cannot establish
+power-loss durability, installed latency limits or authorization to operate.
+See [backup and restore](backup-restore.md) for #1217 and #1219.
