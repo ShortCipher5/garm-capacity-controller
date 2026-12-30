@@ -93,7 +93,7 @@
         "remaining": 8
       }
     ],
-    "charges": 2,
+    "charges": ["original-a", "original-b"],
     "retired": []
   },
   "current": {
@@ -112,7 +112,7 @@
         "remaining": 8
       }
     ],
-    "charges": 2,
+    "charges": ["original-a", "original-b"],
     "retired": []
   },
   "moves": [

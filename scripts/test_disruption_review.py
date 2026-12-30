@@ -31,7 +31,7 @@ class Disruption(unittest.TestCase):
 
     def test_missing_row_and_budget(self):
         d = self.data
-        d["current"].update(runners=[], charges=0, complete=False)
+        d["current"].update(runners=[], charges=[], complete=False)
         d["hosts"]["c"]["state"] = "repairing"
         r = review(d)
         self.assertEqual(r["retained_charges"], 2)
@@ -50,3 +50,16 @@ class Disruption(unittest.TestCase):
         self.assertEqual(review(d)["minimum_hosts"], 1)
         d["hosts"]["c"]["free"]["ram"] = 11
         self.assertEqual(review(d)["minimum_hosts"], 2)
+
+    def test_turnover_never_nets_out_an_unseen_original(self):
+        d = self.data
+        d["current"].update(charges=["original-b", "replacement"], runners=[],
+                            retired=["one"], revision=1)
+        self.assertEqual(review(d)["retained_charges"], 3)
+        self.assertEqual(review(d)["registered"], ["one", "two"])
+        d["current"]["revision"] = 2
+        self.assertEqual(review(d)["registered"], ["two"])
+        self.assertEqual(review(d)["retained_charges"], 3)
+        d["current"]["runners"] = [{"id": "two", "host": "a"}]
+        with self.assertRaises(ValueError):
+            review(d)

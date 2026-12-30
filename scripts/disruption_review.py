@@ -55,13 +55,29 @@ def review(f):
     if any(not x["groups"] or not set(x["groups"]) <= groups.keys() for x in hosts.values()):
         raise ValueError("missing disruption group")
     available = {h: hosts[h] for h in hosts.keys() - paused - outages}
-    stale = initial != current or not current.get("complete")
+    stale = initial != current or current.get("complete") is not True
+    if any(type(s["revision"]) is not int or s["revision"] < 1 for s in (initial, current)):
+        raise ValueError("invalid inventory revision")
+    obligations = set()
+    identities = {}
+    for snapshot in (initial, current):
+        charges = snapshot["charges"]
+        if not isinstance(charges, list) or any(not isinstance(c, str) or not c for c in charges) or len(set(charges)) != len(charges):
+            raise ValueError("unique original charge identities required")
+        obligations.update(charges)
+        seen = set()
+        for runner in snapshot["runners"]:
+            identity, host = runner["id"], runner["host"]
+            if not identity or identity in seen or host not in hosts or identities.setdefault(identity, host) != host:
+                raise ValueError("ambiguous runner incarnation")
+            seen.add(identity)
     # Retain prior identities on both disappearance and a missing return.
     tracked = {r["id"]: r for r in initial["runners"] if r["host"] in paused}
     for r in current["runners"]:
         if r["host"] in paused:
             tracked[r["id"]] = r
-    for identity in current["retired"] if current.get("complete") else []:
+    fresh = current.get("complete") is True and current["revision"] > initial["revision"]
+    for identity in current["retired"] if fresh else []:
         if identity in tracked and not any(r["id"] == identity for r in current["runners"]):
             del tracked[identity]
     running = [r for r in tracked.values() if r.get("job")]
@@ -87,7 +103,7 @@ def review(f):
                 registered=sorted(tracked), idle=[r["id"] for r in tracked.values() if not r.get("job")],
                 running=[r["job"] for r in running], unknown_duration=missing,
                 drain_lower_bound=max((r.get("remaining") or 0 for r in running), default=0),
-                guaranteed_finish=None, retained_charges=max(initial["charges"], current["charges"]),
+                guaranteed_finish=None, retained_charges=len(obligations),
                 windows=windows, independent_return_replay=steps)
 
 
