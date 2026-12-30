@@ -71,6 +71,9 @@ func TestSQLiteRecoveryRejectsTruncationAndEqualCostSubstitution(t *testing.T) {
 func TestSQLiteRecoveryDuringPendingWrite(t *testing.T) {
 	ctx := t.Context()
 	s := sqliteFixtureStore(t, fixture(time.Now()), true)
+	if err := os.Chmod(filepath.Dir(s.path), 0700); err != nil {
+		t.Fatal(err)
+	}
 	pending := reserveDispatch(t, s, "pending")
 	if _, err := s.ClaimDispatch(ctx, pending); err != nil {
 		t.Fatal(err)
@@ -121,5 +124,41 @@ func TestSQLiteRecoveryDuringPendingWrite(t *testing.T) {
 	}
 	if got := sqliteSnapshot(t, copy); !got.Ready || got.Allocated.Global != pending.Resources {
 		t.Fatal("fresh inventory lost pending charge", got)
+	}
+}
+
+func TestSQLiteRecoveryWriterGenerationRequiresNewHistory(t *testing.T) {
+	ctx := t.Context()
+	s, _ := openDirLaneReservationStore(t)
+	dir := sqliteBackupDir(t)
+	archive := filepath.Join(dir, "archive.db")
+	restore := filepath.Join(dir, "restore.db")
+	later := filepath.Join(dir, "later.db")
+	if err := s.BackupSQLite(ctx, archive); err != nil {
+		t.Fatal(err)
+	}
+	if err := RestoreSQLite(ctx, archive, restore); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BackupSQLite(ctx, later); err != nil {
+		t.Fatal(err)
+	}
+	r, err := CompareRecoverySQLiteFiles(ctx, restore, later)
+	if err != nil || r.RestoredGeneration == 0 || r.RestoredGeneration != r.LaterGeneration {
+		t.Fatal("generation unavailable", err)
+	}
+	db, err := sql.Open("sqlite3", later+"?mode=rw&_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("UPDATE tier1_writer_authority SET generation=generation+1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CompareRecoverySQLiteFiles(ctx, restore, later); !errors.Is(err, ErrConflict) {
+		t.Fatal("unaudited generation change accepted", err)
 	}
 }
