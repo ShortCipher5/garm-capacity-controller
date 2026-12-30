@@ -8,6 +8,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirinventory"
 )
 
 func rebootFixtureBoots(births []Tier1BirthScope) map[string]string {
@@ -26,7 +28,7 @@ func TestRebootRenewalPreflight(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	draft.Repositories[0].Weight++
+	draft.Groups[0].Limit = act.Spec.BirthScopes[0].Resources
 	env := Tier1WriterEnvelope{
 		OperationID: fleetHash("administrative edit"), Generation: 1,
 		Role: Tier1RoleOperator, CallerFingerprint: act.Spec.OperatorClientLeaf,
@@ -35,13 +37,58 @@ func TestRebootRenewalPreflight(t *testing.T) {
 	if err != nil || replay {
 		t.Fatalf("administrative edit replay=%t err=%v", replay, err)
 	}
+	// Reproduce two host edits and two reviewed pool enables, while
+	// retaining a work-free ledger and the original paired activation.
+	fence, err := writer.BeginReconciliation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := GuardedDirInventory{StockSource: receipt.StockSource, StockObservedAt: time.Now().UTC(), Stock: []GuardedDirInventoryStock{}}
+	for _, b := range act.Spec.BirthScopes {
+		inv.Hosts = append(inv.Hosts, GuardedDirInventoryHost{
+			Host: b.Scope.Host, HostIdentitySHA256: b.Scope.HostIdentitySHA256, BootID: b.BootID,
+			ObservedAt: time.Now().UTC(), Generations: []dirinventory.Generation{},
+		})
+	}
+	if err := writer.CompleteGuardedDirInventory(ctx, fence, inv); err != nil {
+		t.Fatal(err)
+	}
+	last := seq
+	for _, birth := range act.Spec.BirthScopes {
+		scope := birth.Scope
+		op := env
+		op.OperationID = fleetHash("enable host/" + scope.Host)
+		change := PolicyChange{
+			Action: "host_mode", Mode: "enabled", Reason: "fixture host",
+			Target: scope.Host, Revision: PolicyRevision(sqliteSnapshot(t, writer).Config),
+		}
+		if _, _, err := writer.MutateActiveHost(ctx, op, change); err != nil {
+			t.Fatal(err)
+		}
+		fleet, err := writer.ReadFleetScopes(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := slices.IndexFunc(fleet.Scopes, func(r FleetScopeRow) bool { return r.PoolID == scope.PoolID })
+		if i < 0 {
+			t.Fatal("missing prospective pool")
+		}
+		op.OperationID = fleetHash("enable pool/" + scope.PoolID)
+		last, _, err = writer.EnableCommissionedPool(ctx, op, FleetScopeChange{
+			Host: scope.Host, GroupID: scope.GroupID, RepositoryID: scope.RepositoryID, PoolID: scope.PoolID,
+			Revision: fleet.Revision, Review: fleet.Scopes[i].Review, Reason: "fixture pool", MaxRunners: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	in := RebootInput{
 		Boots: rebootFixtureBoots(act.Spec.BirthScopes), Original: receipt,
 		Drafts: map[string]BrokerPolicy{env.OperationID: draft},
 	}
 	first, err := writer.RebootPreflight(ctx, in)
 	if err != nil || first.Route != "rebooted_administrative_pair" || len(first.Refusals) != 0 ||
-		first.Review.AuditCounts["original_profile"] != 1 || len(first.Review.Operations) != 1 ||
+		first.Review.AuditCounts["original_profile"] != 1 || len(first.Review.Operations) != 5 || first.Review.Operations[4].Sequence != last ||
 		first.Review.Operations[0].Sequence != seq || first.Review.Operations[0].Class != "replace_broker_policy" {
 		t.Fatalf("intact pair refused %v %v", first.Refusals, err)
 	}
@@ -78,7 +125,7 @@ func TestRebootRenewalPreflight(t *testing.T) {
 		t.Fatalf("preflight changed on restart %v", err)
 	}
 	status, err := reopened.InspectActiveTier1Status(ctx)
-	if err != nil || status.AuditSequence != seq {
+	if err != nil || status.AuditSequence != last {
 		t.Fatalf("preflight advanced the ledger %v", err)
 	}
 	env.OperationID = fleetHash("extra profile")
