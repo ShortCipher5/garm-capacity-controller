@@ -37,7 +37,9 @@ export function JobForecast({identity}){
   if(!r)return <p>Additional wait unavailable · {v?.status||"refresh queue evidence"}</p>;
   const show=r.high_seconds>0 && r.confidence!=="withheld" && Date.parse(r.valid_until)>Date.now();
   return <p><strong>{show?"Additional wait "+(r.low_seconds||0)+"–"+r.high_seconds+" s":"Estimate withheld"}</strong> · {r.constraint.replaceAll("_"," ")}
-    {show&&" · "+r.confidence+" confidence"} · {r.samples}/{r.comparable} comparable samples · {new Date(r.observed_at).toLocaleString()}</p>;
+    {r.elapsed_seconds!=null&&" · already waiting "+r.elapsed_seconds+" s"}
+    {show&&" · "+r.confidence+" confidence"} · {r.samples} independent attempts from {r.comparable} candidates
+    {Object.entries(r.excluded||{}).map(([why,n])=><span key={why}> · {n} {why.replaceAll("_"," ")}</span>)} · {new Date(r.observed_at).toLocaleString()}</p>;
 }
 export function ForecastReview(){
   const context=useContext(Forecasts);
@@ -49,6 +51,6 @@ export function ForecastReview(){
     <p role="status">{context.v?.status||"Read current job timing to compare."}</p>
     {rows.length===0&&<p>No retained predictions available.</p>}
     {rows.map(([cohort,a])=><p key={cohort}><strong>{cohort}</strong> · {a.completed} observed starts · {a.completed?
-      a.inside+"/"+a.completed+" in range · "+Math.round(a.mean_absolute_error_seconds)+" s mean absolute midpoint error":"accuracy unavailable"} · {a.pending} pending · {a.censored} censored</p>)}
+      a.inside+"/"+a.completed+" in range · "+Math.round(a.mean_absolute_error_seconds)+" s mean absolute midpoint error":"accuracy unavailable"} · {a.pending} pending · {a.censored} censored ({a.conflicts||0} conflicting) · {a.corrected||0} observed after censoring</p>)}
   </details>;
 }
