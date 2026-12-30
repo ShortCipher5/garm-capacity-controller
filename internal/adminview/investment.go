@@ -62,6 +62,7 @@ type investmentBook struct {
 	Site     string             `json:"site"`
 	Reports  []investmentReport `json:"reports"`
 }
+
 // Every scenario replays the same population. LowerBounds is a subset
 // of Modeled. Omission reasons are disjoint and contain no identities.
 type replayPopulation struct {
@@ -91,18 +92,18 @@ type investmentReport struct {
 }
 type investmentResult struct {
 	Population   *replayPopulation `json:"population,omitempty"`
-	Name         string           `json:"name"`
-	Monthly      *int64           `json:"monthly_cents,omitempty"`
-	High         *int64           `json:"plus_20_percent_cents,omitempty"`
-	Low          *int64           `json:"minus_20_percent_cents,omitempty"`
-	Late         int              `json:"late"`
-	Unserved     int              `json:"unserved"`
-	LateDays     int              `json:"late_days"`
-	OutageMisses int              `json:"maintenance_misses"`
-	SlowMisses   int              `json:"slower_misses"`
-	Reserve      int64            `json:"minimum_free_slots"`
-	Changes      int              `json:"resized"`
-	Tails        map[string]int64 `json:"p95_seconds"`
+	Name         string            `json:"name"`
+	Monthly      *int64            `json:"monthly_cents,omitempty"`
+	High         *int64            `json:"plus_20_percent_cents,omitempty"`
+	Low          *int64            `json:"minus_20_percent_cents,omitempty"`
+	Late         int               `json:"late"`
+	Unserved     int               `json:"unserved"`
+	LateDays     int               `json:"late_days"`
+	OutageMisses int               `json:"maintenance_misses"`
+	SlowMisses   int               `json:"slower_misses"`
+	Reserve      int64             `json:"minimum_free_slots"`
+	Changes      int               `json:"resized"`
+	Tails        map[string]int64  `json:"p95_seconds"`
 }
 type investmentCost struct {
 	Monthly   int64                    `json:"monthly_cents"`

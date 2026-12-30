@@ -17,7 +17,7 @@ func queueFixture() admission.ForecastLedger {
 	two := admission.Resources{CPU: 2000, RAM: 2048, Runners: 2}
 	v := admission.ForecastLedger{
 		Ready: true, Concurrent: true, At: time.Unix(1700003600, 0).UTC(),
-		Config: admission.Config{Global: admission.Resources{CPU: 4000, RAM: 4096, Runners: 4}, Hosts: map[string]admission.Host{}, Pools: map[string]admission.Pool{}},
+		Config:   admission.Config{Global: admission.Resources{CPU: 4000, RAM: 4096, Runners: 4}, Hosts: map[string]admission.Host{}, Pools: map[string]admission.Pool{}},
 		Profiles: map[string]admission.BrokerPoolProfile{}, Fair: map[string]admission.FairStatus{},
 	}
 	for _, id := range []string{"a", "b", "c"} {
@@ -30,7 +30,7 @@ func queueFixture() admission.ForecastLedger {
 		v.Profiles[id] = admission.BrokerPoolProfile{Pool: id, Repository: id, SizeProfile: "small", Sequence: 1, Resources: one}
 		v.Scopes.Scopes = append(v.Scopes.Scopes, admission.FleetScopeRow{
 			FleetScopeIdentity: admission.FleetScopeIdentity{Host: host, PoolID: id, RepositoryID: id},
-			Status: "placements_enabled", SizeProfile: "small", ProfileSequence: "1", RepositoryLimit: 2, PoolLimit: 1,
+			Status:             "placements_enabled", SizeProfile: "small", ProfileSequence: "1", RepositoryLimit: 2, PoolLimit: 1,
 		})
 	}
 	return v

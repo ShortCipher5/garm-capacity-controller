@@ -41,21 +41,21 @@ func (a attemptID) cohort(profile, revision string) string {
 }
 
 type forecast struct {
-	Key        attemptID `json:"key"`
-	Profile    string    `json:"profile,omitempty"`
-	Revision   string    `json:"revision,omitempty"`
-	Host       string    `json:"host,omitempty"`
-	Pool       string    `json:"pool,omitempty"`
-	Observed   time.Time `json:"observed_at"`
-	Until      time.Time `json:"valid_until,omitzero"`
-	Constraint string    `json:"constraint"`
-	Confidence string    `json:"confidence"`
-	Samples    int       `json:"samples"`
-	Candidates int       `json:"comparable"`
+	Key        attemptID      `json:"key"`
+	Profile    string         `json:"profile,omitempty"`
+	Revision   string         `json:"revision,omitempty"`
+	Host       string         `json:"host,omitempty"`
+	Pool       string         `json:"pool,omitempty"`
+	Observed   time.Time      `json:"observed_at"`
+	Until      time.Time      `json:"valid_until,omitzero"`
+	Constraint string         `json:"constraint"`
+	Confidence string         `json:"confidence"`
+	Samples    int            `json:"samples"`
+	Candidates int            `json:"comparable"`
 	Excluded   map[string]int `json:"excluded,omitempty"`
-	Elapsed    *int64    `json:"elapsed_seconds,omitempty"`
-	Low        int64     `json:"low_seconds,omitempty"`
-	High       int64     `json:"high_seconds,omitempty"`
+	Elapsed    *int64         `json:"elapsed_seconds,omitempty"`
+	Low        int64          `json:"low_seconds,omitempty"`
+	High       int64          `json:"high_seconds,omitempty"`
 }
 type forecastPair struct {
 	Prediction forecast  `json:"prediction"`
