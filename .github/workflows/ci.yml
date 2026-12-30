@@ -90,6 +90,7 @@ jobs:
               (mod + "internal/admission", "TestPairedDormantRenewal"): [],
               (mod + "internal/admission", "TestRebootRenewalPreflight"): [],
               (mod + "internal/admission", "TestRebootRenewalWitness"): [],
+              (mod + "internal/admission", "TestRebootRenewalIntake"): [],
               (mod + "internal/dircommission", "TestHostRenewalScopeAndGeneration"): [],
               (mod + "internal/dircommission", "TestRenewalObserverRejectsPreviousLeaf"): [],
               (mod + "internal/dircustody", "TestRenewalSealRollbackAndReadback"): [],
