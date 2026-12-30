@@ -19,7 +19,7 @@ func renewalFixture() HostCommissionRenewal {
 			Host: "fixture", Controller: "controller", RepositoryNumericID: 23,
 			GroupID: "22222222-2222-4222-8222-222222222222", PoolID: "33333333-3333-4333-8333-333333333333",
 			RepositoryID: "44444444-4444-4444-8444-444444444444",
-			DomainID: h("domain"), PolicyDigest: h("policy"), OwnerIncarnation: h("owner"),
+			DomainID:     h("domain"), PolicyDigest: h("policy"), OwnerIncarnation: h("owner"),
 			OwnerScopeSHA256: h("owner scope"), NativeServerKey: h("native"), RequestKey: h("request"),
 			HostIdentitySHA256: h("identity"), OnboardingSHA256: h("onboarding"),
 			OwnerClientLeaf: h("old client"), OwnerServerLeaf: h("old server"), BirthClientLeaf: h("old birth"),

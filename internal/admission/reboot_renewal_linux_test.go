@@ -174,7 +174,7 @@ func TestRebootRenewalWitness(t *testing.T) {
 	p := DIRRenewalPlan{
 		Original: act, LastAudit: act.RecordSequence, NextGeneration: 2,
 		InstallationSHA: fleetHash("installation"),
-		Reboot: &RebootReview{Epoch: 2, History: fleetHash("history"), Boots: rebootFixtureBoots(act.Spec.BirthScopes)},
+		Reboot:          &RebootReview{Epoch: 2, History: fleetHash("history"), Boots: rebootFixtureBoots(act.Spec.BirthScopes)},
 	}
 	roles := renewalRoles(&act.Spec)
 	for _, name := range slices.Sorted(maps.Keys(roles)) {
