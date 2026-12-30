@@ -81,7 +81,7 @@ func (p DIRRenewalPlan) successor() (Tier1ActivationSpec, error) {
 	for i := range next.BirthScopes {
 		b := &next.BirthScopes[i]
 		boot := p.Reboot.Boots[b.Scope.PoolID]
-		if !routeUUID(boot) || b.BootID == boot {
+		if !routeUUID(boot) || boot == p.Original.Spec.BirthScopes[0].BootID || boot == p.Original.Spec.BirthScopes[1].BootID {
 			return next, ErrRenewal
 		}
 		b.BootID = boot
@@ -97,13 +97,16 @@ func (w DIRRenewalWitness) validHistory(p DIRRenewalPlan) bool {
 	if x == nil || p.Reboot == nil || x.Barrier.Plan != p.Digest() || x.Barrier.Epoch <= p.Reboot.Epoch || x.Barrier.Head != p.LastAudit+1+x.Barrier.Epoch-p.Reboot.Epoch || !nonZeroDigest(x.Barrier.Challenge) || !time.Unix(w.Observed, 0).After(x.Barrier.Began) || !freshBirth(time.Unix(w.Observed, 0), x.Barrier.Began) || x.History != p.Reboot.History || len(x.Hosts) != 2 || len(x.RoleReadback) != len(p.Pins) {
 		return false
 	}
-	seen := map[string]bool{w.Plan: true, w.Queue: true, w.Fence: true, w.Installed: true}
+	seen := map[string]bool{w.Plan: true, x.Barrier.Challenge: true, x.History: true}
 	take := func(s string) bool {
 		if !nonZeroDigest(s) || seen[s] {
 			return false
 		}
 		seen[s] = true
 		return true
+	}
+	if !take(w.Queue) || !take(w.Fence) || !take(w.Installed) {
+		return false
 	}
 	domains := []string{"stock", "queues", "originals", "dispatches", "grants", "storage", "retirements", "writers", "registrations", "intake"}
 	if len(x.EmptyHistory) != len(domains) {
@@ -280,7 +283,31 @@ func (s *SQLiteStore) PlanReboot(ctx context.Context, req DIRRenewalRequest) (DI
 	return p, nil
 }
 func (stage rebootStage) accepts(w DIRRenewalWitness) bool {
-	return w.Post != nil && w.Fence == stage.Permit.Fence && w.Queue != stage.Permit.Queue && !w.Post.Barrier.Began.Before(stage.At)
+	if w.Post == nil || w.Plan != stage.Permit.Plan || w.Installed != stage.Permit.Installed || w.Fence != stage.Permit.Fence || w.Post.Barrier.Began.Before(stage.At) {
+		return false
+	}
+	// The pre-fence queue receipt cannot stand in for any post-barrier
+	// inspection, even when the new queue receipt itself is distinct.
+	old := stage.Permit.Queue
+	if old == w.Queue || old == w.Installed || old == w.Fence {
+		return false
+	}
+	for _, receipt := range w.Post.EmptyHistory {
+		if receipt == old {
+			return false
+		}
+	}
+	for _, receipt := range w.Post.RoleReadback {
+		if receipt == old {
+			return false
+		}
+	}
+	for _, h := range w.Post.Hosts {
+		if h.Custody == old || h.Handoff == old || h.Seal == old || h.Readback == old {
+			return false
+		}
+	}
+	return true
 }
 func verifyPost(tx *sql.Tx, p DIRRenewalPlan, w DIRRenewalWitness, lanes []DormantBirthLaneEvidence, stock stockidentity.EmptyManagedInventory, now time.Time) error {
 	if p.Reboot == nil {
