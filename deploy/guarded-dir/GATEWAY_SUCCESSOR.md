@@ -81,7 +81,7 @@ remove, original read-only config mount, and no published ports. Submit the
 create request only through the independently authorized root-owned daemon
 using its local Unix socket and a distinct name (no start). Re-inspect the
 created candidate; the supervisor will compare complete Config/HostConfig
-other than Image and the precisely validated generated-to-inherited hostname transition, and reject all other mismatches. The full-definition signature commits to the exact dormant hostname and verifies the exact inherited hostname after start. Never fabricate an inspect response
+other than Image and the precisely validated generated-to-inherited hostname transition. Moby 26 also defaults a nil OomKillDisable pointer to false on create. The supervisor accepts only the directly observed original null → candidate false default with both Memory values explicitly numeric zero, and hashes the actual candidate false. All other mismatches are rejected. The full-definition signature commits to the exact dormant hostname and verifies the exact inherited hostname after start. Never fabricate an inspect response
 or remove a retained original. Names need not be reused.
 
 ## One-shot authorization

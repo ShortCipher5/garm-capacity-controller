@@ -235,21 +235,33 @@ func checkedSharedGatewayDefinitions(old, next, stock successorFullDefinition, s
 		return "", ErrBoundary
 	}
 	// Project only the proven Docker-generated hostname to the exact reviewed
-	// dormant value. Keep every other byte of Config and HostConfig strict.
-	copyConfig := func(m map[string]json.RawMessage) map[string]json.RawMessage {
+	// dormant value. Keep all other fields strict apart from the bounded
+	// Moby create default below.
+	copyFields := func(m map[string]json.RawMessage) map[string]json.RawMessage {
 		n := make(map[string]json.RawMessage, len(m))
 		for k, v := range m {
 			n[k] = v
 		}
 		return n
 	}
-	old.Config, next.Config = copyConfig(old.Config), copyConfig(next.Config)
+	old.Config, next.Config = copyFields(old.Config), copyFields(next.Config)
 	raw, _ := json.Marshal(dormantHost)
 	if !state.Running && !bytes.Equal(next.Config["Hostname"], raw) {
 		return "", ErrBoundary
 	}
 	old.Config["Hostname"] = raw
 	next.Config["Hostname"] = raw
+	// Moby 26 adaptContainerSettings defaults a nil OomKillDisable pointer
+	// to false on create. Accept only this literal directional default with
+	// explicit numeric zero Memory on both inspect responses. Preserve the
+	// actual candidate bytes in the signed definition.
+	if bytes.Equal(old.HostConfig["OomKillDisable"], []byte("null")) &&
+		bytes.Equal(next.HostConfig["OomKillDisable"], []byte("false")) &&
+		bytes.Equal(old.HostConfig["Memory"], []byte("0")) &&
+		bytes.Equal(next.HostConfig["Memory"], []byte("0")) {
+		old.HostConfig = copyFields(old.HostConfig)
+		old.HostConfig["OomKillDisable"] = json.RawMessage("false")
+	}
 	return checkedSuccessorDefinitions(old, next)
 }
 

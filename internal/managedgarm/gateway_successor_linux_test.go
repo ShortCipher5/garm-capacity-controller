@@ -199,6 +199,82 @@ func TestSharedGatewaySuccessorDockerHostnameTransition(t *testing.T) {
 	}
 }
 
+func TestSharedGatewaySuccessorDockerOOMDefault(t *testing.T) {
+	encode := func(v any) []byte {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	stockID, candidateID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	definition := func(host, image, oom, memory string) successorFullDefinition {
+		d := successorFullDefinition{
+			Config:     map[string]json.RawMessage{"Image": encode(image), "Hostname": encode(host), "Domainname": json.RawMessage(`""`)},
+			HostConfig: map[string]json.RawMessage{"NetworkMode": encode("container:" + stockID), "RestartPolicy": json.RawMessage(`{"Name":"no","MaximumRetryCount":0}`), "AutoRemove": json.RawMessage(`false`)},
+		}
+		if oom != "" {
+			d.HostConfig["OomKillDisable"] = json.RawMessage(oom)
+		}
+		if memory != "" {
+			d.HostConfig["Memory"] = json.RawMessage(memory)
+		}
+		return d
+	}
+	for _, tc := range []struct {
+		name, oldOOM, nextOOM, oldMemory, nextMemory string
+		extraDiff, valid                             bool
+	}{
+		{"default", "null", "false", "0", "0", false, true},
+		{"already-false", "false", "false", "0", "0", false, true},
+		{"reverse", "false", "null", "0", "0", false, false},
+		{"true", "null", "true", "0", "0", false, false},
+		{"old-true", "true", "false", "0", "0", false, false},
+		{"old-missing", "", "false", "0", "0", false, false},
+		{"new-missing", "null", "", "0", "0", false, false},
+		{"wrong-oom-type", "null", `"false"`, "0", "0", false, false},
+		{"old-wrong-oom-type", `"null"`, "false", "0", "0", false, false},
+		{"memory-nonzero", "null", "false", "1024", "1024", false, false},
+		{"memory-mismatch", "null", "false", "0", "1024", false, false},
+		{"memory-missing", "null", "false", "", "0", false, false},
+		{"memory-missing-both", "null", "false", "", "", false, false},
+		{"memory-null", "null", "false", "null", "null", false, false},
+		{"memory-wrong-type", "null", "false", `"0"`, `"0"`, false, false},
+		{"other-difference", "null", "false", "0", "0", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := definition("stock", "old", tc.oldOOM, tc.oldMemory)
+			next := definition(candidateID[:12], "new", tc.nextOOM, tc.nextMemory)
+			stock := definition("stock", "stock", "false", "0")
+			if tc.extraDiff {
+				next.HostConfig["Privileged"] = json.RawMessage(`true`)
+			}
+			row := container{ID: candidateID}
+			row.State.Status, row.State.StartedAt = "created", "0001-01-01T00:00:00Z"
+			got, err := checkedSharedGatewayDefinitions(old, next, stock, stockID, row)
+			if (err == nil) != tc.valid {
+				t.Fatal("unexpected result", err)
+			}
+			if !tc.valid {
+				return
+			}
+			if string(old.HostConfig["OomKillDisable"]) != tc.oldOOM {
+				t.Fatal("original definition mutated")
+			}
+			delete(next.Config, "Image")
+			if got != hashBytes(encode(next)) {
+				t.Fatal("candidate hash does not retain raw OOM setting")
+			}
+			running := definition("stock", "new", tc.nextOOM, tc.nextMemory)
+			row.State.Status, row.State.StartedAt, row.State.Running, row.State.Pid = "running", "2026-12-30T01:00:00Z", true, 1234
+			after, err := checkedSharedGatewayDefinitions(old, running, stock, stockID, row)
+			if err != nil || after != got {
+				t.Fatal("running candidate is not stable", err)
+			}
+		})
+	}
+}
+
 func TestGatewayCandidateRawStateRequiresPristineCreate(t *testing.T) {
 	c := container{}
 	c.State.Status, c.State.StartedAt = "created", "0001-01-01T00:00:00Z"
