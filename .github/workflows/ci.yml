@@ -88,6 +88,7 @@ jobs:
               (mod + "cmd/capacity-ledger", "TestRenewalRoleFiles"): [],
               (mod + "internal/admission", "TestRenewalCertificateScope"): [],
               (mod + "internal/admission", "TestPairedDormantRenewal"): [],
+              (mod + "internal/admission", "TestPairedDormantRenewalRejectsPendingHandover"): [],
               (mod + "internal/admission", "TestRebootRenewalPreflight"): [],
               (mod + "internal/admission", "TestRebootRenewalWitness"): [],
               (mod + "internal/admission", "TestRebootRenewalIntake"): [],
