@@ -15,7 +15,7 @@ test("queue focus survives return and a revoked refresh clears details",async ({
     const path=new URL(route.request().url()).pathname;
     if(path.endsWith("/control-capabilities"))return route.fulfill({json:{
       version:1,site:"fixture",generation:1,revision:1,role:view.role,
-      observed_at:new Date().toISOString(),valid_until,items:[{id:"team",state:"ready",valid_until}]
+      observed_at:new Date(now).toISOString(),valid_until,items:[{id:"team",state:"ready",valid_until}]
     }});
     if(path.endsWith("/team"))return route.fulfill(denied?{status:403}:{json:view});
     if(path.endsWith("/team-waiting")){
@@ -53,7 +53,7 @@ test("queue focus survives return and a revoked refresh clears details",async ({
   await expect(job).toBeVisible();
   denied=true;
   await job.press("Enter");
-  await expect(page.getByRole("status")).toContainText("Access changed");
+  await expect(page.getByRole("status").filter({hasText:"Access changed"})).toBeVisible();
   await expect(page.locator("body")).not.toContainText("synthetic");
   await expect(filter).toHaveCount(0);
 });
@@ -117,7 +117,7 @@ for(const role of ["fleet_admin","developer"]){
       await expect(page.getByLabel("Verified client leaf SHA-256")).toHaveCount(0);
       await expect(page.locator("body")).not.toContainText("private-pool");
     }finally{release.resolve()}
-    await expect(page.getByRole("status")).toContainText("Access changed");
+    await expect(page.getByRole("status").filter({hasText:"Access changed"})).toBeVisible();
     expect(await page.evaluate(()=>window.reviewedCopy)).toBeUndefined();
     await expect(page.locator("body")).not.toContainText("repository/other");
   });
