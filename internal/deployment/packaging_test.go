@@ -99,7 +99,7 @@ func TestContainerBuildContract(t *testing.T) {
 		"RUN CGO_ENABLED=1 go build -trimpath -buildvcs=false -o /out/capacity-provider ./cmd/capacity-provider",
 		"RUN CGO_ENABLED=1 go build -trimpath -buildvcs=false -o /out/capacity-ledger ./cmd/capacity-ledger",
 		"FROM runtime-base AS ledger-tool", `ENTRYPOINT ["/usr/local/bin/capacity-ledger"]`, `CMD ["--help"]`,
-		"RUN go mod download && go mod verify", "RUN npm ci --ignore-scripts", "RUN npm test && npm run build",
+		"RUN go mod download && go mod verify", "RUN npm ci --ignore-scripts", "RUN npm test && RELEASE_ATTRIBUTION=/chunks.json npm run build",
 		"FROM scratch AS provider-artifact", "USER 65532:65532", `CMD ["-config", "/run/capacity-private/gateway.local.json"]`,
 	} {
 		if !strings.Contains(dockerfile, required) {
