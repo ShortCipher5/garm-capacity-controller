@@ -33,7 +33,8 @@ function Plan({v,run}){
    {v.blocked&&<p role="alert">Pause blocked. Every affected workflow and size needs a verified alternative outside the selection. Review the rows below and change the selection.</p>}
    <p>Inventory epoch {v.inventory_epoch} · ledger revision {v.audit_head}. Each remaining route fits independently at this snapshot. Shared capacity can change.</p>
    <table><thead><tr><th>Repository / pool</th><th>Workflow / size</th><th>Remaining host / pool</th></tr></thead>
-    <tbody>{v.routes?.map(r=><tr key={r.pool+r.workflow}><td>{r.repository} / {r.pool}</td><td>{r.workflow} / {r.profile}</td><td>{r.remaining?.join(", ")||"None verified"}</td></tr>)}</tbody>
+    <tbody>{v.routes?.map(r=><tr key={r.pool+r.workflow}><td>{r.repository} / {r.pool}</td><td>{r.workflow} / {r.profile}
+     <div>{r.resources?.runners===1?`${r.resources.cpu_millis} mCPU · ${r.resources.ram_mib} MiB RAM · ${r.resources.disk_mib} MiB disk`:"Size unverified"}</div></td><td>{r.remaining?.join(", ")||"None verified"}</td></tr>)}</tbody>
    </table>
    <h3>Selected and competing charges</h3>
    {v.charges?.map(c=><p key={c.kind+c.id}>{selection.hosts.includes(c.host)?"Selected":"Competing"} · {c.host} · {c.pool} · {c.kind} · {c.stage||c.state} · {c.evidence}</p>)||"No current charges"}

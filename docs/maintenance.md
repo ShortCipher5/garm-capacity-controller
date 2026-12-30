@@ -18,3 +18,9 @@ a pause review. This also applies to team maintenance requests. A new inventory
 epoch or audit event invalidates a prior review even if free slots look
 unchanged. Review again before pausing. Fleet readiness remains independent
 of local revalidation and return. These checks do not deregister idle runners.
+
+Review the captured CPU, memory and disk size alongside each workflow.
+A reused profile name can refer to different sizes on different pools.
+Only a matching commissioned size with independently available headroom
+counts as an alternative. A prospective lane contributes its sealed size
+to the requirement and cannot supply an alternative before activation.

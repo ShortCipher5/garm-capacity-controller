@@ -73,3 +73,40 @@ func TestMaintenanceRequestReviewTracksInventory(t *testing.T) {
 		t.Fatal("new inventory reused prior team impact")
 	}
 }
+
+func TestMaintenanceRequiresCommissionedSizeMatch(t *testing.T) {
+	now := time.Now().UTC()
+	size := Resources{CPU: 1000, RAM: 2048, Runners: 1}
+	v := ForecastLedger{Config: fixture(now), At: now, Ready: true, Profiles: map[string]BrokerPoolProfile{}}
+	for pool, host := range map[string]string{"app": "a", "api": "b"} {
+		row := FleetScopeRow{SizeProfile: "small", Status: "placements_enabled", RepositoryLimit: 2, PoolLimit: 1}
+		row.PoolID, row.Host, row.RepositoryID = pool, host, "repo"
+		v.Scopes.Scopes = append(v.Scopes.Scopes, row)
+		v.Profiles[pool] = BrokerPoolProfile{Pool: pool, Repository: "repo", SizeProfile: "small", Resources: size}
+	}
+	cmd := MaintenanceCommand{Action: "preview", Hosts: []string{"a"}, Start: now, End: now.Add(time.Hour)}
+	check := func(allow bool) {
+		t.Helper()
+		out, err := maintenancePreview(v, TeamRoutes{"app": {"build"}, "api": {"build"}}, cmd, "")
+		if err != nil || len(out.Routes) != 1 || out.Routes[0].Resources != size ||
+			(out.Preview != nil) != allow || (len(out.Routes[0].Remaining) == 1) != allow {
+			t.Fatal(out, err)
+		}
+	}
+	check(true)
+	alt := v.Profiles["api"]
+	alt.Resources.RAM--
+	v.Profiles["api"] = alt
+	check(false)
+	for i, row := range v.Scopes.Scopes {
+		if row.PoolID == "app" {
+			v.Scopes.Scopes[i].BirthReceipt = "sealed"
+		}
+	}
+	delete(v.Profiles, "app")
+	v.birthSizes = map[string]Resources{"app": size}
+	check(false)
+	alt.Resources = size
+	v.Profiles["api"] = alt
+	check(true)
+}

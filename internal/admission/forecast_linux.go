@@ -16,6 +16,7 @@ type ForecastLedger struct {
 	Policy         BrokerPolicy
 	Scopes         FleetScopes
 	Profiles       map[string]BrokerPoolProfile
+	birthSizes     map[string]Resources
 	Fair           map[string]FairStatus
 	Charges        []OutstandingCharge
 	Concurrent     bool
@@ -73,6 +74,14 @@ func (s *SQLiteStore) forecastLedgerTx(ctx context.Context, tx *sql.Tx, v *Forec
 	}
 	if v.Profiles, err = sqliteBrokerPoolProfiles(tx); err != nil {
 		return err
+	}
+	// Pending lanes have sealed requirements but no active pool profile.
+	// Keep these separate so forecasts cannot offer them as live capacity.
+	v.birthSizes = make(map[string]Resources)
+	for _, b := range act.Spec.BirthScopes {
+		if _, pending := act.Spec.PendingBirthScope(b.Scope.PoolID); pending {
+			v.birthSizes[b.Scope.PoolID] = b.Resources
+		}
 	}
 	v.Fair = fairStatuses(tx, v.Config, v.At)
 	view := OutstandingView{ObservedAt: v.At}

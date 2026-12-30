@@ -39,11 +39,12 @@ func (m MaintenanceRecord) active() bool {
 }
 
 type MaintenanceRoute struct {
+	Resources Resources `json:"resources"`
 	Profile   string   `json:"profile"`
 	Pool      string   `json:"pool"`
 	Repo      string   `json:"repository"`
 	Workflow  string   `json:"workflow"`
-	Remaining []string `json:"remaining"`
+	Remaining []string  `json:"remaining"`
 }
 type MaintenanceView struct {
 	Inventory  int64               `json:"inventory_epoch"`
@@ -114,10 +115,18 @@ func maintenancePreview(v ForecastLedger, routes TeamRoutes, c MaintenanceComman
 		if len(workflows) == 0 {
 			workflows = []string{"unverified"}
 		}
+		// A catalog name may have been remapped since either pool was
+		// commissioned. Compare the sizes captured by those enrollments.
+		size := v.Profiles[r.PoolID].Resources
+		if r.BirthReceipt != "" {
+			size = v.birthSizes[r.PoolID]
+		}
 		for _, wf := range workflows {
-			row := MaintenanceRoute{Profile: r.SizeProfile, Pool: r.PoolID, Repo: r.RepositoryID, Workflow: wf}
+			row := MaintenanceRoute{Resources: size, Profile: r.SizeProfile, Pool: r.PoolID, Repo: r.RepositoryID, Workflow: wf}
 			for _, alt := range v.Scopes.Scopes {
-				if !slices.Contains(c.Hosts, alt.Host) && alt.RepositoryID == r.RepositoryID && alt.SizeProfile == r.SizeProfile && slices.Contains(routes[alt.PoolID], wf) && v.ForecastConstraint(alt, v.Charges) == "" {
+				if !slices.Contains(c.Hosts, alt.Host) && alt.RepositoryID == r.RepositoryID && alt.SizeProfile == r.SizeProfile &&
+					size.Runners == 1 && size.CPU > 0 && size.RAM > 0 && v.Profiles[alt.PoolID].Resources == size &&
+					slices.Contains(routes[alt.PoolID], wf) && v.ForecastConstraint(alt, v.Charges) == "" {
 					row.Remaining = append(row.Remaining, alt.Host+"/"+alt.PoolID)
 				}
 			}
