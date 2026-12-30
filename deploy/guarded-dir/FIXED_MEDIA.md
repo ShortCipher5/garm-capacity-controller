@@ -102,3 +102,13 @@ does not commission the host, alter custody roles, or admit an unreviewed
 route. Do not use forwarding, DNS, public listeners or wildcard binds.
 Regenerate/review exact affected configuration digests before installation.
 The disposable renderer emits loopback-only configurations and needs no opt-in.
+
+Before startup run the writer's `serve --check-config` with the reviewed
+configuration and matching service opt-ins. Correct each zero-based route
+diagnostic on the original reviewed media through the commissioning process.
+Static checks read local TLS and signing files and construct clients without
+opening the ledger or dialing peers. They cover even detached entries still
+in the file. Only startup can compare active owner leaves, provisioner
+enrollment, inventory identities and provider authority to the original
+ledger. Peer reachability, certificate acceptance and live observations
+remain separate installed checks. Keep the pilot paused.

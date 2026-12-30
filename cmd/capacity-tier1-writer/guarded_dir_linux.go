@@ -6,6 +6,8 @@ import (
 	"crypto/ed25519"
 	"crypto/tls"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -15,6 +17,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirfence"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/managedsource"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
@@ -132,9 +135,23 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 
 func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLiteStore, trust *tls.Config, config writerGuardedDirConfig, rollout *tier1writer.GuardedDirRolloutPolicy, garm writerGarmConfig, controller string, jobs *demandobserver.CIHealthSource) (tier1writer.GuardedDirWriterEnrollment, error) {
 	var entry tier1writer.GuardedDirWriterEnrollment
-	active, _, err := store.LookupTier1Activation(ctx)
-	if err != nil {
-		return entry, err
+	// A nil store requests static validation only. Never return a usable
+	// enrollment from this path or resolve authority from site configuration.
+	if !dircustody.CommissionedEndpointOK(config.Endpoint, config.CustodianPrivateAddress) {
+		return entry, fmt.Errorf("%w: custodian_endpoint requires exact custodian_private_address for private custody", errConfig)
+	}
+	keys := map[string]bool{}
+	loadRole := func(files securefiles.TLSFiles, role string) (*tls.Config, error) {
+		t, err := securefiles.LoadTLS(files)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid %s TLS", errConfig, role)
+		}
+		key := writeranchor.CheckpointKey(t.Certificates[0].Leaf)
+		if key == "" || keys[key] {
+			return nil, fmt.Errorf("%w: missing or reused %s key", errConfig, role)
+		}
+		keys[key] = true
+		return t, nil
 	}
 	if !config.policyPinsReady() {
 		return entry, errGuardedDirPolicyPins
@@ -142,20 +159,15 @@ func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLit
 	if !config.LaneTemplateOnly && !config.Route.ValidDeployed() {
 		return entry, errConfig
 	}
-	leaseTrust, err := securefiles.LoadTLS(config.LeaseTLS)
+	leaseTrust, err := loadRole(config.LeaseTLS, "lease")
 	if err != nil {
 		return entry, err
 	}
-	readerTrust, err := securefiles.LoadTLS(config.ReaderTLS)
+	readerTrust, err := loadRole(config.ReaderTLS, "reader")
 	if err != nil {
 		return entry, err
 	}
-	leaseKey := writeranchor.CheckpointKey(leaseTrust.Certificates[0].Leaf)
-	readerKey := writeranchor.CheckpointKey(readerTrust.Certificates[0].Leaf)
-	if leaseKey == "" || readerKey == "" || leaseKey == readerKey {
-		return entry, errConfig
-	}
-	ownerTrust, err := securefiles.LoadTLS(config.OwnerTLS)
+	ownerTrust, err := loadRole(config.OwnerTLS, "owner")
 	if err != nil {
 		return entry, err
 	}
@@ -169,7 +181,7 @@ func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLit
 	}
 	var fence tier1writer.GuardedDirGenerationFence
 	if config.Fence != nil {
-		fenceTrust, err := securefiles.LoadTLS(config.Fence.TLS)
+		fenceTrust, err := loadRole(config.Fence.TLS, "fence")
 		if err != nil {
 			return entry, err
 		}
@@ -195,6 +207,9 @@ func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLit
 			return entry, dirintake.ErrContinuityBroken
 		}
 		if !config.RetainedOnly {
+			if _, err := loadRole(config.Intake.Continuity.TLS, "continuity"); err != nil {
+				return entry, err
+			}
 			if prospective {
 				continuity, err = config.Intake.Continuity.OpenProspective(config.Intake.ServerSPKI)
 			} else {
@@ -204,7 +219,7 @@ func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLit
 				return entry, err
 			}
 		}
-		intakeTrust, err := securefiles.LoadTLS(config.Intake.TLS)
+		intakeTrust, err := loadRole(config.Intake.TLS, "intake")
 		if err != nil {
 			return entry, err
 		}
@@ -227,7 +242,7 @@ func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLit
 		intake = dirintake.NewCoordinator(dirintake.CoordinatorConfig{Authority: intakeClient})
 		brokerComm = intakeClient
 		if config.Intake.CommissionTLS != nil {
-			commTrust, err := securefiles.LoadTLS(*config.Intake.CommissionTLS)
+			commTrust, err := loadRole(*config.Intake.CommissionTLS, "commission")
 			if err != nil {
 				return entry, err
 			}
@@ -252,6 +267,62 @@ func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLit
 		}
 		signer = ed25519.NewKeyFromSeed(seed)
 		clear(seed)
+	}
+	if store == nil {
+		if config.Provider != nil || config.RetainedOnly && config.OwnerEndpoint != "" {
+			if tier1writer.ValidateGuardedDirOwnerTransport(config.OwnerEndpoint, ownerTrust) != nil {
+				return entry, fmt.Errorf("%w: owner_endpoint or owner_tls", errConfig)
+			}
+		}
+		if p := config.Provider; p != nil {
+			if config.RepositoryNumericID != 0 && p.RepositoryNumericID != 0 && config.RepositoryNumericID != p.RepositoryNumericID {
+				return entry, fmt.Errorf("%w: provider repository_numeric_id", errConfig)
+			}
+			policy, err := nativeapi.NewGuardedDirPolicy(p.Policy)
+			if err != nil {
+				return entry, fmt.Errorf("%w: provider policy", errConfig)
+			}
+			if config.LaneTemplateOnly {
+				a := config.Route.Allocation
+				_, protected := policy.ProtectedImage(a.GARMPoolID)
+				if !protected || policy.Host() != a.Host || policy.Controller() != a.Controller || p.RepositoryNumericID <= 0 ||
+					len(p.AllowedWorkflowIDs) == 0 || len(p.AllowedWorkflowIDs) > 64 {
+					return entry, fmt.Errorf("%w: lane template policy or workflow scope", errConfig)
+				}
+				var previous int64
+				for _, id := range p.AllowedWorkflowIDs {
+					if id <= previous {
+						return entry, fmt.Errorf("%w: allowed_workflow_ids must be positive and strictly increasing", errConfig)
+					}
+					previous = id
+				}
+				if first := config.InitialCommissioning; first != nil {
+					b := first.Scope
+					if first.ValidateTransport() != nil || b.Controller != a.Controller || b.Host != a.Host || b.PoolID != a.GARMPoolID ||
+						b.GroupID != a.GroupID || b.RepositoryID != a.RepositoryID || b.RepositoryNumericID != p.RepositoryNumericID ||
+						b.DomainID != policy.DomainID() || b.PolicyDigest != policy.Digest() || rollout == nil ||
+						rollout.AdmittedHosts[b.Host].OnboardingConfigSHA256 != b.OnboardingSHA256 {
+						return entry, fmt.Errorf("%w: initial_commissioning transport or scope", errConfig)
+					}
+				}
+			}
+			client, err := stockjit.New(stockjit.Policy{ControllerID: controller, PoolID: config.Route.Allocation.GARMPoolID,
+				MetadataURL: p.MetadataURL, GitHubURL: p.GitHubURL}, trust)
+			if err != nil {
+				return entry, fmt.Errorf("%w: metadata or GitHub URL", errConfig)
+			}
+			client.Close()
+			source, err := managedsource.New(garm.Endpoint, garm.ProxyServerKeyPin, controller, trust)
+			if err != nil {
+				return entry, fmt.Errorf("%w: managed proxy", errConfig)
+			}
+			source.CloseIdleConnections()
+		}
+		return entry, nil
+	}
+	active, _, err := store.LookupTier1Activation(ctx)
+	if err != nil {
+		return entry, err
 	}
 	var provider *tier1writer.GuardedDirProviderEnrollment
 	var originalOwner tier1writer.GuardedDirProviderOwner
@@ -359,6 +430,41 @@ func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLit
 	return entry, nil
 }
 
+// Preflight and startup must agree on all repository pins, including pins
+// supplied only by a protected enrollment bundle.
+func checkGuardedJobCoverage(cfg writerServeConfig, sources *demandobserver.FleetJobSources) error {
+	covered := map[string]bool{}
+	for _, entry := range cfg.GuardedDir {
+		a := entry.Route.Allocation
+		if !entry.LaneTemplateOnly && !a.Staged() {
+			continue
+		}
+		covered[a.RepositoryID] = true
+	}
+	// A pre-approved repository can be staged in a protected bundle instead
+	// of the startup template list. It still needs an exact locator and pin.
+	if len(covered) < len(cfg.GuardedDirJobs.Repositories) {
+		bundles, err := loadFleetEnrollmentBundles(cfg.FleetDashboard)
+		if err != nil {
+			return err
+		}
+		for _, b := range bundles {
+			if entry := b.LaneTemplate; entry != nil && entry.LaneTemplateOnly && entry.Provider != nil && entry.Route.Allocation.Controller == cfg.Controller && exactJobReader(sources.Reader(entry.Route.Allocation.RepositoryID), *entry) {
+				covered[entry.Route.Allocation.RepositoryID] = true
+			}
+		}
+	}
+	if len(covered) == 0 || len(covered) != len(cfg.GuardedDirJobs.Repositories) {
+		return errWriterJobLifecycle
+	}
+	for _, pin := range cfg.GuardedDirJobs.Repositories {
+		if !covered[pin.GarmID] {
+			return errWriterJobLifecycle
+		}
+	}
+	return nil
+}
+
 func startWriterGuardedDirJobs(parent context.Context, server *tier1writer.Server, cfg writerServeConfig, sources *demandobserver.FleetJobSources) (func(), error) {
 	store := server.Store()
 	active, authority, err := store.LookupTier1Activation(parent)
@@ -368,7 +474,6 @@ func startWriterGuardedDirJobs(parent context.Context, server *tier1writer.Serve
 	if cfg.GuardedDirJobs == nil || sources == nil {
 		return nil, errWriterJobLifecycle
 	}
-	covered := map[string]bool{}
 	for _, entry := range cfg.GuardedDir {
 		a := entry.Route.Allocation
 		if !entry.LaneTemplateOnly && !a.Staged() {
@@ -379,28 +484,9 @@ func startWriterGuardedDirJobs(parent context.Context, server *tier1writer.Serve
 				return nil, errWriterJobLifecycle
 			}
 		}
-		covered[a.RepositoryID] = true
 	}
-	// A pre-approved repository can be staged in a protected bundle instead
-	// of the startup template list. It still needs an exact locator and pin.
-	if len(covered) < len(cfg.GuardedDirJobs.Repositories) {
-		bundles, err := loadFleetEnrollmentBundles(cfg.FleetDashboard)
-		if err != nil {
-			return nil, err
-		}
-		for _, b := range bundles {
-			if entry := b.LaneTemplate; entry != nil && entry.LaneTemplateOnly && entry.Provider != nil && entry.Route.Allocation.Controller == cfg.Controller && exactJobReader(sources.Reader(entry.Route.Allocation.RepositoryID), *entry) {
-				covered[entry.Route.Allocation.RepositoryID] = true
-			}
-		}
-	}
-	if len(covered) == 0 || len(covered) != len(cfg.GuardedDirJobs.Repositories) {
-		return nil, errWriterJobLifecycle
-	}
-	for _, pin := range cfg.GuardedDirJobs.Repositories {
-		if !covered[pin.GarmID] {
-			return nil, errWriterJobLifecycle
-		}
+	if err := checkGuardedJobCoverage(cfg, sources); err != nil {
+		return nil, err
 	}
 	life, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
@@ -435,4 +521,81 @@ func startWriterGuardedDirJobs(parent context.Context, server *tier1writer.Serve
 		}
 	}()
 	return func() { cancel(); <-done }, nil
+}
+
+// Check all configured routes, even those later found detached in activation.
+func checkGuardedDirClients(ctx context.Context, cfg writerServeConfig) error {
+	if len(cfg.GuardedDir) == 0 {
+		return nil
+	}
+	if _, err := securefiles.LoadTLS(cfg.ServerTLS); err != nil {
+		return fmt.Errorf("%w: writer server TLS", errConfig)
+	}
+	trust, err := securefiles.LoadTLS(cfg.Garm.TLS)
+	if err != nil {
+		return fmt.Errorf("%w: Garm TLS", errConfig)
+	}
+	pins := map[string]bool{}
+	for _, pin := range cfg.DirLaneProvisioners {
+		if !isHex32(pin) || pins[pin] {
+			return fmt.Errorf("%w: dir_lane_provisioners", errConfig)
+		}
+		pins[pin] = true
+	}
+	var jobs *demandobserver.FleetJobSources
+	if input := cfg.GuardedDirJobs; input != nil {
+		demand, err := demandobserver.Load(input.GitHubConfig)
+		if err != nil {
+			return errWriterJobLifecycle
+		}
+		jobs, err = demandobserver.NewFleetJobSources(demand, demandobserver.CIHealthInput{Enabled: true, Repositories: input.Repositories})
+		if err != nil {
+			return errWriterJobLifecycle
+		}
+		defer jobs.Close()
+	}
+	templates := map[[2]string]bool{}
+	for i, route := range cfg.GuardedDir {
+		a := route.Route.Allocation
+		if route.LaneTemplateOnly {
+			key := [2]string{a.Host, a.GARMPoolID}
+			if templates[key] {
+				return fmt.Errorf("%w: duplicate lane template at route %d", errConfig, i)
+			}
+			templates[key] = true
+		}
+		if first := route.InitialCommissioning; first != nil {
+			inventory, configured := cfg.GuardedDirInventory[a.Host]
+			if !pins[first.Scope.BirthClientLeaf] || configured && inventory.HostIdentitySHA256 != first.Scope.HostIdentitySHA256 {
+				return fmt.Errorf("%w: route %d birth provisioner or inventory identity", errConfig, i)
+			}
+		}
+		reader := jobs.Reader(a.RepositoryID)
+		if jobs != nil && !route.RetainedOnly && (route.LaneTemplateOnly || a.Staged()) && !exactJobReader(reader, route) {
+			return fmt.Errorf("guarded route %d: %w", i, errWriterJobLifecycle)
+		}
+		_, err := buildGuardedDirWriterEnrollment(ctx, nil, trust, route, cfg.GuardedDirRollout, cfg.Garm, cfg.Controller, reader)
+		if err != nil {
+			if errors.Is(err, errConfig) {
+				return fmt.Errorf("guarded route %d: %w", i, err)
+			}
+			return fmt.Errorf("%w: guarded route %d custody, fence, intake, continuity or signer", errConfig, i)
+		}
+	}
+	if jobs != nil && checkGuardedJobCoverage(cfg, jobs) != nil {
+		return fmt.Errorf("%w: guarded job repository coverage", errWriterJobLifecycle)
+	}
+	identities, servers := map[string]bool{}, map[string]bool{}
+	for host, inventory := range cfg.GuardedDirInventory {
+		if host != inventory.Host || !isHex32(inventory.HostIdentitySHA256) || identities[inventory.HostIdentitySHA256] || servers[inventory.ServerSPKI] {
+			return fmt.Errorf("%w: ambiguous guarded inventory host or pin", errConfig)
+		}
+		client, err := inventory.Open()
+		if err != nil {
+			return fmt.Errorf("%w: guarded inventory transport", errConfig)
+		}
+		client.Close()
+		identities[inventory.HostIdentitySHA256], servers[inventory.ServerSPKI] = true, true
+	}
+	return nil
 }

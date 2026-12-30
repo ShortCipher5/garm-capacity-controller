@@ -56,11 +56,20 @@ type guardedDirOwnerClient struct {
 	http *http.Client
 }
 
-func NewGuardedDirOwnerClient(endpoint, leaf string, trust *tls.Config) (GuardedDirProviderOwner, error) {
+// ValidateGuardedDirOwnerTransport checks the static transport without
+// resolving the owner leaf from the active ledger.
+func ValidateGuardedDirOwnerTransport(endpoint string, trust *tls.Config) error {
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.Path != "" || u.User != nil || u.RawQuery != "" ||
-		u.Fragment != "" || u.ForceQuery || !isHexLen(leaf, 32) || trust == nil || trust.RootCAs == nil ||
+		u.Fragment != "" || u.ForceQuery || trust == nil || trust.RootCAs == nil ||
 		trust.InsecureSkipVerify || len(trust.Certificates) != 1 {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+func NewGuardedDirOwnerClient(endpoint, leaf string, trust *tls.Config) (GuardedDirProviderOwner, error) {
+	if !isHexLen(leaf, 32) || ValidateGuardedDirOwnerTransport(endpoint, trust) != nil {
 		return nil, ErrUnavailable
 	}
 	t := &tls.Config{RootCAs: trust.RootCAs.Clone(), Certificates: append([]tls.Certificate(nil), trust.Certificates...),

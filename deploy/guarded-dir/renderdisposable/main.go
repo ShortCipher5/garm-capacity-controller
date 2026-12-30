@@ -202,6 +202,8 @@ type hostFixture struct {
 
 func (h *hostFixture) allocationShort() string { return h.allocation.ID[:12] }
 
+const githubAuthority = "github.example"
+
 type renderer struct {
 	fourRoutes                          bool
 	writerCA, writerServer              *certMaterial
@@ -960,7 +962,7 @@ func (r *renderer) renderLaneProvisioner() map[string]any {
 	repos := []map[string]string{}
 	ids := []string{}
 	flows := []int64{}
-	const githubOrigin, githubAuthority = "https://127.0.0.1:9460", "github.example"
+	const githubOrigin = "https://127.0.0.1:9460"
 	const githubToken = "disposable-loopback-workflow-fixture\n"
 	writerDir := r.mapPath("/etc/garm-tier1-writer", "writer")
 	writerReader := demandobserver.Config{
@@ -1169,6 +1171,7 @@ func (r *renderer) renderWriter(writerJobs map[string]any) {
 		intake["commission_tls"] = tlsFiles("intake-commissioner", "intake-ca")
 		intake["continuity_authority"].(map[string]any)["tls"] = tlsFiles("egress-reader", "egress-reader-ca")
 		entry["lane_template_only"] = true
+		entry["provider"].(map[string]any)["github_url"] = "https://" + githubAuthority + "/" + h.values["<OWNER>"] + "/" + h.values["<TEST-REPO-A>"]
 		entry["route"].(map[string]any)["allocation"] = map[string]string{"controller": r.controller, "host": h.allocation.Host, "group_id": r.groupUUID, "repository_id": h.repoUUID, "garm_pool_id": h.poolUUID}
 	}
 	merged["dir_lane_provisioners"] = pins
