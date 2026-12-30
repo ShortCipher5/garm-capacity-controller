@@ -839,6 +839,9 @@ func (p EnrolledControllerPlan) verifySuccessorObservation(ctx context.Context, 
 			return ErrBoundary
 		}
 		o.RestartFirstStartedAt, o.RestartLastStartedAt = first, last
+		if validateGatewayRestartHistory(f, *o, nil) != nil {
+			return ErrBoundary
+		}
 	}
 	return nil
 }
