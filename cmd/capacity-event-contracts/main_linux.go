@@ -97,9 +97,9 @@ func reconcile(ctx context.Context, db *admission.SQLiteStore, a adapter, expect
 }
 
 type report struct {
-	Fixture           string
-	Revision          string
-	BaselineCharged   int64
+	Fixture         string
+	Revision        string
+	BaselineCharged int64
 	evidence
 	Inventory         coverage
 	BarrierClosed     bool
