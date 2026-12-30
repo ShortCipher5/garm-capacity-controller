@@ -1,0 +1,182 @@
+package admission
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+	"testing"
+	"time"
+)
+
+func rebootFixtureBoots(births []Tier1BirthScope) map[string]string {
+	boots := map[string]string{}
+	for i, b := range births {
+		boots[b.Scope.PoolID] = fmt.Sprintf("%08x-2222-4222-8222-222222222222", i+1)
+	}
+	return boots
+}
+
+func TestRebootRenewalPreflight(t *testing.T) {
+	ctx := t.Context()
+	writer, act, path, identity, receipt := dormantBirthWriter(t, nil)
+	defer writer.Close()
+	draft, err := writer.BrokerPolicy(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	draft.Repositories[0].Weight++
+	env := Tier1WriterEnvelope{
+		OperationID: fleetHash("administrative edit"), Generation: 1,
+		Role: Tier1RoleOperator, CallerFingerprint: act.Spec.OperatorClientLeaf,
+	}
+	seq, replay, err := writer.ReplaceActiveBrokerPolicy(ctx, env, draft)
+	if err != nil || replay {
+		t.Fatalf("administrative edit replay=%t err=%v", replay, err)
+	}
+	in := RebootInput{
+		Boots: rebootFixtureBoots(act.Spec.BirthScopes), Original: receipt,
+		Drafts: map[string]BrokerPolicy{env.OperationID: draft},
+	}
+	first, err := writer.RebootPreflight(ctx, in)
+	if err != nil || first.Route != "rebooted_administrative_pair" || len(first.Refusals) != 0 ||
+		first.Review.AuditCounts["original_profile"] != 1 || len(first.Review.Operations) != 1 ||
+		first.Review.Operations[0].Sequence != seq || first.Review.Operations[0].Class != "replace_broker_policy" {
+		t.Fatalf("intact pair refused %v %v", first.Refusals, err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenActiveTier1UnactivatedSQLite(ctx, path, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	reject := func(bad RebootInput, reason string) {
+		t.Helper()
+		got, err := reopened.RebootPreflight(ctx, bad)
+		if err != nil || got.Route != "hold" || !slices.Contains(got.Refusals, reason) {
+			t.Fatalf("expected %s, got %v %v", reason, got.Refusals, err)
+		}
+	}
+	bad := in
+	bad.Drafts = nil
+	reject(bad, "unproved_operation")
+	bad = in
+	bad.Original.StockSource = fleetHash("another source")
+	reject(bad, "unknown_or_workload_audit")
+	bad = in
+	bad.Boots = maps.Clone(in.Boots)
+	a, b := act.Spec.BirthScopes[0], act.Spec.BirthScopes[1]
+	for _, stale := range []string{a.BootID, b.BootID, in.Boots[b.Scope.PoolID]} {
+		bad.Boots[a.Scope.PoolID] = stale
+		reject(bad, "distinct_changed_boot_required")
+	}
+	again, err := reopened.RebootPreflight(ctx, in)
+	if err != nil || fleetHash(first) != fleetHash(again) {
+		t.Fatalf("preflight changed on restart %v", err)
+	}
+	status, err := reopened.InspectActiveTier1Status(ctx)
+	if err != nil || status.AuditSequence != seq {
+		t.Fatalf("preflight advanced the ledger %v", err)
+	}
+	env.OperationID = fleetHash("extra profile")
+	if _, _, err := reopened.MutateActiveSizeProfile(ctx, env, ActiveSizeProfileChange{
+		Action: "upsert", Name: "extra", CPUMillis: 1000, RAMMiB: 1024, DiskMiB: 1024,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reject(in, "profile_history")
+}
+
+func TestRebootRenewalWitness(t *testing.T) {
+	// Exercise the receipt checks separately from platform signature and
+	// installed inventory verification. No authority or service is enabled.
+	writer, act, _, _, _ := dormantBirthWriter(t, nil)
+	defer writer.Close()
+	p := DIRRenewalPlan{
+		Original: act, LastAudit: act.RecordSequence, NextGeneration: 2,
+		InstallationSHA: fleetHash("installation"),
+		Reboot: &RebootReview{Epoch: 2, History: fleetHash("history"), Boots: rebootFixtureBoots(act.Spec.BirthScopes)},
+	}
+	roles := renewalRoles(&act.Spec)
+	for _, name := range slices.Sorted(maps.Keys(roles)) {
+		leaf := roles[name]
+		prev := fleetHash("previous/" + name)
+		if leaf != nil {
+			prev = *leaf
+		}
+		p.Pins = append(p.Pins, RenewalPin{
+			Role: name, Previous: prev, Installed: fleetHash("new/" + name),
+			PreviousCA: fleetHash("old CA/" + name), InstalledCA: fleetHash("new CA/" + name),
+		})
+	}
+	var err error
+	p.Next, err = p.successor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := act.Spec.BirthScopes[0].Scope.PoolID
+	boot := p.Reboot.Boots[id]
+	p.Reboot.Boots[id] = act.Spec.BirthScopes[1].BootID
+	if _, err := p.successor(); err == nil {
+		t.Fatal("other host's previous boot accepted")
+	}
+	p.Reboot.Boots[id] = boot
+	at := time.Now().UTC().Truncate(time.Second)
+	stage := rebootStage{Plan: p, At: at.Add(-time.Second), Permit: DIRRenewalWitness{
+		Plan: p.Digest(), Fence: fleetHash("fence"), Installed: p.InstallationSHA, Queue: fleetHash("old queue"),
+	}}
+	fresh := func() DIRRenewalWitness {
+		barrier := RebootChallenge{Plan: p.Digest(), Epoch: 3, Head: p.LastAudit + 2, Began: at, Challenge: fleetHash("challenge")}
+		x := &RebootEvidence{
+			Barrier: barrier, History: p.Reboot.History, Hosts: map[string]RebootHostEvidence{},
+			EmptyHistory: map[string]string{}, RoleReadback: map[string]string{},
+		}
+		for _, k := range []string{"stock", "queues", "originals", "dispatches", "grants", "storage", "retirements", "writers", "registrations", "intake"} {
+			x.EmptyHistory[k] = fleetHash("empty/" + k)
+		}
+		for _, pin := range p.Pins {
+			x.RoleReadback[pin.Role] = fleetHash("installed/" + pin.Role)
+		}
+		for _, b := range act.Spec.BirthScopes {
+			key := b.Scope.PoolID
+			seal, readback := p.hostProof(key)
+			x.Hosts[key] = RebootHostEvidence{
+				Previous: b.BootID, Current: p.Reboot.Boots[key], Seal: seal, Readback: readback,
+				Custody: fleetHash("custody/" + key), Handoff: fleetHash("handoff/" + key),
+			}
+		}
+		w := stage.Permit
+		w.Post, w.Queue, w.Observed = x, fleetHash("fresh queue"), at.Unix()+1
+		return w
+	}
+	if w := fresh(); !w.validHistory(p) || !stage.accepts(w) {
+		t.Fatal("distinct paired evidence refused")
+	}
+	for name, change := range map[string]func(*DIRRenewalWitness){
+		"old epoch":      func(w *DIRRenewalWitness) { w.Post.Barrier.Epoch-- },
+		"head moved":     func(w *DIRRenewalWitness) { w.Post.Barrier.Head++ },
+		"too early":      func(w *DIRRenewalWitness) { w.Observed-- },
+		"stale":          func(w *DIRRenewalWitness) { w.Observed += 31 },
+		"history":        func(w *DIRRenewalWitness) { w.Post.History = fleetHash("stale history") },
+		"missing host":   func(w *DIRRenewalWitness) { delete(w.Post.Hosts, id) },
+		"missing role":   func(w *DIRRenewalWitness) { delete(w.Post.RoleReadback, "writer") },
+		"missing grants": func(w *DIRRenewalWitness) { delete(w.Post.EmptyHistory, "grants") },
+		"prior queue":    func(w *DIRRenewalWitness) { w.Queue = stage.Permit.Queue },
+		"stale receipt":  func(w *DIRRenewalWitness) { w.Post.EmptyHistory["queues"] = stage.Permit.Queue },
+		"reused receipt": func(w *DIRRenewalWitness) { w.Post.RoleReadback["writer"] = w.Post.EmptyHistory["writers"] },
+		"challenge":      func(w *DIRRenewalWitness) { w.Post.EmptyHistory["stock"] = w.Post.Barrier.Challenge },
+		"wrong fence":    func(w *DIRRenewalWitness) { w.Fence = fleetHash("unrelated") },
+		"wrong boot": func(w *DIRRenewalWitness) {
+			h := w.Post.Hosts[id]
+			h.Current = h.Previous
+			w.Post.Hosts[id] = h
+		},
+	} {
+		w := fresh()
+		change(&w)
+		if w.validHistory(p) && stage.accepts(w) {
+			t.Fatalf("accepted %s", name)
+		}
+	}
+}
