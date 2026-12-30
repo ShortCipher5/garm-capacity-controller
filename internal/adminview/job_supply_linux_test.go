@@ -49,6 +49,16 @@ func TestSupplyWindowsNeedFreshRecovery(t *testing.T) {
 	if s := describe(match); s.Matched != 1 || s.Window != "Fresh match" {
 		t.Fatalf("%+v", s)
 	}
+	if s := explainJobSupply(match, "held", false, events, "1", now); s.Matched != 0 || !strings.Contains(s.Window, "Sustained provisioning delay") {
+		t.Fatalf("held scope cleared warning: %+v", s)
+	}
+	if s := explainJobSupply(match, "placements_enabled", false, nil, "1", now); s.Matched != 0 || s.Window != "Data gap" {
+		t.Fatalf("unsubstantiated match: %+v", s)
+	}
+	newer := []observations.Event{event(delay, 0), event(match, 1)}
+	if s := explainJobSupply(match, "placements_enabled", false, newer, "1", now); s.Matched != 0 || s.Window != "Data gap" {
+		t.Fatalf("older match overrode current evidence: %+v", s)
+	}
 	events = append(events, event(delay, 1))
 	if s := describe(match); s.Matched != 0 || s.Window != "Data gap" {
 		t.Fatalf("%+v", s)
