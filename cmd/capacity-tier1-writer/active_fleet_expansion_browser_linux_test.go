@@ -362,6 +362,7 @@ func runActiveFleetExpansion(t *testing.T, assetPath string, createGroup bool) {
 	if err := os.Mkdir(enrollDir, 0700); err != nil {
 		t.Fatal(err)
 	}
+	fenceFiles, _, _ := pki.mintFiles(t, "fence-host-c", true)
 	bundle := map[string]any{
 		"id":        "host-c-pool-c",
 		"inventory": hC.inventoryCfg,
@@ -384,7 +385,7 @@ func runActiveFleetExpansion(t *testing.T, assetPath string, createGroup bool) {
 			},
 			Endpoint: "https://127.0.0.1:9449", ServerSPKI: strings.Repeat("4", 64),
 			LeaseTLS: hC.leaseFiles, ReaderTLS: hC.laneReaderFiles, OwnerEndpoint: "https://127.0.0.1:9450", OwnerTLS: hC.ownerFiles,
-			Fence:                &writerGuardedDirFenceConfig{Endpoint: "https://127.0.0.1:9451", ServerSPKI: strings.Repeat("5", 64), TLS: hC.leaseFiles},
+			Fence:                &writerGuardedDirFenceConfig{Endpoint: "https://127.0.0.1:9451", ServerSPKI: strings.Repeat("5", 64), TLS: fenceFiles},
 			InitialCommissioning: &dircommission.ReaderConfig{Endpoint: hC.commissionURL, ServerSPKI: hC.commissionSPKI, TLS: hC.observerFiles, Scope: hC.scope},
 			Provider: &writerGuardedDirProviderConfig{
 				Policy: hC.policySpec, MetadataURL: stockURL + "/api/v1/metadata", GitHubURL: "https://github.example/example/repo-c",
