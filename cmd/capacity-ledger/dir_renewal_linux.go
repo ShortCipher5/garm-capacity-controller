@@ -128,7 +128,7 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 				if receipt, e := store.ReadDormantRenewal(ctx); e == nil {
 					var proof admission.DIRRenewalWitness
 					p := receipt.Plan
-					if p.Reboot == nil || renewalHash(req.Reboot) != p.Reboot.Input || req.RecipeSHA != p.RecipeSHA || req.InstallationSHA != p.InstallationSHA || !privateJSON(*witness, &proof) || renewalHash(proof) != renewalHash(receipt.Witness) || cfg.checkFiles(p, nil) != nil {
+					if p.Reboot == nil || !p.MatchesCertificates(req.Certificates) || renewalHash(req.Reboot) != p.Reboot.Input || req.RecipeSHA != p.RecipeSHA || req.InstallationSHA != p.InstallationSHA || !privateJSON(*witness, &proof) || renewalHash(proof) != renewalHash(receipt.Witness) || cfg.checkFiles(p, nil) != nil {
 						return fail("conflicting replay")
 					}
 					return printRenewal(ctx, store, out, fail)
