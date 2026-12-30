@@ -185,6 +185,74 @@ func checkedSuccessorDefinitions(old, next successorFullDefinition) (string, err
 	}
 	return hashBytes(raw), nil
 }
+
+// Docker rejects an explicit hostname together with container:<id> at create.
+// A never-started container instead has its own ID prefix; at start Docker
+// copies hostname and domainname from the joined stock container. The signed
+// full-definition hash remains the exact dormant representation (except Image).
+func checkedSharedGatewayDefinitions(old, next, stock successorFullDefinition, stockID string, candidate container) (string, error) {
+	if !digest.MatchString(stockID) || !digest.MatchString(candidate.ID) || stockID == candidate.ID ||
+		old.Config == nil || next.Config == nil || stock.Config == nil {
+		return "", ErrBoundary
+	}
+	value := func(m map[string]json.RawMessage, k string) (string, bool) {
+		var v string
+		raw, ok := m[k]
+		if !ok || len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &v) != nil {
+			return "", false
+		}
+		return v, true
+	}
+	mode := "container:" + stockID
+	for _, h := range []map[string]json.RawMessage{old.HostConfig, next.HostConfig} {
+		if v, ok := value(h, "NetworkMode"); !ok || v != mode {
+			return "", ErrBoundary
+		}
+	}
+	host, ok := value(stock.Config, "Hostname")
+	domain, dok := value(stock.Config, "Domainname")
+	if !ok || host == "" || !dok {
+		return "", ErrBoundary
+	}
+	oh, hok := value(old.Config, "Hostname")
+	od, ook := value(old.Config, "Domainname")
+	nh, nok := value(next.Config, "Hostname")
+	nd, ndok := value(next.Config, "Domainname")
+	if !hok || !ook || !nok || !ndok || oh != host || od != domain || nd != domain {
+		return "", ErrBoundary
+	}
+	const neverStarted = "0001-01-01T00:00:00Z"
+	dormantHost := candidate.ID[:12]
+	state := candidate.State
+	if state.Paused || state.Restarting || state.Dead {
+		return "", ErrBoundary
+	}
+	if state.Running {
+		if state.Status != "running" || state.Pid <= 1 || state.StartedAt == "" || state.StartedAt == neverStarted || nh != host {
+			return "", ErrBoundary
+		}
+	} else if state.Status != "created" || state.Pid != 0 || state.StartedAt != neverStarted || nh != dormantHost {
+		return "", ErrBoundary
+	}
+	// Project only the proven Docker-generated hostname to the exact reviewed
+	// dormant value. Keep every other byte of Config and HostConfig strict.
+	copyConfig := func(m map[string]json.RawMessage) map[string]json.RawMessage {
+		n := make(map[string]json.RawMessage, len(m))
+		for k, v := range m {
+			n[k] = v
+		}
+		return n
+	}
+	old.Config, next.Config = copyConfig(old.Config), copyConfig(next.Config)
+	raw, _ := json.Marshal(dormantHost)
+	if !state.Running && !bytes.Equal(next.Config["Hostname"], raw) {
+		return "", ErrBoundary
+	}
+	old.Config["Hostname"] = raw
+	next.Config["Hostname"] = raw
+	return checkedSuccessorDefinitions(old, next)
+}
+
 func inspectGatewayDefinition(ctx context.Context, d *restartDocker, p GatewaySuccessorPlan, definition string) (container, string, string, error) {
 	c, e := d.inspect(ctx, p.Candidate.ControllerID)
 	spec := p.Original.Original.Enrollment.Boundary
@@ -195,11 +263,24 @@ func inspectGatewayDefinition(ctx context.Context, d *restartDocker, p GatewaySu
 	if e != nil || oldRow.Image != spec.ControllerImage || !matchesEnrolledDefinition(oldRow, definition) {
 		return container{}, "", "", ErrBoundary
 	}
-	var old, next successorFullDefinition
-	if initialReadDockerJSON(ctx, d, "/containers/"+spec.ControllerID+"/json", &old) != nil || initialReadDockerJSON(ctx, d, "/containers/"+p.Candidate.ControllerID+"/json", &next) != nil {
+	var old, next, stock struct {
+		ID, Image string
+		State     json.RawMessage
+		successorFullDefinition
+	}
+	if initialReadDockerJSON(ctx, d, "/containers/"+spec.ControllerID+"/json", &old) != nil || old.ID != spec.ControllerID || old.Image != spec.ControllerImage ||
+		initialReadDockerJSON(ctx, d, "/containers/"+p.Candidate.ControllerID+"/json", &next) != nil || next.ID != p.Candidate.ControllerID || next.Image != p.Candidate.ControllerImage ||
+		initialReadDockerJSON(ctx, d, "/containers/"+spec.GarmID+"/json", &stock) != nil || stock.ID != spec.GarmID || stock.Image != spec.GarmImage {
 		return container{}, "", "", ErrBoundary
 	}
-	full, e := checkedSuccessorDefinitions(old, next)
+	var oldState, nextState, stockState container
+	if json.Unmarshal(old.State, &oldState.State) != nil || oldState.State != oldRow.State ||
+		json.Unmarshal(next.State, &nextState.State) != nil || nextState.State != c.State ||
+		json.Unmarshal(stock.State, &stockState.State) != nil || !stockState.State.Running || stockState.State.Status != "running" ||
+		stockState.State.Pid <= 1 || stockState.State.Paused || stockState.State.Restarting || stockState.State.Dead {
+		return container{}, "", "", ErrBoundary
+	}
+	full, e := checkedSharedGatewayDefinitions(old.successorFullDefinition, next.successorFullDefinition, stock.successorFullDefinition, spec.GarmID, c)
 	if e != nil {
 		return container{}, "", "", ErrBoundary
 	}
@@ -511,8 +592,9 @@ func ReplaceGatewaySuccessor(ctx context.Context, p GatewaySuccessorPlan, inspec
 		if stablePeers() != nil || !oldStopped() {
 			return ErrBoundary
 		}
-		row, e := d.inspect(ctx, p.Candidate.ControllerID)
-		if e != nil || row.State.Running != (i == 1) || (i == 0 && row.State.Pid != 0) || (i == 1 && row.State.Pid <= 1) {
+		row, oldDef, full, e := inspectGatewayDefinition(ctx, d, p, r.Evidence.Definitions[1])
+		if e != nil || row.State.Running != (i == 1) || (i == 0 && row.State.Pid != 0) || (i == 1 && row.State.Pid <= 1) ||
+			initialDefinitionHash(row) != o.CandidateDefinitionSHA256 || oldDef != o.OriginalDefinitionSHA256 || full != o.FullDefinitionSHA256 {
 			return ErrBoundary
 		}
 		return nil
