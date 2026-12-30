@@ -190,8 +190,8 @@ export function App() {
           try { return await session.current.runnerMixSnapshot(host); }
           catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
         }}
-        readProfiles={async () => {
-          try { return await session.current.profilesSnapshot(); }
+        readProfiles={async (options) => {
+          try { return await session.current.profilesSnapshot(options); }
           catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
         }}
         readUsage={readUsage}

@@ -158,8 +158,7 @@ export class ReadSession {
   #brokerGeneration = 0;
   #mixRequest;
   #mixGeneration = 0;
-  #profilesRequest;
-  #profilesGeneration = 0;
+  #profileReads = new Map();
   #usageInFlight = new Set();
   constructor(fetcher = globalThis.fetch) {
     // Native browser fetch requires the Window/global receiver, not this
@@ -209,9 +208,8 @@ export class ReadSession {
     this.#mixGeneration++;
     this.#mixRequest?.abort();
     this.#mixRequest = undefined;
-    this.#profilesGeneration++;
-    this.#profilesRequest?.abort();
-    this.#profilesRequest = undefined;
+    for (const request of this.#profileReads.values()) request.abort();
+    this.#profileReads.clear();
     for (const controller of this.#usageInFlight) controller.abort();
     this.#usageInFlight.clear();
     this.#token = "";
@@ -750,27 +748,32 @@ export class ReadSession {
       throw new Error("Saved runner mix could not be read. Refresh before reviewing desired sizes.");
     } finally { clearTimeout(timeout); }
   }
-  async profilesSnapshot() {
+  async profilesSnapshot({ reader = "profiles" } = {}) {
     if (!this.#token) throw new SessionEnded();
-    this.#profilesRequest?.abort();
-    const generation = ++this.#profilesGeneration;
-    const controller = new AbortController(); this.#profilesRequest = controller;
+    // Mounting the profile editor must not cancel an in-flight mapping review.
+    const panel = reader === "mapping" || reader === "expansion" ? reader : "profiles";
+    this.#profileReads.get(panel)?.abort();
+    const controller = new AbortController();
+    this.#profileReads.set(panel, controller);
     const timeout = setTimeout(() => controller.abort(), 15000);
     try {
       const response = await this.fetcher("/admin/api/v1/profiles", { method: "GET", headers: { Authorization: `Bearer ${this.#token}`, Accept: "application/json" }, credentials: "omit", cache: "no-store", redirect: "error", signal: controller.signal });
-      if (generation !== this.#profilesGeneration) throw new SessionEnded();
+      if (this.#profileReads.get(panel) !== controller) throw new SessionEnded();
       if (controller.signal.aborted) throw new Error("Read observation expired.");
       if (response.status === 401) { this.disconnect(); throw new SessionEnded("Read authorization ended. Reconnect to the admin service."); }
       if (!response.ok) throw new Error("Runner-size profiles are unavailable. No fit estimates were rendered.");
       const result = validateProfilesList(await response.json());
-      if (generation !== this.#profilesGeneration) throw new SessionEnded();
+      if (this.#profileReads.get(panel) !== controller) throw new SessionEnded();
       if (controller.signal.aborted) throw new Error("Read observation expired.");
       return result;
     } catch (error) {
-      if (generation !== this.#profilesGeneration && !(error instanceof SessionEnded)) throw new SessionEnded();
+      if (this.#profileReads.get(panel) !== controller && !(error instanceof SessionEnded)) throw new SessionEnded();
       if (error instanceof SessionEnded) throw error;
       throw new Error("Runner-size profiles could not be read. Refresh before reviewing fits.");
-    } finally { clearTimeout(timeout); }
+    } finally {
+      clearTimeout(timeout);
+      if (this.#profileReads.get(panel) === controller) this.#profileReads.delete(panel);
+    }
   }
   async poolMappingsSnapshot() {
     if (!this.#token) throw new SessionEnded();

@@ -88,7 +88,7 @@ export function FleetScopeEnrollment({ generation, scopes, readMappings, readPro
     const timer = setTimeout(() => op.abort(), 15000);
     setBusy(true); setMessage(""); setPreview(null);
     try {
-      const [mappings, savedSizes] = await Promise.all([readMappings(), readProfiles()]);
+      const [mappings, savedSizes] = await Promise.all([readMappings(), readProfiles({reader:"expansion"})]);
       if (active.current !== op || op.signal.aborted) return;
       setCatalog(mappings);
       setSizes(savedSizes.profiles || []);
