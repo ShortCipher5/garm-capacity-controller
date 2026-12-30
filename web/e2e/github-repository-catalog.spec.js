@@ -226,3 +226,80 @@ test("mounted repository catalog is authorized, exact, read-only, and reset-safe
     releaseDetail();
   }
 });
+
+test("private checklist rechecks identity and access after interrupted onboarding", async ({ page, baseURL }) => {
+  const rows = ["blue", "gray", "green", "red"].map((name, index) =>
+    ({ ...first, id: String(index + 101), name }));
+  const panel = page.locator("#github-repository-catalog");
+  const checklist = panel.getByRole("region", { name: "Repository onboarding checklist" });
+  const secret = "synthetic checklist phrase";
+  let changed = false;
+  const unexpected = [], details = [];
+  await page.route("**/*", route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.origin === new URL(baseURL).origin && request.method() === "GET") {
+      if (!url.pathname.startsWith("/admin/api/")) return route.fallback();
+      if (request.headers().authorization !== "Bearer " + token) return route.fulfill({ status: 401 });
+      if (url.pathname === overviewPath) {
+        return route.fulfill({ json: { ...overview, repository_catalog_available: true } });
+      }
+      const repositories = changed ? [{ ...rows[0], name: "blue-next" }, rows[2], rows[3]] : rows;
+      if (url.pathname === catalogPath) return route.fulfill({ json: { registration_available: false, repositories } });
+      const repository = repositories.find(r => url.pathname === catalogPath + "/" + r.id);
+      if (repository) {
+        details.push(repository.id);
+        return route.fulfill({ json: {
+          registration_available: false, repository, disabled: false, archived: changed && repository.id === "103",
+        } });
+      }
+    }
+    unexpected.push(url.pathname);
+    return route.abort();
+  });
+  async function connect() {
+    await page.getByLabel("Admin read token").fill(token);
+    await page.getByRole("button", { name: "Connect read-only", exact: true }).click();
+    await page.getByRole("link", { name: "Repository catalog", exact: true }).click();
+    await panel.getByText("Save or resume onboarding plan", { exact: true }).click();
+  }
+  await page.goto("/");
+  await connect();
+  await panel.getByRole("button", { name: "Load repository catalog" }).click();
+  for (const row of rows) await panel.getByRole("checkbox", { name: "fixture/" + row.name }).check();
+  await panel.getByText("Check and add selected (4)", { exact: true }).click();
+  await expect(checklist).toContainText("Onboarding checklist (4)");
+  const phrase = panel.getByLabel("Plan passphrase");
+  await phrase.fill(secret);
+  await panel.getByText("Save private plan", { exact: true }).click();
+  await expect(panel).toContainText("Encrypted on this browser");
+  await expect(phrase).toHaveValue("");
+  const saved = () => page.evaluate(() => localStorage.getItem("fleet.local.v1.onboarding"));
+  const envelope = await saved();
+  expect(Object.keys(JSON.parse(envelope)).sort()).toEqual(["expires", "iv", "payload", "salt"]);
+  for (const value of [secret, token, "fixture", "blue"]) expect(envelope).not.toContain(value);
+  changed = true;
+  details.length = 0;
+  await page.reload();
+  await expect(panel).toHaveCount(0);
+  await connect();
+  await expect(checklist).toHaveCount(0);
+  await phrase.fill("wrong fixture passphrase");
+  await panel.getByText("Resume private plan", { exact: true }).click();
+  await expect(panel).toContainText("Cannot open or save");
+  expect(details).toEqual([]);
+  await phrase.fill(secret);
+  await panel.getByText("Resume private plan", { exact: true }).click();
+  await expect(panel).toContainText("1 accessible row restored");
+  for (const state of ["104 · waiting for first handoff", "101 · renamed", "103 · archived or disabled", "102 · access unavailable"]) {
+    await expect(panel).toContainText(state);
+  }
+  await expect(checklist).toContainText("Onboarding checklist (1)");
+  await expect(checklist).toContainText("fixture/red");
+  await expect(checklist).toContainText("Awaiting verified registration");
+  expect(details).toEqual(["103", "104"]);
+  await panel.getByText("Discard saved plan", { exact: true }).click();
+  await expect(panel).toContainText("Saved plan removed");
+  expect(await saved()).toBeNull();
+  expect(unexpected).toEqual([]);
+});
