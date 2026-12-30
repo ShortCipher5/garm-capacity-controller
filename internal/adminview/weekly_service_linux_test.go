@@ -42,3 +42,31 @@ func TestWeeklyOriginalTargetSurvivesMidwaitReclassification(t *testing.T) {
 		t.Fatal("foreign job visible")
 	}
 }
+
+func TestCompletionAfterLiveQueuePageExpires(t *testing.T) {
+	j := ciRecordedJob{Source: "fixture", Repository: "10", Workflow: "20", Job: "30", Run: "40", Attempt: "1"}
+	row := periodJob{Repo: "a", Wait: -1, Target: 20}
+	row.retainObjective(j, targetSample{})
+	row.Objective.Last["repository/a"] = closingClass{At: 42}
+	sample := targetSample{
+		Key: recordedID(j), Wait: 80, Basis: "observed_endpoints",
+		Queued:   &targetScope{Repo: "a", Max: 60},
+		Assigned: &targetScope{Repo: "a", Max: 20},
+	}
+	for _, change := range []func(*targetSample){
+		func(s *targetSample) { s.Key.Attempt = "2" },
+		func(s *targetSample) { s.Queued = &targetScope{Repo: "b", Max: 60} },
+		func(s *targetSample) { s.Basis = "observed_lower_bound" },
+	} {
+		other := sample
+		change(&other)
+		row.retainObjective(j, other)
+		if row.Wait != -1 {
+			t.Fatal("unsupported wait counted as exact")
+		}
+	}
+	row.retainObjective(j, sample)
+	if row.Wait != 80 || row.Target != 60 || row.Objective.Last["repository/a"].At != 42 {
+		t.Fatalf("lost original attainment or closing evidence %+v", row)
+	}
+}
