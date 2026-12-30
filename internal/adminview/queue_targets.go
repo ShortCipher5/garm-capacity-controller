@@ -34,6 +34,9 @@ type targetScope struct {
 	Max      int64  `json:"max_seconds"`
 }
 type targetSample struct {
+	Queued   *targetScope `json:"queued_scope,omitempty"`
+	Assigned *targetScope `json:"assigned_scope,omitempty"`
+
 	Key   attemptID   `json:"key"`
 	Scope targetScope `json:"scope"`
 	Month string      `json:"month"`
@@ -70,7 +73,13 @@ type targetView struct {
 	Current   []targetLive    `json:"current"`
 	Months    []targetSummary `json:"months"`
 }
+type queuedTarget struct {
+	Scope targetScope
+	At    time.Time
+}
+
 type targetBook struct {
+	Waiting   map[string]queuedTarget `json:",omitempty"`
 	Site      string
 	Truncated bool
 	Samples   []targetSample
@@ -86,7 +95,7 @@ func (w *reportWorker) targetHistory() (targetBook, error) {
 	}
 	var b targetBook
 	raw, err := securefiles.Read(path, 4<<20)
-	if err != nil || json.Unmarshal(raw, &b) != nil || b.Site != site || len(b.Samples) > 2048 {
+	if err != nil || json.Unmarshal(raw, &b) != nil || b.Site != site || len(b.Samples) > 2048 || len(b.Waiting) > 2048 {
 		return b, ErrConfiguration
 	}
 	return b, nil
@@ -195,6 +204,15 @@ func (h *Handler) buildTargets(ctx context.Context, ledger admission.ForecastLed
 	if err != nil {
 		return targetView{Status: "target history unavailable"}
 	}
+	if book.Waiting == nil {
+		book.Waiting = map[string]queuedTarget{}
+	}
+	for id, row := range book.Waiting {
+		if ledger.At.Sub(row.At) > 31*24*time.Hour {
+			delete(book.Waiting, id)
+			book.Truncated = true
+		}
+	}
 	seen := map[attemptID]int{}
 	for i, s := range book.Samples {
 		seen[s.Key] = i
@@ -204,7 +222,7 @@ func (h *Handler) buildTargets(ctx context.Context, ledger admission.ForecastLed
 		byJob[f.Key] = f
 	}
 	active := ledger.Policy.Targets != nil && len(ledger.Policy.Targets.Rules) > 0
-	if active {
+	if active || len(book.Waiting) > 0 {
 		v.Status = "observed"
 		counts := map[decisionKey]int{}
 		for _, a := range feed.View.Attempts {
@@ -225,6 +243,16 @@ func (h *Handler) buildTargets(ctx context.Context, ledger admission.ForecastLed
 					e = observations.Event{}
 				}
 				scope, ok := h.targetFor(ledger, k, e.Group)
+				id := investmentDigest(k)
+				if original, found := book.Waiting[id]; found {
+					scope, ok = original.Scope, true
+				} else if ok && counts[decisionKey{k.Repo, k.Workflow, k.Job}] == 1 {
+					if len(book.Waiting) < 2048 {
+						book.Waiting[id] = queuedTarget{scope, ledger.At}
+					} else {
+						book.Truncated = true
+					}
+				}
 				if !ok {
 					v.Unmatched++
 					continue
@@ -255,11 +283,22 @@ func (h *Handler) buildTargets(ctx context.Context, ledger admission.ForecastLed
 				continue
 			}
 			scope, ok := h.targetFor(ledger, k, j.GroupID)
+			var assigned, queued *targetScope
+			if ok {
+				atAssignment := scope
+				assigned = &atAssignment
+			}
+			id := investmentDigest(k)
+			if original, found := book.Waiting[id]; found && !original.At.After(start) {
+				scope, ok = original.Scope, true
+				queued = &original.Scope
+				delete(book.Waiting, id)
+			}
 			if !ok {
 				v.Unmatched++
 				continue
 			}
-			s := targetSample{Key: k, Scope: scope, Month: start.UTC().Format("2006-01"), Basis: "unknown"}
+			s := targetSample{Key: k, Scope: scope, Queued: queued, Assigned: assigned, Month: start.UTC().Format("2006-01"), Basis: "unknown"}
 			for _, origin := range []string{"queued_at", "first_queued_observed_at"} {
 				if t := j.Timeline[origin]; !t.IsZero() && !t.After(start) {
 					s.Wait = waitSeconds(start.Sub(t))
@@ -273,6 +312,7 @@ func (h *Handler) buildTargets(ctx context.Context, ledger admission.ForecastLed
 			if exists {
 				if s.Basis == "observed_endpoints" || book.Samples[idx].Basis == "unknown" {
 					s.Scope = book.Samples[idx].Scope
+					s.Queued, s.Assigned = book.Samples[idx].Queued, book.Samples[idx].Assigned
 					book.Samples[idx] = s
 				}
 			} else {
