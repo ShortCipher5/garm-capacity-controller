@@ -56,7 +56,11 @@ func stockNetworkMatches(n stockBridgeNetwork, c StockEgressConfig, empty bool) 
 	return ok && peer.IPv4Address == fmt.Sprintf("%s/%d", c.Peer, netip.MustParsePrefix(c.BridgeCIDR).Bits()) && peer.IPv6Address == ""
 }
 func stockObserveInternalBridge(ctx context.Context, c StockEgressConfig, empty bool) error {
-	if os.Geteuid() != 0 || c.validate() != nil || rootControlledAncestors("/run") != nil {
+	return stockObserveInternalBridgeAt(ctx, c, empty, time.Now().UTC())
+}
+
+func stockObserveInternalBridgeAt(ctx context.Context, c StockEgressConfig, empty bool, at time.Time) error {
+	if os.Geteuid() != 0 || c.validateAt(at) != nil || rootControlledAncestors("/run") != nil {
 		return ErrBoundary
 	}
 	d, e := newDockerInspectionReader(c.Boundary.DockerSocket)
