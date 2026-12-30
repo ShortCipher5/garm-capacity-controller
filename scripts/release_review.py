@@ -123,6 +123,12 @@ def compare(f):
         for key in required["writer"]:
             if settings(fallback).get(key) is None:
                 rollback.append("fallback missing required setting " + key)
+            else:
+                previous = old.get("writer")
+                reviewed = settings(previous).get(key) if isinstance(previous, dict) else None
+                actual = settings(fallback)[key]
+                if type(actual) is not type(reviewed) or actual != reviewed:
+                    rollback.append("fallback differs from reviewed setting " + key)
         rollback.extend(pair(old.get("gateway"), fallback))
     growth = {}
     if any(type(n) is not int or n < 0 for n in [f["days"], f["per_day"], *(
