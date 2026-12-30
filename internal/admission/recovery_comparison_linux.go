@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"sort"
 	"time"
 )
@@ -13,14 +14,16 @@ import (
 // RecoveryComparison describes historical agreement only. No result is
 // sufficient to infer current writer ownership or physical absence.
 type RecoveryComparison struct {
-	Snapshot         RecoveryPoint        `json:"restored_snapshot"`
-	Later            *RecoveryPoint       `json:"later_observation,omitempty"`
-	Writer           string               `json:"writer_status"`
-	ResumeAuthorized bool                 `json:"resume_authorized"`
-	Decision         string               `json:"decision"`
-	Counts           map[string]int       `json:"counts"`
-	Oldest           *time.Time           `json:"oldest_unresolved_event,omitempty"`
-	Entries          []RecoveryDifference `json:"records"`
+	RestoredGeneration uint64               `json:"restored_writer_generation,omitempty"`
+	LaterGeneration    uint64               `json:"later_writer_generation,omitempty"`
+	Snapshot           RecoveryPoint        `json:"restored_snapshot"`
+	Later              *RecoveryPoint       `json:"later_observation,omitempty"`
+	Writer             string               `json:"writer_status"`
+	ResumeAuthorized   bool                 `json:"resume_authorized"`
+	Decision           string               `json:"decision"`
+	Counts             map[string]int       `json:"counts"`
+	Oldest             *time.Time           `json:"oldest_unresolved_event,omitempty"`
+	Entries            []RecoveryDifference `json:"records"`
 }
 
 type RecoveryPoint struct {
@@ -49,6 +52,8 @@ type historicalOperation struct {
 type recoveryHistory struct {
 	RecoveryPoint
 	lineage         string
+	generation      uint64
+	orphans         map[[2]string]InventoryResource
 	prefix, history [32]byte
 	items           map[string]historicalOperation
 }
@@ -63,6 +68,19 @@ func (h *recoveryHistory) add(category, key, state string, at time.Time, termina
 		return ErrConflict
 	}
 	h.items[id] = historicalOperation{category, state, evidenceDigest(encoded), at, terminal}
+	return nil
+}
+
+// The immutable, AUTOINCREMENT audit journal has no pruning or ignored
+// inserts. Require a dense range through SQLite's allocation high water mark.
+// Counting obligations cannot reveal a missing historical event.
+func checkRecoveryAuditRange(tx *sql.Tx) error {
+	var complete bool
+	if err := tx.QueryRow(`SELECT min(sequence)=1 AND count(*)=max(sequence)
+		AND max(sequence)=(SELECT seq FROM sqlite_sequence WHERE name='audit')
+		FROM audit`).Scan(&complete); err != nil || !complete {
+		return ErrConflict
+	}
 	return nil
 }
 
@@ -125,9 +143,11 @@ func (h *recoveryHistory) readOperations(tx *sql.Tx) error {
 		return err
 	}
 	links := map[string]InventoryResource{}
+	h.orphans = make(map[[2]string]InventoryResource)
 	for _, resource := range inv {
 		if resource.ReservationKey == "" {
 			h.Unlinked++
+			h.orphans[[2]string{resource.Host, resource.ID}] = resource
 			continue
 		}
 		links[resource.ReservationKey] = resource
@@ -236,6 +256,11 @@ func readRecoveryHistory(ctx context.Context, path, expected string, prefix int6
 		if kind != expected {
 			return ErrRuntimeLineage
 		}
+		if reader.expectedSchemaVersion() == sqliteTier1ActiveVersion {
+			if tx.QueryRow("SELECT generation FROM tier1_writer_authority WHERE id=1").Scan(&h.generation) != nil || h.generation == 0 {
+				return ErrRuntimeLineage
+			}
+		}
 		h.Allocated = allocated
 		if err := tx.QueryRow("SELECT lineage_id FROM ledger_lineage WHERE id=1").Scan(&h.lineage); err != nil {
 			return err
@@ -265,8 +290,17 @@ func CompareRecoverySQLiteFiles(ctx context.Context, restored, later string) (Re
 		if old.lineage != now.lineage || old.history != now.prefix || !now.At.After(old.At) || now.Sequence < old.Sequence {
 			return report, ErrRuntimeLineage
 		}
+		// An unchanged source journal cannot explain a new generation,
+		// missing charge or identity swap with the same resource totals.
+		if now.generation < old.generation || now.Sequence == old.Sequence &&
+			(now.generation != old.generation || now.Allocated != old.Allocated ||
+				!maps.Equal(now.items, old.items) || !maps.Equal(now.orphans, old.orphans)) {
+			return report, ErrConflict
+		}
+		report.LaterGeneration = now.generation
 		report.Later = &now.RecoveryPoint
 	}
+	report.RestoredGeneration = old.generation
 	report.Snapshot = old.RecoveryPoint
 	report.Writer = "unknown"
 	report.Decision = "Keep disabled. Retain uncertain charges. Writer reviewer must verify fencing and newer operations. Host reviewer must reconcile full inventory, grants and ownership. Reconciled records describe historical agreement only. Deployment remains under #53."

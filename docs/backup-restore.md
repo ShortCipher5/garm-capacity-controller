@@ -362,3 +362,23 @@ Preserve the complete database and sidecars. Never truncate a WAL, remove a
 sidecar or reclaim charges to relieve pressure. Confirm a disabled restore,
 compare the audit head and recheck disk and reader evidence before a
 separate resumption decision. The dashboard provides no maintenance command.
+
+### Audit range and outstanding obligations
+
+For #1217 and #1219, use `compare-recovery` on a finalized disabled restore
+before any simulation mutates it. Supply a later independent archive from the
+same lineage when available. The comparator checks the complete sequence from
+one through SQLite's audit high water mark, including the export suffix, and
+compares the source prefix. It reports writer generations where available
+(v33). A generation regression or a changed obligation set under an unchanged
+audit head fails comparison, even with equal allocated totals. An older input
+that needs migration is still eligible for an isolated disabled export.
+Comparison rejects gaps even on a migrated copy.
+
+A dense sequence cannot prove that an owner did not rewrite the database.
+Keep independently pinned recovery points and verify external ownership.
+An unchanged historical charge is still unresolved. The Linux SQLite
+regressions in `internal/admission/recovery_integrity_linux_test.go` compare
+the same synthetic ledger before and after a pending write commits, inject
+journal loss and substitute a same-cost identity. Record revision, comparison
+output and any uncertainty from the run. Execution remains deferred.

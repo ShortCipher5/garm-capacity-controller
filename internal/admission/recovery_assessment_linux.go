@@ -127,6 +127,9 @@ func assessDisabledArtifact(ctx context.Context, tx *sql.Tx, version int) (strin
 	default:
 		return "", Resources{}, ErrRuntimeLineage
 	}
+	if err := checkRecoveryAuditRange(tx); err != nil {
+		return "", Resources{}, err
+	}
 	// Restore appends exactly one event to the original archive.
 	var valid bool
 	if tx.QueryRowContext(ctx, `SELECT

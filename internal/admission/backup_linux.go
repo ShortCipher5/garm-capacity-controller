@@ -204,6 +204,13 @@ func sqliteExportBounded(ctx context.Context, source *sql.DB, version int, desti
 		kind := "archive"
 		if auditKind == "backup_restored" {
 			kind = "restored"
+			// Historical inputs migrate on the isolated copy. Current
+			// snapshots must retain their complete original audit range.
+			if version >= sqliteCurrentVersion {
+				if err := checkRecoveryAuditRange(tx); err != nil {
+					return err
+				}
+			}
 		}
 		if _, err := tx.ExecContext(ctx, "UPDATE ledger_lineage SET runtime_kind=? WHERE id=1", kind); err != nil {
 			return err
