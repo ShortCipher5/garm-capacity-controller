@@ -19,22 +19,37 @@ export function OperatorConsole({title,path,children}){
   async function run(action){
     const c=pending.current=new AbortController();
     const body=action&&{generation:result.view.generation,operation:operationID(),...action};
+    const recovery=path==="runner-recovery";
+    const mutation=body&&!(recovery&&body.action==="page");
     wait(true);status("");
     try{
       const cap=!body&&await discover(token.current.value,c.signal,path);
-      if(body)uncertain.current={operation:body.operation,scope:scope.current};
-      const v=await control(path,token.current.value,body,c.signal);
+      if(mutation)uncertain.current={operation:body.operation,scope:scope.current};
+      let v=await control(path,token.current.value,body,c.signal);
       if(cap&&(cap.generation!==v.view.generation||Date.now()>=Date.parse(cap.valid_until)))throw Error();
       if(c.signal.aborted)return;
       if(cap)scope.current=writeScope(cap,v.view);
-      if(body)uncertain.current=null;
+      if(mutation)uncertain.current=null;
+      const previous=uncertain.current;
+      if(recovery&&previous&&!scope.current)throw Error();
+      if(recovery&&previous&&previous.scope===scope.current){
+        const receipt=await control(path,token.current.value,{action:"readback",generation:v.view.generation,operation:previous.operation},c.signal);
+        if(c.signal.aborted)return;
+        if(receipt.view.generation!==v.view.generation||cap&&Date.now()>=Date.parse(cap.valid_until))throw Error();
+        if(receipt.view.receipt?.revision===previous.operation){
+          uncertain.current=null;
+          v=receipt;
+        }else{
+          v={...v,enabled:false};
+        }
+      }
       set(v);
       status(uncertainWrite(uncertain.current,scope.current,v.view)||"Read at "+new Date().toLocaleTimeString());
       return v;
     }catch(error){
       if(!c.signal.aborted){
         set(null);
-        status(body?"No confirmation. Check current authority and history for operation "+body.operation+" before retrying.":error.reason||"Unavailable. Verify your certificate, management access and writer status.");
+        status(mutation?"No confirmation. Check current authority and history for operation "+body.operation+" before retrying.":error.reason||"Unavailable. Verify your certificate, management access and writer status.");
       }
     }finally{if(pending.current===c)wait(false)}
   }

@@ -36,6 +36,11 @@ type RecoveryJob struct {
 	Release  string            `json:"release,omitempty"`
 }
 type RecoveryView struct {
+	Receipt    *RecoveryJob       `json:"receipt,omitempty"`
+	ObservedAt time.Time          `json:"observed_at"`
+	Revision   string             `json:"revision"`
+	Evidence   []RecoveryEvidence `json:"evidence"`
+
 	Generation uint64              `json:"generation"`
 	Candidates []RecoveryEntryView `json:"candidates"`
 	Jobs       []RecoveryJob       `json:"jobs"`
@@ -148,11 +153,25 @@ func recoveryJobs(tx *sql.Tx, gen uint64, history bool) ([]RecoveryJob, error) {
 	return list, rows.Err()
 }
 func (s *SQLiteStore) RecoveryPlan(ctx context.Context, gen uint64, actor string, offset int) (RecoveryView, error) {
+	return s.RecoveryReadback(ctx, gen, actor, offset, "")
+}
+
+// RecoveryReadback reads the original operation even when the bounded
+// history has moved on. Missing receipts never establish non-execution.
+func (s *SQLiteStore) RecoveryReadback(ctx context.Context, gen uint64, actor string, offset int, operation string) (RecoveryView, error) {
 	v := RecoveryView{Generation: gen, Offset: offset, Candidates: []RecoveryEntryView{}}
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		act, auth, e := s.loadActiveTier1ActivationAndAuthorityTx(tx, true)
 		if e != nil || auth.Generation != gen || !tier1RoleAuthorized(act, Tier1RoleOperator, actor) || offset < 0 {
 			return ErrDenied
+		}
+		if operation != "" {
+			if !nonZeroDigest(operation) {
+				return ErrDenied
+			}
+			if v.Receipt, e = recoveryReceipt(tx, gen, actor, operation); e != nil {
+				return e
+			}
 		}
 		if v.Jobs, e = recoveryJobs(tx, gen, false); e != nil {
 			return e
@@ -160,7 +179,12 @@ func (s *SQLiteStore) RecoveryPlan(ctx context.Context, gen uint64, actor string
 		if v.History, e = recoveryJobs(tx, gen, true); e != nil {
 			return e
 		}
-		state := OutstandingView{ObservedAt: s.now()}
+		config, ready, epoch, _, e := sqliteMetadata(tx)
+		if e != nil {
+			return e
+		}
+		v.ObservedAt = s.now().UTC()
+		state := OutstandingView{ObservedAt: v.ObservedAt}
 		charges, e := outstandingRows(tx, &state)
 		if e != nil {
 			return e
@@ -172,11 +196,14 @@ func (s *SQLiteStore) RecoveryPlan(ctx context.Context, gen uint64, actor string
 				continue
 			}
 			if v.Total >= offset && len(v.Candidates) < 100 {
-				v.Candidates = append(v.Candidates, recoveryCandidate(tx, c, act, gen, state.ObservedAt))
+				candidate := recoveryCandidate(tx, c, act, gen, state.ObservedAt)
+				v.Candidates = append(v.Candidates, candidate)
+				v.Evidence = append(v.Evidence, recoveryEvidence(c, candidate, config, ready, v.ObservedAt, act.Spec.LineageID))
 			}
 			v.Total++
 		}
-		return nil
+		v.Revision, e = recoveryPageRevision(tx, act.Spec.LineageID, v, epoch, ready, charges)
+		return e
 	})
 	return v, err
 }
