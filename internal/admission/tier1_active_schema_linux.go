@@ -723,6 +723,10 @@ func InitializeActiveTier1SQLite(ctx context.Context, path, identityPath string,
 }
 
 func openActiveTier1SQLiteInternal(ctx context.Context, path, identityPath, expectedAuthorityID string, requireActivated bool) (*SQLiteStore, error) {
+	return renewalRecords(securefiles.ReadRootPublicRecord).openActive(ctx, path, identityPath, expectedAuthorityID, requireActivated)
+}
+
+func (records renewalRecords) openActive(ctx context.Context, path, identityPath, expectedAuthorityID string, requireActivated bool) (*SQLiteStore, error) {
 	if ctx == nil || ctx.Err() != nil {
 		return nil, ErrTier1NotActivated
 	}
@@ -816,7 +820,7 @@ func openActiveTier1SQLiteInternal(ctx context.Context, path, identityPath, expe
 			return err
 		}
 		if requireActivated {
-			if err := checkRenewalFloor(tx, lineageID, true); err != nil {
+			if err := records.checkFloor(tx, lineageID, true); err != nil {
 				return err
 			}
 			if _, _, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, false); err != nil {

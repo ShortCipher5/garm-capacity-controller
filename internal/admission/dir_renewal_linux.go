@@ -96,17 +96,22 @@ type DIRRenewalReceipt struct {
 
 // The independent platform publishes a one-way floor outside the writer
 // restore domain. A pending floor blocks startup even on an older database.
-func renewalAnchor(lineage string) (string, error) {
-	return readRenewalMarker("/etc/garm-tier1-renewal-", lineage)
+// Public operations always bind this reader to the fixed, root-owned
+// platform records. Keep it local to each call, including both checks in
+// the writer transaction, so independent stores never share mutable trust.
+type renewalRecords func(string) ([]byte, error)
+
+func (records renewalRecords) anchor(lineage string) (string, error) {
+	return records.marker("/etc/garm-tier1-renewal-", lineage)
 }
-func renewalSeal(lineage string) (string, error) {
-	return readRenewalMarker("/etc/garm-tier1-sealed-", lineage)
+func (records renewalRecords) seal(lineage string) (string, error) {
+	return records.marker("/etc/garm-tier1-sealed-", lineage)
 }
-func readRenewalMarker(prefix, lineage string) (string, error) {
+func (records renewalRecords) marker(prefix, lineage string) (string, error) {
 	if !nonZeroDigest(lineage) {
 		return "", ErrRenewal
 	}
-	raw, err := securefiles.ReadRootPublicRecord(prefix + lineage)
+	raw, err := records(prefix + lineage)
 	if errors.Is(err, os.ErrNotExist) {
 		return "", nil
 	}
@@ -119,8 +124,8 @@ func readRenewalMarker(prefix, lineage string) (string, error) {
 
 // The platform may enroll the verifier after a draft. An absent verifier
 // permits planning only. A malformed or unreadable record always blocks.
-func renewalFenceKey() (ed25519.PublicKey, string, error) {
-	raw, err := securefiles.ReadRootPublicRecord("/etc/garm-tier1-fence-ed25519")
+func (records renewalRecords) fenceKey() (ed25519.PublicKey, string, error) {
+	raw, err := records("/etc/garm-tier1-fence-ed25519")
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, "", nil
 	}
@@ -140,6 +145,10 @@ func renewalFenceKey() (ed25519.PublicKey, string, error) {
 }
 
 func (w DIRRenewalWitness) verify(plan DIRRenewalPlan, now time.Time, historical bool) error {
+	return renewalRecords(securefiles.ReadRootPublicRecord).verify(w, plan, now, historical)
+}
+
+func (records renewalRecords) verify(w DIRRenewalWitness, plan DIRRenewalPlan, now time.Time, historical bool) error {
 	if w.Post != nil && !w.validHistory(plan) {
 		return ErrRenewal
 	}
@@ -147,11 +156,11 @@ func (w DIRRenewalWitness) verify(plan DIRRenewalPlan, now time.Time, historical
 		w.Installed != plan.InstallationSHA || !freshBirth(now, time.Unix(w.Observed, 0)) {
 		return ErrRenewal
 	}
-	anchor, err := renewalAnchor(plan.Original.Spec.LineageID)
+	anchor, err := records.anchor(plan.Original.Spec.LineageID)
 	if err != nil || anchor != w.Plan {
 		return ErrRenewal
 	}
-	key, fence, err := renewalFenceKey()
+	key, fence, err := records.fenceKey()
 	if err != nil || key == nil {
 		return ErrRenewal
 	}
@@ -241,18 +250,18 @@ func applyEnrolledScopes(tx *sql.Tx, spec *Tier1ActivationSpec) error {
 
 // Check the external floor before opening the writer. Offline backups can
 // still validate their immutable record without access to a live trust root.
-func checkRenewalFloor(tx *sql.Tx, lineage string, serving bool) error {
-	anchor, err := renewalAnchor(lineage)
+func (records renewalRecords) checkFloor(tx *sql.Tx, lineage string, serving bool) error {
+	anchor, err := records.anchor(lineage)
 	if err != nil {
 		return err
 	}
 	r, ok, err := readRenewal(tx)
 	stage, exists, stageErr := rebootRecord(tx)
-	if stageErr != nil || exists && (!ok || stage.Permit.verify(stage.Plan, stage.At, true) != nil) {
+	if stageErr != nil || exists && (!ok || records.verify(stage.Permit, stage.Plan, stage.At, true) != nil) {
 		return ErrRenewal
 	}
-	seal, e := renewalSeal(lineage)
-	if err != nil || e != nil || ok != (anchor != "") || ok && (anchor != r.Witness.Plan || r.Witness.verify(r.Plan, r.Applied, true) != nil) ||
+	seal, e := records.seal(lineage)
+	if err != nil || e != nil || ok != (anchor != "") || ok && (anchor != r.Witness.Plan || records.verify(r.Witness, r.Plan, r.Applied, true) != nil) ||
 		(seal != "" && (!ok || seal != r.Digest())) || (serving && ok && seal == "") {
 		return ErrRenewal
 	}
@@ -269,6 +278,10 @@ type DIRRenewalRequest struct {
 }
 
 func (s *SQLiteStore) renewalPlan(tx *sql.Tx, req DIRRenewalRequest) (DIRRenewalPlan, error) {
+	return renewalRecords(securefiles.ReadRootPublicRecord).plan(s, tx, req)
+}
+
+func (records renewalRecords) plan(s *SQLiteStore, tx *sql.Tx, req DIRRenewalRequest) (DIRRenewalPlan, error) {
 	var p DIRRenewalPlan
 	act, auth, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, false)
 	if err != nil || auth.Generation != 1 || auth.Status != "active" && auth.Status != "fenced" || auth.AuthorityID != act.Spec.WriterAuthorityID ||
@@ -353,7 +366,7 @@ func (s *SQLiteStore) renewalPlan(tx *sql.Tx, req DIRRenewalRequest) (DIRRenewal
 		}
 		p.Pins = append(p.Pins, pin)
 	}
-	_, fence, err := renewalFenceKey()
+	_, fence, err := records.fenceKey()
 	if err != nil || !separateRenewalKeys(p.Pins, fence) {
 		return p, ErrRenewal
 	}
@@ -365,13 +378,17 @@ func (s *SQLiteStore) renewalPlan(tx *sql.Tx, req DIRRenewalRequest) (DIRRenewal
 }
 
 func (s *SQLiteStore) PlanDormantRenewal(ctx context.Context, req DIRRenewalRequest) (DIRRenewalPlan, error) {
+	return renewalRecords(securefiles.ReadRootPublicRecord).planDormant(s, ctx, req)
+}
+
+func (records renewalRecords) planDormant(s *SQLiteStore, ctx context.Context, req DIRRenewalRequest) (DIRRenewalPlan, error) {
 	var p DIRRenewalPlan
 	if req.Reboot != nil {
 		return p, ErrRenewal
 	}
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		var err error
-		p, err = s.renewalPlan(tx, req)
+		p, err = records.plan(s, tx, req)
 		return err
 	})
 	if err != nil {
@@ -425,10 +442,14 @@ func (p DIRRenewalPlan) verifyEmpty(lanes []DormantBirthLaneEvidence, stock stoc
 
 // Require a separately enrolled fence witness before contacting any reader.
 func (p DIRRenewalPlan) Authorize(w DIRRenewalWitness) error {
-	if seal, err := renewalSeal(p.Next.LineageID); err != nil || seal != "" {
+	return renewalRecords(securefiles.ReadRootPublicRecord).authorize(p, w)
+}
+
+func (records renewalRecords) authorize(p DIRRenewalPlan, w DIRRenewalWitness) error {
+	if seal, err := records.seal(p.Next.LineageID); err != nil || seal != "" {
 		return ErrRenewal
 	}
-	return w.verify(p, time.Now().UTC(), false)
+	return records.verify(w, p, time.Now().UTC(), false)
 }
 
 func (r DIRRenewalReceipt) Digest() string {
@@ -442,30 +463,34 @@ func (r DIRRenewalReceipt) Digest() string {
 // ApplyDormantRenewal re-derives the reviewed plan inside BEGIN IMMEDIATE.
 // No RPC runs while the writer transaction is held.
 func (s *SQLiteStore) ApplyDormantRenewal(ctx context.Context, req DIRRenewalRequest, w DIRRenewalWitness, lanes []DormantBirthLaneEvidence, stock stockidentity.EmptyManagedInventory) error {
+	return renewalRecords(securefiles.ReadRootPublicRecord).applyDormant(s, ctx, req, w, lanes, stock)
+}
+
+func (records renewalRecords) applyDormant(s *SQLiteStore, ctx context.Context, req DIRRenewalRequest, w DIRRenewalWitness, lanes []DormantBirthLaneEvidence, stock stockidentity.EmptyManagedInventory) error {
 	if req.Reboot != nil {
 		return ErrRenewal
 	}
-	return s.applyRenewal(ctx, req, w, lanes, stock)
+	return records.apply(s, ctx, req, w, lanes, stock)
 }
 
 func (s *SQLiteStore) ApplyRebootRenewal(ctx context.Context, req DIRRenewalRequest, w DIRRenewalWitness, lanes []DormantBirthLaneEvidence, stock stockidentity.EmptyManagedInventory) error {
 	if req.Reboot == nil || w.Post == nil {
 		return ErrRenewal
 	}
-	return s.applyRenewal(ctx, req, w, lanes, stock)
+	return renewalRecords(securefiles.ReadRootPublicRecord).apply(s, ctx, req, w, lanes, stock)
 }
 
-func (s *SQLiteStore) applyRenewal(ctx context.Context, req DIRRenewalRequest, w DIRRenewalWitness, lanes []DormantBirthLaneEvidence, stock stockidentity.EmptyManagedInventory) error {
+func (records renewalRecords) apply(s *SQLiteStore, ctx context.Context, req DIRRenewalRequest, w DIRRenewalWitness, lanes []DormantBirthLaneEvidence, stock stockidentity.EmptyManagedInventory) error {
 	if s.writerAuthorityID != "" {
 		return ErrRenewal
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		p, err := s.renewalPlan(tx, req)
+		p, err := records.plan(s, tx, req)
 		if err != nil {
 			return err
 		}
 		now := s.now().UTC()
-		if p.Authorize(w) != nil || p.verifyEmpty(lanes, stock, now) != nil {
+		if records.authorize(p, w) != nil || p.verifyEmpty(lanes, stock, now) != nil {
 			return ErrRenewal
 		}
 		if verifyPost(tx, p, w, lanes, stock, now) != nil {
@@ -508,7 +533,7 @@ func (s *SQLiteStore) applyRenewal(ctx context.Context, req DIRRenewalRequest, w
 			return ErrRenewal
 		}
 		act, auth, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, true)
-		if err != nil || !auth.GrantsPaused || auth.AuthorityID != p.Next.WriterAuthorityID || act.Spec.WriterAuthorityID != auth.AuthorityID || auth.Generation != 2 || checkRenewalFloor(tx, s.runtimeID, false) != nil {
+		if err != nil || !auth.GrantsPaused || auth.AuthorityID != p.Next.WriterAuthorityID || act.Spec.WriterAuthorityID != auth.AuthorityID || auth.Generation != 2 || records.checkFloor(tx, s.runtimeID, false) != nil {
 			return ErrRenewal
 		}
 		now = s.now().UTC()
@@ -517,7 +542,7 @@ func (s *SQLiteStore) applyRenewal(ctx context.Context, req DIRRenewalRequest, w
 				return ErrRenewal
 			}
 		}
-		if p.Authorize(w) != nil || w.Post != nil && !freshBirth(now, w.Post.Barrier.Began) {
+		if records.authorize(p, w) != nil || w.Post != nil && !freshBirth(now, w.Post.Barrier.Began) {
 			return ErrRenewal
 		}
 		return p.verifyEmpty(lanes, stock, now)
@@ -525,9 +550,13 @@ func (s *SQLiteStore) applyRenewal(ctx context.Context, req DIRRenewalRequest, w
 }
 
 func (s *SQLiteStore) ReadDormantRenewal(ctx context.Context) (DIRRenewalReceipt, error) {
+	return renewalRecords(securefiles.ReadRootPublicRecord).read(s, ctx)
+}
+
+func (records renewalRecords) read(s *SQLiteStore, ctx context.Context) (DIRRenewalReceipt, error) {
 	var r DIRRenewalReceipt
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		if checkRenewalFloor(tx, s.runtimeID, false) != nil {
+		if records.checkFloor(tx, s.runtimeID, false) != nil {
 			return ErrRenewal
 		}
 		if _, _, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, false); err != nil {
