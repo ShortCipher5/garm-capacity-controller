@@ -40,10 +40,10 @@ func (m MaintenanceRecord) active() bool {
 
 type MaintenanceRoute struct {
 	Resources Resources `json:"resources"`
-	Profile   string   `json:"profile"`
-	Pool      string   `json:"pool"`
-	Repo      string   `json:"repository"`
-	Workflow  string   `json:"workflow"`
+	Profile   string    `json:"profile"`
+	Pool      string    `json:"pool"`
+	Repo      string    `json:"repository"`
+	Workflow  string    `json:"workflow"`
 	Remaining []string  `json:"remaining"`
 }
 type MaintenanceView struct {
