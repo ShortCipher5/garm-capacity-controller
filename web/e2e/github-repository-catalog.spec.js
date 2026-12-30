@@ -244,6 +244,9 @@ test("private checklist rechecks identity and access after interrupted onboardin
       if (url.pathname === overviewPath) {
         return route.fulfill({ json: { ...overview, repository_catalog_available: true } });
       }
+      // The dashboard also reads these two resources on each sign-in.
+      if (["/admin/api/v1/profiles", "/admin/api/v1/broker-policy"].includes(url.pathname) && !url.search)
+        return route.fulfill({ status: 404 });
       const repositories = changed ? [{ ...rows[0], name: "blue-next" }, rows[2], rows[3]] : rows;
       if (url.pathname === catalogPath) return route.fulfill({ json: { registration_available: false, repositories } });
       const repository = repositories.find(r => url.pathname === catalogPath + "/" + r.id);
