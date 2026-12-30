@@ -95,6 +95,17 @@ func TestRenewalCertificateScope(t *testing.T) {
 	reject(bad, now, true)
 
 	pins := []RenewalPin{writer, client}
+	plan := DIRRenewalPlan{Pins: pins}
+	if !plan.MatchesCertificates([]RenewalCertificate{other, r}) {
+		t.Fatal("reordered certificate proofs refused")
+	}
+	substitute := r
+	substitute.PreviousCA = r.InstalledCA
+	for _, replay := range [][]RenewalCertificate{nil, {r}, {r, r}, {bad, other}, {other, substitute}} {
+		if plan.MatchesCertificates(replay) {
+			t.Fatal("accepted incomplete or changed certificate replay")
+		}
+	}
 	fence := renewalKeyDigest(key().Public())
 	if !separateRenewalKeys(pins, fence) {
 		t.Fatal("distinct role keys refused")
