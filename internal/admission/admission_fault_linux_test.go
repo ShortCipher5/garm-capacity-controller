@@ -116,7 +116,7 @@ func TestSQLiteReportingSnapshotCheckpointPressure(t *testing.T) {
 			checkpoint := func(mode string) (int, int) {
 				t.Helper()
 				var busy, frames, copied int
-				if err := s.db.QueryRow("PRAGMA wal_checkpoint(" + mode + ")").Scan(&busy, &frames, &copied); err != nil || busy != 0 {
+				if err := s.db.QueryRow("PRAGMA wal_checkpoint("+mode+")").Scan(&busy, &frames, &copied); err != nil || busy != 0 {
 					t.Fatal(mode, busy, err)
 				}
 				return frames, copied
