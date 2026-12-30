@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
@@ -214,9 +215,135 @@ func restartRouteEvidenceAfterStart(o enrolledObservation, evidence map[string][
 	}
 	for _, role := range []string{"metadata", "callback", "webhook"} {
 		var ev initialControllerURLRouteEvidence
-		if gatewayrpc.Decode(bytes.NewReader(evidence[role]), &ev) != nil || ev.Generation != o.Generation || ev.ObservedAt.Before(last) {
+		if gatewayrpc.Decode(bytes.NewReader(evidence[role]), &ev) != nil || ev.Generation != o.Generation || !ev.ObservedAt.After(last) {
 			return false
 		}
 	}
 	return true
+}
+
+// Preserve all earlier completed same-successor continuations. A later
+// generation must be fresh relative to ALL prior committed generations, not
+// just the original gateway replacement (which would accept a partial
+// restart following an earlier full restart). A pending different epoch is
+// held for separate review. This is also an audit-prefix fence: the fresh
+// writer must extend every prior same-successor reviewed proof intact.
+func validateGatewayRestartHistory(f *bootstrapFiles, o enrolledObservation, currentWriter []byte) error {
+	if o.GatewaySuccessorRestartFromSHA256 == "" {
+		return nil
+	}
+	dir, e := f.root.Open(".")
+	if e != nil {
+		return ErrBoundary
+	}
+	defer dir.Close()
+	names, e := dir.Readdirnames(1025)
+	if e != nil || len(names) > 1024 {
+		return ErrBoundary
+	}
+	const prefix = "native-continuation-"
+	const intentSuffix = "-intent.json"
+	const completeSuffix = "-complete.json"
+	intents, completes := map[string]bool{}, map[string]bool{}
+	for _, name := range names {
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		var suffix string
+		switch {
+		case strings.HasSuffix(name, intentSuffix):
+			suffix = intentSuffix
+		case strings.HasSuffix(name, completeSuffix):
+			suffix = completeSuffix
+		default:
+			continue
+		}
+		id := strings.TrimSuffix(strings.TrimPrefix(name, prefix), suffix)
+		if !digest.MatchString(id) {
+			return ErrBoundary
+		}
+		if suffix == intentSuffix {
+			intents[id] = true
+		} else {
+			completes[id] = true
+		}
+	}
+	for id := range completes {
+		if !intents[id] {
+			return ErrBoundary
+		}
+	}
+	for id := range intents {
+		var r recoveryRecord
+		if f.read(prefix+id+intentSuffix, &r) != nil || r.Observation.Generation.PassthroughGeneration != id {
+			return ErrBoundary
+		}
+		old := r.Observation
+		// A pre-successor continuation names the historical original
+		// stock/gateway boundary. It remains intact but is not a
+		// checkpoint for this replacement's process epochs.
+		if old.GatewaySuccessorSHA256 == "" {
+			continue
+		}
+		if old.GatewaySuccessorSHA256 != o.GatewaySuccessorSHA256 || old.Enable ||
+			old.Initial != o.Initial || old.Pair != o.Pair || old.LineageID != o.LineageID ||
+			old.JournalIdentity != o.JournalIdentity || old.PausedWriterSHA256 != o.PausedWriterSHA256 ||
+			old.PausedWriterBinding != o.PausedWriterBinding ||
+			(old.GatewaySuccessorRestartFromSHA256 != "" && old.GatewaySuccessorRestartFromSHA256 != o.GatewaySuccessorRestartFromSHA256) {
+			return ErrBoundary
+		}
+		if old.Generation == o.Generation {
+			// The existing same-generation intent/complete protocol
+			// independently verifies this record for resume or enable.
+			continue
+		}
+		var complete recoveryCompletion
+		if !freshGatewaySuccessorRestart(old.Generation, o.Generation) || !completes[id] ||
+			f.read(prefix+id+completeSuffix, &complete) != nil || complete.IntentSHA256 != r.digest() || !digest.MatchString(complete.ReviewSHA256) {
+			return ErrBoundary
+		}
+		priorWriter, e := historicalRestartRouteProof(f, old, complete.ReviewSHA256)
+		if e != nil || currentWriter != nil && !prospectiveAuditExtends(priorWriter, currentWriter) {
+			return ErrBoundary
+		}
+	}
+	return nil
+}
+
+func historicalRestartRouteProof(f *bootstrapFiles, o enrolledObservation, pin string) ([]byte, error) {
+	var intent initialControllerURLIntent
+	var review initialCurrentControllerRouteReview
+	read := func(name string, limit int64) ([]byte, error) {
+		raw, _, e := providerFile(f.root, name, limit, f.uid, false)
+		return raw, e
+	}
+	raw, e := read(o.reviewPrefix()+"review.json", 16384)
+	pub, pe := read("controller-url-review-public.pem", 4096)
+	sig, se := read(o.reviewPrefix()+"review.sig", 64)
+	writer, we := read(o.reviewPrefix()+"writer.json", 1<<20)
+	if e != nil || pe != nil || se != nil || we != nil || hashBytes(raw) != pin ||
+		f.read("initial-controller-urls-intent.json", &intent) != nil || o.Initial != intent.ReviewSHA256 ||
+		gatewayrpc.Decode(bytes.NewReader(raw), &review) != nil || review.Pilot == nil || review.IssuedAt.After(time.Now().UTC()) {
+		return nil, ErrBoundary
+	}
+	evidence := map[string][]byte{}
+	for _, role := range []string{"metadata", "callback", "webhook"} {
+		v, e := read(o.reviewPrefix()+role+"-evidence.json", 16384)
+		if e != nil {
+			return nil, ErrBoundary
+		}
+		evidence[role] = v
+	}
+	// A prior completed receipt is proof of a review that was valid when
+	// committed. Verify its historical signature and scoped evidence at
+	// issuance, never reuse its expired authority for the new generation.
+	approval, e := checkPilotWriter(writer, o, review.IssuedAt)
+	if e != nil || *review.Pilot != approval ||
+		!enrolledWriterExclusionAllowed(writer, o) ||
+		!restartRouteEvidenceAfterStart(o, evidence, review.IssuedAt) ||
+		review.ExpiresAt.After(approval.WriterObservedAt.Add(15*time.Minute)) ||
+		verifyCurrentInitialRouteMaterial(raw, pub, sig, evidence, intent, intent.Review, o.Generation, review.IssuedAt) != nil {
+		return nil, ErrBoundary
+	}
+	return writer, nil
 }
