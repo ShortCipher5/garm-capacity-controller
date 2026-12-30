@@ -665,14 +665,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		if *checkOnly {
-			if cfg.GuardedDirJobs != nil {
-				source, err := openWriterLifecycleSource(*cfg.GuardedDirJobs)
-				if err != nil {
-					return err
-				}
-				source.Close()
-			}
-			return nil
+			return checkGuardedDirClients(ctx, cfg)
 		}
 		listener, err := net.Listen("tcp", cfg.Listen)
 		if err != nil {

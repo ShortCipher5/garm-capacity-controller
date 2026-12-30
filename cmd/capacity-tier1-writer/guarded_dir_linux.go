@@ -6,6 +6,8 @@ import (
 	"crypto/ed25519"
 	"crypto/tls"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -15,6 +17,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirfence"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/managedsource"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
@@ -132,9 +135,23 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 
 func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLiteStore, trust *tls.Config, config writerGuardedDirConfig, rollout *tier1writer.GuardedDirRolloutPolicy, garm writerGarmConfig, controller string, jobs *demandobserver.CIHealthSource) (tier1writer.GuardedDirWriterEnrollment, error) {
 	var entry tier1writer.GuardedDirWriterEnrollment
-	active, _, err := store.LookupTier1Activation(ctx)
-	if err != nil {
-		return entry, err
+	// A nil store requests static validation only. Never return a usable
+	// enrollment from this path or resolve authority from site configuration.
+	if !dircustody.CommissionedEndpointOK(config.Endpoint, config.CustodianPrivateAddress) {
+		return entry, fmt.Errorf("%w: custodian_endpoint requires exact custodian_private_address for private custody", errConfig)
+	}
+	keys := map[string]bool{}
+	loadRole := func(files securefiles.TLSFiles, role string) (*tls.Config, error) {
+		t, err := securefiles.LoadTLS(files)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid %s TLS", errConfig, role)
+		}
+		key := writeranchor.CheckpointKey(t.Certificates[0].Leaf)
+		if key == "" || keys[key] {
+			return nil, fmt.Errorf("%w: missing or reused %s key", errConfig, role)
+		}
+		keys[key] = true
+		return t, nil
 	}
 	if !config.policyPinsReady() {
 		return entry, errGuardedDirPolicyPins
@@ -142,20 +159,15 @@ func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLit
 	if !config.LaneTemplateOnly && !config.Route.ValidDeployed() {
 		return entry, errConfig
 	}
-	leaseTrust, err := securefiles.LoadTLS(config.LeaseTLS)
+	leaseTrust, err := loadRole(config.LeaseTLS, "lease")
 	if err != nil {
 		return entry, err
 	}
-	readerTrust, err := securefiles.LoadTLS(config.ReaderTLS)
+	readerTrust, err := loadRole(config.ReaderTLS, "reader")
 	if err != nil {
 		return entry, err
 	}
-	leaseKey := writeranchor.CheckpointKey(leaseTrust.Certificates[0].Leaf)
-	readerKey := writeranchor.CheckpointKey(readerTrust.Certificates[0].Leaf)
-	if leaseKey == "" || readerKey == "" || leaseKey == readerKey {
-		return entry, errConfig
-	}
-	ownerTrust, err := securefiles.LoadTLS(config.OwnerTLS)
+	ownerTrust, err := loadRole(config.OwnerTLS, "owner")
 	if err != nil {
 		return entry, err
 	}
@@ -169,7 +181,7 @@ func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLit
 	}
 	var fence tier1writer.GuardedDirGenerationFence
 	if config.Fence != nil {
-		fenceTrust, err := securefiles.LoadTLS(config.Fence.TLS)
+		fenceTrust, err := loadRole(config.Fence.TLS, "fence")
 		if err != nil {
 			return entry, err
 		}
@@ -195,6 +207,9 @@ func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLit
 			return entry, dirintake.ErrContinuityBroken
 		}
 		if !config.RetainedOnly {
+			if _, err := loadRole(config.Intake.Continuity.TLS, "continuity"); err != nil {
+				return entry, err
+			}
 			if prospective {
 				continuity, err = config.Intake.Continuity.OpenProspective(config.Intake.ServerSPKI)
 			} else {
@@ -204,7 +219,7 @@ func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLit
 				return entry, err
 			}
 		}
-		intakeTrust, err := securefiles.LoadTLS(config.Intake.TLS)
+		intakeTrust, err := loadRole(config.Intake.TLS, "intake")
 		if err != nil {
 			return entry, err
 		}
@@ -227,7 +242,7 @@ func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLit
 		intake = dirintake.NewCoordinator(dirintake.CoordinatorConfig{Authority: intakeClient})
 		brokerComm = intakeClient
 		if config.Intake.CommissionTLS != nil {
-			commTrust, err := securefiles.LoadTLS(*config.Intake.CommissionTLS)
+			commTrust, err := loadRole(*config.Intake.CommissionTLS, "commission")
 			if err != nil {
 				return entry, err
 			}
@@ -252,6 +267,37 @@ func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLit
 		}
 		signer = ed25519.NewKeyFromSeed(seed)
 		clear(seed)
+	}
+	if store == nil {
+		if config.Provider != nil || config.RetainedOnly && config.OwnerEndpoint != "" {
+			if tier1writer.ValidateGuardedDirOwnerTransport(config.OwnerEndpoint, ownerTrust) != nil {
+				return entry, fmt.Errorf("%w: owner_endpoint or owner_tls", errConfig)
+			}
+		}
+		if p := config.Provider; p != nil {
+			if config.RepositoryNumericID != 0 && p.RepositoryNumericID != 0 && config.RepositoryNumericID != p.RepositoryNumericID {
+				return entry, fmt.Errorf("%w: provider repository_numeric_id", errConfig)
+			}
+			if _, err := nativeapi.NewGuardedDirPolicy(p.Policy); err != nil {
+				return entry, fmt.Errorf("%w: provider policy", errConfig)
+			}
+			client, err := stockjit.New(stockjit.Policy{ControllerID: controller, PoolID: config.Route.Allocation.GARMPoolID,
+				MetadataURL: p.MetadataURL, GitHubURL: p.GitHubURL}, trust)
+			if err != nil {
+				return entry, fmt.Errorf("%w: metadata or GitHub URL", errConfig)
+			}
+			client.Close()
+			source, err := managedsource.New(garm.Endpoint, garm.ProxyServerKeyPin, controller, trust)
+			if err != nil {
+				return entry, fmt.Errorf("%w: managed proxy", errConfig)
+			}
+			source.CloseIdleConnections()
+		}
+		return entry, nil
+	}
+	active, _, err := store.LookupTier1Activation(ctx)
+	if err != nil {
+		return entry, err
 	}
 	var provider *tier1writer.GuardedDirProviderEnrollment
 	var originalOwner tier1writer.GuardedDirProviderOwner
@@ -435,4 +481,64 @@ func startWriterGuardedDirJobs(parent context.Context, server *tier1writer.Serve
 		}
 	}()
 	return func() { cancel(); <-done }, nil
+}
+
+// Check all configured routes, even those later found detached in activation.
+func checkGuardedDirClients(ctx context.Context, cfg writerServeConfig) error {
+	if len(cfg.GuardedDir) == 0 {
+		return nil
+	}
+	if _, err := securefiles.LoadTLS(cfg.ServerTLS); err != nil {
+		return fmt.Errorf("%w: writer server TLS", errConfig)
+	}
+	trust, err := securefiles.LoadTLS(cfg.Garm.TLS)
+	if err != nil {
+		return fmt.Errorf("%w: Garm TLS", errConfig)
+	}
+	pins := map[string]bool{}
+	for _, pin := range cfg.DirLaneProvisioners {
+		if !isHex32(pin) || pins[pin] {
+			return fmt.Errorf("%w: dir_lane_provisioners", errConfig)
+		}
+		pins[pin] = true
+	}
+	var jobs *demandobserver.FleetJobSources
+	if input := cfg.GuardedDirJobs; input != nil {
+		demand, err := demandobserver.Load(input.GitHubConfig)
+		if err != nil {
+			return errWriterJobLifecycle
+		}
+		jobs, err = demandobserver.NewFleetJobSources(demand, demandobserver.CIHealthInput{Enabled: true, Repositories: input.Repositories})
+		if err != nil {
+			return errWriterJobLifecycle
+		}
+		defer jobs.Close()
+	}
+	for i, route := range cfg.GuardedDir {
+		a := route.Route.Allocation
+		reader := jobs.Reader(a.RepositoryID)
+		if jobs != nil && !route.RetainedOnly && (route.LaneTemplateOnly || a.Staged()) && !exactJobReader(reader, route) {
+			return fmt.Errorf("guarded route %d: %w", i, errWriterJobLifecycle)
+		}
+		_, err := buildGuardedDirWriterEnrollment(ctx, nil, trust, route, cfg.GuardedDirRollout, cfg.Garm, cfg.Controller, reader)
+		if err != nil {
+			if errors.Is(err, errConfig) {
+				return fmt.Errorf("guarded route %d: %w", i, err)
+			}
+			return fmt.Errorf("%w: guarded route %d custody, fence, intake, continuity or signer", errConfig, i)
+		}
+	}
+	identities, servers := map[string]bool{}, map[string]bool{}
+	for host, inventory := range cfg.GuardedDirInventory {
+		if host != inventory.Host || !isHex32(inventory.HostIdentitySHA256) || identities[inventory.HostIdentitySHA256] || servers[inventory.ServerSPKI] {
+			return fmt.Errorf("%w: ambiguous guarded inventory host or pin", errConfig)
+		}
+		client, err := inventory.Open()
+		if err != nil {
+			return fmt.Errorf("%w: guarded inventory transport", errConfig)
+		}
+		client.Close()
+		identities[inventory.HostIdentitySHA256], servers[inventory.ServerSPKI] = true, true
+	}
+	return nil
 }
