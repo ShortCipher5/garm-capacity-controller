@@ -1,0 +1,164 @@
+{
+  "revision": 2,
+  "previous": {
+    "gateway": {
+      "package": "g1",
+      "interface": 1,
+      "revision": 1,
+      "settings": {
+        "origin": "fixture-a"
+      },
+      "sends": 1,
+      "reads": [
+        1
+      ]
+    },
+    "writer": {
+      "package": "w1",
+      "interface": 1,
+      "revision": 1,
+      "settings": {
+        "role": "fixture-b"
+      },
+      "sends": 1,
+      "reads": [
+        1
+      ],
+      "schemas": [
+        32
+      ]
+    },
+    "observer": {
+      "package": "o1",
+      "interface": 1,
+      "revision": 1,
+      "settings": {
+        "interval": 5
+      }
+    }
+  },
+  "candidate": {
+    "gateway": {
+      "package": "g2",
+      "interface": 1,
+      "revision": 1,
+      "settings": {
+        "origin": "fixture-a"
+      },
+      "sends": 1,
+      "reads": [
+        1
+      ]
+    },
+    "writer": {
+      "package": "w1",
+      "interface": 1,
+      "revision": 1,
+      "settings": {
+        "role": "fixture-b"
+      },
+      "sends": 1,
+      "reads": [
+        1
+      ],
+      "schemas": [
+        32
+      ]
+    },
+    "observer": {
+      "package": "o1",
+      "interface": 1,
+      "revision": 1,
+      "settings": {
+        "interval": 5
+      }
+    }
+  },
+  "required": {
+    "gateway": [
+      "origin"
+    ],
+    "writer": [
+      "role"
+    ],
+    "observer": [
+      "interval"
+    ]
+  },
+  "fallback": {
+    "package": "w1",
+    "interface": 1,
+    "revision": 1,
+    "settings": {
+      "role": "fixture-b"
+    },
+    "sends": 1,
+    "reads": [
+      1
+    ],
+    "schemas": [
+      32
+    ]
+  },
+  "retained_schema": 33,
+  "days": 30,
+  "per_day": 2000,
+  "retention": {
+    "ledger": {
+      "records": 1,
+      "keep_days": 20,
+      "bytes": 256,
+      "pinned_bytes": 400
+    },
+    "audit": {
+      "records": 2,
+      "keep_days": 15,
+      "bytes": 256,
+      "pinned_bytes": 400
+    },
+    "diagnostic": {
+      "records": 3,
+      "keep_days": 10,
+      "bytes": 256,
+      "pinned_bytes": 400
+    }
+  },
+  "events": [
+    {
+      "operation": 1,
+      "sequence": 1,
+      "role": "gateway",
+      "process": 1,
+      "phase": "accepted",
+      "time": 10,
+      "error": 1
+    },
+    {
+      "operation": 1,
+      "sequence": 2,
+      "role": "writer",
+      "process": 1,
+      "phase": "recorded",
+      "time": 11,
+      "error": 1
+    },
+    {
+      "operation": 1,
+      "sequence": 3,
+      "role": "gateway",
+      "process": 2,
+      "phase": "confirmed",
+      "time": 12,
+      "error": 1
+    },
+    {
+      "operation": 2,
+      "sequence": 1,
+      "role": "gateway",
+      "process": 2,
+      "phase": "accepted",
+      "time": 13,
+      "error": 1
+    }
+  ]
+}
