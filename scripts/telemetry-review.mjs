@@ -25,7 +25,8 @@ function compare(samples, incidents, rule, gap) {
         openings.push(at);
         change("active", at);
       }
-    } else if (state !== "clear") change("resolved", at);
+    } else if (state === "active") change("resolved", at);
+    else if (state === "pending" || state === "unknown") change("clear", at);
     last = at;
     lastSource = source;
   }

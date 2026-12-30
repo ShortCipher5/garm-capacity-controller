@@ -12,6 +12,7 @@ test("a late low value cannot recover an active incident",()=>{
   assert.equal(fast.falseAlerts,1);
   assert.deepEqual(slow.noticeSeconds,[2,3]);
   assert.equal(slow.missed,0);
+  assert.deepEqual(slow.transitions.filter(t=>t.state==="resolved"),[{state:"resolved",at:21}]);
   assert.equal(slow.transitions.find(t=>t.state==="resolved").at,21);
   f.events=f.events.slice(0,5);
   assert.equal(review(f).comparisons[1].state,"active");
