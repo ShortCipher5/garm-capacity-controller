@@ -301,3 +301,27 @@ test("shared history releases only the last subscriber and retires its flight im
   await Promise.all([a,b].map(s=>assert.rejects(s.read, SessionEnded)));
   assert.deepEqual(await replacement.read, []);
 });
+
+test("independent profile readers survive editor refresh but stop on disconnect", async () => {
+  const calls = [];
+  const session = new ReadSession(async (url, {signal}) => {
+    if (url.endsWith("/overview")) return overviewResponse();
+    return new Promise(resolve => calls.push({signal, finish: () => resolve({ok:true, json:async () => listed})}));
+  });
+  await session.connect(token);
+  const mapping = session.profilesSnapshot({reader:"mapping"});
+  const editor = session.profilesSnapshot();
+  const refresh = session.profilesSnapshot();
+  assert.deepEqual(calls.map(c => c.signal.aborted), [false, true, false]);
+  calls[1].finish();
+  await assert.rejects(editor, SessionEnded);
+  calls[0].finish();
+  assert.deepEqual(await mapping, listed);
+  const expansion = session.profilesSnapshot({reader:"expansion"});
+  session.disconnect();
+  for (const [index, request] of [[2, refresh], [3, expansion]]) {
+    assert.ok(calls[index].signal.aborted);
+    calls[index].finish();
+    await assert.rejects(request, SessionEnded);
+  }
+});

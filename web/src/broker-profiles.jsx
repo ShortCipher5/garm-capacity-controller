@@ -13,7 +13,7 @@ export function PoolMappings({readMappings,readProfiles,fleetGeneration}) {
  async function load(){
   if(active.current||!readMappings||!readProfiles)return;
   const c=new AbortController();active.current=c;setBusy(true);setBlocked(true);setReview(null);setMessage('');setView(null);setSizes([]);
-  try {const [v,s]=await Promise.all([readMappings(),readProfiles()]);if(alive.current&&!c.signal.aborted){setView(v);setSizes(s.profiles);setRecipe('');setSize('');setBlocked(false);}}
+  try {const [v,s]=await Promise.all([readMappings(),readProfiles({reader:"mapping"})]);if(alive.current&&!c.signal.aborted){setView(v);setSizes(s.profiles);setRecipe('');setSize('');setBlocked(false);}}
   catch {if(alive.current)setMessage('Could not load current mappings and sizes. Reload before editing.');}
   finally {active.current=null;if(alive.current)setBusy(false);}
  }
