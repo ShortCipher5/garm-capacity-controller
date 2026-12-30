@@ -29,6 +29,17 @@ class Disruption(unittest.TestCase):
         self.assertEqual([w["covered"] for w in result["windows"]], [1, 0, 1])
         self.assertEqual(result["windows"][1]["heavy"], 1)
 
+    def test_stale_idle_does_not_erase_running_work(self):
+        d = self.data
+        d["current"]["runners"] = [{"id": "two", "host": "b"}]
+        for revision, complete in ((1, True), (2, False)):
+            d["current"].update(revision=revision, complete=complete)
+            r = review(d)
+            self.assertTrue(r["proposal_blocked"])
+            self.assertEqual(r["conflicting_assignments"], ["two"])
+            self.assertEqual(r["running"], [2])
+            self.assertEqual(r["drain_lower_bound"], 8)
+
     def test_missing_row_and_budget(self):
         d = self.data
         d["current"].update(runners=[], charges=[], complete=False)
