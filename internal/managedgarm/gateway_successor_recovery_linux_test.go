@@ -202,6 +202,24 @@ func TestGatewaySuccessorPendingRecoveryRequiresExactHistoricalAndFreshLock(t *t
 	if _, _, err := enrolledApproval(f, changed); err == nil {
 		t.Fatal("wrong recovered receipt accepted")
 	}
+	// Rebind every digest and signature so that only the impossible
+	// observation order prevents release. The original stop is already
+	// visible, but the writer sample still predates candidate startup.
+	early := rr
+	early.WriterObservedAt = obs.CandidateStartedAt.Add(-time.Nanosecond)
+	early.IssuedAt = obs.CandidateStartedAt.Add(time.Second)
+	early.ExpiresAt = early.WriterObservedAt.Add(15 * time.Minute)
+	invalid := ev
+	invalid.Review = exclusionJSON(early)
+	invalid.ReviewSignature = ed25519.Sign(key, invalid.Review)
+	earlyReceipt := completed
+	earlyReceipt.CompletedAt = early.IssuedAt.Add(time.Second)
+	earlyReceipt.RecoverySHA256 = hashBytes(invalid.Review)
+	invalid.Receipt = exclusionJSON(earlyReceipt)
+	invalid.ReceiptSHA256 = earlyReceipt.digest()
+	if _, _, e := SignGatewaySuccessorRelease(key, exclusionJSON(invalid)); e == nil {
+		t.Fatal("terminal signer accepted recovery observed before candidate startup")
+	}
 	bad := completed
 	bad.RecoverySHA256 = h("7")
 	ev.Receipt = exclusionJSON(bad)
