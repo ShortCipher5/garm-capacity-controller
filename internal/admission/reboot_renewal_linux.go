@@ -356,7 +356,8 @@ func stopRebootIntake(tx *sql.Tx) error {
 	for id, h := range c.Hosts {
 		h.Mode = "disabled"
 		h.Healthy = false
-		h.ObservedAt = time.Time{}
+		// Preserve the last actual observation. The stored configuration
+		// requires its timestamp, and only a new inventory can restore readiness.
 		c.Hosts[id] = h
 	}
 	if validateConfig(c) != nil {
