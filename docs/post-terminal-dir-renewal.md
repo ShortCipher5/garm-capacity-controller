@@ -270,6 +270,55 @@ For this specific branch only:
   gateway, or uncertain historical/custody role holds.
 
 
+
+### The two self-signed GitHub demand transport objects
+
+For the independently measured Mumbai host-a/host-b native provisioners,
+`demand_garm.github.tls.certificate` is a required local key-pair object
+even though it is not a GitHub-issued identity or issuer. The API uses
+normal `https://api.github.com` hostname/public trust verification and
+the separately scoped bearer reference. Do not treat its self-signed
+CA:true client-only object as a trusted issuer or infer GitHub mTLS.
+
+Use `post_terminal_github_transport` with exactly two entries, each
+`pool`, `host`, `snapshot_alias`, `previous_config`,
+`installed_config`, `previous_leaf`, `installed_leaf`,
+`previous_trust_bundle`, and `installed_trust_bundle`. They are private
+owner-only paths to exact public certificate/configuration snapshots,
+never token or private key contents. Each snapshot alias must be present
+in `installed_files` with the same exact config paths. The typed plan
+carries the original and proposed public bytes, so both independent
+signers can check the same lane scope, original bearer reference and
+repository allowlist, identical local key SPKI, exact encoded subject,
+issuer and extensions, CA:true critical basic constraints, client-only EKU,
+self-signature, renewed lifetime, and the same original public trust-bank
+bytes on both hosts. The normal HTTPS verification is unchanged. Legacy
+public roots in the unchanged trust bank are not granted new roles.
+
+Include two dedicated `post_terminal_role_sources` rows per lane with
+`role: "github-transport/POOL"`, the exact measured `source` host,
+`snapshot_alias` and original config byte digest. Use `kind: "leaf"`,
+`config_field: "/demand_garm/github/tls/certificate"` and exact original
+DER digest for the self-signed object. Use `kind: "public-trust"`,
+`config_field: "/demand_garm/github/tls/ca"`, empty
+`previous_der_sha256` and `previous_bundle_sha256` for the actual
+original raw PEM bundle bytes. Both references name exact original
+certificate paths. Keep this typed pair out of ordinary CA-issued
+`certificates` and `post_terminal_role_roster`: it has no independent
+issuer or writer authority. Ordinary role rows and native config
+equivalence still apply to all other identities.
+
+After the independent approval of the exact plan, the host's permanent
+renewal marker, and actual installed files, run on each enrolled host
+as the existing unprivileged lane file owner:
+`capacity-dir-lane-provisioner check-renewal-github post-terminal-renewal-plan.json POOL`.
+It verifies the original boot, independent exact host approval, and actual
+installed configuration, public PEM and trust-bank bytes without touching
+the token, private key, network, service or ledger. Retain that independent
+readback before the final dual-signature witness. A mismatch remains held;
+do not enable or run the provisioner merely to test these credentials.
+
+
 ## Stock seal and route generations
 
 The original initial provider transition recorded four separate stock and

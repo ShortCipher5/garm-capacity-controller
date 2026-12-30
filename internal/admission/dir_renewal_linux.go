@@ -77,6 +77,7 @@ type DIRRenewalPlan struct {
 	PostTerminalRoleRoster            map[string]string               `json:"post_terminal_role_roster,omitempty"`
 	PostTerminalRoleSources           []PostTerminalRoleSource        `json:"post_terminal_role_sources,omitempty"`
 	PostTerminalHeldGateway           *PostTerminalHeldGatewayReview  `json:"post_terminal_held_gateway,omitempty"`
+	PostTerminalGitHubTransport       []PostTerminalGitHubTransport   `json:"post_terminal_github_transport,omitempty"`
 	PostTerminalPublicWebhookChain    *PostTerminalPublicWebhookChain `json:"post_terminal_public_webhook_chain,omitempty"`
 	PostTerminalTrustPins             []PostTerminalTrustPin          `json:"post_terminal_trust_pins,omitempty"`
 	PostTerminalFencePublicKey        string                          `json:"post_terminal_fence_public_key,omitempty"`
@@ -274,27 +275,28 @@ func checkRenewalFloor(tx *sql.Tx, lineage string, serving bool) error {
 }
 
 type DIRRenewalRequest struct {
-	Reboot                            *RebootInput                   `json:"reboot,omitempty"`
-	PostTerminal                      *ProspectivePilotProof         `json:"post_terminal,omitempty"`
-	PostTerminalIdentityFile          string                         `json:"-"`
-	PostTerminalValidThrough          *time.Time                     `json:"post_terminal_valid_through,omitempty"`
-	PostTerminalManagedEvidenceSHA256 string                         `json:"post_terminal_managed_evidence_sha256,omitempty"`
-	PostTerminalRoleRoster            map[string]string              `json:"post_terminal_role_roster,omitempty"`
-	PostTerminalRoleSources           []PostTerminalRoleSource       `json:"post_terminal_role_sources,omitempty"`
-	PostTerminalHeldGateway           *PostTerminalHeldGatewayReview `json:"post_terminal_held_gateway,omitempty"`
-	PostTerminalTrustAnchors          []PostTerminalTrustAnchor      `json:"post_terminal_trust_anchors,omitempty"`
-	PostTerminalPublicWebhook         *PublicWebhookChainInput       `json:"post_terminal_public_webhook,omitempty"`
-	Certificates                      []RenewalCertificate           `json:"certificates"`
-	Readers                           map[string]RenewalInventoryPin `json:"physical_readers"`
-	StockBinary                       string                         `json:"stock_binary_sha256"`
-	RecipeSHA                         string                         `json:"recipe_sha256"`
-	InstallationSHA                   string                         `json:"installation_sha256"`
+	Reboot                            *RebootInput                       `json:"reboot,omitempty"`
+	PostTerminal                      *ProspectivePilotProof             `json:"post_terminal,omitempty"`
+	PostTerminalIdentityFile          string                             `json:"-"`
+	PostTerminalValidThrough          *time.Time                         `json:"post_terminal_valid_through,omitempty"`
+	PostTerminalManagedEvidenceSHA256 string                             `json:"post_terminal_managed_evidence_sha256,omitempty"`
+	PostTerminalRoleRoster            map[string]string                  `json:"post_terminal_role_roster,omitempty"`
+	PostTerminalRoleSources           []PostTerminalRoleSource           `json:"post_terminal_role_sources,omitempty"`
+	PostTerminalHeldGateway           *PostTerminalHeldGatewayReview     `json:"post_terminal_held_gateway,omitempty"`
+	PostTerminalTrustAnchors          []PostTerminalTrustAnchor          `json:"post_terminal_trust_anchors,omitempty"`
+	PostTerminalGitHubTransport       []PostTerminalGitHubTransportInput `json:"post_terminal_github_transport,omitempty"`
+	PostTerminalPublicWebhook         *PublicWebhookChainInput           `json:"post_terminal_public_webhook,omitempty"`
+	Certificates                      []RenewalCertificate               `json:"certificates"`
+	Readers                           map[string]RenewalInventoryPin     `json:"physical_readers"`
+	StockBinary                       string                             `json:"stock_binary_sha256"`
+	RecipeSHA                         string                             `json:"recipe_sha256"`
+	InstallationSHA                   string                             `json:"installation_sha256"`
 }
 
 func (s *SQLiteStore) renewalPlan(tx *sql.Tx, req DIRRenewalRequest) (DIRRenewalPlan, error) {
 	var p DIRRenewalPlan
 	act, auth, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, false)
-	if req.PostTerminal == nil && (req.PostTerminalHeldGateway != nil || req.PostTerminalPublicWebhook != nil) || err != nil || auth.Generation != 1 || auth.Status != "active" && auth.Status != "fenced" || auth.AuthorityID != act.Spec.WriterAuthorityID ||
+	if req.PostTerminal == nil && (req.PostTerminalHeldGateway != nil || req.PostTerminalPublicWebhook != nil || len(req.PostTerminalGitHubTransport) != 0) || err != nil || auth.Generation != 1 || auth.Status != "active" && auth.Status != "fenced" || auth.AuthorityID != act.Spec.WriterAuthorityID ||
 		len(act.Spec.BirthScopes) != 2 || len(act.Spec.Scopes) != 0 || len(act.Spec.Owners) != 0 || len(act.Spec.PreparedStockRoutes) != 0 ||
 		!nativeAuditMatches(tx, act.RecordSequence, tier1ActiveActivationAudit, act.Spec.QualificationID) ||
 		len(req.Readers) != 2 || !nonZeroDigest(req.StockBinary) || !nonZeroDigest(req.RecipeSHA) || !nonZeroDigest(req.InstallationSHA) {
@@ -420,6 +422,9 @@ func (s *SQLiteStore) renewalPlan(tx *sql.Tx, req DIRRenewalRequest) (DIRRenewal
 		if err := bindPostTerminalTrustAnchors(req, &p, now, fence); err != nil {
 			return p, err
 		}
+	}
+	if err := bindGitHubTransport(req, &p, now); err != nil {
+		return p, err
 	}
 	if p.PostTerminal != nil && (!p.validPostTerminalRoleRoster() || !p.validHeldGateway(now) || !p.validPublicWebhookChain(now) || (req.PostTerminalPublicWebhook != nil) != (p.PostTerminalPublicWebhookChain != nil)) {
 		return p, ErrRenewal
