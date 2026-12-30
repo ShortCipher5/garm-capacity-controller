@@ -397,7 +397,8 @@ func checkedTerminalEvidence(ev gatewaySuccessorTerminalEvidence, pub ed25519.Pu
 			intent := gatewaySuccessorReceipt{Plan: receipt.Plan, Observation: receipt.Observation, ReviewSHA256: receipt.ReviewSHA256}
 			b, _ := json.Marshal(intent)
 			return o.PlanSHA256 == ev.PlanSHA256 && o.IntentSHA256 == hashBytes(b) && o.OriginalReviewSHA256 == receipt.ReviewSHA256 && o.OriginalReview.Observation == receipt.Observation && o.Generation == receipt.Generation && reflect.DeepEqual(o.OriginalReview.Exclusion, &ev.Lock) &&
-				recovery.WriterAuditSequence == o.OriginalReview.WriterAuditSequence && digest.MatchString(recovery.WriterSHA256) && !recovery.WriterObservedAt.Before(o.OriginalReview.WriterObservedAt) && !recovery.WriterObservedAt.After(recovery.IssuedAt) && recovery.ExpiresAt.Equal(recovery.WriterObservedAt.Add(15*time.Minute)) &&
+				recovery.WriterAuditSequence == o.OriginalReview.WriterAuditSequence && digest.MatchString(recovery.WriterSHA256) && !recovery.WriterObservedAt.Before(o.OriginalReview.WriterObservedAt) &&
+				!recovery.WriterObservedAt.Before(o.CandidateStartedAt) && !recovery.WriterObservedAt.After(recovery.IssuedAt) && recovery.ExpiresAt.Equal(recovery.WriterObservedAt.Add(15*time.Minute)) &&
 				!receipt.CompletedAt.Before(recovery.IssuedAt) && receipt.CompletedAt.Before(recovery.ExpiresAt)
 		}
 		var review gatewaySuccessorReview
