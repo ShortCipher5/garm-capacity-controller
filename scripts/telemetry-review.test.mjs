@@ -31,3 +31,12 @@ test("bounded producer aggregates reconcile during repository churn",()=>{
   assert.equal(Object.values(r.totals).reduce((a,b)=>a+b),r.input);
   assert.ok(!JSON.stringify(r).includes("private"));
 });
+
+test("delivery delay cannot establish sustained pressure or mask a source gap",()=>{
+  const f=fixture();
+  f.events=[[1,1],[2,5],[8,8],[10,10]].map(([at,ingested],id)=>
+    ({role:"observer",id,at,ingested,value:90}));
+  const slow=review(f).comparisons[1];
+  assert.deepEqual(slow.transitions.filter(x=>x.state==="active"),[{state:"active",at:10}]);
+  assert.ok(slow.transitions.some(x=>x.state==="unknown"));
+});
