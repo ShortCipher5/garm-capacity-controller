@@ -257,6 +257,28 @@ test("private checklist rechecks identity and access after interrupted onboardin
     unexpected.push(url.pathname);
     return route.abort();
   });
+  const target = { target_id: "testhost", address: "192.0.2.20", port: 22, admin_user: "setup",
+    host_key: "ssh-ed25519 fixture-public", admin_key_fingerprint: "SHA256:fixture", recipe_sha256: "a".repeat(64) };
+  const ids = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"];
+  const handoffs = [];
+  await page.route("**/admin/api/v1/incus-setup", route => {
+    expect(route.request().method()).toBe("GET");
+    return route.fulfill({ json: { targets: [{ ...target, repository_handoff_target: target.target_id, repository_handoff_ids: ids }] } });
+  });
+  await page.route("**/admin/api/v1/incus-setup/repository-handoff/status", route => {
+    const req = route.request();
+    expect(req.method()).toBe("POST");
+    expect(req.headers().authorization).toBe("Bearer " + "c".repeat(64));
+    const id = req.postDataJSON().repository_id;
+    const row = rows[ids.indexOf(id) + 2];
+    handoffs.push(id);
+    return route.fulfill({ json: {
+      target: target.target_id, repository_id: id, owner: row.owner, name: row.name,
+      link_id: "55555555-5555-4555-8555-555555555555", github_id: row.id, github_owner_id: row.owner_id,
+      credential_name: "native-app", credential_id: 27, credential_updated_at: "2026-01-01T00:00:00Z",
+      observed_at: new Date().toISOString(), forge_endpoint: "github", status: "linked_verified_native_registration",
+    } });
+  });
   async function connect() {
     await page.getByLabel("Admin read token").fill(token);
     await page.getByRole("button", { name: "Connect read-only", exact: true }).click();
@@ -269,6 +291,19 @@ test("private checklist rechecks identity and access after interrupted onboardin
   for (const row of rows) await panel.getByRole("checkbox", { name: "fixture/" + row.name }).check();
   await panel.getByText("Check and add selected (4)", { exact: true }).click();
   await expect(checklist).toContainText("Onboarding checklist (4)");
+  await page.getByRole("link", { name: "Servers", exact: true }).click();
+  await page.locator("#ssh-target-registration > summary").click();
+  const setup = page.getByRole("region", { name: "Install or configure Incus" });
+  await setup.getByLabel("Incus setup token").fill("d".repeat(64));
+  await setup.getByRole("button", { name: "Load targets and installation status" }).click();
+  await setup.getByLabel("Incus setup target").selectOption(target.target_id);
+  for (const id of ids) {
+    await setup.getByLabel("Commissioned native repository").selectOption(id);
+    await setup.getByLabel("Repository handoff management token").fill("c".repeat(64));
+    await setup.getByText("Check verified repository link").click();
+    await expect(checklist).toContainText(id);
+  }
+  await page.getByRole("link", { name: "Repository catalog", exact: true }).click();
   const phrase = panel.getByLabel("Plan passphrase");
   await phrase.fill(secret);
   await panel.getByText("Save private plan", { exact: true }).click();
@@ -291,13 +326,21 @@ test("private checklist rechecks identity and access after interrupted onboardin
   await phrase.fill(secret);
   await panel.getByText("Resume private plan", { exact: true }).click();
   await expect(panel).toContainText("1 accessible row restored");
-  for (const state of ["104 · waiting for first handoff", "101 · renamed", "103 · archived or disabled", "102 · access unavailable"]) {
+  for (const state of ["104 · previous handoff needs verification", "101 · renamed", "103 · archived or disabled", "102 · access unavailable"]) {
     await expect(panel).toContainText(state);
   }
   await expect(checklist).toContainText("Onboarding checklist (1)");
   await expect(checklist).toContainText("fixture/red");
   await expect(checklist).toContainText("Awaiting verified registration");
   expect(details).toEqual(["103", "104"]);
+  expect(handoffs).toEqual(ids);
+  await phrase.fill(secret);
+  await panel.getByLabel(/Optional handoff management token/).fill("c".repeat(64));
+  await panel.getByText("Resume private plan", { exact: true }).click();
+  await expect(panel).toContainText("104 · registration verified again");
+  expect(handoffs).toEqual([...ids, ids[1]]);
+  await expect(checklist).toContainText(ids[1]);
+  await expect(checklist).not.toContainText(ids[0]);
   await panel.getByText("Discard saved plan", { exact: true }).click();
   await expect(panel).toContainText("Saved plan removed");
   expect(await saved()).toBeNull();
