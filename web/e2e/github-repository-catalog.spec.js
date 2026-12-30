@@ -197,6 +197,32 @@ test("mounted repository catalog is authorized, exact, read-only, and reset-safe
     const checklist = panel.getByRole("region", { name: "Repository onboarding checklist" });
     await expect(checklist).toContainText(selected.id);
     await expect(checklist).toContainText(first.id);
+    const retained = await checklist.innerText();
+    const beforeComparison = [...reads];
+    await panel.getByText("Rehearse installation replacement offline", { exact: true }).click();
+    await panel.getByRole("button", { name: "Compare fixture installations" }).click();
+    await expect(panel).toContainText("Gained visibility · 103");
+    await expect(panel).toContainText("Lost visibility · 102");
+    await expect(panel).toContainText("Original 102 · name reused");
+    const receipts = panel.getByRole("button", { name: "Export redacted receipt" });
+    await expect(receipts).toHaveCount(2);
+    const downloaded = page.waitForEvent("download");
+    await receipts.first().click();
+    const chunks = [];
+    for await (const chunk of await (await downloaded).createReadStream()) chunks.push(chunk);
+    const receipt = JSON.parse(Buffer.concat(chunks).toString());
+    expect(receipt.original.firstUnresolved).toBeNull();
+    expect(receipt.candidate.firstUnresolved).toBe("discovery");
+    for (const report of [receipt.original, receipt.candidate]) {
+      expect(Object.keys(report).sort()).toEqual(["checks", "firstUnresolved", "revision", "simulation"]);
+      expect(report.checks.map(check => check.name)).toEqual(["discovery", "registration", "route", "workflow"]);
+      for (const check of report.checks) expect(Object.keys(check).sort()).toEqual(["name", "status", "version"]);
+    }
+    await panel.getByRole("button", { name: "Cancel comparison" }).click();
+    await expect(receipts).toHaveCount(0);
+    expect(await checklist.innerText()).toBe(retained);
+    expect(reads).toEqual(beforeComparison);
+    expect(unexpected).toEqual([]);
     await checklist.getByRole("button", { name: "Remove " + first.name + " from checklist" }).click();
     await expect(checklist).not.toContainText(first.id);
     await add.click();
