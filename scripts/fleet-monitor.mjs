@@ -51,13 +51,16 @@ export function evaluate(data,timing,metrics,config,now){
       const value=h.runner_states?.[key];
       check(scope,key,Number.isSafeInteger(value)&&value>=0?value>=n:null,"warning","Check original operation and signed retirement");
     }
-    const values=readings(metrics.get(h.id),now);
-    check(scope,"OS feed",!values.length,"warning","Check signed server observations");
+    const sample=metrics.get(h.id);
+    const values=Number.isSafeInteger(sample?.observed_unix_ms)&&now-sample.observed_unix_ms<=config.staleSeconds*1000?
+      readings(sample,now):[];
+    check(scope,"OS feed",!values.some(Number.isFinite),"warning","Check signed server observations");
     for(const [i,key] of ["CPU","memory","root disk"].entries())check(scope,key,Number.isFinite(values[i])?values[i]>=config.pressure:null,"warning","Compare measured pressure with reservations");
     const disks=runnerDiskHealthRows(h.runner_disk_health,now);
-    check(scope,"storage feed",!disks.length||disks.some(d=>d.state==="stale"),"warning","Verify runner storage monitor");
+    const currentDisk=d=>d.state==="current"&&now-d.observed<=config.staleSeconds*1000;
+    check(scope,"storage feed",!disks.length||disks.some(d=>!currentDisk(d)),"warning","Verify runner storage monitor");
     for(const d of disks)for(const unit of ["Bytes","Inodes"]){
-      const low=d.state==="current"?d["available"+unit]*100n<=d["total"+unit]*BigInt(100-config.pressure):null;
+      const low=currentDisk(d)?d["available"+unit]*100n<=d["total"+unit]*BigInt(100-config.pressure):null;
       check(scope+"/"+d.pool,unit,low,"critical","Inspect filesystem floor and retained originals. Do not reclaim automatically");
     }
   }
