@@ -9,6 +9,7 @@ import (
 // ForecastLedger is detached reporting input. No simulated completion or
 // estimated preparation is written back to the source ledger.
 type ForecastLedger struct {
+	InventoryEpoch int64
 	Head           int64
 	At             time.Time
 	Config         Config
@@ -57,7 +58,7 @@ func (s *SQLiteStore) forecastLedgerTx(ctx context.Context, tx *sql.Tx, v *Forec
 		return err
 	}
 	v.Concurrent = act.Spec.ConcurrentDirPools
-	if v.Config, v.Ready, _, _, err = sqliteMetadata(tx); err != nil {
+	if v.Config, v.Ready, v.InventoryEpoch, _, err = sqliteMetadata(tx); err != nil {
 		return err
 	}
 	hold, err := guardedInventoryHold(tx)

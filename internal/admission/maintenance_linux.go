@@ -39,12 +39,17 @@ func (m MaintenanceRecord) active() bool {
 }
 
 type MaintenanceRoute struct {
+	Profile   string   `json:"profile"`
 	Pool      string   `json:"pool"`
 	Repo      string   `json:"repository"`
 	Workflow  string   `json:"workflow"`
 	Remaining []string `json:"remaining"`
 }
 type MaintenanceView struct {
+	Inventory  int64               `json:"inventory_epoch"`
+	FleetReady bool                `json:"fleet_ready"`
+	Blocked    *MaintenanceCommand `json:"blocked,omitempty"`
+	AuditHead  int64               `json:"audit_head"`
 	Generation uint64              `json:"generation"`
 	Modes      map[string]string   `json:"modes"`
 	Current    MaintenanceRecord   `json:"current"`
@@ -86,7 +91,7 @@ func latestMaintenance(tx *sql.Tx) (MaintenanceRecord, error) {
 }
 
 func maintenancePreview(v ForecastLedger, routes TeamRoutes, c MaintenanceCommand, previous string) (MaintenanceView, error) {
-	out := MaintenanceView{Generation: c.Generation, Modes: map[string]string{}}
+	out := MaintenanceView{Inventory: v.InventoryEpoch, FleetReady: v.Ready, AuditHead: v.Head, Generation: c.Generation, Modes: map[string]string{}}
 	for id, h := range v.Config.Hosts {
 		out.Modes[id] = h.Mode
 	}
@@ -110,7 +115,7 @@ func maintenancePreview(v ForecastLedger, routes TeamRoutes, c MaintenanceComman
 			workflows = []string{"unverified"}
 		}
 		for _, wf := range workflows {
-			row := MaintenanceRoute{Pool: r.PoolID, Repo: r.RepositoryID, Workflow: wf}
+			row := MaintenanceRoute{Profile: r.SizeProfile, Pool: r.PoolID, Repo: r.RepositoryID, Workflow: wf}
 			for _, alt := range v.Scopes.Scopes {
 				if !slices.Contains(c.Hosts, alt.Host) && alt.RepositoryID == r.RepositoryID && alt.SizeProfile == r.SizeProfile && slices.Contains(routes[alt.PoolID], wf) && v.ForecastConstraint(alt, v.Charges) == "" {
 					row.Remaining = append(row.Remaining, alt.Host+"/"+alt.PoolID)
@@ -134,10 +139,19 @@ func maintenancePreview(v ForecastLedger, routes TeamRoutes, c MaintenanceComman
 				return out, ErrDenied
 			}
 		}
+		// Return impact rows without a review capability. Direct and team
+		// pauses repeat this decision inside the writer transaction.
+		for _, route := range out.Routes {
+			if route.Workflow == "unverified" || len(route.Remaining) == 0 {
+				c.Operation, c.Review = "", ""
+				out.Blocked = &c
+				return out, nil
+			}
+		}
 		c.Action = "pause"
 		c.Operation = ""
 		c.Review = ""
-		c.Review = fleetHash([]any{"maintenance/v1", previous, c, PolicyRevision(v.Config), v.Scopes, v.Ready, routes, out.Routes, out.Charges})
+		c.Review = fleetHash([]any{"maintenance/v2", v.InventoryEpoch, v.Head, previous, c, PolicyRevision(v.Config), v.Scopes, v.Ready, routes, out.Routes, out.Charges})
 		out.Preview = &c
 	}
 	return out, nil

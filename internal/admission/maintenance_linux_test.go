@@ -31,3 +31,23 @@ func TestMaintenanceInventoryDuringPause(t *testing.T) {
 		t.Fatal("stale inventory accepted")
 	}
 }
+
+func TestMaintenanceWithholdsUnsafePause(t *testing.T) {
+	now := time.Now().UTC()
+	v := ForecastLedger{Config: fixture(now), At: now, Head: 42}
+	for _, host := range []string{"a", "b"} {
+		var row FleetScopeRow
+		row.Host, row.PoolID, row.RepositoryID = host, host, "repo"
+		row.Status, row.SizeProfile = "inventory_unavailable", "large"
+		v.Scopes.Scopes = append(v.Scopes.Scopes, row)
+	}
+	for _, hosts := range [][]string{{"a"}, {"a", "b"}} {
+		for _, action := range []string{"preview", "pause"} {
+			cmd := MaintenanceCommand{Hosts: hosts, Action: action, Start: now, End: now.Add(time.Hour), Review: "stale"}
+			out, err := maintenancePreview(v, TeamRoutes{"a": {"build"}, "b": {"build"}}, cmd, "")
+			if err != nil || out.Preview != nil || out.Blocked == nil || out.Blocked.Review != "" || len(out.Routes) != len(hosts) || out.AuditHead != 42 {
+				t.Fatal(out, err)
+			}
+		}
+	}
+}

@@ -11,3 +11,10 @@ Opt in with fleet dashboard `maintenance: true`, the guarded inventory reconcile
 ## Idle registration limitation
 
 The controller has no supported conditional idle deregistration authority. A paused host can still accept assignments through registered runners. Wait for the stock lifecycle to remove the registration after independently fenced retirement. An idle runner that never receives a job may block indefinitely. Never force-delete it or infer clearance from a missing list row, a timeout or a restart. See [job-safe retirement](job-safe-retirement.md).
+
+A preview with an unverified workflow or no independently fitting alternate
+for any selected repository, workflow and size shows impact without issuing
+a pause review. This also applies to team maintenance requests. A new inventory
+epoch or audit event invalidates a prior review even if free slots look
+unchanged. Review again before pausing. Fleet readiness remains independent
+of local revalidation and return. These checks do not deregister idle runners.

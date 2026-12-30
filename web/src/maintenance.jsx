@@ -23,16 +23,17 @@ function Schedule({modes,run}){
 
 function Plan({v,run}){
  const [discarded,discard]=React.useState(null);
- const m=v.current,p=v.preview===discarded?null:v.preview,steps=actions[m.state],selection=p||(steps&&m);
+ const m=v.current,p=v.preview===discarded?null:v.preview,steps=actions[m.state],selection=p||v.blocked||(steps&&m);
  return <>
   {!steps&&<fieldset disabled={!!p}><Schedule modes={v.modes} run={run}/></fieldset>}
   {p&&<button onClick={()=>discard(p)}>Edit hosts or window</button>}
   {selection&&<>
-   <h2>{selection.hosts.join(", ")} · {p?"Preview":m.state}</h2>
+   <h2>{selection.hosts.join(", ")} · {v.blocked?"Blocked":p?"Preview":m.state}</h2>
    <p>{selection.start} to {selection.end}</p>
-   <p>Each remaining route fits independently at this snapshot. Shared capacity can change.</p>
-   <table><thead><tr><th>Repository / pool</th><th>Workflow</th><th>Remaining host / pool</th></tr></thead>
-    <tbody>{v.routes?.map(r=><tr key={r.pool+r.workflow}><td>{r.repository} / {r.pool}</td><td>{r.workflow}</td><td>{r.remaining?.join(", ")||"None verified"}</td></tr>)}</tbody>
+   {v.blocked&&<p role="alert">Pause blocked. Every affected workflow and size needs a verified alternative outside the selection. Review the rows below and change the selection.</p>}
+   <p>Inventory epoch {v.inventory_epoch} · ledger revision {v.audit_head}. Each remaining route fits independently at this snapshot. Shared capacity can change.</p>
+   <table><thead><tr><th>Repository / pool</th><th>Workflow / size</th><th>Remaining host / pool</th></tr></thead>
+    <tbody>{v.routes?.map(r=><tr key={r.pool+r.workflow}><td>{r.repository} / {r.pool}</td><td>{r.workflow} / {r.profile}</td><td>{r.remaining?.join(", ")||"None verified"}</td></tr>)}</tbody>
    </table>
    <h3>Selected and competing charges</h3>
    {v.charges?.map(c=><p key={c.kind+c.id}>{selection.hosts.includes(c.host)?"Selected":"Competing"} · {c.host} · {c.pool} · {c.kind} · {c.stage||c.state} · {c.evidence}</p>)||"No current charges"}
@@ -44,6 +45,7 @@ function Plan({v,run}){
     {steps.map(action=><button key={action} onClick={()=>run({action,review:m.operation})}>{names[action]}</button>)}
    </>}
   </>}
+  {v.fleet_ready===false&&<p role="status">Fleet admission remains held. Local verification cannot lift a grant pause or resolve incomplete fleet inventory. Review fleet readiness separately.</p>}
   <h2>Recent changes</h2>
   {v.history?.map(r=><details key={r.operation}><summary>{r.at} · {r.hosts.join(", ")} · {r.action} → {r.state}</summary><p>{r.blocker}</p><code>{r.operation}</code></details>)}
  </>
