@@ -13,6 +13,7 @@ import (
 )
 
 func main() {
+	lifecycle := flag.Bool("lifecycle-study", false, "compare reordered synthetic runner evidence across a disposable ledger restart")
 	cpu := flag.Bool("cpu-study", false, "read a synthetic CPU allowance and load segments from stdin and model a placement across a disposable ledger restart")
 	study := flag.Bool("queue-study", false, "read offline scheduling scenarios from stdin and compare queue ranks before and after reopening a disposable ledger")
 	bursts := flag.Int("turnover-bursts", 0, "write an offline one-slot turnover CSV for 1 to 100 bursts of ten synthetic jobs")
@@ -25,6 +26,13 @@ func main() {
 	pool := flag.String("pool", "example/app", "synthetic pool")
 	host := flag.String("host", "host-a", "synthetic host")
 	flag.Parse()
+	if *lifecycle {
+		if flag.NArg() != 0 || flag.NFlag() != 1 || lifecycleStudy(os.Stdout) != nil {
+			fmt.Fprintln(os.Stderr, "Use --lifecycle-study alone. Synthetic lifecycle report incomplete.")
+			os.Exit(1)
+		}
+		return
+	}
 	if *cpu {
 		if flag.NArg() != 0 || flag.NFlag() != 1 {
 			fmt.Fprintln(os.Stderr, "Use --cpu-study alone.")
