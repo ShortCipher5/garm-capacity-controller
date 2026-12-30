@@ -46,6 +46,12 @@ func verifyCommissionRecord(dir *os.File, claim InitialHostCommission, original 
 	if err != nil {
 		return false, ErrHeld
 	}
+	return verifyApprovedCommission(dir, claim, original, approved)
+}
+
+// approved is the independent platform floor read by verifyCommissionRecord.
+// The journal and claim cannot supply or replace that floor.
+func verifyApprovedCommission(dir *os.File, claim InitialHostCommission, original []byte, approved string) (bool, error) {
 	raw, err := readRecord(dir, renewalSeal)
 	if approved == "" && errors.Is(err, errRecordAbsent) && bytes.Equal(original, canonical(claim)) {
 		return false, nil
