@@ -51,3 +51,25 @@ func TestMaintenanceWithholdsUnsafePause(t *testing.T) {
 		}
 	}
 }
+
+func TestMaintenanceRequestReviewTracksInventory(t *testing.T) {
+	now := time.Now().UTC()
+	v := ForecastLedger{At: now, Config: fixture(now), InventoryEpoch: 1, Head: 1}
+	var row FleetScopeRow
+	row.Host, row.PoolID, row.RepositoryID = "a", "app", "repo"
+	v.Scopes.Scopes = append(v.Scopes.Scopes, row)
+	in := TeamInputs{Maintenance: true, Routes: TeamRoutes{"app": {"build"}}}
+	r := RequestCase{Kind: "maintenance", Scope: "host/a", Start: now.Unix(), Until: now.Add(time.Hour).Unix()}
+	first := caseImpact(r, v, in, MaintenanceRecord{})
+	if first.Reason == "" {
+		t.Fatal("team approval offered with no alternative")
+	}
+	v.Head++
+	if caseImpact(r, v, in, MaintenanceRecord{}).Digest != first.Digest {
+		t.Fatal("approval journal entry invalidated its own evidence")
+	}
+	v.InventoryEpoch++
+	if caseImpact(r, v, in, MaintenanceRecord{}).Digest == first.Digest {
+		t.Fatal("new inventory reused prior team impact")
+	}
+}
