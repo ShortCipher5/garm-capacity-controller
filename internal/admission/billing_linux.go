@@ -426,6 +426,9 @@ type PriceNote struct {
 	At                   time.Time
 }
 type CostReport struct {
+	Residency            []Residency
+	ResidencyUnavailable bool
+
 	Version                                int       `json:"version"`
 	At                                     time.Time `json:"observed_at"`
 	Until                                  time.Time `json:"valid_until"`
@@ -525,6 +528,13 @@ func costReport(tx *sql.Tx, vs []BudgetVersion, now, period time.Time, scope str
 	rows, e := readCosts(tx, from, until+1, false)
 	if e != nil {
 		return out, e
+	}
+	if !gate {
+		owners, err := originalUsageByCharge(tx, rows)
+		if err == nil {
+			out.Residency, err = residencyByPeriod(rows, owners, scope, out.Start, out.Through)
+		}
+		out.ResidencyUnavailable = err != nil
 	}
 	var hasJobs bool
 	if !gate && tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='guarded_dir_job_events')").Scan(&hasJobs) != nil {
@@ -760,7 +770,7 @@ func (s *SQLiteStore) Chargeback(ctx context.Context, scope, month string) (Cost
 	if e != nil {
 		return report, e
 	}
-	report.Revision = fleetHash([]any{report.Lines, report.History, report.Budgets, report.SuccessfulRuns})
+	report.Revision = fleetHash([]any{report.Lines, report.History, report.Budgets, report.SuccessfulRuns, report.Residency, report.ResidencyUnavailable})
 	var b strings.Builder
 	w := csv.NewWriter(&b)
 	write := func(values ...string) {
