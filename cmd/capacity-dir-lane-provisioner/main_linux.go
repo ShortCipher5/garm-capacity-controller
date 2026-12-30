@@ -25,10 +25,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/brokerinput"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/lanebirth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/laneprovision"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
@@ -338,6 +340,17 @@ func run(ctx context.Context, cfg configuration, checkOnly bool) error {
 }
 
 func main() {
+	if len(os.Args) == 4 && os.Args[1] == "check-renewal-github" {
+		raw, e := securefiles.Read(os.Args[2], admission.PostTerminalProofMaxBytes)
+		var plan admission.DIRRenewalPlan
+		if e != nil || gatewayrpc.DecodePrivateEvidence(bytes.NewReader(raw), &plan, admission.PostTerminalProofMaxBytes) != nil || !plan.VerifyGitHubTransportInstalled(os.Args[3], time.Now().UTC()) {
+			fmt.Fprintln(os.Stderr, "reviewed GitHub transport public installation mismatch")
+			os.Exit(2)
+		}
+		fmt.Println("Reviewed GitHub transport public installation matches", plan.Digest())
+		return
+	}
+
 	if len(os.Args) != 3 || os.Args[1] != "run" && os.Args[1] != "check" {
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)

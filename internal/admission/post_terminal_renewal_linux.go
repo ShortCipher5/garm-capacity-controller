@@ -166,16 +166,17 @@ func (p DIRRenewalPlan) validPostTerminalRoleRoster() bool {
 // installation package; the independent reviewer verifies the complete
 // configured inventory on each relevant host before signing.
 type PostTerminalRoleSource struct {
-	Role            string `json:"role"`
-	Kind            string `json:"kind"`
-	Source          string `json:"source"`
-	SnapshotAlias   string `json:"snapshot_alias"`
-	ConfigField     string `json:"config_field"`
-	ConfigBaseDir   string `json:"config_base_dir,omitempty"`
-	ConfigSHA256    string `json:"config_sha256"`
-	CertificatePath string `json:"certificate_path"`
-	PreviousDER     string `json:"previous_der_sha256"`
-	Reference       string `json:"reference,omitempty"`
+	Role                 string `json:"role"`
+	Kind                 string `json:"kind"`
+	Source               string `json:"source"`
+	SnapshotAlias        string `json:"snapshot_alias"`
+	ConfigField          string `json:"config_field"`
+	ConfigBaseDir        string `json:"config_base_dir,omitempty"`
+	ConfigSHA256         string `json:"config_sha256"`
+	CertificatePath      string `json:"certificate_path"`
+	PreviousDER          string `json:"previous_der_sha256"`
+	PreviousBundleSHA256 string `json:"previous_bundle_sha256,omitempty"`
+	Reference            string `json:"reference,omitempty"`
 }
 
 func (r PostTerminalRoleSource) key() string {
@@ -196,7 +197,7 @@ func validRoleSourceField(s string) bool {
 	return true
 }
 func (p DIRRenewalPlan) validPostTerminalRoleSources() bool {
-	wantedCoverage := 2 * len(p.Pins)
+	wantedCoverage := 2*len(p.Pins) + 2*len(p.PostTerminalGitHubTransport)
 	public := p.PostTerminalPublicWebhookChain
 	if public != nil {
 		wantedCoverage-- // System public trust is independently reviewed, not a fabricated service issuer config field.
@@ -214,8 +215,17 @@ func (p DIRRenewalPlan) validPostTerminalRoleSources() bool {
 	for _, ref := range p.PostTerminalRoleSources {
 		pin, ok := pins[ref.Role]
 		key := ref.key()
-		if !ok || key <= previous || !bindingName(ref.Source) || !bindingName(ref.SnapshotAlias) || !validRoleSourceField(ref.ConfigField) || ref.ConfigBaseDir != "" && (!filepath.IsAbs(ref.ConfigBaseDir) || filepath.Clean(ref.ConfigBaseDir) != ref.ConfigBaseDir) || !nonZeroDigest(ref.ConfigSHA256) || !filepath.IsAbs(ref.CertificatePath) ||
+		special := !ok && p.githubTransportSourceMatches(ref)
+		if (!ok && !special) || key <= previous || !bindingName(ref.Source) || !bindingName(ref.SnapshotAlias) || !validRoleSourceField(ref.ConfigField) || ref.ConfigBaseDir != "" && (!filepath.IsAbs(ref.ConfigBaseDir) || filepath.Clean(ref.ConfigBaseDir) != ref.ConfigBaseDir) || !nonZeroDigest(ref.ConfigSHA256) || !filepath.IsAbs(ref.CertificatePath) ||
 			filepath.Clean(ref.CertificatePath) != ref.CertificatePath || len(ref.CertificatePath) >= 4096 || strings.ContainsRune(ref.CertificatePath, 0) {
+			return false
+		}
+		if special {
+			coverage[ref.Role+"\x00"+ref.Kind] = true
+			previous = key
+			continue
+		}
+		if ref.PreviousBundleSHA256 != "" {
 			return false
 		}
 		if ref.Reference != "" {
@@ -262,12 +272,12 @@ func PostTerminalRenewalSigningBytes(w DIRRenewalWitness) []byte {
 
 func (w DIRRenewalWitness) validPostTerminalSignature(p DIRRenewalPlan) bool {
 	if p.PostTerminal == nil {
-		return w.PostTerminalSignature == "" && p.PostTerminalPriorSHA256 == "" && p.PostTerminalEpoch == 0 && p.PostTerminalNonceSHA256 == "" && p.PostTerminalValidThrough == nil && len(p.PostTerminalExpiredRoles) == 0 && p.PostTerminalManagedEvidenceSHA256 == "" && p.PostTerminalFencePublicKey == "" && len(p.PostTerminalRoleRoster) == 0 && len(p.PostTerminalRoleSources) == 0 && p.PostTerminalHeldGateway == nil && len(p.PostTerminalTrustPins) == 0 && p.PostTerminalPublicWebhookChain == nil
+		return w.PostTerminalSignature == "" && p.PostTerminalPriorSHA256 == "" && p.PostTerminalEpoch == 0 && p.PostTerminalNonceSHA256 == "" && p.PostTerminalValidThrough == nil && len(p.PostTerminalExpiredRoles) == 0 && p.PostTerminalManagedEvidenceSHA256 == "" && p.PostTerminalFencePublicKey == "" && len(p.PostTerminalRoleRoster) == 0 && len(p.PostTerminalRoleSources) == 0 && p.PostTerminalHeldGateway == nil && len(p.PostTerminalTrustPins) == 0 && p.PostTerminalPublicWebhookChain == nil && len(p.PostTerminalGitHubTransport) == 0
 	}
 	old := p.PostTerminal
 	if !old.completedOriginalRelease() || p.Reboot != nil || w.Post != nil || w.Plan != p.Digest() ||
 		!nonZeroDigest(p.PostTerminalPriorSHA256) || p.PostTerminalEpoch <= 0 || !nonZeroDigest(p.PostTerminalNonceSHA256) || !nonZeroDigest(p.PostTerminalManagedEvidenceSHA256) || p.PostTerminalValidThrough == nil || !slices.Contains(p.PostTerminalExpiredRoles, "writer") || !slices.Contains(p.PostTerminalExpiredRoles, "operator") ||
-		!p.validPostTerminalRoleRoster() || !p.validHeldGateway(time.Unix(w.Observed, 0)) || !p.validPublicWebhookChain(time.Unix(w.Observed, 0)) || !p.validPostTerminalTrustPins(time.Unix(w.Observed, 0)) || p.LastAudit != old.AuditSequence || p.Authority.Generation != 1 || p.NextGeneration != 2 || !p.Authority.GrantsPaused ||
+		!p.validPostTerminalRoleRoster() || !p.validHeldGateway(time.Unix(w.Observed, 0)) || !p.validPublicWebhookChain(time.Unix(w.Observed, 0)) || !p.validGitHubTransport(time.Unix(w.Observed, 0)) || !p.validPostTerminalTrustPins(time.Unix(w.Observed, 0)) || p.LastAudit != old.AuditSequence || p.Authority.Generation != 1 || p.NextGeneration != 2 || !p.Authority.GrantsPaused ||
 		p.Authority.Status != "active" || p.Authority.AuthorityID != old.AuthorityID || p.Authority.LastOperationSeq != old.PauseOperationSequence ||
 		p.Original.PayloadHash != old.ActivationSHA256 || p.Original.RecordSequence <= 0 || p.Original.RecordSequence >= old.PauseOperationSequence || p.Original.Spec.LineageID != old.LineageID ||
 		p.Original.Spec.WriterAuthorityID != old.AuthorityID || p.Original.Spec.ControllerID != old.ControllerID ||
@@ -314,7 +324,7 @@ func (r DIRRenewalReceipt) ValidPostTerminalTransition() bool {
 		!r.Applied.After(p.PostTerminal.GatewaySuccessorExclusionRelease.ReleasedAt) {
 		return false
 	}
-	if !p.PostTerminalValidThrough.After(r.Applied.Add(24*time.Hour)) || !p.validPublicWebhookChain(r.Applied) {
+	if !p.PostTerminalValidThrough.After(r.Applied.Add(24*time.Hour)) || !p.validPublicWebhookChain(r.Applied) || !p.validGitHubTransport(r.Applied) {
 		return false
 	}
 	fenceSig, e := hex.DecodeString(w.Signature)

@@ -24,17 +24,18 @@ import (
 )
 
 type renewalConfig struct {
-	Reboot                            *admission.RebootInput              `json:"reboot,omitempty"`
-	PostTerminal                      *admission.ProspectivePilotProof    `json:"post_terminal,omitempty"`
-	PostTerminalValidThrough          *time.Time                          `json:"post_terminal_valid_through,omitempty"`
-	PostTerminalManagedEvidenceSHA256 string                              `json:"post_terminal_managed_evidence_sha256,omitempty"`
-	PostTerminalRoleRoster            map[string]string                   `json:"post_terminal_role_roster,omitempty"`
-	PostTerminalRoleSources           []admission.PostTerminalRoleSource  `json:"post_terminal_role_sources,omitempty"`
-	PostTerminalHeldGateway           *heldGatewayConfig                  `json:"post_terminal_held_gateway,omitempty"`
-	PostTerminalTrustAnchors          []admission.PostTerminalTrustAnchor `json:"post_terminal_trust_anchors,omitempty"`
-	PostTerminalPublicWebhook         *admission.PublicWebhookChainInput  `json:"post_terminal_public_webhook,omitempty"`
-	Certificates                      []admission.RenewalCertificate      `json:"certificates"`
-	Recipe                            dormantBirthGroupConfig             `json:"recipe"`
+	Reboot                            *admission.RebootInput                       `json:"reboot,omitempty"`
+	PostTerminal                      *admission.ProspectivePilotProof             `json:"post_terminal,omitempty"`
+	PostTerminalValidThrough          *time.Time                                   `json:"post_terminal_valid_through,omitempty"`
+	PostTerminalManagedEvidenceSHA256 string                                       `json:"post_terminal_managed_evidence_sha256,omitempty"`
+	PostTerminalRoleRoster            map[string]string                            `json:"post_terminal_role_roster,omitempty"`
+	PostTerminalRoleSources           []admission.PostTerminalRoleSource           `json:"post_terminal_role_sources,omitempty"`
+	PostTerminalHeldGateway           *heldGatewayConfig                           `json:"post_terminal_held_gateway,omitempty"`
+	PostTerminalTrustAnchors          []admission.PostTerminalTrustAnchor          `json:"post_terminal_trust_anchors,omitempty"`
+	PostTerminalGitHubTransport       []admission.PostTerminalGitHubTransportInput `json:"post_terminal_github_transport,omitempty"`
+	PostTerminalPublicWebhook         *admission.PublicWebhookChainInput           `json:"post_terminal_public_webhook,omitempty"`
+	Certificates                      []admission.RenewalCertificate               `json:"certificates"`
+	Recipe                            dormantBirthGroupConfig                      `json:"recipe"`
 	// Exact private snapshots returned by each independently managed role.
 	Files map[string]roleFiles `json:"installed_files"`
 }
@@ -61,7 +62,7 @@ func renewalHash(v any) string {
 }
 
 func (c renewalConfig) request() (admission.DIRRenewalRequest, error) {
-	req := admission.DIRRenewalRequest{Reboot: c.Reboot, PostTerminal: c.PostTerminal, PostTerminalValidThrough: c.PostTerminalValidThrough, PostTerminalManagedEvidenceSHA256: c.PostTerminalManagedEvidenceSHA256, PostTerminalRoleRoster: c.PostTerminalRoleRoster, PostTerminalRoleSources: c.PostTerminalRoleSources, PostTerminalTrustAnchors: c.PostTerminalTrustAnchors, PostTerminalPublicWebhook: c.PostTerminalPublicWebhook, Certificates: c.Certificates, RecipeSHA: renewalHash(c.Recipe)}
+	req := admission.DIRRenewalRequest{Reboot: c.Reboot, PostTerminal: c.PostTerminal, PostTerminalValidThrough: c.PostTerminalValidThrough, PostTerminalManagedEvidenceSHA256: c.PostTerminalManagedEvidenceSHA256, PostTerminalRoleRoster: c.PostTerminalRoleRoster, PostTerminalRoleSources: c.PostTerminalRoleSources, PostTerminalTrustAnchors: c.PostTerminalTrustAnchors, PostTerminalPublicWebhook: c.PostTerminalPublicWebhook, PostTerminalGitHubTransport: c.PostTerminalGitHubTransport, Certificates: c.Certificates, RecipeSHA: renewalHash(c.Recipe)}
 	if c.PostTerminalHeldGateway != nil {
 		if c.PostTerminal == nil || !c.verifyHeldGatewayPackage() {
 			return req, admission.ErrRenewal
@@ -97,12 +98,40 @@ func (c renewalConfig) request() (admission.DIRRenewalRequest, error) {
 			return req, admission.ErrRenewal
 		}
 	}
+	if len(c.PostTerminalGitHubTransport) != 0 {
+		if c.PostTerminal == nil || len(c.PostTerminalGitHubTransport) != 2 {
+			return req, admission.ErrRenewal
+		}
+		for _, t := range c.PostTerminalGitHubTransport {
+			pair, ok := c.Files[t.SnapshotAlias]
+			if !ok || pair.Previous != t.PreviousConfig || pair.Installed != t.InstalledConfig {
+				return req, admission.ErrRenewal
+			}
+		}
+	}
 	hashes := map[string][2]string{}
 	for name, file := range c.Files {
 		previous, e := securefiles.Read(file.Previous, 1<<20)
 		raw, err := securefiles.Read(file.Installed, 1<<20)
 		if e != nil || err != nil || name == "" || len(raw) == 0 || !json.Valid(raw) {
 			return req, admission.ErrRenewal
+		}
+		if c.PostTerminal != nil {
+			doc, e := roleDocument(previous, nil)
+			if e != nil {
+				return req, admission.ErrRenewal
+			}
+			if leaf, ok := sourceValue(doc, "/demand_garm/github/tls/certificate"); ok && leaf == "/etc/garm-dir-lane/github-client.pem" {
+				found := false
+				for _, t := range c.PostTerminalGitHubTransport {
+					if t.PreviousConfig == file.Previous && t.InstalledConfig == file.Installed {
+						found = true
+					}
+				}
+				if !found {
+					return req, admission.ErrRenewal
+				}
+			}
 		}
 		hashes[name] = [2]string{fmt.Sprintf("%x", sha256.Sum256(previous)), fmt.Sprintf("%x", sha256.Sum256(raw))}
 	}
