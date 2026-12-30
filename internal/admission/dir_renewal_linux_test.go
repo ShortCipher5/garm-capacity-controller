@@ -106,8 +106,8 @@ func (f *pairedRenewalFixture) issue(t *testing.T, scopes []Tier1BirthScope) {
 	}
 }
 
-// Keep the enrolled commissioner and inventory server keys. Only the
-// replacement clients are trusted by these separate, disposable listeners.
+// Keep the enrolled commissioner and inventory server keys. Only
+// the current client pin is accepted by each disposable handler.
 func (f *pairedRenewalFixture) lane(t *testing.T, b Tier1BirthScope, native tls.Certificate, comm, observer, inventory, reader *tls.Config, initial http.Handler) DormantBirthLaneEvidence {
 	t.Helper()
 	sc := b.Scope
@@ -450,33 +450,39 @@ func TestPairedRebootRenewal(t *testing.T) {
 	if err != nil || barrier.Epoch != first.Epoch+1 || barrier.Challenge == first.Challenge {
 		t.Fatal("barrier not advanced", err)
 	}
-	// Witness times have second precision and must strictly follow the barrier.
-	time.Sleep(time.Until(barrier.Began.Truncate(time.Second).Add(time.Second)))
-	witness := func(x RebootChallenge) DIRRenewalWitness {
+	apply := func(observed, signed RebootChallenge) error {
+		t.Helper()
+		// Witness times have second precision and must follow the barrier.
+		time.Sleep(time.Until(observed.Began.Truncate(time.Second).Add(time.Second)))
 		w := permit
 		w.Observed = time.Now().Unix()
-		w.Post = rebootFixtureEvidence(plan, x)
-		w.Queue = fleetHash("queue/" + x.Challenge)
-		return signRenewalFixture(t, key, w)
+		w.Post = rebootFixtureEvidence(plan, signed)
+		w.Queue = fleetHash("queue/" + signed.Challenge)
+		w = signRenewalFixture(t, key, w)
+		if err := records.authorize(plan, w); err != nil {
+			t.Fatal(err)
+		}
+		stock, err := stockidentity.ObserveEmptyManagedInventory(ctx, f.stock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var lanes []DormantBirthLaneEvidence
+		for _, observe := range f.observe {
+			lane := observe()
+			lane.Pool = stock.Pool(lane.Commission.Scope().PoolID)
+			lanes = append(lanes, lane)
+		}
+		return records.apply(db, ctx, f.request, w, lanes, stock)
 	}
-	current := witness(barrier)
-	if err := records.authorize(plan, current); err != nil {
-		t.Fatal(err)
-	}
-	stock, err := stockidentity.ObserveEmptyManagedInventory(ctx, f.stock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var lanes []DormantBirthLaneEvidence
-	for _, observe := range f.observe {
-		lane := observe()
-		lane.Pool = stock.Pool(lane.Commission.Scope().PoolID)
-		lanes = append(lanes, lane)
-	}
-	if err := records.apply(db, ctx, f.request, witness(first), lanes, stock); err == nil {
+	if err := apply(barrier, first); err == nil {
 		t.Fatal("superseded challenge accepted")
 	}
-	if err := records.apply(db, ctx, f.request, current, lanes, stock); err != nil {
+	retry, err := records.beginReboot(db, ctx, f.request)
+	if err != nil || retry.Epoch != barrier.Epoch+1 || retry.Challenge == barrier.Challenge {
+		t.Fatal("retry reused an earlier challenge", err)
+	}
+	barrier = retry
+	if err := apply(barrier, barrier); err != nil {
 		t.Fatal(err)
 	}
 	receipt, err := records.read(db, ctx)
