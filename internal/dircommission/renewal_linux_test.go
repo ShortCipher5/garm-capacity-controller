@@ -52,6 +52,7 @@ func TestHostRenewalScopeAndGeneration(t *testing.T) {
 		"future":  func(x *HostCommissionRenewal) { x.Generation = 3 },
 		"lineage": func(x *HostCommissionRenewal) { x.Lineage = "" },
 		"plan":    func(x *HostCommissionRenewal) { x.PlanSHA256 = "" },
+
 		"boot": func(x *HostCommissionRenewal) {
 			x.Next.BootID = "malformed"
 			x.Previous.BootID = x.Next.BootID
@@ -63,6 +64,7 @@ func TestHostRenewalScopeAndGeneration(t *testing.T) {
 		"pool":       func(x *HostCommissionRenewal) { x.Next.Scope.PoolID = x.Previous.Scope.RepositoryID },
 		"policy":     func(x *HostCommissionRenewal) { x.Next.Scope.PolicyDigest = x.Previous.Scope.DomainID },
 		"native":     func(x *HostCommissionRenewal) { x.Next.Scope.NativeServerKey = x.Previous.Scope.DomainID },
+
 		"server keys": func(x *HostCommissionRenewal) {
 			x.Next.ServerSPKI = x.Next.Scope.NativeServerKey
 			x.Previous.ServerSPKI = x.Next.ServerSPKI
