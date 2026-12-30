@@ -333,3 +333,62 @@ and old authority-catalog readers fail closed, not silently downgrade.
    proceed only then, using fresh status/route evidence as above.
    Pool enablement, grant resume, workload dispatch and production remain
    separately authorized.
+
+### Observation-only recovery of an already-started successor
+
+The one-shot stop/start effect is never retried. An actual pinned Docker 26.1.5
+candidate's no-memory-limit `OomKillDisable` can be null again after start,
+even if false was recorded on create. Only the exact signed dormant hash
+may be reconstructed: the retained original and running candidate must both
+have explicit numeric `Memory: 0` and literal `OomKillDisable: null`; the
+projection to false must match the entire signed definition. All other fields
+and exact container lifecycles remain strict. This is not a general null/false
+normalizer or permission to edit daemon state.
+
+If the original intent, stop pending/ack and start pending are intact but
+the running candidate could not receive its start acknowledgement, keep the
+original writer exclusion held. Never manually add an acknowledgement, repeat
+a Docker command, renew the original effect authorization, or change the
+original signed files. Never attempt recovery if retained stock and ingress
+have restarted or changed. An expired-but-unreleased writer exclusion is
+still held; the original signed effect review is checked at its historical
+issuance time exclusively for this readback.
+
+1. On the original E supervisor, run
+   `capacity-managed-garm inspect-gateway-successor-recovery ORIGINAL_PLAN_JSON`
+   using the exact originally signed plan (including original candidate and
+   executable digest). No stock or Docker mutation is performed. The report
+   validates the exact pending journal, historical signed review, actual
+   old exit and candidate start timestamps within the original authorized
+   window, retained stock/ingress process and namespace identities, stock
+   configuration/DB/URL identity, candidate executable and committed
+   definitions, journal custody, unchanged stock-only firewall, and empty
+   disabled pools/history. It does not reuse the revoked old relay.
+2. Independently obtain a fresh authenticated writer observation and original
+   WAL proof of the **same unreleased lock** and exact audit head. On the
+   offline reviewer workstation independently review the actual evidence,
+   then invoke `signroutes gateway-successor-recovery KEY REPORT_JSON` with
+   that fresh native proof in private `writer.json`. This produces distinct
+   `native-gateway-successor-recovery-{review.json,review.sig,writer.json}`.
+   Preserve every original review and journal file byte-for-byte.
+3. With explicit owner authorization, install these three new private
+   files in the original E admin secret directory. Run
+   `capacity-managed-garm recover-gateway-successor ORIGINAL_PLAN_JSON`.
+   The supervisor remeasures the exact same held physical state twice under
+   its exclusive provider/journal locks and checks the fresh recovery review.
+   It creates only `native-gateway-successor-recovery-complete.json`, a
+   distinct terminal observation receipt; no `1-ack.json` is fabricated.
+   An existing original completion or start ack conflicts and is refused.
+4. Independently inspect the native terminal receipt with the existing
+   `inspect-gateway-successor-terminal` command and original plan. The
+   offline `gateway-successor-release` signer validates the distinct
+   recovery receipt, original and fresh signatures, exact lock and
+   historical timeline; only after HeldUntil may the original operator
+   perform the existing signed writer release (outcome completed).
+   The original grant pause remains in force. No pool activation or
+   job dispatch is implied. Remaining continuation must bind the new
+   receipt hash and the new independently qualified relay generation.
+
+If a required observation, signed proof or pending marker differs, HOLD.
+This procedure is not recovery from a lost peer, unknown start, or changed
+host; those cases need separate independent qualification.
