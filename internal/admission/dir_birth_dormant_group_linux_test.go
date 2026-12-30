@@ -258,7 +258,9 @@ func dormantBirthWriter(t *testing.T, setup *pairedRenewalFixture) (*SQLiteStore
 		if setup != nil {
 			request.Authority.ClientFingerprint = setup.previous["provider/"+b.Scope.PoolID]
 			setup.stock = last
-			setup.lane(t, *b, cert, comm.TLS, cc, isrv.TLS, ic)
+			lane := setup.lane(t, *b, cert, comm.TLS, cc, isrv.TLS, ic, ih)
+			lane.Commission = seal
+			evidence[i] = lane
 		}
 		receipt, err := store.PrepareDirBirthScope(ctx, seal, pool, request, policy, b.Scope.BirthClientLeaf)
 		if err != nil {

@@ -21,6 +21,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +31,8 @@ import (
 )
 
 type pairedRenewalFixture struct {
+	boots     map[string]string
+	rotated   atomic.Bool
 	expires   time.Time
 	previous  map[string]string
 	installed map[string]tls.Certificate
@@ -105,10 +108,13 @@ func (f *pairedRenewalFixture) issue(t *testing.T, scopes []Tier1BirthScope) {
 
 // Keep the enrolled commissioner and inventory server keys. Only the
 // replacement clients are trusted by these separate, disposable listeners.
-func (f *pairedRenewalFixture) lane(t *testing.T, b Tier1BirthScope, native tls.Certificate, comm, observer, inventory, reader *tls.Config) {
+func (f *pairedRenewalFixture) lane(t *testing.T, b Tier1BirthScope, native tls.Certificate, comm, observer, inventory, reader *tls.Config, initial http.Handler) DormantBirthLaneEvidence {
 	t.Helper()
 	sc := b.Scope
 	pool := sc.PoolID
+	if boot := f.boots[pool]; boot != "" {
+		b.BootID = boot
+	}
 	leaf := func(role string) string { return evidenceDigest(f.installed[role+"/"+pool].Leaf.Raw) }
 	sc.OwnerClientLeaf, sc.OwnerServerLeaf, sc.BirthClientLeaf = leaf("owner-client"), leaf("owner-server"), leaf("birth")
 	serve := func(role string, server, client *tls.Config, handler http.Handler) (string, *tls.Config) {
@@ -119,7 +125,7 @@ func (f *pairedRenewalFixture) lane(t *testing.T, b Tier1BirthScope, native tls.
 		}
 		s := httptest.NewUnstartedServer(handler)
 		s.TLS = server.Clone()
-		s.TLS.ClientCAs = x509.NewCertPool()
+		s.TLS.ClientCAs = server.ClientCAs.Clone()
 		s.TLS.ClientCAs.AddCert(ca)
 		s.StartTLS()
 		t.Cleanup(s.Close)
@@ -140,7 +146,13 @@ func (f *pairedRenewalFixture) lane(t *testing.T, b Tier1BirthScope, native tls.
 	if err != nil {
 		t.Fatal(err)
 	}
-	endpoint, ic := serve("reader", inventory, reader, ih)
+	endpoint, ic := serve("reader", inventory, reader, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !f.rotated.Load() {
+			initial.ServeHTTP(w, r)
+			return
+		}
+		ih.ServeHTTP(w, r)
+	}))
 	server, err := x509.ParseCertificate(inventory.Certificates[0].Certificate[0])
 	if err != nil {
 		t.Fatal(err)
@@ -163,6 +175,28 @@ func (f *pairedRenewalFixture) lane(t *testing.T, b Tier1BirthScope, native tls.
 		}
 		return DormantBirthLaneEvidence{Commission: seal, Physical: physical, PhysicalEndpoint: endpoint, PhysicalServerSPKI: spki}
 	})
+	// Use the same pinned endpoint at commissioning and after reboot.
+	client, err := dirinventory.NewClient(dirinventory.ClientConfig{Host: sc.Host, HostIdentitySHA256: sc.HostIdentitySHA256, Endpoint: endpoint, ServerSPKI: spki}, reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	physical, err := client.ObserveEmpty(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return DormantBirthLaneEvidence{Physical: physical, PhysicalEndpoint: endpoint, PhysicalServerSPKI: spki}
+}
+
+func signRenewalFixture(t *testing.T, key ed25519.PrivateKey, w DIRRenewalWitness) DIRRenewalWitness {
+	t.Helper()
+	w.Signature = ""
+	raw, err := json.Marshal(w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Signature = hex.EncodeToString(ed25519.Sign(key, append([]byte("dir-old-writer-fenced-empty-queue-installed/v1\x00"), raw...)))
+	return w
 }
 
 func TestPairedDormantRenewal(t *testing.T) {
@@ -220,15 +254,7 @@ func TestPairedDormantRenewal(t *testing.T) {
 	}
 	witness := DIRRenewalWitness{Plan: plan.Digest(), Fence: evidenceDigest([]byte("independent fence")),
 		Queue: evidenceDigest([]byte("empty queue")), Installed: plan.InstallationSHA, Observed: time.Now().Unix()}
-	sign := func(w DIRRenewalWitness) DIRRenewalWitness {
-		w.Signature = ""
-		raw, err := json.Marshal(w)
-		if err != nil {
-			t.Fatal(err)
-		}
-		w.Signature = hex.EncodeToString(ed25519.Sign(key, append([]byte("dir-old-writer-fenced-empty-queue-installed/v1\x00"), raw...)))
-		return w
-	}
+	sign := func(w DIRRenewalWitness) DIRRenewalWitness { return signRenewalFixture(t, key, w) }
 	witness = sign(witness)
 	platform[anchor] = witness.Plan
 	if records.authorize(plan, witness) == nil {
@@ -254,6 +280,7 @@ func TestPairedDormantRenewal(t *testing.T) {
 	if err := records.authorize(plan, witness); err != nil {
 		t.Fatal(err)
 	}
+	f.rotated.Store(true)
 	// All reads follow the independent fence and use new TLS challenges.
 	stock, err := stockidentity.ObserveEmptyManagedInventory(ctx, f.stock)
 	if err != nil {
@@ -366,5 +393,115 @@ func TestPairedDormantRenewalRejectsPendingHandover(t *testing.T) {
 	}
 	if !reflect.DeepEqual(state.Audit, sqliteSnapshot(t, s).Audit) {
 		t.Fatal("rejected plan changed the journal")
+	}
+}
+
+func TestPairedRebootRenewal(t *testing.T) {
+	ctx := t.Context()
+	_, scopes := dormantTestScopes()
+	f := pairedRenewalFixture{boots: rebootFixtureBoots(scopes)}
+	s, act, path, identity, original := dormantBirthWriter(t, &f)
+	defer s.Close()
+	in, _, _ := rebootFixtureHistory(t, s, act, original)
+	f.request.Reboot = &in
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	platform := map[string]string{"/etc/garm-tier1-fence-ed25519": hex.EncodeToString(pub)}
+	records := renewalRecords(func(path string) ([]byte, error) {
+		raw, ok := platform[path]
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		return []byte(raw), nil
+	})
+	plan, err := records.planReboot(s, ctx, f.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	platform["/etc/garm-tier1-renewal-"+act.Spec.LineageID] = plan.Digest()
+	permit := signRenewalFixture(t, key, DIRRenewalWitness{
+		Plan: plan.Digest(), Fence: fleetHash("fenced"), Queue: fleetHash("initial queue"),
+		Installed: plan.InstallationSHA, Observed: time.Now().Unix(),
+	})
+	if err := records.fenceReboot(s, ctx, f.request, permit); err != nil {
+		t.Fatal(err)
+	}
+	first, err := records.beginReboot(s, ctx, f.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// A crash during collection requires a fresh barrier on the same plan.
+	db, err := OpenActiveTier1UnactivatedSQLite(ctx, path, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	view, err := records.preflight(db, ctx, in)
+	if err != nil || view.Route != "fenced_installation" {
+		t.Fatalf("lost staged fence %v %v", view.Refusals, err)
+	}
+	f.rotated.Store(true)
+	barrier, err := records.beginReboot(db, ctx, f.request)
+	if err != nil || barrier.Epoch != first.Epoch+1 || barrier.Challenge == first.Challenge {
+		t.Fatal("barrier not advanced", err)
+	}
+	// Witness times have second precision and must strictly follow the barrier.
+	time.Sleep(time.Until(barrier.Began.Truncate(time.Second).Add(time.Second)))
+	witness := func(x RebootChallenge) DIRRenewalWitness {
+		w := permit
+		w.Observed = time.Now().Unix()
+		w.Post = rebootFixtureEvidence(plan, x)
+		w.Queue = fleetHash("queue/" + x.Challenge)
+		return signRenewalFixture(t, key, w)
+	}
+	current := witness(barrier)
+	if err := records.authorize(plan, current); err != nil {
+		t.Fatal(err)
+	}
+	stock, err := stockidentity.ObserveEmptyManagedInventory(ctx, f.stock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lanes []DormantBirthLaneEvidence
+	for _, observe := range f.observe {
+		lane := observe()
+		lane.Pool = stock.Pool(lane.Commission.Scope().PoolID)
+		lanes = append(lanes, lane)
+	}
+	if err := records.apply(db, ctx, f.request, witness(first), lanes, stock); err == nil {
+		t.Fatal("superseded challenge accepted")
+	}
+	if err := records.apply(db, ctx, f.request, current, lanes, stock); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := records.read(db, ctx)
+	if err != nil || receipt.Witness.Post == nil || receipt.Witness.Post.Barrier != barrier {
+		t.Fatal("missing durable challenge", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	platform["/etc/garm-tier1-sealed-"+act.Spec.LineageID] = receipt.Digest()
+	writer, err := records.openActive(ctx, path, identity, plan.Next.WriterAuthorityID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	next, auth, err := writer.LookupTier1Activation(ctx)
+	if err != nil || !auth.GrantsPaused || auth.Generation != 2 || auth.LastOperationSeq != barrier.Head+1 ||
+		next.PayloadHash != act.PayloadHash || !reflect.DeepEqual(next.Spec, plan.Next) {
+		t.Fatal("renewed writer lost its paused generation or enrollment", err)
+	}
+	state := sqliteSnapshot(t, writer)
+	for _, b := range next.Spec.BirthScopes {
+		h := state.Config.Hosts[b.Scope.Host]
+		if state.Ready || h.Healthy || h.Mode != "disabled" || b.BootID != in.Boots[b.Scope.PoolID] {
+			t.Fatal("old boot or active intake after reboot recovery")
+		}
 	}
 }

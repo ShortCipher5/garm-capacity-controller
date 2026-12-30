@@ -20,10 +20,9 @@ func rebootFixtureBoots(births []Tier1BirthScope) map[string]string {
 	return boots
 }
 
-func TestRebootRenewalPreflight(t *testing.T) {
+func rebootFixtureHistory(t *testing.T, writer *SQLiteStore, act Tier1ActivationRecord, receipt DormantBirthGroupReceipt) (RebootInput, int64, int64) {
+	t.Helper()
 	ctx := t.Context()
-	writer, act, path, identity, receipt := dormantBirthWriter(t, nil)
-	defer writer.Close()
 	draft, err := writer.BrokerPolicy(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -86,6 +85,36 @@ func TestRebootRenewalPreflight(t *testing.T) {
 		Boots: rebootFixtureBoots(act.Spec.BirthScopes), Original: receipt,
 		Drafts: map[string]BrokerPolicy{env.OperationID: draft},
 	}
+	return in, seq, last
+}
+
+func rebootFixtureEvidence(p DIRRenewalPlan, barrier RebootChallenge) *RebootEvidence {
+	x := &RebootEvidence{
+		Barrier: barrier, History: p.Reboot.History, Hosts: map[string]RebootHostEvidence{},
+		EmptyHistory: map[string]string{}, RoleReadback: map[string]string{},
+	}
+	for _, k := range []string{"stock", "queues", "originals", "dispatches", "grants", "storage", "retirements", "writers", "registrations", "intake"} {
+		x.EmptyHistory[k] = fleetHash(barrier.Challenge + "empty/" + k)
+	}
+	for _, pin := range p.Pins {
+		x.RoleReadback[pin.Role] = fleetHash(barrier.Challenge + "installed/" + pin.Role)
+	}
+	for _, b := range p.Original.Spec.BirthScopes {
+		key := b.Scope.PoolID
+		seal, readback := p.hostProof(key)
+		x.Hosts[key] = RebootHostEvidence{
+			Previous: b.BootID, Current: p.Reboot.Boots[key], Seal: seal, Readback: readback,
+			Custody: fleetHash(barrier.Challenge + "custody/" + key), Handoff: fleetHash(barrier.Challenge + "handoff/" + key),
+		}
+	}
+	return x
+}
+
+func TestRebootRenewalPreflight(t *testing.T) {
+	ctx := t.Context()
+	writer, act, path, identity, receipt := dormantBirthWriter(t, nil)
+	defer writer.Close()
+	in, seq, last := rebootFixtureHistory(t, writer, act, receipt)
 	first, err := writer.RebootPreflight(ctx, in)
 	if err != nil || first.Route != "rebooted_administrative_pair" || len(first.Refusals) != 0 ||
 		first.Review.AuditCounts["original_profile"] != 1 || len(first.Review.Operations) != 5 || first.Review.Operations[4].Sequence != last ||
@@ -128,7 +157,7 @@ func TestRebootRenewalPreflight(t *testing.T) {
 	if err != nil || status.AuditSequence != last {
 		t.Fatalf("preflight advanced the ledger %v", err)
 	}
-	env.OperationID = fleetHash("extra profile")
+	env := Tier1WriterEnvelope{OperationID: fleetHash("extra profile"), Generation: 1, Role: Tier1RoleOperator, CallerFingerprint: act.Spec.OperatorClientLeaf}
 	if _, _, err := reopened.MutateActiveSizeProfile(ctx, env, ActiveSizeProfileChange{
 		Action: "upsert", Name: "extra", CPUMillis: 1000, RAMMiB: 1024, DiskMiB: 1024,
 	}); err != nil {
@@ -177,24 +206,7 @@ func TestRebootRenewalWitness(t *testing.T) {
 	}}
 	fresh := func() DIRRenewalWitness {
 		barrier := RebootChallenge{Plan: p.Digest(), Epoch: 3, Head: p.LastAudit + 2, Began: at, Challenge: fleetHash("challenge")}
-		x := &RebootEvidence{
-			Barrier: barrier, History: p.Reboot.History, Hosts: map[string]RebootHostEvidence{},
-			EmptyHistory: map[string]string{}, RoleReadback: map[string]string{},
-		}
-		for _, k := range []string{"stock", "queues", "originals", "dispatches", "grants", "storage", "retirements", "writers", "registrations", "intake"} {
-			x.EmptyHistory[k] = fleetHash("empty/" + k)
-		}
-		for _, pin := range p.Pins {
-			x.RoleReadback[pin.Role] = fleetHash("installed/" + pin.Role)
-		}
-		for _, b := range act.Spec.BirthScopes {
-			key := b.Scope.PoolID
-			seal, readback := p.hostProof(key)
-			x.Hosts[key] = RebootHostEvidence{
-				Previous: b.BootID, Current: p.Reboot.Boots[key], Seal: seal, Readback: readback,
-				Custody: fleetHash("custody/" + key), Handoff: fleetHash("handoff/" + key),
-			}
-		}
+		x := rebootFixtureEvidence(p, barrier)
 		w := stage.Permit
 		w.Post, w.Queue, w.Observed = x, fleetHash("fresh queue"), at.Unix()+1
 		return w

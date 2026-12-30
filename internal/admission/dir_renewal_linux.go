@@ -334,7 +334,7 @@ func (records renewalRecords) plan(s *SQLiteStore, tx *sql.Tx, req DIRRenewalReq
 			return p, ErrRenewal
 		}
 	} else {
-		originalEpoch, e := rebootBaseline(tx, &p, epoch)
+		originalEpoch, e := records.rebootBaseline(tx, &p, epoch)
 		if e != nil {
 			return p, e
 		}
