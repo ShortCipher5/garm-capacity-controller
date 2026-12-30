@@ -392,3 +392,116 @@ issuance time exclusively for this readback.
 If a required observation, signed proof or pending marker differs, HOLD.
 This procedure is not recovery from a lost peer, unknown start, or changed
 host; those cases need separate independent qualification.
+
+### Same-boot restart after a terminal, released successor (pre-enable only)
+
+A supervised disposable daemon can reach its time limit after the replacement
+completed and the writer exclusion was released, but before enrolled route
+continuation. Do not repeat the original replacement, recovery, or release.
+The old gateway is permanently excluded. The historical successor receipt is
+not a credential for a new process generation.
+
+This path permits **only** a restart of all three retained containers on the
+same host boot, with the same isolated Docker daemon data root, stock database,
+internal network, original settings journal, and completed successor
+identity/image. It is not a host-reboot, unknown-effect, partial restart,
+migration, or post-pool-enable protocol. Leave both pools disabled and all
+writer grants durably paused. Exclude concurrent administration and dispatch.
+Require an original native successor review with an exclusive writer lock and
+the exact independently signed completed release on that original writer.
+A legacy custody assertion alone, a released abort, a pending replacement,
+a disputed effect, or a lost receipt cannot use this path.
+
+1. Independently review the retained immutable normal or observation-only
+   successor terminal receipt, original signed review, and original writer's
+   actual authenticated status and WAL proof. For observation-only
+   recovery, retain the historical pending journal and lack of fabricated
+   start acknowledgement. Confirm the exact same original writer
+   authority, database/identity, pause and zero-work history, with its
+   signed completed exclusion release bound to the original
+   `GatewaySuccessorSHA256`. Confirm retained Docker data-root inode/device independently against
+   the pre-replacement physical record as an operator custody check; the
+   native supervisor pins the authentic socket, container/network IDs,
+   retained stock DB/config and journal identities, not the root directory
+   inode itself. Confirm there is no pool-enable attempt or
+   controlled-restart journal, no unknown stock operation, and no
+   active workload. If the daemon is stopped, distinguish stale on-disk
+   Docker status from actual live processes. Retain the exact four
+   container IDs, image/definition hashes and original data root; never
+   reconstruct deleted containers or storage. Record the exact historical
+   receipt's `Generation.PassthroughGeneration` as
+   `GatewaySuccessorRestartFromSHA256`.
+2. With explicit owner approval and an independently reviewed preserved
+   boundary, restore the same existing private daemon only, with its
+   original network isolation, storage, socket and bounded supervisor.
+   All containers must be stopped before the native
+   `capacity-stock-egress preflight-network`. Use only the candidate
+   boundary from the immutable terminal receipt, never the original
+   gateway ID. Start the original stock, **retained successor**, and
+   original ingress in that order. The old gateway must remain exited.
+   Preserve original sealed stock files and database, journal, admin
+   records, candidate config/image and unpublished gateway state.
+   Follow the stock-only restart/firewall procedure in
+   [managed pilot pools](../../docs/managed-pilot-pools.md), using the
+   candidate boundary in all new relay/boot plans, an independently
+   measured entirely new namespace/three process starts, bounded fresh
+   expiry and strictly stock-only egress. Restore only the previously
+   approved private and HMAC-only webhook routes for fresh observations.
+   No writer/owner ingress role route is commissioned at this step.
+3. Create a **new** enrolled plan from the immutable original enrolled
+   plan embedded in the terminal receipt, preserving its original
+   enrollment, journal, lineage and paused-writer binding. Set
+   `GatewaySuccessorSHA256` to the unchanged terminal successor receipt
+   digest and `GatewaySuccessorRestartFromSHA256` to the exact historical
+   receipt's `Generation.PassthroughGeneration`. Replace only the relay
+   binding with the new observed stock-only relay for the retained
+   candidate boundary. Set `Enable=false`, no transition or writer-only
+   routes. Run `capacity-managed-garm inspect-enrolled-controller PLAN`.
+   Refuse any unexpected result. The inspector re-authenticates stock,
+   remeasures original sealed files, original DB identity and exact
+   disabled pair, requires all three process starts strictly later
+   on the same boot and a different shared namespace, verifies the
+   original stopped gateway lifecycle and the exact successor executable,
+   image and definitions, and emits the new generation plus
+   `GatewaySuccessorRestartFromSHA256`,
+   `RestartFirstStartedAt` and `RestartLastStartedAt`.
+4. Independently review this actual observation against the original
+   terminal receipt. Obtain fresh direct writer status and original WAL
+   proof observed after the most recent of the three new process starts:
+   the historical completed lock release must precede the first new start
+   and the original paused writer audit history must extend intact.
+   Collect new metadata/callback/webhook role evidence from this exact
+   generation after the last process start. Sign with the existing
+   `signroutes enrolled` protocol and original offline review key in a
+   fresh private directory. Its signature binds the explicit restart
+   metadata, plan, fresh route measurements and writer proof; the
+   supervisor independently validates the historical signed lock release
+   and full retained evidence. Do not sign an observation with arbitrary
+   process generation, altered scope, unverified storage, pending work,
+   or stale writer/route evidence.
+5. Install only the new plan-scoped signed files, and run the existing
+   `capacity-managed-garm resume-enrolled-controller PLAN` once within
+   the reviewed window. This appends an intent and completion at
+   `native-continuation-<NEW-PASSTHROUGH-GENERATION>-*.json`; they are a
+   separate signed restart-continuation witness, not a replacement for
+   the original gateway successor receipt, effect acknowledgments or
+   lock release. No Docker or stock mutation occurs in this native
+   continuation; interrupted intent may finish only with the identical
+   observation and current valid review, terminal replay is denied.
+6. For subsequent reviewed role transition and separate pool enable
+   authorization, keep the same explicit restart-from pin in the new
+   enable plan. The original stock-only continuation must bind the exact
+   same new process generation and start interval. The full original
+   gate checks, independently validated route transition and fresh
+   writer/route evidence still apply. No grant resume or workload
+   dispatch is authorized by this restart. If the bounded daemon must
+   restart again before any enable effect, the next continuation still pins
+   the unchanged terminal receipt, but must be fully newer than all prior
+   same-successor completed generations. Prior signed reviews and their
+   writer audit prefixes remain verifiable; a pending different generation
+   is held, not silently skipped or replayed.
+
+If any precondition fails, stop and preserve all receipts. Do not reissue prior
+effect commands, delete historical intent/receipt files, edit Docker state, or
+substitute a different container. This explicitly does not make host reboot,
+post-enable recovery, or production operation qualified.

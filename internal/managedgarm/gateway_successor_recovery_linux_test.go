@@ -253,6 +253,154 @@ func TestGatewaySuccessorPendingRecoveryRequiresExactHistoricalAndFreshLock(t *t
 	if pin, _, err := enrolledApproval(f, o); err != nil || pin != hashBytes(nextReview) {
 		t.Fatal("recovered receipt rejected at enrolled approval", err)
 	}
+	// A completed and released observation-only successor can subsequently
+	// qualify a wholly new same-boot generation. No historical effect or
+	// release is replayed: the original receipt remains byte-for-byte.
+	restarted := o
+	restarted.GatewaySuccessorRestartFromSHA256 = after.PassthroughGeneration
+	restarted.PlanSHA256 = h("b")
+	restarted.Generation.PassthroughGeneration = h("d")
+	restarted.Generation.Namespace, restarted.Generation.NamespaceInode = "net:[22]", 22
+	restarted.Generation.PIDs = [3]int{20, 21, 22}
+	restarted.Generation.Starts = [3]uint64{20, 21, 22}
+	restarted.RestartFirstStartedAt = record.ReleasedAt.Add(time.Nanosecond).Format(time.RFC3339Nano)
+	restarted.RestartLastStartedAt = record.ReleasedAt.Add(2 * time.Nanosecond).Format(time.RFC3339Nano)
+	released.ObservedAt = time.Now().UTC()
+	released.Prospective.ObservedAt = released.ObservedAt
+	for role, data := range evidence {
+		var ev initialControllerURLRouteEvidence
+		if err := json.Unmarshal(data, &ev); err != nil {
+			t.Fatal(err)
+		}
+		ev.Generation, ev.ObservedAt = restarted.Generation, released.ObservedAt
+		evidence[role] = exclusionJSON(ev)
+	}
+	restartReview, restartSig, err := SignEnrolledReview(key, exclusionJSON(restarted), exclusionJSON(released), evidence, initialRaw, initialSig)
+	if err != nil {
+		t.Fatal("same-boot restart signed review", err)
+	}
+	for name, data := range map[string][]byte{restarted.reviewPrefix() + "review.json": restartReview, restarted.reviewPrefix() + "review.sig": restartSig, restarted.reviewPrefix() + "writer.json": exclusionJSON(released)} {
+		if e := f.root.WriteFile(name, data, 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	for role, data := range evidence {
+		if e := f.root.WriteFile(restarted.reviewPrefix()+role+"-evidence.json", data, 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if pin, _, err := enrolledApproval(f, restarted); err != nil || pin != hashBytes(restartReview) {
+		t.Fatal("native restart retained receipt approval", err)
+	}
+	for _, mutate := range []func(*enrolledObservation){
+		func(v *enrolledObservation) { v.GatewaySuccessorRestartFromSHA256 = "" },
+		func(v *enrolledObservation) { v.GatewaySuccessorRestartFromSHA256 = h("f") },
+		func(v *enrolledObservation) { v.GatewaySuccessorSHA256 = h("f") },
+		func(v *enrolledObservation) { v.RestartFirstStartedAt = "" },
+		func(v *enrolledObservation) {
+			v.RestartLastStartedAt = record.ReleasedAt.Add(time.Hour).Format(time.RFC3339Nano)
+		},
+		func(v *enrolledObservation) { v.Generation = after },
+		func(v *enrolledObservation) { v.JournalIdentity = h("f") },
+	} {
+		v := restarted
+		mutate(&v)
+		if _, _, err := enrolledApproval(f, v); err == nil {
+			t.Fatal("mutated restart witness accepted against retained signature")
+		}
+	}
+	for _, mutate := range []func(*admission.PilotWriterObservation){
+		func(w *admission.PilotWriterObservation) { w.ObservedAt = record.ReleasedAt },
+		func(w *admission.PilotWriterObservation) { w.Status.PendingOperationCount++ },
+		func(w *admission.PilotWriterObservation) { w.Status.ActiveGrantCount++ },
+		func(w *admission.PilotWriterObservation) { w.Status.UnresolvedCreateCount++ },
+		func(w *admission.PilotWriterObservation) { w.Status.HeldChargeCount++ },
+		func(w *admission.PilotWriterObservation) { w.Status.GrantsPaused = false },
+		func(w *admission.PilotWriterObservation) { w.Prospective.LedgerInode++ },
+		func(w *admission.PilotWriterObservation) { w.Prospective.IdentityInode++ },
+		func(w *admission.PilotWriterObservation) { w.Prospective.GatewaySuccessorExclusionRelease = nil },
+		func(w *admission.PilotWriterObservation) {
+			w.Prospective.GatewaySuccessorExclusionRelease.ReceiptSHA256 = h("f")
+		},
+		func(w *admission.PilotWriterObservation) {
+			w.Prospective.GatewaySuccessorExclusionRelease.Outcome = "aborted-before-intent"
+		},
+	} {
+		var v admission.PilotWriterObservation
+		_ = json.Unmarshal(exclusionJSON(released), &v)
+		mutate(&v)
+		if _, _, e := SignEnrolledReview(key, exclusionJSON(restarted), exclusionJSON(v), evidence, initialRaw, initialSig); e == nil {
+			t.Fatal("unsafe restart writer proof signed")
+		}
+	}
+	if _, _, e := SignEnrolledReview(key, exclusionJSON(restarted), exclusionJSON(w), evidence, initialRaw, initialSig); e == nil {
+		t.Fatal("held rather than completed writer lock signed")
+	}
+	// A previously valid route receipt cannot attest a newly started process.
+	stale := map[string][]byte{}
+	for role, raw := range evidence {
+		var ev initialControllerURLRouteEvidence
+		_ = json.Unmarshal(raw, &ev)
+		ev.ObservedAt = record.ReleasedAt
+		stale[role] = exclusionJSON(ev)
+	}
+	if _, _, e := SignEnrolledReview(key, exclusionJSON(restarted), exclusionJSON(released), stale, initialRaw, initialSig); e == nil {
+		t.Fatal("pre-restart route evidence signed")
+	}
+	check := func() error { _, _, err := enrolledApproval(f, restarted); return err }
+	before, err := f.root.ReadFile(successorRecoveryPrefix + "complete.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	restartRecord := recoveryRecord{Observation: restarted}
+	if e := commitRecovery(f, restartRecord, hashBytes(restartReview), check); e != nil {
+		t.Fatal("fresh restart continuation rejected", e)
+	}
+	if e := commitRecovery(f, restartRecord, hashBytes(restartReview), check); e == nil {
+		t.Fatal("restart receipt replay accepted")
+	}
+	// A second full pre-enable restart must extend all previously
+	// completed restart observations and the original writer history.
+	second := restarted
+	second.PlanSHA256 = h("9")
+	second.Generation.PassthroughGeneration = h("8")
+	second.Generation.Namespace, second.Generation.NamespaceInode = "net:[33]", 33
+	second.Generation.PIDs, second.Generation.Starts = [3]int{31, 32, 33}, [3]uint64{31, 32, 33}
+	if e := validateGatewayRestartHistory(f, second, exclusionJSON(released)); e != nil {
+		t.Fatal("new full epoch did not preserve prior signed continuation", e)
+	}
+	partial := second
+	partial.Generation.PIDs[0], partial.Generation.Starts[0] = restarted.Generation.PIDs[0], restarted.Generation.Starts[0]
+	if e := validateGatewayRestartHistory(f, partial, exclusionJSON(released)); e == nil {
+		t.Fatal("partial restart after completed restart accepted")
+	}
+	// Backward audit replay and tampering with the earlier terminal
+	// continuation are refused after a newer generation has been observed.
+	if e := validateGatewayRestartHistory(f, second, exclusionJSON(w)); e == nil {
+		t.Fatal("prior release audit prefix rollback accepted")
+	}
+	if e := f.root.WriteFile(restarted.reviewPrefix()+"review.sig", make([]byte, 64), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e := validateGatewayRestartHistory(f, second, nil); e == nil {
+		t.Fatal("tampered historical route signature accepted")
+	}
+	if e := f.root.WriteFile(restarted.reviewPrefix()+"review.sig", restartSig, 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e := f.root.Remove(restarted.prefix() + "-complete.json"); e != nil {
+		t.Fatal(e)
+	}
+	if e := validateGatewayRestartHistory(f, second, nil); e == nil {
+		t.Fatal("new generation skipped pending earlier continuation")
+	}
+	if e := f.create(restarted.prefix()+"-complete.json", recoveryCompletion{restartRecord.digest(), hashBytes(restartReview)}); e != nil {
+		t.Fatal(e)
+	}
+	afterBytes, err := f.root.ReadFile(successorRecoveryPrefix + "complete.json")
+	if err != nil || string(before) != string(afterBytes) {
+		t.Fatal("historical completion was changed")
+	}
 	changed := o
 	changed.GatewaySuccessorSHA256 = h("f")
 	if _, _, err := enrolledApproval(f, changed); err == nil {

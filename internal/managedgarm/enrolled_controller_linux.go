@@ -16,31 +16,34 @@ import (
 // EnrolledControllerPlan deliberately embeds the unchanged, original plan.
 // The listener and writer lineage are independently reviewed for each phase.
 type EnrolledControllerPlan struct {
-	Journal, JournalLineage string
-	Original                PoolEnrollment
-	Relay                   StockEgressBinding
-	LineageID               string
-	TransitionSHA256        string `json:",omitempty"`
-	Enable                  bool
-	PausedWriter            *PausedPilotWriterBinding `json:",omitempty"`
-	GatewaySuccessorSHA256  string                    `json:",omitempty"`
-	WriterOnlyRoutes        bool                      `json:",omitempty"`
+	Journal, JournalLineage           string
+	Original                          PoolEnrollment
+	Relay                             StockEgressBinding
+	LineageID                         string
+	TransitionSHA256                  string `json:",omitempty"`
+	Enable                            bool
+	PausedWriter                      *PausedPilotWriterBinding `json:",omitempty"`
+	GatewaySuccessorSHA256            string                    `json:",omitempty"`
+	GatewaySuccessorRestartFromSHA256 string                    `json:",omitempty"`
+	WriterOnlyRoutes                  bool                      `json:",omitempty"`
 }
 
 type enrolledObservation struct {
-	Generation                             initialControllerURLGeneration `json:"generation"`
-	Initial                                string                         `json:"initial_review_sha256"`
-	JournalIdentity                        string
-	Pair                                   poolPair
-	LineageID, PlanSHA256                  string
-	RelayGeneration, RelayListener         string
-	RelayBinarySHA256, GatewayConfigSHA256 string
-	TransitionSHA256                       string
-	Enable                                 bool
-	PausedWriterSHA256                     string `json:",omitempty"`
-	PausedWriterBinding                    string `json:",omitempty"`
-	GatewaySuccessorSHA256                 string `json:",omitempty"`
-	WriterOnlyRoutes                       bool   `json:",omitempty"`
+	Generation                                  initialControllerURLGeneration `json:"generation"`
+	Initial                                     string                         `json:"initial_review_sha256"`
+	JournalIdentity                             string
+	Pair                                        poolPair
+	LineageID, PlanSHA256                       string
+	RelayGeneration, RelayListener              string
+	RelayBinarySHA256, GatewayConfigSHA256      string
+	TransitionSHA256                            string
+	Enable                                      bool
+	PausedWriterSHA256                          string `json:",omitempty"`
+	PausedWriterBinding                         string `json:",omitempty"`
+	GatewaySuccessorSHA256                      string `json:",omitempty"`
+	GatewaySuccessorRestartFromSHA256           string `json:",omitempty"`
+	RestartFirstStartedAt, RestartLastStartedAt string `json:",omitempty"`
+	WriterOnlyRoutes                            bool   `json:",omitempty"`
 }
 
 func freshSuccessor(old initialStockZeroObservation, g initialControllerURLGeneration) bool {
@@ -230,7 +233,7 @@ func (p EnrolledControllerPlan) measure(ctx context.Context, s *Session, f *boot
 	return enrolledObservation{
 		RelayGeneration: c.ExpectedGeneration, RelayListener: listener, RelayBinarySHA256: p.Relay.RelayExecutableSHA256,
 		GatewayConfigSHA256: gatewayDigest, TransitionSHA256: p.TransitionSHA256,
-		Generation: g, Initial: intent.ReviewSHA256, Pair: pair, LineageID: p.LineageID, PlanSHA256: hashBytes(raw), Enable: p.Enable, PausedWriterSHA256: pausedDigest, PausedWriterBinding: pausedBinding, GatewaySuccessorSHA256: p.GatewaySuccessorSHA256, WriterOnlyRoutes: p.WriterOnlyRoutes,
+		Generation: g, Initial: intent.ReviewSHA256, Pair: pair, LineageID: p.LineageID, PlanSHA256: hashBytes(raw), Enable: p.Enable, PausedWriterSHA256: pausedDigest, PausedWriterBinding: pausedBinding, GatewaySuccessorSHA256: p.GatewaySuccessorSHA256, GatewaySuccessorRestartFromSHA256: p.GatewaySuccessorRestartFromSHA256, WriterOnlyRoutes: p.WriterOnlyRoutes,
 	}, nil
 }
 
@@ -324,7 +327,7 @@ func checkRelayTransition(f *bootstrapFiles, o enrolledObservation, relay StockE
 	}
 	var old recoveryRecord
 	var complete recoveryCompletion
-	if f.read(o.prefix()+"-intent.json", &old) != nil || f.read(o.prefix()+"-complete.json", &complete) != nil || complete.IntentSHA256 != old.digest() || !digest.MatchString(complete.ReviewSHA256) || old.Observation.Enable || old.Observation.JournalIdentity != o.JournalIdentity || old.Observation.Pair != o.Pair || old.Observation.Generation != o.Generation || old.Observation.Initial != o.Initial || old.Observation.LineageID != o.LineageID || old.Observation.PausedWriterSHA256 != o.PausedWriterSHA256 || old.Observation.GatewaySuccessorSHA256 != o.GatewaySuccessorSHA256 || old.Relay.RelayExecutableSHA256 != relay.RelayExecutableSHA256 {
+	if f.read(o.prefix()+"-intent.json", &old) != nil || f.read(o.prefix()+"-complete.json", &complete) != nil || complete.IntentSHA256 != old.digest() || !digest.MatchString(complete.ReviewSHA256) || old.Observation.Enable || old.Observation.JournalIdentity != o.JournalIdentity || old.Observation.Pair != o.Pair || old.Observation.Generation != o.Generation || old.Observation.Initial != o.Initial || old.Observation.LineageID != o.LineageID || old.Observation.PausedWriterSHA256 != o.PausedWriterSHA256 || old.Observation.GatewaySuccessorSHA256 != o.GatewaySuccessorSHA256 || old.Observation.GatewaySuccessorRestartFromSHA256 != o.GatewaySuccessorRestartFromSHA256 || old.Observation.RestartFirstStartedAt != o.RestartFirstStartedAt || old.Observation.RestartLastStartedAt != o.RestartLastStartedAt || old.Relay.RelayExecutableSHA256 != relay.RelayExecutableSHA256 {
 		return ErrBoundary
 	}
 	if c.IngressPeer == "" || c.WriterEndpoint == "" || (o.WriterOnlyRoutes && (c.OwnerAEndpoint != "" || c.OwnerBEndpoint != "")) || (!o.WriterOnlyRoutes && (c.OwnerAEndpoint == "" || c.OwnerBEndpoint == "")) {
@@ -403,7 +406,7 @@ func ContinueEnrolledController(ctx context.Context, p EnrolledControllerPlan, i
 			return enrolledObservation{}, ErrBoundary
 		}
 		observation.JournalIdentity = journal.identity
-		if p.GatewaySuccessorSHA256 != "" && p.verifySuccessorObservation(ctx, f, observation) != nil {
+		if p.GatewaySuccessorSHA256 != "" && p.verifySuccessorObservation(ctx, f, &observation) != nil {
 			return enrolledObservation{}, ErrBoundary
 		}
 		if p.WriterOnlyRoutes && verifyWriterOnlyGateway(s.spec, p, observation) != nil {

@@ -139,7 +139,7 @@ type gatewaySuccessorEffect struct {
 func (p GatewaySuccessorPlan) valid() bool {
 	o := p.Original.Original.Enrollment.Boundary
 	c := p.Candidate
-	if !validSpec(o) || !validSpec(c) || !o.GuardedDirStagedGateway || p.Original.Enable || p.Original.PausedWriter == nil || p.Original.GatewaySuccessorSHA256 != "" || p.Original.WriterOnlyRoutes || !digest.MatchString(p.ExecutableSHA256) || o.ControllerID == c.ControllerID || o.ControllerImage == c.ControllerImage {
+	if !validSpec(o) || !validSpec(c) || !o.GuardedDirStagedGateway || p.Original.Enable || p.Original.PausedWriter == nil || p.Original.GatewaySuccessorSHA256 != "" || p.Original.GatewaySuccessorRestartFromSHA256 != "" || p.Original.WriterOnlyRoutes || !digest.MatchString(p.ExecutableSHA256) || o.ControllerID == c.ControllerID || o.ControllerImage == c.ControllerImage {
 		return false
 	}
 	c.ControllerID, c.ControllerImage = o.ControllerID, o.ControllerImage
@@ -311,6 +311,12 @@ func checkGatewayCandidateRawState(state json.RawMessage, restartCount *int, can
 }
 
 func inspectGatewayDefinition(ctx context.Context, d *restartDocker, p GatewaySuccessorPlan, definition string, committed ...string) (container, string, string, error) {
+	return inspectGatewayDefinitionMeasured(ctx, d, p, definition, "", committed...)
+}
+
+// Only an explicitly requalified restart may project Docker's zero-length
+// DNS serialization to the exact previously signed definition hash.
+func inspectGatewayDefinitionMeasured(ctx context.Context, d *restartDocker, p GatewaySuccessorPlan, definition, restartOldDefinition string, committed ...string) (container, string, string, error) {
 	c, e := d.inspect(ctx, p.Candidate.ControllerID)
 	spec := p.Original.Original.Enrollment.Boundary
 	if e != nil || c.Image != p.Candidate.ControllerImage || !matchesCurrentEnrolledDefinition(c, 1, spec, definition) {
@@ -339,10 +345,20 @@ func inspectGatewayDefinition(ctx context.Context, d *restartDocker, p GatewaySu
 		return container{}, "", "", ErrBoundary
 	}
 	full, e := checkedSharedGatewayDefinitions(old.successorFullDefinition, next.successorFullDefinition, stock.successorFullDefinition, spec.GarmID, c, committed...)
+	oldDefinition := initialDefinitionHash(oldRow)
+	if restartOldDefinition != "" {
+		if len(committed) != 1 || !matchesEnrolledDefinition(oldRow, restartOldDefinition) {
+			return container{}, "", "", ErrBoundary
+		}
+		oldDefinition = restartOldDefinition
+		if e != nil {
+			full, e = checkedRestartSharedGatewayDefinitions(old.successorFullDefinition, next.successorFullDefinition, stock.successorFullDefinition, spec.GarmID, c, committed[0])
+		}
+	}
 	if e != nil {
 		return container{}, "", "", ErrBoundary
 	}
-	return c, initialDefinitionHash(oldRow), full, nil
+	return c, oldDefinition, full, nil
 }
 func gatewaySuccessorRunningExecutable(spec Specification, g initialControllerURLGeneration, expected string) error {
 	pid := g.PIDs[1]
@@ -718,6 +734,9 @@ func ReplaceGatewaySuccessor(ctx context.Context, p GatewaySuccessorPlan, inspec
 func (p EnrolledControllerPlan) currentBoundary(f *bootstrapFiles) (Specification, error) {
 	original := p.Original.Enrollment.Boundary
 	if p.GatewaySuccessorSHA256 == "" {
+		if p.GatewaySuccessorRestartFromSHA256 != "" {
+			return Specification{}, ErrBoundary
+		}
 		// Once any successor attempt exists, the old route may not be reused,
 		// even when an incomplete attempt never produced a running gateway.
 		for _, suffix := range []string{"intent.json", "0-pending.json", "0-ack.json", "1-pending.json", "1-ack.json", "complete.json", "recovery-complete.json"} {
@@ -728,7 +747,7 @@ func (p EnrolledControllerPlan) currentBoundary(f *bootstrapFiles) (Specificatio
 		return original, nil
 	}
 	r, e := p.readSuccessor(f)
-	if e != nil {
+	if e != nil || p.GatewaySuccessorRestartFromSHA256 != "" && p.GatewaySuccessorRestartFromSHA256 != r.Generation.PassthroughGeneration {
 		return Specification{}, ErrBoundary
 	}
 	return r.Plan.Candidate, nil
@@ -787,9 +806,9 @@ func (p EnrolledControllerPlan) readSuccessor(f *bootstrapFiles) (gatewaySuccess
 	}
 	return r, nil
 }
-func (p EnrolledControllerPlan) verifySuccessorObservation(ctx context.Context, f *bootstrapFiles, o enrolledObservation) error {
+func (p EnrolledControllerPlan) verifySuccessorObservation(ctx context.Context, f *bootstrapFiles, o *enrolledObservation) error {
 	r, e := p.readSuccessor(f)
-	if e != nil || o.Generation != r.Generation || o.Pair != r.Observation.Original.Pair || o.JournalIdentity != r.Observation.Original.JournalIdentity || o.Initial != r.Observation.Original.Initial || o.PausedWriterSHA256 != r.Observation.Original.PausedWriterSHA256 || gatewaySuccessorRunningExecutable(r.Plan.Candidate, o.Generation, r.Plan.ExecutableSHA256) != nil {
+	if e != nil || o == nil || !successorObservationMatches(p, r, *o) || gatewaySuccessorRunningExecutable(r.Plan.Candidate, o.Generation, r.Plan.ExecutableSHA256) != nil {
 		return ErrBoundary
 	}
 	d, e := openRestartDocker(r.Plan.Candidate.DockerSocket)
@@ -801,13 +820,28 @@ func (p EnrolledControllerPlan) verifySuccessorObservation(ctx context.Context, 
 	if e != nil {
 		return ErrBoundary
 	}
-	row, oldDef, full, e := inspectGatewayDefinition(ctx, d, r.Plan, journal.Evidence.Definitions[1], r.Observation.FullDefinitionSHA256)
-	if e != nil || !row.State.Running || row.State.Pid != o.Generation.PIDs[1] || initialDefinitionHash(row) != r.Observation.CandidateDefinitionSHA256 || oldDef != r.Observation.OriginalDefinitionSHA256 || full != r.Observation.FullDefinitionSHA256 {
+	restarted := p.GatewaySuccessorRestartFromSHA256 != ""
+	oldPin := ""
+	if restarted {
+		oldPin = r.Observation.OriginalDefinitionSHA256
+	}
+	row, oldDef, full, e := inspectGatewayDefinitionMeasured(ctx, d, r.Plan, journal.Evidence.Definitions[1], oldPin, r.Observation.FullDefinitionSHA256)
+	if e != nil || !row.State.Running || row.State.Pid != o.Generation.PIDs[1] || !successorDefinitionMatches(row, r.Observation.CandidateDefinitionSHA256, restarted) || oldDef != r.Observation.OriginalDefinitionSHA256 || full != r.Observation.FullDefinitionSHA256 {
 		return ErrBoundary
 	}
 	old, e := d.inspect(ctx, r.Plan.Original.Original.Enrollment.Boundary.ControllerID)
 	if e != nil || old.State.Running || old.State.Pid != 0 || old.State.Restarting || old.State.Paused || old.State.Dead {
 		return ErrBoundary
+	}
+	if restarted {
+		first, last, e := observeRestartLifecycle(ctx, f, d, r, o.Generation)
+		if e != nil {
+			return ErrBoundary
+		}
+		o.RestartFirstStartedAt, o.RestartLastStartedAt = first, last
+		if validateGatewayRestartHistory(f, *o, nil) != nil {
+			return ErrBoundary
+		}
 	}
 	return nil
 }
