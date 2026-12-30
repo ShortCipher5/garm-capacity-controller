@@ -52,6 +52,8 @@ type forecast struct {
 	Confidence string    `json:"confidence"`
 	Samples    int       `json:"samples"`
 	Candidates int       `json:"comparable"`
+	Excluded   map[string]int `json:"excluded,omitempty"`
+	Elapsed    *int64    `json:"elapsed_seconds,omitempty"`
 	Low        int64     `json:"low_seconds,omitempty"`
 	High       int64     `json:"high_seconds,omitempty"`
 }
@@ -59,6 +61,9 @@ type forecastPair struct {
 	Prediction forecast  `json:"prediction"`
 	Started    time.Time `json:"started,omitzero"`
 	Censored   bool      `json:"censored,omitempty"`
+	Skipped    bool      `json:"skipped,omitempty"`
+	Conflict   bool      `json:"conflict,omitempty"`
+	Corrected  bool      `json:"corrected,omitempty"`
 }
 type forecastBook struct {
 	Site  string         `json:"site"`
@@ -69,6 +74,8 @@ type accuracy struct {
 	Inside    int     `json:"inside"`
 	Censored  int     `json:"censored"`
 	Pending   int     `json:"pending"`
+	Conflicts int     `json:"conflicts"`
+	Corrected int     `json:"corrected"`
 	MAE       float64 `json:"mean_absolute_error_seconds"`
 }
 type forecastView struct {
@@ -95,37 +102,61 @@ func (w *reportWorker) loadPairs(site string) (forecastBook, error) {
 }
 func (b *forecastBook) update(feed reportTiming, v *forecastView, now time.Time) {
 	starts := map[attemptID]time.Time{}
-	cancelled := map[attemptID]bool{}
+	cancelled, skipped, conflict := map[attemptID]bool{}, map[attemptID]bool{}, map[attemptID]bool{}
 	for _, j := range feed.Recorded.Jobs {
-		if t, err := time.Parse(time.RFC3339Nano, j.StartedAt); err == nil {
-			starts[recordedID(j)] = t
+		k := recordedID(j)
+		if j.StartedAt == "" {
+			continue
 		}
+		t, err := time.Parse(time.RFC3339Nano, j.StartedAt)
+		if err != nil || t.IsZero() || t.After(now) || !starts[k].IsZero() && !starts[k].Equal(t) {
+			conflict[k] = true
+			continue
+		}
+		starts[k] = t.UTC()
 	}
 	for _, a := range feed.View.Attempts {
 		for _, j := range a.Jobs {
-			if j.Status == "skipped" || string(j.Conclusion) == "cancelled" {
-				cancelled[attemptID{a.Source, a.RepoID, a.Workflow, a.Run, a.Attempt, j.ID}] = true
+			k := attemptID{a.Source, a.RepoID, a.Workflow, a.Run, a.Attempt, j.ID}
+			if j.Status == "skipped" || j.Conclusion == "skipped" {
+				skipped[k] = true
+			}
+			if j.Status == "cancelled" || j.Conclusion == "cancelled" {
+				cancelled[k] = true
 			}
 		}
 	}
 	seen := map[attemptID]bool{}
+	pairs := b.Pairs[:0]
+	for _, pair := range b.Pairs {
+		if !seen[pair.Prediction.Key] {
+			pairs = append(pairs, pair)
+			seen[pair.Prediction.Key] = true
+		}
+	}
+	b.Pairs = pairs
+	for _, r := range v.Rows {
+		if r.High > 0 && !seen[r.Key] {
+			// Persist just the original interval and cohort, not the display audit.
+			r.Excluded, r.Elapsed = nil, nil
+			b.Pairs = append(b.Pairs, forecastPair{Prediction: r})
+			seen[r.Key] = true
+		}
+	}
 	for i := range b.Pairs {
 		p := &b.Pairs[i]
 		k := p.Prediction.Key
-		seen[k] = true
-		if !p.Started.IsZero() {
-			continue
-		}
-		if t := starts[k]; !t.IsZero() && !t.Before(p.Prediction.Observed) && !t.After(now) {
+		t := starts[k]
+		p.Skipped = p.Skipped || skipped[k]
+		switch {
+		case p.Conflict || conflict[k] || p.Skipped && (!p.Started.IsZero() || !t.IsZero()) ||
+			!t.IsZero() && (t.Before(p.Prediction.Observed) || !p.Started.IsZero() && !p.Started.Equal(t)):
+			p.Conflict, p.Censored = true, true
+		case !t.IsZero():
+			p.Corrected = p.Corrected || p.Censored
 			p.Started, p.Censored = t, false
-		} else if cancelled[k] || now.Sub(p.Prediction.Observed) > 24*time.Hour || !t.IsZero() {
+		case p.Started.IsZero() && (cancelled[k] || p.Skipped || now.Sub(p.Prediction.Observed) > 24*time.Hour):
 			p.Censored = true
-		}
-	}
-	for _, r := range v.Rows {
-		if r.High > 0 && !seen[r.Key] {
-			b.Pairs = append(b.Pairs, forecastPair{Prediction: r})
-			seen[r.Key] = true
 		}
 	}
 	b.Pairs = b.Pairs[max(0, len(b.Pairs)-4096):]
@@ -141,11 +172,17 @@ func (b *forecastBook) update(feed reportTiming, v *forecastView, now time.Time)
 		switch {
 		case pair.Censored:
 			a.Censored++
+			if pair.Conflict {
+				a.Conflicts++
+			}
 		case pair.Started.IsZero():
 			a.Pending++
 		default:
 			seconds := pair.Started.Sub(p.Observed).Seconds()
 			a.Completed++
+			if pair.Corrected {
+				a.Corrected++
+			}
 			if seconds >= float64(p.Low) && seconds <= float64(p.High) {
 				a.Inside++
 			}
@@ -162,6 +199,7 @@ func (b *forecastBook) update(feed reportTiming, v *forecastView, now time.Time)
 type durations struct {
 	setup, execution, retirement []time.Duration
 	candidates                   int
+	excluded                     map[string]int
 }
 
 func (d durations) enough() bool { return len(d.execution) >= 3 }
@@ -174,8 +212,12 @@ func percentileDuration(values []time.Duration, upper bool) time.Duration {
 	return values[(n-1)/10]
 }
 func comparable(key attemptID, route admission.FleetScopeRow, history ciRecordedHistory) durations {
-	var d durations
-	seen := map[[2]string]bool{}
+	d := durations{excluded: map[string]int{}}
+	type sample struct {
+		run, attempt, job string
+		times             [3]time.Duration
+	}
+	var valid []sample
 	for _, j := range history.Jobs {
 		if j.Source != key.Source || j.Repository != key.Repo || j.Workflow != key.Workflow || j.Server != route.Host || j.Profile != route.SizeProfile || j.Revision != route.ProfileSequence {
 			continue
@@ -184,14 +226,46 @@ func comparable(key attemptID, route admission.FleetScopeRow, history ciRecorded
 		start, e := time.Parse(time.RFC3339Nano, j.StartedAt)
 		done, f := time.Parse(time.RFC3339Nano, j.CompletedAt)
 		reserved, released := j.Timeline["lane_reserved"], j.Timeline["released"]
-		id := [2]string{j.Run, j.Attempt}
-		if e != nil || f != nil || seen[id] || reserved.IsZero() || start.Before(reserved) || !done.After(start) || released.Before(done) || released.Sub(reserved) > 7*24*time.Hour || string(j.Conclusion) != "success" {
+		switch {
+		case j.Conclusion != "success":
+			d.excluded["unsuccessful"]++
+		case e != nil || f != nil || reserved.IsZero():
+			d.excluded["missing_timing"]++
+		case released.IsZero():
+			d.excluded["missing_retirement"]++
+		case start.Before(reserved) || !done.After(start) || released.Before(done) || released.Sub(reserved) > 7*24*time.Hour:
+			d.excluded["invalid_timeline"]++
+		default:
+			valid = append(valid, sample{j.Run, j.Attempt, j.Job, [3]time.Duration{start.Sub(reserved), done.Sub(start), released.Sub(done)}})
+		}
+	}
+	// Select one complete sibling by immutable string ID, preserving the
+	// joint durations even when the provider reverses a page of results.
+	sort.Slice(valid, func(i, j int) bool {
+		a, b := valid[i], valid[j]
+		if a.run != b.run {
+			return a.run < b.run
+		}
+		if a.attempt != b.attempt {
+			return a.attempt < b.attempt
+		}
+		if a.job != b.job {
+			return a.job < b.job
+		}
+		return slices.Compare(a.times[:], b.times[:]) < 0
+	})
+	for i, s := range valid {
+		if i > 0 && valid[i-1].run == s.run && valid[i-1].attempt == s.attempt {
+			if valid[i-1].job == s.job {
+				d.excluded["duplicate"]++
+			} else {
+				d.excluded["sibling"]++
+			}
 			continue
 		}
-		seen[id] = true
-		d.setup = append(d.setup, start.Sub(reserved))
-		d.execution = append(d.execution, done.Sub(start))
-		d.retirement = append(d.retirement, released.Sub(done))
+		d.setup = append(d.setup, s.times[0])
+		d.execution = append(d.execution, s.times[1])
+		d.retirement = append(d.retirement, s.times[2])
 	}
 	return d
 }
@@ -446,7 +520,7 @@ func (h *Handler) forecastJob(v admission.ForecastLedger, feed reportTiming, key
 		}
 	}
 	p.times = comparable(key, p.route, feed.Recorded)
-	r.Samples, r.Candidates = len(p.times.execution), p.times.candidates
+	r.Samples, r.Candidates, r.Excluded = len(p.times.execution), p.times.candidates, p.times.excluded
 	if !p.times.enough() {
 		r.Constraint = "insufficient comparable history"
 		return p
@@ -501,16 +575,20 @@ func (h *Handler) buildForecasts(ctx context.Context, feed reportTiming, current
 			key := attemptID{a.Source, a.RepoID, a.Workflow, a.Run, a.Attempt, j.ID}
 			k := match{a.RepoID, a.Workflow, j.ID}
 			var age int64
+			var ageErr error
 			if j.ActiveQueue != nil {
-				age, _ = strconv.ParseInt(j.ActiveQueue.Nanoseconds, 10, 64)
+				age, ageErr = strconv.ParseInt(j.ActiveQueue.Nanoseconds, 10, 64)
 			}
 			event := decisions[k]
 			if counts[k] != 1 || event.RunID != "" && (event.RunID != a.Run || traceID(event.Attempt) != a.Attempt) || event.AttemptSource != "" && event.AttemptSource != a.Source {
 				event = observations.Event{}
 			}
 			p := h.forecastJob(ledger, feed, key, time.Duration(age), event)
-			if j.ActiveQueue == nil || age < 0 {
+			if j.ActiveQueue == nil || ageErr != nil || age < 0 {
 				p.row.Confidence, p.row.Constraint = "withheld", "queue age unknown"
+			} else {
+				seconds := age / int64(time.Second)
+				p.row.Elapsed = &seconds
 			}
 			jobs = append(jobs, p)
 		}
