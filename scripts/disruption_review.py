@@ -73,10 +73,17 @@ def review(f):
             seen.add(identity)
     # Retain prior identities on both disappearance and a missing return.
     tracked = {r["id"]: r for r in initial["runners"] if r["host"] in paused}
-    for r in current["runners"]:
-        if r["host"] in paused:
-            tracked[r["id"]] = r
     fresh = current.get("complete") is True and current["revision"] > initial["revision"]
+    uncertain = set()
+    for r in current["runners"]:
+        if r["host"] not in paused:
+            continue
+        prior = tracked.get(r["id"])
+        if not fresh and prior and prior.get("job") and prior != r:
+            # An ambiguous update cannot shorten a known obligation.
+            uncertain.add(r["id"])
+            continue
+        tracked[r["id"]] = r
     for identity in current["retired"] if fresh else []:
         if identity in tracked and not any(r["id"] == identity for r in current["runners"]):
             del tracked[identity]
@@ -100,6 +107,7 @@ def review(f):
                 stale=stale, groups=groups, replacements=match,
                 minimum_hosts=len(set(match.values())) if match is not None else None,
                 proposal_blocked=stale or match is None or any(g["remaining"] < 0 for g in groups.values()),
+                conflicting_assignments=sorted(uncertain),
                 registered=sorted(tracked), idle=[r["id"] for r in tracked.values() if not r.get("job")],
                 running=[r["job"] for r in running], unknown_duration=missing,
                 drain_lower_bound=max((r.get("remaining") or 0 for r in running), default=0),
