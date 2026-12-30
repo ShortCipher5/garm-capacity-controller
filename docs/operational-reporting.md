@@ -123,3 +123,5 @@ Read or export at `/admin/api/v1/summaries` with GET or POST `{}`. A repository 
 * An unchanged pass reuses the saved edition. The outbox key binds revision and approved destination. Only the latest revision per period qualifies for 24 hours. A revoked grant produces no candidate even on retry. An uncertain send remains subject to the delivery journal's review rules. The newest three windows take priority, then recent publications including corrections.
 
 Counts reflect observed subsets. Differences require matching schedule, policy, duration, currency, target and timestamp coverage with no detected gaps. A missing denominator is unavailable. A zero count reports observations only.
+
+See the [offline queue comparison](queue-model-review.md) for the projection assumptions, omission accounting and sensitivity replay.
