@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"os"
@@ -14,8 +15,8 @@ import (
 )
 
 func main() {
-	if len(os.Args) != 4 || (os.Args[1] != "initial" && os.Args[1] != "current" && os.Args[1] != "enrolled" && os.Args[1] != "gateway-successor") {
-		fmt.Fprintln(os.Stderr, "usage: signroutes initial|current|enrolled|gateway-successor private-key.pem observation.json")
+	if len(os.Args) != 4 || (os.Args[1] != "initial" && os.Args[1] != "current" && os.Args[1] != "enrolled" && os.Args[1] != "gateway-successor" && os.Args[1] != "gateway-successor-exclusion" && os.Args[1] != "gateway-successor-abort" && os.Args[1] != "gateway-successor-release") {
+		fmt.Fprintln(os.Stderr, "usage: signroutes initial|current|enrolled|gateway-successor|gateway-successor-exclusion|gateway-successor-abort|gateway-successor-release private-key.pem observation.json")
 		os.Exit(2)
 	}
 	if run(os.Args[1], os.Args[2], os.Args[3]) != nil {
@@ -56,16 +57,21 @@ func run(mode, keyPath, reportPath string) error {
 	if err != nil {
 		return err
 	}
-	if mode == "gateway-successor" {
+	if mode == "gateway-successor" || mode == "gateway-successor-exclusion" {
 		writer, e := securefiles.Read("writer.json", 1<<20)
 		if e != nil {
 			return e
 		}
-		custody, e := securefiles.Read("custody.json", 4096)
-		if e != nil {
-			return e
+		var raw, sig []byte
+		if mode == "gateway-successor" {
+			custody, err := securefiles.Read("custody.json", 4096)
+			if err != nil {
+				return err
+			}
+			raw, sig, e = managedgarm.SignGatewaySuccessorReview(key, report, writer, custody)
+		} else {
+			raw, sig, e = managedgarm.SignGatewaySuccessorExclusionReview(key, report, writer)
 		}
-		raw, sig, e := managedgarm.SignGatewaySuccessorReview(key, report, writer, custody)
 		if e != nil {
 			return e
 		}
@@ -73,6 +79,37 @@ func run(mode, keyPath, reportPath string) error {
 			return managedgarm.ErrBoundary
 		}
 		fmt.Printf("review_sha256 %x\n", sha256.Sum256(raw))
+		return nil
+	}
+	if mode == "gateway-successor-abort" {
+		writer, err := securefiles.Read("writer.json", 1<<20)
+		if err != nil {
+			return err
+		}
+		raw, sig, err := managedgarm.SignGatewaySuccessorAbort(key, report, writer)
+		if err != nil {
+			return err
+		}
+		var binding struct{ PlanSHA256 string }
+		if json.Unmarshal(raw, &binding) != nil || len(binding.PlanSHA256) != 64 {
+			return managedgarm.ErrBoundary
+		}
+		prefix := "native-gateway-successor-abort-" + binding.PlanSHA256 + "-"
+		if write(prefix+"review.json", raw) != nil || write(prefix+"review.sig", sig) != nil || write(prefix+"writer.json", writer) != nil {
+			return managedgarm.ErrBoundary
+		}
+		fmt.Printf("review_sha256 %x\n", sha256.Sum256(raw))
+		return nil
+	}
+	if mode == "gateway-successor-release" {
+		raw, sig, err := managedgarm.SignGatewaySuccessorRelease(key, report)
+		if err != nil {
+			return err
+		}
+		if write("gateway-successor-release.json", raw) != nil || write("gateway-successor-release.sig", sig) != nil {
+			return managedgarm.ErrBoundary
+		}
+		fmt.Printf("release_sha256 %x\n", sha256.Sum256(raw))
 		return nil
 	}
 	const base = "controller-url-"

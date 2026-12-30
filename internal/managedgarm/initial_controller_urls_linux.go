@@ -793,7 +793,7 @@ func currentReviewDeadline(files *bootstrapFiles, intent initialControllerURLInt
 			return time.Time{}, ErrBoundary
 		}
 		approval, err := checkPilotWriter(writer, *o, current.IssuedAt)
-		if err != nil || current.Pilot == nil || *current.Pilot != approval || current.ExpiresAt.After(approval.WriterObservedAt.Add(15*time.Minute)) {
+		if err != nil || !enrolledWriterExclusionAllowed(writer, *o) || current.Pilot == nil || *current.Pilot != approval || current.ExpiresAt.After(approval.WriterObservedAt.Add(15*time.Minute)) {
 			return time.Time{}, ErrBoundary
 		}
 	}
