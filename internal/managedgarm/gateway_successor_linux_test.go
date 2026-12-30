@@ -271,6 +271,26 @@ func TestSharedGatewaySuccessorDockerOOMDefault(t *testing.T) {
 			if err != nil || after != got {
 				t.Fatal("running candidate is not stable", err)
 			}
+
+			if tc.name == "default" {
+				// Actual installed Docker 26.1.5: dormant false then running
+				// null; both original and candidate have Memory:0.
+				running = definition("stock", "new", "null", "0")
+				after, err = checkedSharedGatewayDefinitions(old, running, stock, stockID, row, got)
+				if err != nil || after != got {
+					t.Fatal("exact signed dormant OOM projection refused", err)
+				}
+				for _, mutate := range []func(*successorFullDefinition){func(d *successorFullDefinition) { d.HostConfig["Memory"] = json.RawMessage("1") }, func(d *successorFullDefinition) { d.HostConfig["OomKillDisable"] = json.RawMessage("true") }, func(d *successorFullDefinition) { delete(d.HostConfig, "OomKillDisable") }, func(d *successorFullDefinition) { d.HostConfig["Privileged"] = json.RawMessage("true") }} {
+					bad := definition("stock", "new", "null", "0")
+					mutate(&bad)
+					if h, e := checkedSharedGatewayDefinitions(old, bad, stock, stockID, row, got); e == nil && h == got {
+						t.Fatal("invalid OOM projection matched prior commitment")
+					}
+				}
+				if h, e := checkedSharedGatewayDefinitions(old, running, stock, stockID, row, strings.Repeat("f", 64)); e == nil && h == got {
+					t.Fatal("uncommitted projection accepted")
+				}
+			}
 		})
 	}
 }

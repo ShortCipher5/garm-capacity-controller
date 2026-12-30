@@ -291,9 +291,13 @@ func stockFirewallScript(c StockEgressConfig) ([]byte, error) {
 }
 
 func observeStockEgressPolicy(ctx context.Context, c StockEgressConfig, o Observation) (string, error) {
+	return observeStockEgressPolicyAt(ctx, c, o, time.Now().UTC())
+}
+
+func observeStockEgressPolicyAt(ctx context.Context, c StockEgressConfig, o Observation, at time.Time) (string, error) {
 	// Observe both peer and netfilter in the pinned live namespace; check the
 	// actual host bind address as well. The caller then rechecks topology.
-	if stockObserveInternalBridge(ctx, c, false) != nil {
+	if stockObserveInternalBridgeAt(ctx, c, false, at) != nil {
 		return "", ErrBoundary
 	}
 	host, e := stockHostBridgeIndex(c)

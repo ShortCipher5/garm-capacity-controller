@@ -15,8 +15,8 @@ import (
 )
 
 func main() {
-	if len(os.Args) != 4 || (os.Args[1] != "initial" && os.Args[1] != "current" && os.Args[1] != "enrolled" && os.Args[1] != "gateway-successor" && os.Args[1] != "gateway-successor-exclusion" && os.Args[1] != "gateway-successor-abort" && os.Args[1] != "gateway-successor-release") {
-		fmt.Fprintln(os.Stderr, "usage: signroutes initial|current|enrolled|gateway-successor|gateway-successor-exclusion|gateway-successor-abort|gateway-successor-release private-key.pem observation.json")
+	if len(os.Args) != 4 || (os.Args[1] != "initial" && os.Args[1] != "current" && os.Args[1] != "enrolled" && os.Args[1] != "gateway-successor" && os.Args[1] != "gateway-successor-exclusion" && os.Args[1] != "gateway-successor-abort" && os.Args[1] != "gateway-successor-release" && os.Args[1] != "gateway-successor-recovery") {
+		fmt.Fprintln(os.Stderr, "usage: signroutes initial|current|enrolled|gateway-successor|gateway-successor-exclusion|gateway-successor-abort|gateway-successor-release|gateway-successor-recovery private-key.pem observation.json")
 		os.Exit(2)
 	}
 	if run(os.Args[1], os.Args[2], os.Args[3]) != nil {
@@ -99,6 +99,21 @@ func run(mode, keyPath, reportPath string) error {
 			return managedgarm.ErrBoundary
 		}
 		fmt.Printf("review_sha256 %x\n", sha256.Sum256(raw))
+		return nil
+	}
+	if mode == "gateway-successor-recovery" {
+		writer, e := securefiles.Read("writer.json", 1<<20)
+		if e != nil {
+			return e
+		}
+		raw, sig, e := managedgarm.SignGatewaySuccessorRecovery(key, report, writer)
+		if e != nil {
+			return e
+		}
+		if write("native-gateway-successor-recovery-review.json", raw) != nil || write("native-gateway-successor-recovery-review.sig", sig) != nil || write("native-gateway-successor-recovery-writer.json", writer) != nil {
+			return managedgarm.ErrBoundary
+		}
+		fmt.Printf("recovery_review_sha256 %x\n", sha256.Sum256(raw))
 		return nil
 	}
 	if mode == "gateway-successor-release" {

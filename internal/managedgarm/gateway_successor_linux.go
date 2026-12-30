@@ -124,11 +124,12 @@ type gatewaySuccessorReview struct {
 	WriterObservedAt, IssuedAt, ExpiresAt time.Time
 }
 type gatewaySuccessorReceipt struct {
-	Plan         GatewaySuccessorPlan
-	Observation  gatewaySuccessorObservation
-	ReviewSHA256 string
-	Generation   initialControllerURLGeneration
-	CompletedAt  time.Time
+	Plan           GatewaySuccessorPlan
+	Observation    gatewaySuccessorObservation
+	ReviewSHA256   string
+	Generation     initialControllerURLGeneration
+	CompletedAt    time.Time
+	RecoverySHA256 string `json:",omitempty"`
 }
 type gatewaySuccessorEffect struct {
 	IntentSHA256 string
@@ -191,7 +192,7 @@ func checkedSuccessorDefinitions(old, next successorFullDefinition) (string, err
 // A never-started container instead has its own ID prefix; at start Docker
 // copies hostname and domainname from the joined stock container. The signed
 // full-definition hash remains the exact dormant representation (except Image).
-func checkedSharedGatewayDefinitions(old, next, stock successorFullDefinition, stockID string, candidate container) (string, error) {
+func checkedSharedGatewayDefinitions(old, next, stock successorFullDefinition, stockID string, candidate container, committed ...string) (string, error) {
 	if !digest.MatchString(stockID) || !digest.MatchString(candidate.ID) || stockID == candidate.ID ||
 		old.Config == nil || next.Config == nil || stock.Config == nil {
 		return "", ErrBoundary
@@ -263,7 +264,28 @@ func checkedSharedGatewayDefinitions(old, next, stock successorFullDefinition, s
 		old.HostConfig = copyFields(old.HostConfig)
 		old.HostConfig["OomKillDisable"] = json.RawMessage("false")
 	}
-	return checkedSuccessorDefinitions(old, next)
+	// Docker may restore the original nil pointer when starting a no-limit
+	// candidate. The dormant false commitment is still required, not a new
+	// hash over the running representation. Prove the exact narrow
+	// projection against the prior signed hash; never guess a commitment.
+	if state.Running && len(committed) == 1 && digest.MatchString(committed[0]) &&
+		bytes.Equal(old.HostConfig["OomKillDisable"], []byte("null")) &&
+		bytes.Equal(next.HostConfig["OomKillDisable"], []byte("null")) &&
+		bytes.Equal(old.HostConfig["Memory"], []byte("0")) &&
+		bytes.Equal(next.HostConfig["Memory"], []byte("0")) {
+		a, b := old, next
+		a.Config, b.Config = copyFields(old.Config), copyFields(next.Config)
+		a.HostConfig, b.HostConfig = copyFields(old.HostConfig), copyFields(next.HostConfig)
+		a.HostConfig["OomKillDisable"], b.HostConfig["OomKillDisable"] = json.RawMessage("false"), json.RawMessage("false")
+		if hash, err := checkedSuccessorDefinitions(a, b); err == nil && hash == committed[0] {
+			return hash, nil
+		}
+	}
+	hash, err := checkedSuccessorDefinitions(old, next)
+	if len(committed) > 0 && (len(committed) != 1 || !digest.MatchString(committed[0]) || hash != committed[0]) {
+		return "", ErrBoundary
+	}
+	return hash, err
 }
 
 // A failed Docker start can leave status=created and StartedAt zero. Bind
@@ -288,7 +310,7 @@ func checkGatewayCandidateRawState(state json.RawMessage, restartCount *int, can
 	return nil
 }
 
-func inspectGatewayDefinition(ctx context.Context, d *restartDocker, p GatewaySuccessorPlan, definition string) (container, string, string, error) {
+func inspectGatewayDefinition(ctx context.Context, d *restartDocker, p GatewaySuccessorPlan, definition string, committed ...string) (container, string, string, error) {
 	c, e := d.inspect(ctx, p.Candidate.ControllerID)
 	spec := p.Original.Original.Enrollment.Boundary
 	if e != nil || c.Image != p.Candidate.ControllerImage || !matchesCurrentEnrolledDefinition(c, 1, spec, definition) {
@@ -316,7 +338,7 @@ func inspectGatewayDefinition(ctx context.Context, d *restartDocker, p GatewaySu
 		stockState.State.Pid <= 1 || stockState.State.Paused || stockState.State.Restarting || stockState.State.Dead {
 		return container{}, "", "", ErrBoundary
 	}
-	full, e := checkedSharedGatewayDefinitions(old.successorFullDefinition, next.successorFullDefinition, stock.successorFullDefinition, spec.GarmID, c)
+	full, e := checkedSharedGatewayDefinitions(old.successorFullDefinition, next.successorFullDefinition, stock.successorFullDefinition, spec.GarmID, c, committed...)
 	if e != nil {
 		return container{}, "", "", ErrBoundary
 	}
@@ -355,6 +377,10 @@ func gatewaySuccessorHistorical(f *bootstrapFiles, p GatewaySuccessorPlan) (init
 // when neither gateway may be running. Never manufacture a complete three-way
 // observation or reuse a stale namespace file descriptor.
 func observeRetainedStockFirewall(ctx context.Context, c StockEgressConfig, g initialControllerURLGeneration) (string, error) {
+	return observeRetainedStockFirewallAt(ctx, c, g, time.Now().UTC())
+}
+
+func observeRetainedStockFirewallAt(ctx context.Context, c StockEgressConfig, g initialControllerURLGeneration, at time.Time) (string, error) {
 	if c.WriterEndpoint != "" || c.OwnerAEndpoint != "" || c.OwnerBEndpoint != "" || c.IngressPeer != "" || c.Boundary.GarmID != g.StockID || c.NetworkID != g.NetworkID {
 		return "", ErrBoundary
 	}
@@ -383,7 +409,7 @@ func observeRetainedStockFirewall(ctx context.Context, c StockEgressConfig, g in
 		return "", ErrBoundary
 	}
 	partial := Observation{at: time.Now().UTC(), garmPID: g.PIDs[0], processStart: g.Starts[0], namespace: g.Namespace, namespaceDev: g.NamespaceDev, namespaceIno: g.NamespaceInode}
-	hash, e := observeStockEgressPolicy(ctx, c, partial)
+	hash, e := observeStockEgressPolicyAt(ctx, c, partial, at)
 	if e != nil || !digest.MatchString(hash) || verify() != nil {
 		return "", ErrBoundary
 	}
@@ -545,7 +571,7 @@ func ReplaceGatewaySuccessor(ctx context.Context, p GatewaySuccessorPlan, inspec
 	if _, e := f.root.Lstat(gatewaySuccessorAbortName(p.digest())); !os.IsNotExist(e) {
 		return nil, ErrBoundary
 	}
-	for _, suffix := range []string{"intent.json", "0-pending.json", "0-ack.json", "1-pending.json", "1-ack.json", "complete.json"} {
+	for _, suffix := range []string{"intent.json", "0-pending.json", "0-ack.json", "1-pending.json", "1-ack.json", "complete.json", "recovery-complete.json"} {
 		if _, e := f.root.Lstat(successorPrefix + suffix); !os.IsNotExist(e) {
 			return nil, ErrBoundary
 		}
@@ -654,7 +680,7 @@ func ReplaceGatewaySuccessor(ctx context.Context, p GatewaySuccessorPlan, inspec
 		if stablePeers() != nil || !oldStopped() {
 			return ErrBoundary
 		}
-		row, oldDef, full, e := inspectGatewayDefinition(ctx, d, p, r.Evidence.Definitions[1])
+		row, oldDef, full, e := inspectGatewayDefinition(ctx, d, p, r.Evidence.Definitions[1], o.FullDefinitionSHA256)
 		if e != nil || row.State.Running != (i == 1) || (i == 0 && row.State.Pid != 0) || (i == 1 && row.State.Pid <= 1) ||
 			initialDefinitionHash(row) != o.CandidateDefinitionSHA256 || oldDef != o.OriginalDefinitionSHA256 || full != o.FullDefinitionSHA256 {
 			return ErrBoundary
@@ -674,7 +700,7 @@ func ReplaceGatewaySuccessor(ctx context.Context, p GatewaySuccessorPlan, inspec
 	if e != nil || !sameRetainedStockAndIngress(o.Original.Generation, g) || current.Identity() != s.Identity() || gatewaySuccessorRunningExecutable(p.Candidate, g, p.ExecutableSHA256) != nil || retainedStockDB(ctx, r, g) != nil || stablePeers() != nil {
 		return nil, ErrBoundary
 	}
-	candidate, oldDef, full, e := inspectGatewayDefinition(ctx, d, p, r.Evidence.Definitions[1])
+	candidate, oldDef, full, e := inspectGatewayDefinition(ctx, d, p, r.Evidence.Definitions[1], o.FullDefinitionSHA256)
 	if e != nil || !oldStopped() || !candidate.State.Running || candidate.State.Pid != g.PIDs[1] || initialDefinitionHash(candidate) != o.CandidateDefinitionSHA256 || oldDef != o.OriginalDefinitionSHA256 || full != o.FullDefinitionSHA256 {
 		return nil, ErrBoundary
 	}
@@ -682,7 +708,7 @@ func ReplaceGatewaySuccessor(ctx context.Context, p GatewaySuccessorPlan, inspec
 	if p.Original.Original.inventory(ctx, x, o.Original.Pair, 0) != nil || pilotHistoryEmpty(ctx, x) != nil || p.Original.Original.preflightTemplates(ctx, x) != nil {
 		return nil, ErrBoundary
 	}
-	completion := gatewaySuccessorReceipt{p, o, pin, g, time.Now().UTC()}
+	completion := gatewaySuccessorReceipt{Plan: p, Observation: o, ReviewSHA256: pin, Generation: g, CompletedAt: time.Now().UTC()}
 	if stablePeers() != nil || !oldStopped() || !completion.CompletedAt.Before(review.ExpiresAt) || f.create(successorPrefix+"complete.json", completion) != nil {
 		return nil, ErrBoundary
 	}
@@ -694,7 +720,7 @@ func (p EnrolledControllerPlan) currentBoundary(f *bootstrapFiles) (Specificatio
 	if p.GatewaySuccessorSHA256 == "" {
 		// Once any successor attempt exists, the old route may not be reused,
 		// even when an incomplete attempt never produced a running gateway.
-		for _, suffix := range []string{"intent.json", "0-pending.json", "0-ack.json", "1-pending.json", "1-ack.json", "complete.json"} {
+		for _, suffix := range []string{"intent.json", "0-pending.json", "0-ack.json", "1-pending.json", "1-ack.json", "complete.json", "recovery-complete.json"} {
 			if _, e := f.root.Lstat(successorPrefix + suffix); !os.IsNotExist(e) {
 				return Specification{}, ErrBoundary
 			}
@@ -708,8 +734,9 @@ func (p EnrolledControllerPlan) currentBoundary(f *bootstrapFiles) (Specificatio
 	return r.Plan.Candidate, nil
 }
 func (p EnrolledControllerPlan) readSuccessor(f *bootstrapFiles) (gatewaySuccessorReceipt, error) {
-	var r, intent gatewaySuccessorReceipt
-	if !digest.MatchString(p.GatewaySuccessorSHA256) || f.read(successorPrefix+"complete.json", &r) != nil || r.digest() != p.GatewaySuccessorSHA256 || !r.Plan.valid() || r.Observation.PlanSHA256 != r.Plan.digest() || r.Observation.Candidate != r.Plan.Candidate || !reflect.DeepEqual(r.Plan.Original.Original, p.Original) || !reflect.DeepEqual(r.Plan.Original.PausedWriter, p.PausedWriter) || r.Plan.Original.LineageID != p.LineageID || r.Plan.Original.Journal != p.Journal || r.Plan.Original.JournalLineage != p.JournalLineage || r.CompletedAt.IsZero() || r.CompletedAt.After(time.Now().UTC()) || !sameRetainedStockAndIngress(r.Observation.Original.Generation, r.Generation) {
+	var intent gatewaySuccessorReceipt
+	r, readErr := readGatewaySuccessorCompletion(f)
+	if !digest.MatchString(p.GatewaySuccessorSHA256) || readErr != nil || r.digest() != p.GatewaySuccessorSHA256 || !r.Plan.valid() || r.Observation.PlanSHA256 != r.Plan.digest() || r.Observation.Candidate != r.Plan.Candidate || !reflect.DeepEqual(r.Plan.Original.Original, p.Original) || !reflect.DeepEqual(r.Plan.Original.PausedWriter, p.PausedWriter) || r.Plan.Original.LineageID != p.LineageID || r.Plan.Original.Journal != p.Journal || r.Plan.Original.JournalLineage != p.JournalLineage || r.CompletedAt.IsZero() || r.CompletedAt.After(time.Now().UTC()) || !sameRetainedStockAndIngress(r.Observation.Original.Generation, r.Generation) {
 		return r, ErrBoundary
 	}
 	want := gatewaySuccessorReceipt{Plan: r.Plan, Observation: r.Observation, ReviewSHA256: r.ReviewSHA256}
@@ -718,17 +745,41 @@ func (p EnrolledControllerPlan) readSuccessor(f *bootstrapFiles) (gatewaySuccess
 	}
 	b, _ := json.Marshal(want)
 	ih := hashBytes(b)
-	for i, step := range []restartStep{{Container: r.Plan.Original.Original.Enrollment.Boundary.ControllerID, Action: "stop"}, {Container: r.Plan.Candidate.ControllerID, Action: "start"}} {
-		for _, phase := range []string{"pending", "ack"} {
-			var ev gatewaySuccessorEffect
-			if f.read(successorPrefix+strconv.Itoa(i)+"-"+phase+".json", &ev) != nil || ev != (gatewaySuccessorEffect{ih, step}) {
-				return r, ErrBoundary
+	if r.RecoverySHA256 != "" {
+		pending, pin, e := pendingGatewaySuccessor(f, r.Plan)
+		if e != nil || pin != ih || !reflect.DeepEqual(pending, intent) {
+			return r, ErrBoundary
+		}
+		review, sig, e := historicalGatewaySuccessorReview(f, intent)
+		if e != nil {
+			return r, ErrBoundary
+		}
+		var retained gatewaySuccessorRecoveryReview
+		raw, _, e := providerFile(f.root, successorRecoveryPrefix+"review.json", 1<<20, f.uid, false)
+		if e != nil || gatewayrpc.Decode(bytes.NewReader(raw), &retained) != nil {
+			return r, ErrBoundary
+		}
+		o := retained.Observation
+		if o.Version != successorRecoveryVersion || o.PlanSHA256 != r.Plan.digest() || o.IntentSHA256 != ih || o.OriginalReviewSHA256 != r.ReviewSHA256 || !reflect.DeepEqual(o.OriginalReview, review) || !bytes.Equal(o.OriginalReviewSignature, sig) || o.Generation != r.Generation {
+			return r, ErrBoundary
+		}
+		if _, pin, e := verifyGatewaySuccessorRecovery(f, o, r.CompletedAt); e != nil || pin != r.RecoverySHA256 {
+			return r, ErrBoundary
+		}
+	} else {
+		for i, step := range []restartStep{{Container: r.Plan.Original.Original.Enrollment.Boundary.ControllerID, Action: "stop"}, {Container: r.Plan.Candidate.ControllerID, Action: "start"}} {
+			for _, phase := range []string{"pending", "ack"} {
+				var ev gatewaySuccessorEffect
+				if f.read(successorPrefix+strconv.Itoa(i)+"-"+phase+".json", &ev) != nil || ev != (gatewaySuccessorEffect{ih, step}) {
+					return r, ErrBoundary
+				}
 			}
 		}
+		if _, pin, e := verifyGatewaySuccessorReview(f, r.Observation, r.CompletedAt); e != nil || pin != r.ReviewSHA256 {
+			return r, ErrBoundary
+		}
 	}
-	if _, pin, e := verifyGatewaySuccessorReview(f, r.Observation, r.CompletedAt); e != nil || pin != r.ReviewSHA256 {
-		return r, ErrBoundary
-	}
+
 	journal, h, e := gatewaySuccessorHistorical(f, r.Plan)
 	journalRaw, _ := json.Marshal(journal)
 	if e != nil || h != r.Observation.HistoricalReceiptSHA256 || hashBytes(journalRaw) != r.Observation.HistoricalIntentSHA256 {
@@ -750,7 +801,7 @@ func (p EnrolledControllerPlan) verifySuccessorObservation(ctx context.Context, 
 	if e != nil {
 		return ErrBoundary
 	}
-	row, oldDef, full, e := inspectGatewayDefinition(ctx, d, r.Plan, journal.Evidence.Definitions[1])
+	row, oldDef, full, e := inspectGatewayDefinition(ctx, d, r.Plan, journal.Evidence.Definitions[1], r.Observation.FullDefinitionSHA256)
 	if e != nil || !row.State.Running || row.State.Pid != o.Generation.PIDs[1] || initialDefinitionHash(row) != r.Observation.CandidateDefinitionSHA256 || oldDef != r.Observation.OriginalDefinitionSHA256 || full != r.Observation.FullDefinitionSHA256 {
 		return ErrBoundary
 	}

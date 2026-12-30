@@ -85,7 +85,7 @@ func verifyRetainedAbortHistory(f *bootstrapFiles, raw []byte, pub ed25519.Publi
 }
 
 func noSuccessorAttempt(f *bootstrapFiles) bool {
-	for _, suffix := range []string{"intent.json", "0-pending.json", "0-ack.json", "1-pending.json", "1-ack.json", "complete.json"} {
+	for _, suffix := range []string{"intent.json", "0-pending.json", "0-ack.json", "1-pending.json", "1-ack.json", "complete.json", "recovery-complete.json"} {
 		if _, err := f.root.Lstat(successorPrefix + suffix); !os.IsNotExist(err) {
 			return false
 		}
@@ -320,8 +320,8 @@ func InspectGatewaySuccessorTerminal(ctx context.Context, p GatewaySuccessorPlan
 	} else if !os.IsNotExist(err) {
 		return nil, ErrBoundary
 	} else {
-		var complete gatewaySuccessorReceipt
-		if f.read(successorPrefix+"complete.json", &complete) != nil || !reflect.DeepEqual(complete.Plan, p) {
+		complete, readErr := readGatewaySuccessorCompletion(f)
+		if readErr != nil || !reflect.DeepEqual(complete.Plan, p) {
 			return nil, ErrBoundary
 		}
 		next := p.Original
@@ -329,20 +329,33 @@ func InspectGatewaySuccessorTerminal(ctx context.Context, p GatewaySuccessorPlan
 		if _, err := next.readSuccessor(f); err != nil {
 			return nil, ErrBoundary
 		}
-		review, _, err := verifyGatewaySuccessorReview(f, complete.Observation, complete.CompletedAt)
-		if err != nil || review.Exclusion == nil {
-			return nil, ErrBoundary
+		prefix := successorPrefix
+		if complete.RecoverySHA256 != "" {
+			prefix = successorRecoveryPrefix
+			var recovery gatewaySuccessorRecoveryReview
+			raw, _, e := providerFile(f.root, prefix+"review.json", 1<<20, f.uid, false)
+			if e != nil || gatewayrpc.Decode(bytes.NewReader(raw), &recovery) != nil || recovery.Observation.OriginalReview.Exclusion == nil {
+				return nil, ErrBoundary
+			}
+			out.Lock = *recovery.Observation.OriginalReview.Exclusion
+		} else {
+			review, _, e := verifyGatewaySuccessorReview(f, complete.Observation, complete.CompletedAt)
+			if e != nil || review.Exclusion == nil {
+				return nil, ErrBoundary
+			}
+			out.Lock = *review.Exclusion
 		}
-		out.Outcome, out.ReceiptSHA256, out.Lock = "completed", complete.digest(), *review.Exclusion
+		out.Outcome, out.ReceiptSHA256 = "completed", complete.digest()
 		out.Receipt, _ = json.Marshal(complete)
-		out.Review, _, err = providerFile(f.root, successorPrefix+"review.json", 1<<20, f.uid, false)
+		out.Review, _, err = providerFile(f.root, prefix+"review.json", 1<<20, f.uid, false)
 		if err != nil {
 			return nil, ErrBoundary
 		}
-		out.ReviewSignature, _, err = providerFile(f.root, successorPrefix+"review.sig", ed25519.SignatureSize, f.uid, false)
+		out.ReviewSignature, _, err = providerFile(f.root, prefix+"review.sig", ed25519.SignatureSize, f.uid, false)
 		if err != nil {
 			return nil, ErrBoundary
 		}
+
 	}
 	return json.Marshal(out)
 }
@@ -368,18 +381,32 @@ func checkedTerminalEvidence(ev gatewaySuccessorTerminalEvidence, pub ed25519.Pu
 			!receipt.AbortedAt.Before(review.IssuedAt) && receipt.AbortedAt.Before(review.ExpiresAt) && !receipt.AbortedAt.After(ev.ObservedAt)
 	case "completed":
 		var receipt gatewaySuccessorReceipt
-		var review gatewaySuccessorReview
-		if gatewayrpc.Decode(bytes.NewReader(ev.Receipt), &receipt) != nil || gatewayrpc.Decode(bytes.NewReader(ev.Review), &review) != nil {
+		if gatewayrpc.Decode(bytes.NewReader(ev.Receipt), &receipt) != nil {
 			return false
 		}
 		raw, _ := json.Marshal(receipt)
-		return bytes.Equal(raw, ev.Receipt) && receipt.Plan.valid() && receipt.Plan.digest() == ev.PlanSHA256 &&
-			receipt.Observation.PlanSHA256 == ev.PlanSHA256 && receipt.Observation.Candidate == receipt.Plan.Candidate &&
-			receipt.ReviewSHA256 == hashBytes(ev.Review) && receipt.Observation == review.Observation &&
-			reflect.DeepEqual(review.Exclusion, &ev.Lock) && review.Custody == (gatewaySuccessorCustody{}) &&
-			!receipt.CompletedAt.Before(review.IssuedAt) && receipt.CompletedAt.Before(review.ExpiresAt) &&
-			receipt.CompletedAt.Before(ev.Lock.HeldUntil) && !receipt.CompletedAt.After(ev.ObservedAt) &&
-			sameRetainedStockAndIngress(receipt.Observation.Original.Generation, receipt.Generation)
+		if !bytes.Equal(raw, ev.Receipt) || !receipt.Plan.valid() || receipt.Plan.digest() != ev.PlanSHA256 || receipt.Observation.PlanSHA256 != ev.PlanSHA256 || receipt.Observation.Candidate != receipt.Plan.Candidate || receipt.CompletedAt.After(ev.ObservedAt) || !sameRetainedStockAndIngress(receipt.Observation.Original.Generation, receipt.Generation) {
+			return false
+		}
+		if receipt.RecoverySHA256 != "" {
+			var recovery gatewaySuccessorRecoveryReview
+			if gatewayrpc.Decode(bytes.NewReader(ev.Review), &recovery) != nil || hashBytes(ev.Review) != receipt.RecoverySHA256 || !validRecoveryObservation(recovery.Observation, pub) {
+				return false
+			}
+			o := recovery.Observation
+			intent := gatewaySuccessorReceipt{Plan: receipt.Plan, Observation: receipt.Observation, ReviewSHA256: receipt.ReviewSHA256}
+			b, _ := json.Marshal(intent)
+			return o.PlanSHA256 == ev.PlanSHA256 && o.IntentSHA256 == hashBytes(b) && o.OriginalReviewSHA256 == receipt.ReviewSHA256 && o.OriginalReview.Observation == receipt.Observation && o.Generation == receipt.Generation && reflect.DeepEqual(o.OriginalReview.Exclusion, &ev.Lock) &&
+				recovery.WriterAuditSequence == o.OriginalReview.WriterAuditSequence && digest.MatchString(recovery.WriterSHA256) && !recovery.WriterObservedAt.Before(o.OriginalReview.WriterObservedAt) && !recovery.WriterObservedAt.After(recovery.IssuedAt) && recovery.ExpiresAt.Equal(recovery.WriterObservedAt.Add(15*time.Minute)) &&
+				!receipt.CompletedAt.Before(recovery.IssuedAt) && receipt.CompletedAt.Before(recovery.ExpiresAt)
+		}
+		var review gatewaySuccessorReview
+		if gatewayrpc.Decode(bytes.NewReader(ev.Review), &review) != nil {
+			return false
+		}
+		return receipt.ReviewSHA256 == hashBytes(ev.Review) && receipt.Observation == review.Observation && reflect.DeepEqual(review.Exclusion, &ev.Lock) && review.Custody == (gatewaySuccessorCustody{}) &&
+			!receipt.CompletedAt.Before(review.IssuedAt) && receipt.CompletedAt.Before(review.ExpiresAt) && receipt.CompletedAt.Before(ev.Lock.HeldUntil)
+
 	}
 	return false
 }
