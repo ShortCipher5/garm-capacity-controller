@@ -81,7 +81,7 @@ export function simulate(trace,slots,priority="",faster=""){
 
 // Compare the same UTC hour across four complete prior weeks. Empty
 // intervals are censored. Never turn a missing observation into zero load.
-export function recurring(jobs,start,slots,asOf){
+export function recurring(jobs,start,slots,asOf,heavyProfile=""){
   const hour=3600000,week=168*hour;
   if(!Number.isSafeInteger(start)||start%hour||!Number.isSafeInteger(asOf)||
     start<asOf||start+3*hour>asOf+week||!Number.isSafeInteger(slots)||slots<0||slots>10000)return [];
@@ -91,9 +91,14 @@ export function recurring(jobs,start,slots,asOf){
     const history=[4,3,2,1].map(n=>{
       const left=at-n*week,right=left+hour;
       const events=[],repos=new Set(),profiles=new Set(),waits=[];
+      let heavyJobs=0,heavyMillis=0;
       for(const j of trace){
         const a=Date.parse(j.started_at),b=Date.parse(j.completed_at);
         if(a>=right||b<=left)continue;
+        if(j.profile===heavyProfile){
+          heavyJobs++;
+          heavyMillis+=Math.min(right,b)-Math.max(left,a);
+        }
         events.push([Math.max(left,a),1],[Math.min(right,b),-1]);
         repos.add(j.source+"/"+j.repository_id);profiles.add(j.profile);
         if(j.queue?.basis==="observed_endpoints"&&a>=left)waits.push(Number(j.queue.nanoseconds)/1e9);
@@ -104,13 +109,15 @@ export function recurring(jobs,start,slots,asOf){
         if(count>slots)over+=time-last;
         last=time;count+=change;peak=Math.max(peak,count);
       }
-      return {at:new Date(left).toISOString(),peak:peak||null,overSeconds:peak?over/1000:null,
+      const classified=heavyProfile!==""&&peak>0;
+      return {heavyJobs:classified?heavyJobs:null,heavySlotSeconds:classified?heavyMillis/1000:null,
+        at:new Date(left).toISOString(),peak:peak||null,overSeconds:peak?over/1000:null,
         repositories:[...repos],profiles:[...profiles],waitSamples:waits.length,worstWait:waits.length?Math.max(...waits):null};
     });
     const recent=history[3].peak;
     const prior=history.slice(0,3).map(w=>w.peak).sort((a,b)=>a-b);
     const estimate=history.every(w=>w.peak)?prior[1]:null;
-    return {utc:new Date(at).toISOString(),history,estimate,error:estimate===null?null:recent-estimate};
+    return {utc:new Date(at).toISOString(),history,coveredWeeks:history.filter(h=>h.peak!==null).length,estimate,error:estimate===null?null:recent-estimate};
   });
 }
 

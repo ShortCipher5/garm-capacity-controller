@@ -138,13 +138,16 @@ function Standby({jobs}){
 }
 
 function WindowReview({jobs,observed,allowed}){
+  const profiles=[...new Set(jobs.map(j=>j.profile).filter(Boolean))].sort();
+  const [pick,choose]=useState("");
+  const heavyProfile=profiles.includes(pick)?pick:"";
   const [date,setDate]=useState("");
   const [hour,setHour]=useState("0");
   const [slots,setSlots]=useState("");
   const [extra,overlap]=useState(""),[offset,atHour]=useState("0"),[length,hours]=useState("1")
   const start=Date.parse(date+"T00:00:00Z")+Number(hour)*3600000;
-  const windows=date&&slots!==""&&hour!==""&&Number.isInteger(+hour)&&+hour>=0&&+hour<=23?recurring(jobs,start,+slots,Date.parse(observed)):[];
-  const reduced=extra!==""&&Number.isSafeInteger(+extra)&&+extra>=0&&+extra<=+slots?recurring(jobs,start,+slots-+extra,Date.parse(observed)):[];
+  const windows=date&&slots!==""&&hour!==""&&Number.isInteger(+hour)&&+hour>=0&&+hour<=23?recurring(jobs,start,+slots,Date.parse(observed),heavyProfile):[];
+  const reduced=extra!==""&&Number.isSafeInteger(+extra)&&+extra>=0&&+extra<=+slots?recurring(jobs,start,+slots-+extra,Date.parse(observed),heavyProfile):[];
   const local=t=>({time:new Date(t).toString(),utcOffsetMinutes:-new Date(t).getTimezoneOffset()});
   const combined=windows.map((w,i)=>({...w,local:local(w.utc),history:w.history.map(h=>({...h,local:local(h.at)})),
     clockChange:w.history.some(h=>local(h.at).utcOffsetMinutes!==local(w.utc).utcOffsetMinutes),overlap:reduced[i]&&i>=+offset&&i<+offset+(+length)?reduced[i].history.map(h=>h.overSeconds):null}))
@@ -153,11 +156,17 @@ function WindowReview({jobs,observed,allowed}){
     <label>UTC date <input type="date" value={date} onChange={e=>setDate(e.target.value)}/></label>
     <label>UTC hour <input type="number" min="0" max="23" value={hour} onChange={e=>setHour(e.target.value)}/></label>
     <label>Remaining eligible slots <input type="number" min="0" value={slots} onChange={e=>setSlots(e.target.value)}/></label>
+    <label>Heavy profile for this comparison<select value={heavyProfile} onChange={e=>choose(e.target.value)}>
+      <option value="">Unclassified</option>
+      {profiles.map(p=><option key={p} value={p}>{p}</option>)}
+    </select></label>
     <label>Additional slots withdrawn <input type="number" value={extra} min="0" max={slots} onChange={e=>overlap(e.target.value)}/></label>
     <label>Overlap starts <select value={offset} onChange={e=>atHour(e.target.value)}>{[0,1,2].map(i=><option key={i} value={i}>Hour {i+1}</option>)}</select></label>
     <label>Overlap hours <select value={length} onChange={e=>hours(e.target.value)}>{[1,2,3].map(i=><option key={i}>{i}</option>)}</select></label>
     {extra!==""&&!reduced.length&&<p>Check additional slots against remaining capacity.</p>}
     {combined.map(w=><details key={w.utc}><summary>{w.utc} · {new Date(w.utc).toString()}</summary>
+      <p>Observed overlap in {w.coveredWeeks} of 4 weeks. This does not establish complete coverage.</p>
+      {heavyProfile&&<p>{heavyProfile} exposure by week · {w.history.map(h=>h.heavyJobs===null?"unknown":h.heavyJobs+" jobs, "+h.heavySlotSeconds+" slot seconds").join(" / ")}</p>}
       {w.clockChange&&<p>Local offset changed across comparable weeks. Review UTC and local arrivals separately.</p>}
       {w.overlap&&<p>{+slots-+extra} slots after both withdrawals · weekly seconds above that ceiling {w.overlap.map(n=>n??"unknown").join(" / ")}</p>}
       {w.history.map(h=><p key={h.at}>{h.at} · {new Date(h.at).toLocaleString()} · {h.peak===null?"No coverage":
@@ -165,6 +174,6 @@ function WindowReview({jobs,observed,allowed}){
       <p>{w.estimate===null?"Collect four comparable weeks before estimating demand.":"Median peak of first three weeks "+w.estimate+" · fourth week actual minus estimate "+w.error+" slots."}</p>
     </details>)}
     <p>Observed overlap of finished jobs is a lower bound. Excludes unresolved jobs and unknown assignments. Missing intervals, incidents, route changes or incompatible sizes can invalidate this comparison. No maintenance is scheduled.</p>
-    <button type="button" disabled={!windows.length||!allowed||(extra!==""&&!reduced.length)} onClick={()=>{if(allowed())downloadHistory("windows.json",{observed,slots,extra,offset,length,windows:combined,stop:"Cancel for stale evidence, uncertain originals or changed eligibility. Check overlapping withdrawals again."});}}>Export window review</button>
+    <button type="button" disabled={!windows.length||!allowed||(extra!==""&&!reduced.length)} onClick={()=>{if(allowed())downloadHistory("windows.json",{observed,heavyProfile,slots,extra,offset,length,windows:combined,stop:"Cancel for stale evidence, uncertain originals or changed eligibility. Check overlapping withdrawals again."});}}>Export window review</button>
   </details>;
 }
