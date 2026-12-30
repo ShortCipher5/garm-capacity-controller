@@ -10,6 +10,39 @@ def clean():
 
 
 class ReleaseReview(unittest.TestCase):
+    def test_operation_identity_survives_reordering_and_restart(self):
+        f = clean()
+        for row in f["events"][:3]:
+            row["operation"] = 81
+        expected = compare(f)["incident"]
+        self.assertEqual([row["operation"] for row in expected], [2, 81])
+        self.assertEqual(expected[1]["outcome"], "confirmed")
+        f["events"].reverse()
+        self.assertEqual(compare(f)["incident"], expected)
+        recorded = next(row for row in f["events"] if row["phase"] == "recorded")
+        recorded["role"] = "gateway"
+        self.assertEqual(compare(f)["incident"][1]["outcome"], "unresolved")
+        recorded["operation"] = True
+        with self.assertRaises(ValueError):
+            compare(f)
+
+    def test_missing_process_and_clock_evidence(self):
+        f = clean()
+        del f["events"][1]["process"]
+        del f["events"][1]["error"]
+        incident = compare(f)["incident"][0]
+        self.assertEqual(incident["outcome"], "unresolved")
+        self.assertTrue(incident["clock_uncertain"])
+
+    def test_database_and_message_compatibility_are_independent(self):
+        f = clean()
+        f["candidate"]["writer"]["schemas"].append(33)
+        r = compare(f)
+        self.assertFalse(any(r["calls"].values()))
+        self.assertTrue(r["reader_holds"]["previous"])
+        self.assertFalse(r["reader_holds"]["candidate"])
+        self.assertTrue(r["rollback_holds"])
+
     def test_incomplete_manifests_never_establish_compatibility(self):
         f = clean()
         for bundle in ("previous", "candidate"):

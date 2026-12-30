@@ -12,7 +12,7 @@ DEPENDENCIES = {
 }
 
 
-def version(value):
+def positive_integer(value):
     return type(value) is int and value > 0
 
 
@@ -30,10 +30,10 @@ def manifest_errors(role, artifact):
         lists.append("reads")
     if role == "writer":
         lists.append("schemas")
-    errors.extend(key for key in fields if not version(artifact.get(key)))
+    errors.extend(key for key in fields if not positive_integer(artifact.get(key)))
     for key in lists:
         values = artifact.get(key)
-        if not isinstance(values, list) or not values or not all(map(version, values)):
+        if not isinstance(values, list) or not values or not all(map(positive_integer, values)):
             errors.append(key)
     return errors
 
@@ -60,20 +60,35 @@ def pair(gateway, writer):
 def timeline(events):
     operations = {}
     for event in events:
-        operation = event["operation"]
+        operation = event.get("operation")
+        if not positive_integer(operation):
+            raise ValueError("missing or invalid synthetic operation number")
         operations.setdefault(operation, []).append(event)
     output = []
-    for number, rows in enumerate(operations.values(), 1):
-        rows.sort(key=lambda e: e["sequence"])
-        uncertain = any(a["time"] + a["error"] >= b["time"] - b["error"]
-                        for a, b in zip(rows, rows[1:]))
-        phases = [x["phase"] for x in rows]
-        complete = ([x["sequence"] for x in rows] == list(range(1, len(rows)+1))
-                    and phases == ["accepted", "recorded", "confirmed"])
+    for number, rows in sorted(operations.items()):
+        rows.sort(key=lambda e: e["sequence"] if positive_integer(e.get("sequence")) else 0)
+        clocks = all(type(row.get("time")) is int and type(row.get("error")) is int
+                     and row["error"] >= 0 for row in rows)
+        uncertain = not clocks or any(
+            a["time"] + a["error"] >= b["time"] - b["error"]
+            for a, b in zip(rows, rows[1:]))
+        complete = (all(positive_integer(row.get("sequence")) and positive_integer(row.get("process"))
+                        for row in rows)
+                    and [(row["sequence"], row.get("role"), row.get("phase")) for row in rows]
+                    == [(1, "gateway", "accepted"), (2, "writer", "recorded"),
+                        (3, "gateway", "confirmed")])
         output.append(dict(operation=number, clock_uncertain=uncertain,
                            outcome="confirmed" if complete else "unresolved",
-                           events=[(r["role"], r["process"], r["phase"]) for r in rows]))
+                           events=[(r.get("role"), r.get("process"), r.get("phase")) for r in rows]))
     return output
+
+
+def schema_holds(writer, schema):
+    if not isinstance(writer, dict) or not writer or "schemas" in manifest_errors("writer", writer):
+        return ["writer schema evidence missing or invalid"]
+    if not positive_integer(schema) or schema not in writer["schemas"]:
+        return ["writer cannot read retained schema"]
+    return []
 
 
 def compare(f):
@@ -103,7 +118,7 @@ def compare(f):
     if not isinstance(fallback, dict) or not fallback:
         rollback.append("fallback missing")
     else:
-        if not version(f.get("retained_schema")) or "schemas" in manifest_errors("writer", fallback) or f["retained_schema"] not in fallback["schemas"]:
+        if schema_holds(fallback, f.get("retained_schema")):
             rollback.append("fallback cannot read retained schema")
         for key in required["writer"]:
             if settings(fallback).get(key) is None:
@@ -127,6 +142,8 @@ def compare(f):
                                   and isinstance(bundle[r].get("package"), str) else None for r in ROLES}
                            for name, bundle in bundles.items()},
                 checks=delta, calls=calls, fallback_present=isinstance(fallback, dict) and bool(fallback),
+                reader_holds={name: schema_holds(bundle.get("writer"), f.get("retained_schema"))
+                              for name, bundle in bundles.items()},
                 rollback_holds=rollback, incident=timeline(f["events"]), growth=growth,
                 holds=["independent installed evidence required", "no provisioning authority"],
                 installed_acceptance=False, provisioning=False)
