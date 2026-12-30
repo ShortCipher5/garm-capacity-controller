@@ -202,16 +202,20 @@ func queueComparison(t *testing.T, reverse bool) string {
 				if n >= 3 && drop == -2 && (stats.Inside < 2 || stats.Completed != 3 || stats.Censored != 1 || stats.Corrected != 1) {
 					t.Fatalf("baseline %#v", stats)
 				}
-				fmt.Fprintln(&table, phase, n, model, count, h-l, h-l-width, stats.Inside, stats.Completed, median, late, withheld, stats.Censored, stats.Corrected)
+				medianText := fmt.Sprint(median)
+				if stats.Completed == 0 {
+					medianText = "NA"
+				}
+				fmt.Fprintln(&table, phase, n, model, count, h-l, h-l-width, stats.Inside, stats.Completed, medianText, late, withheld, stats.Censored, stats.Corrected)
 			}
 		}
 	}
 	return table.String()
 }
 
-func evaluateQueue(lo, hi int64, reverse bool) (accuracy, string, int, int) {
+func evaluateQueue(lo, hi int64, reverse bool) (accuracy, float64, int, int) {
 	if hi == 0 {
-		return accuracy{}, "NA", 0, 4
+		return accuracy{}, 0, 0, 4
 	}
 	at := time.Unix(1700086400, 0).UTC()
 	var v forecastView
@@ -244,7 +248,7 @@ func evaluateQueue(lo, hi int64, reverse bool) (accuracy, string, int, int) {
 	feed.Recorded.Jobs = append(feed.Recorded.Jobs, delayed)
 	b.update(feed, &v, at.Add(26*time.Hour))
 	slices.Sort(errors)
-	return *v.Accuracy[recordedID(delayed).cohort("", "")], fmt.Sprint(errors[1]), late, 0
+	return *v.Accuracy[recordedID(delayed).cohort("", "")], errors[1], late, 0
 }
 
 func TestQueueComparison(t *testing.T) {
