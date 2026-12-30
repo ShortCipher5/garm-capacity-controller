@@ -67,7 +67,10 @@ the reboot object. A nonzero result is a hold.
    No reader response or prior challenge may be reused.
 6. **readback** without config or witness returns the immutable receipt
    and effective authority. Compare the final output line and readback.
-   A matching replay recovers the receipt. Confirm generation two, disabled
+   A matching replay recovers the receipt. Supply every original and replacement
+   public leaf and issuer from the reviewed plan. File order can change, but
+   each role must occur once and its four certificate digests must still match.
+   Use readback if the certificate files are unavailable. Confirm generation two, disabled
    hosts, no readiness and paused grants. Verify old credentials are refused
    in every role. Only after independent confirmation may the platform
    publish the receipt floor. This procedure never starts services.
@@ -105,3 +108,18 @@ restore over the canonical volume, patch pins or create a replacement
 lineage. All independent observations, real expiry, interruption recovery,
 former-credential rejection and paired restart remain installed evidence
 requirements for #1033. No installed result is implied by this procedure.
+
+## Offline review for #1033
+
+The profile history must contain exactly the profiles captured by the two
+birth enrollments. Each requires one creation audit record at its original
+timestamp before the corresponding seal, with unchanged CPU, RAM and disk.
+An additional profile, a later edit or missing creation evidence holds the
+pair. Preserve the original ledger and escalate missing history to the
+independent reviewer. Never patch the catalog or recreate a missing event.
+
+The existing Go race workflow requires the renewal fixtures to report
+individual passes. They cover public certificates, configuration changes,
+paired enrollment, reboot history and intake, host approvals and observer
+identity. They do not measure installed custody or authorize a restart.
+Retain the independent holds in #904, #948 and #53.
