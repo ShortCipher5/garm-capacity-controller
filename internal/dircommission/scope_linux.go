@@ -181,22 +181,44 @@ func Handler(scope Scope, observerLeaf, serverKey string, native tls.Certificate
 	}), nil
 }
 
-func Observe(ctx context.Context, endpoint, serverSPKI string, trust *tls.Config, expected Scope) (Observation, error) {
-	var zero Observation
+// ValidateTransport checks the same static prerequisites as Observe without
+// constructing a challenge or sending a request.
+func (c ReaderConfig) ValidateTransport() error {
+	trust, err := securefiles.LoadTLS(c.TLS)
+	if err != nil {
+		return ErrCommission
+	}
+	_, _, _, err = readerTransport(c.Endpoint, c.ServerSPKI, trust, c.Scope)
+	return err
+}
+
+func readerTransport(endpoint, serverSPKI string, trust *tls.Config, expected Scope) (*url.URL, string, *tls.Config, error) {
 	u, err := url.Parse(endpoint)
-	if ctx == nil || ctx.Err() != nil || !expected.Valid() || !digest(serverSPKI) || serverSPKI == expected.NativeServerKey || err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Path != "" && u.Path != "/" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || trust == nil || len(trust.Certificates) != 1 || len(trust.Certificates[0].Certificate) == 0 {
-		return zero, ErrCommission
+	if !expected.Valid() || !digest(serverSPKI) || serverSPKI == expected.NativeServerKey || err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Path != "" && u.Path != "/" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || trust == nil || len(trust.Certificates) != 1 || len(trust.Certificates[0].Certificate) == 0 {
+		return nil, "", nil, ErrCommission
 	}
 	peer := hash(trust.Certificates[0].Certificate[0])
 	if peer == expected.BirthClientLeaf || peer == expected.OwnerClientLeaf || peer == expected.OwnerServerLeaf {
-		return zero, ErrCommission
+		return nil, "", nil, ErrCommission
 	}
 	pinned, err := securefiles.WithServerKeyPin(trust, serverSPKI)
 	if err != nil {
-		return zero, err
+		return nil, "", nil, err
 	}
 	pinned.MinVersion = tls.VersionTLS13
 	pinned.MaxVersion = tls.VersionTLS13
+	return u, peer, pinned, nil
+}
+
+func Observe(ctx context.Context, endpoint, serverSPKI string, trust *tls.Config, expected Scope) (Observation, error) {
+	var zero Observation
+	if ctx == nil || ctx.Err() != nil {
+		return zero, ErrCommission
+	}
+	u, peer, pinned, err := readerTransport(endpoint, serverSPKI, trust, expected)
+	if err != nil {
+		return zero, err
+	}
 	tr := &http.Transport{TLSClientConfig: pinned, DisableKeepAlives: true}
 	defer tr.CloseIdleConnections()
 	client := http.Client{Transport: tr, Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

@@ -278,8 +278,33 @@ func buildGuardedDirWriterEnrollment(ctx context.Context, store *admission.SQLit
 			if config.RepositoryNumericID != 0 && p.RepositoryNumericID != 0 && config.RepositoryNumericID != p.RepositoryNumericID {
 				return entry, fmt.Errorf("%w: provider repository_numeric_id", errConfig)
 			}
-			if _, err := nativeapi.NewGuardedDirPolicy(p.Policy); err != nil {
+			policy, err := nativeapi.NewGuardedDirPolicy(p.Policy)
+			if err != nil {
 				return entry, fmt.Errorf("%w: provider policy", errConfig)
+			}
+			if config.LaneTemplateOnly {
+				a := config.Route.Allocation
+				_, protected := policy.ProtectedImage(a.GARMPoolID)
+				if !protected || policy.Host() != a.Host || policy.Controller() != a.Controller || p.RepositoryNumericID <= 0 ||
+					len(p.AllowedWorkflowIDs) == 0 || len(p.AllowedWorkflowIDs) > 64 {
+					return entry, fmt.Errorf("%w: lane template policy or workflow scope", errConfig)
+				}
+				var previous int64
+				for _, id := range p.AllowedWorkflowIDs {
+					if id <= previous {
+						return entry, fmt.Errorf("%w: allowed_workflow_ids must be positive and strictly increasing", errConfig)
+					}
+					previous = id
+				}
+				if first := config.InitialCommissioning; first != nil {
+					b := first.Scope
+					if first.ValidateTransport() != nil || b.Controller != a.Controller || b.Host != a.Host || b.PoolID != a.GARMPoolID ||
+						b.GroupID != a.GroupID || b.RepositoryID != a.RepositoryID || b.RepositoryNumericID != p.RepositoryNumericID ||
+						b.DomainID != policy.DomainID() || b.PolicyDigest != policy.Digest() || rollout == nil ||
+						rollout.AdmittedHosts[b.Host].OnboardingConfigSHA256 != b.OnboardingSHA256 {
+						return entry, fmt.Errorf("%w: initial_commissioning transport or scope", errConfig)
+					}
+				}
 			}
 			client, err := stockjit.New(stockjit.Policy{ControllerID: controller, PoolID: config.Route.Allocation.GARMPoolID,
 				MetadataURL: p.MetadataURL, GitHubURL: p.GitHubURL}, trust)
@@ -514,8 +539,22 @@ func checkGuardedDirClients(ctx context.Context, cfg writerServeConfig) error {
 		}
 		defer jobs.Close()
 	}
+	templates := map[[2]string]bool{}
 	for i, route := range cfg.GuardedDir {
 		a := route.Route.Allocation
+		if route.LaneTemplateOnly {
+			key := [2]string{a.Host, a.GARMPoolID}
+			if templates[key] {
+				return fmt.Errorf("%w: duplicate lane template at route %d", errConfig, i)
+			}
+			templates[key] = true
+		}
+		if first := route.InitialCommissioning; first != nil {
+			inventory, configured := cfg.GuardedDirInventory[a.Host]
+			if !pins[first.Scope.BirthClientLeaf] || configured && inventory.HostIdentitySHA256 != first.Scope.HostIdentitySHA256 {
+				return fmt.Errorf("%w: route %d birth provisioner or inventory identity", errConfig, i)
+			}
+		}
 		reader := jobs.Reader(a.RepositoryID)
 		if jobs != nil && !route.RetainedOnly && (route.LaneTemplateOnly || a.Staged()) && !exactJobReader(reader, route) {
 			return fmt.Errorf("guarded route %d: %w", i, errWriterJobLifecycle)

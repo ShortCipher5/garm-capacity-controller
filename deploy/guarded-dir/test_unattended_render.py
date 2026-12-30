@@ -67,6 +67,26 @@ class UnattendedConfiguration(unittest.TestCase):
                                      "--allow-experimental-guarded-dir-writer", "--check-config", "--config", wrong_pin],
                                     cwd=REPO, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
+            for field in ("commission", "workflows", "inventory", "provisioner", "reuse"):
+                altered = json.loads(writer.read_text())
+                entry = altered["guarded_dir"][0]
+                if field == "commission":
+                    entry["initial_commissioning"]["endpoint"] = "invalid"
+                elif field == "workflows":
+                    entry["provider"]["allowed_workflow_ids"] *= 2
+                elif field == "inventory":
+                    host = entry["route"]["allocation"]["host"]
+                    altered["guarded_dir_inventory"][host]["host_identity_sha256"] = "0" * 64
+                elif field == "provisioner":
+                    altered["dir_lane_provisioners"] = ["a" * 64]
+                else:
+                    entry["reader_tls"] = entry["lease_tls"]
+                wrong_pin.write_text(json.dumps(altered))
+                result = subprocess.run([bins / "capacity-tier1-writer", "serve", "--allow-experimental-tier1-writer",
+                                         "--allow-experimental-guarded-dir-writer", "--check-config", "--config", wrong_pin],
+                                        cwd=REPO, capture_output=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0, field)
+                self.assertNotIn(str(rendered).encode(), result.stderr)
             route_paths = {}
             if count == 4:
                 routes = json.loads((rendered / "four-pool-routes.json").read_text())
