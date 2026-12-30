@@ -8,24 +8,26 @@ const counters = () => ({accepted:0, rejected:0, duplicate:0, late:0, skew:0,
 
 function compare(samples, incidents, rule, gap) {
   const transitions = [], openings = [];
-  let state = "clear", since, last;
+  let state = "clear", since, last, lastSource;
   function change(next, at) {
     if (next !== state) transitions.push({state:next, at});
     state = next;
   }
-  for (const {at,value} of samples) {
-    if (last !== undefined && at - last > gap && state === "pending") change("unknown", last + gap);
+  for (const {at,value,source} of samples) {
+    if (last !== undefined && state === "pending" &&
+        (at - last > gap || source - lastSource > gap)) change("unknown", Math.min(at, last + gap));
     if (value >= rule.threshold) {
       if (state !== "active" && state !== "pending") {
-        since = at;
+        since = source;
         change("pending", at);
       }
-      if (state === "pending" && at - since >= rule.duration) {
+      if (state === "pending" && source - since >= rule.duration) {
         openings.push(at);
         change("active", at);
       }
     } else if (state !== "clear") change("resolved", at);
     last = at;
+    lastSource = source;
   }
   const times = incidents.map(([start,end]) => openings.filter(t=>t>=start && t<end).map(t=>t-start));
   return {rule:{threshold:rule.threshold,duration:rule.duration}, transitions, state,
