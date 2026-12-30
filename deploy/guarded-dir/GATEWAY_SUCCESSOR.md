@@ -419,7 +419,11 @@ a disputed effect, or a lost receipt cannot use this path.
    start acknowledgement. Confirm the exact same original writer
    authority, database/identity, pause and zero-work history, with its
    signed completed exclusion release bound to the original
-   `GatewaySuccessorSHA256`. Confirm there is no pool-enable attempt or
+   `GatewaySuccessorSHA256`. Confirm retained Docker data-root inode/device independently against
+   the pre-replacement physical record as an operator custody check; the
+   native supervisor pins the authentic socket, container/network IDs,
+   retained stock DB/config and journal identities, not the root directory
+   inode itself. Confirm there is no pool-enable attempt or
    controlled-restart journal, no unknown stock operation, and no
    active workload. If the daemon is stopped, distinguish stale on-disk
    Docker status from actual live processes. Retain the exact four
@@ -490,7 +494,12 @@ a disputed effect, or a lost receipt cannot use this path.
    same new process generation and start interval. The full original
    gate checks, independently validated route transition and fresh
    writer/route evidence still apply. No grant resume or workload
-   dispatch is authorized by this restart.
+   dispatch is authorized by this restart. If the bounded daemon must
+   restart again before any enable effect, the next continuation still pins
+   the unchanged terminal receipt, but must be fully newer than all prior
+   same-successor completed generations. Prior signed reviews and their
+   writer audit prefixes remain verifiable; a pending different generation
+   is held, not silently skipped or replayed.
 
 If any precondition fails, stop and preserve all receipts. Do not reissue prior
 effect commands, delete historical intent/receipt files, edit Docker state, or
