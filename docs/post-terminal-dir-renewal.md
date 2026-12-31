@@ -212,6 +212,15 @@ For this specific branch only:
   identify the original DER/path and separate successor certs are checked.
   Keep the separately held gateway-stock-reader client identity distinct.
   It is measured via actual held central-service TLS configuration.
+  Only for this independently reviewed, originally held central host, the
+  exact historical `allocator`, `operator`, and
+  `external-client/gateway-stock-reader` leaf and issuer rows may fulfill a
+  missing role-specific installed_files pair using `central-held`. Each
+  requires both exact role-specific pointers in that unchanged signed
+  snapshot, the original public certificate/issuer DER, recorded leaf SPKI
+  and SSL-client purpose, and the matching reviewed source host. A supplied
+  incomplete role pair is not an omission. Writer, gateway and all other
+  required role-file gates remain unchanged.
 * `installed_files.sealed-stock-gateway.previous` is the actual root private
   `supervisor-admin/initial-provider-transition-intent.json` under that
   deployment, and `installed` has the exact same bytes. The review records

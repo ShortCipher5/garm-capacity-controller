@@ -384,7 +384,7 @@ func (c renewalConfig) checkHeldCentralCustodyManifest(previous, installed []byt
 		}
 		seen[ref.Role+"/"+ref.Kind] = true
 	}
-	return seen[reader+"/leaf"] && seen[reader+"/issuer"]
+	return seen[reader+"/leaf"] && seen[reader+"/issuer"] && c.checkOmittedCentralHeldRoles(doc, content, p)
 }
 
 // The managed_stock_reader_pin in the historical held recipe is the
