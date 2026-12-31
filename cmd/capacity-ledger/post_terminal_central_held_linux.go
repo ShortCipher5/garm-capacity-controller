@@ -14,7 +14,7 @@ import (
 )
 
 func (c renewalConfig) hasRenewalRoleFiles(role string) bool {
-	return c.Files[role].Installed != "" || c.hasHeldHostObserverSourcePair(role) || c.hasHeldCentralRoleSourcePair(role)
+	return c.Files[role].Installed != "" || c.hasHeldHostObserverSourcePair(role) || c.hasHeldCentralRoleSourcePair(role) || role == metadataCallbackRenewalRole && c.hasHeldMetadataCallbackSourcePair()
 }
 
 // Only these three roles have no original executable recipe of their own in

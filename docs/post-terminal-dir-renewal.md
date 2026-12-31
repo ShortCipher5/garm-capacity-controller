@@ -221,6 +221,14 @@ For this specific branch only:
   and SSL-client purpose, and the matching reviewed source host. A supplied
   incomplete role pair is not an omission. Writer, gateway and all other
   required role-file gates remain unchanged.
+  The single retained historical `external-server/managed-route-metadata-callback`
+  may likewise omit a duplicate own role-file pair only when the already
+  typed physical ingress anchor and public webhook share the very same
+  previous/staged paths, the signed source rows cite the exact unchanged
+  private certificate and CA fields, and native pins prove both retained DERs.
+  The specialized ingress trust recipe still verifies the authorized
+  StockCertificate, StockFingerprint and ExpiresAt transition and rejects
+  changes to any other field.
 * `installed_files.sealed-stock-gateway.previous` is the actual root private
   `supervisor-admin/initial-provider-transition-intent.json` under that
   deployment, and `installed` has the exact same bytes. The review records

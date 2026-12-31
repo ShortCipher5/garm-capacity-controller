@@ -121,13 +121,20 @@ func TestPostTerminalCentralHeldRoleFiles(t *testing.T) {
 			t.Fatal("unexpected role accepted", role)
 		}
 	}
-	// Full 108 ordinary certificate request gate: 99 direct, six already
-	// separately native-tested host-held roles and these three central roles.
+	// Full 108 ordinary certificate request gate: 98 direct, six already
+	// separately native-tested host-held roles, these three central roles, and the retained metadata role.
 	full := c
 	full.Certificates = append([]admission.RenewalCertificate(nil), c.Certificates...)
 	full.Files = map[string]roleFiles{"central-held": c.Files["central-held"]}
 	full.PostTerminalRoleSources = append([]admission.PostTerminalRoleSource(nil), c.PostTerminalRoleSources...)
 	full.PostTerminalHeldGateway = &heldGatewayConfig{Review: c.PostTerminalHeldGateway.Review}
+	callback, _, _, _ := metadataCallbackFixture(t)
+	full.PostTerminalPublicWebhook = callback.PostTerminalPublicWebhook
+	full.PostTerminalTrustAnchors = callback.PostTerminalTrustAnchors
+	full.Files[physicalIngressAlias] = callback.Files[physicalIngressAlias]
+	full.Files[admission.PublicWebhookRenewalRole] = callback.Files[admission.PublicWebhookRenewalRole]
+	full.Certificates = append(full.Certificates, callback.Certificates...)
+	full.PostTerminalRoleSources = append(full.PostTerminalRoleSources, callback.PostTerminalRoleSources...)
 	for _, host := range []string{"a", "b"} {
 		alias := "host-held/pool-" + host
 		full.Files[alias] = roleFiles{Previous: path, Installed: path}
@@ -139,7 +146,7 @@ func TestPostTerminalCentralHeldRoleFiles(t *testing.T) {
 			}
 		}
 	}
-	for i := 0; i < 99; i++ {
+	for i := 0; i < 98; i++ {
 		role := fmt.Sprintf("direct-%d", i)
 		if i == 0 {
 			role = "writer"
