@@ -146,6 +146,9 @@ func (c renewalConfig) checkFiles(p admission.DIRRenewalPlan, draft map[string]a
 		}
 		expected, e := roleDocument(prev, changes)
 		if role == "external-trust/upstream-stock-ingress" || (role == admission.PublicWebhookRenewalRole && p.PostTerminalPublicWebhookChain != nil) {
+			if role == "external-trust/upstream-stock-ingress" && !c.checkOmittedMetadataCallbackRole(prev, installed, p) {
+				return admission.ErrRenewal
+			}
 			expected, e = postTerminalTrustRecipe(prev, p)
 		}
 		if draft != nil {

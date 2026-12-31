@@ -78,7 +78,7 @@ func (c renewalConfig) request() (admission.DIRRenewalRequest, error) {
 		return req, admission.ErrRenewal
 	}
 	for _, role := range c.Certificates {
-		if c.Files[role.Role].Installed == "" && !c.hasHeldHostObserverSourcePair(role.Role) {
+		if !c.hasRenewalRoleFiles(role.Role) {
 			return req, admission.ErrRenewal
 		}
 	}
