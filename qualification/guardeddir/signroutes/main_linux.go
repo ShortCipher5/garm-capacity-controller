@@ -20,8 +20,8 @@ import (
 )
 
 func main() {
-	if len(os.Args) != 4 || (os.Args[1] != "initial" && os.Args[1] != "current" && os.Args[1] != "enrolled" && os.Args[1] != "gateway-successor" && os.Args[1] != "gateway-successor-exclusion" && os.Args[1] != "gateway-successor-abort" && os.Args[1] != "gateway-successor-release" && os.Args[1] != "gateway-successor-recovery" && os.Args[1] != "post-terminal-renewal-reviewer" && os.Args[1] != "post-terminal-renewal-fence" && os.Args[1] != "post-terminal-upstream-observer" && os.Args[1] != "post-terminal-held-gateway-review") {
-		fmt.Fprintln(os.Stderr, "usage: signroutes initial|current|enrolled|gateway-successor|gateway-successor-exclusion|gateway-successor-abort|gateway-successor-release|gateway-successor-recovery|post-terminal-renewal-reviewer|post-terminal-renewal-fence|post-terminal-upstream-observer|post-terminal-held-gateway-review private-key.pem observation.json")
+	if len(os.Args) != 4 || (os.Args[1] != "initial" && os.Args[1] != "current" && os.Args[1] != "enrolled" && os.Args[1] != "gateway-successor" && os.Args[1] != "gateway-successor-exclusion" && os.Args[1] != "gateway-successor-abort" && os.Args[1] != "gateway-successor-release" && os.Args[1] != "gateway-successor-recovery" && os.Args[1] != "post-terminal-renewal-reviewer" && os.Args[1] != "post-terminal-renewal-fence" && os.Args[1] != "post-terminal-renewal-offline-approval" && os.Args[1] != "post-terminal-renewal-offline-reviewer" && os.Args[1] != "post-terminal-upstream-observer" && os.Args[1] != "post-terminal-held-gateway-review") {
+		fmt.Fprintln(os.Stderr, "usage: signroutes initial|current|enrolled|gateway-successor|gateway-successor-exclusion|gateway-successor-abort|gateway-successor-release|gateway-successor-recovery|post-terminal-renewal-reviewer|post-terminal-renewal-fence|post-terminal-renewal-offline-approval|post-terminal-renewal-offline-reviewer|post-terminal-upstream-observer|post-terminal-held-gateway-review private-key.pem observation.json")
 		os.Exit(2)
 	}
 	if run(os.Args[1], os.Args[2], os.Args[3]) != nil {
@@ -59,14 +59,31 @@ func run(mode, keyPath, reportPath string) error {
 	}
 	defer clear(key)
 	reportLimit := int64(1 << 20)
-	if mode == "post-terminal-renewal-reviewer" || mode == "post-terminal-renewal-fence" || mode == "post-terminal-upstream-observer" {
+	if mode == "post-terminal-renewal-reviewer" || mode == "post-terminal-renewal-fence" || mode == "post-terminal-upstream-observer" || mode == "post-terminal-renewal-offline-approval" {
 		reportLimit = admission.PostTerminalProofMaxBytes
 	}
 	report, err := securefiles.Read(reportPath, reportLimit)
 	if err != nil {
 		return err
 	}
-	if mode == "post-terminal-renewal-reviewer" || mode == "post-terminal-renewal-fence" {
+	if mode == "post-terminal-renewal-offline-approval" {
+		// This input is the actual complete native plan, not a caller's
+		// requested digest or a remotely supplied live witness.
+		var p admission.DIRRenewalPlan
+		if gatewayrpc.DecodePrivateEvidence(bytes.NewReader(report), &p, admission.PostTerminalProofMaxBytes) != nil {
+			return managedgarm.ErrBoundary
+		}
+		approval, e := admission.NewPostTerminalOfflineApproval(p, key, time.Now().UTC())
+		if e != nil {
+			return managedgarm.ErrBoundary
+		}
+		raw, e := json.Marshal(approval)
+		if e != nil {
+			return managedgarm.ErrBoundary
+		}
+		return write("post-terminal-renewal-owner-approval.json", raw)
+	}
+	if mode == "post-terminal-renewal-reviewer" || mode == "post-terminal-renewal-fence" || mode == "post-terminal-renewal-offline-reviewer" {
 		planRaw, e := securefiles.Read("post-terminal-renewal-plan.json", admission.PostTerminalProofMaxBytes)
 		if e != nil {
 			return e
@@ -292,7 +309,7 @@ func signPostTerminalWitness(mode string, key ed25519.PrivateKey, planRaw, witne
 	var name string
 	switch mode {
 	case "post-terminal-renewal-reviewer":
-		if w.PostTerminalSignature != "" || pub != p.PostTerminal.GatewaySuccessorExclusion.ReviewPublicKey || pub == p.PostTerminalFencePublicKey {
+		if w.PostTerminalOfflineApproval != nil || w.PostTerminalSignature != "" || pub != p.PostTerminal.GatewaySuccessorExclusion.ReviewPublicKey || pub == p.PostTerminalFencePublicKey {
 			return managedgarm.ErrBoundary
 		}
 		w.PostTerminalSignature = hex.EncodeToString(ed25519.Sign(key, admission.PostTerminalRenewalSigningBytes(w)))
@@ -301,7 +318,7 @@ func signPostTerminalWitness(mode string, key ed25519.PrivateKey, planRaw, witne
 		}
 		name = "post-terminal-renewal-reviewed-witness.json"
 	case "post-terminal-renewal-fence":
-		if pub != p.PostTerminalFencePublicKey || pub == p.PostTerminal.GatewaySuccessorExclusion.ReviewPublicKey || !w.ValidPostTerminalReviewer(p) {
+		if w.PostTerminalOfflineApproval != nil || pub != p.PostTerminalFencePublicKey || pub == p.PostTerminal.GatewaySuccessorExclusion.ReviewPublicKey || !w.ValidPostTerminalReviewer(p) {
 			return managedgarm.ErrBoundary
 		}
 		w.Signature = hex.EncodeToString(ed25519.Sign(key, admission.PostTerminalFenceSigningBytes(w)))
@@ -309,6 +326,16 @@ func signPostTerminalWitness(mode string, key ed25519.PrivateKey, planRaw, witne
 			return managedgarm.ErrBoundary
 		}
 		name = "post-terminal-renewal-fenced-witness.json"
+	case "post-terminal-renewal-offline-reviewer":
+		if pub != p.PostTerminal.GatewaySuccessorExclusion.ReviewPublicKey || pub == p.PostTerminalFencePublicKey ||
+			!w.ValidPostTerminalOfflineWitnessForReview(p, time.Now().UTC()) {
+			return managedgarm.ErrBoundary
+		}
+		w.PostTerminalSignature = hex.EncodeToString(ed25519.Sign(key, admission.PostTerminalOfflineReviewerSigningBytes(w)))
+		if !(admission.DIRRenewalReceipt{Plan: p, Witness: w, Applied: time.Now().UTC()}).ValidPostTerminalTransition() {
+			return managedgarm.ErrBoundary
+		}
+		name = "post-terminal-renewal-offline-reviewed-witness.json"
 	default:
 		return managedgarm.ErrBoundary
 	}

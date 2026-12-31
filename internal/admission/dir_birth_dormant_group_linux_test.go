@@ -581,6 +581,11 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 	post.PostTerminalTrustPins = []PostTerminalTrustPin{{Role: "upstream-stock-ingress", Endpoint: "172.31.250.3:18443", PreviousConfigCertificatePath: "/fixture/old-anchor.pem", InstalledConfigCertificatePath: "/fixture/new-anchor.pem", PreviousConfigSHA256: pin("old-ingress-config"), InstalledConfigSHA256: pin("new-ingress-config"), IngressExecutableSHA256: pin("ingress-bin"), PreviousIngressExpiresAt: now.Add(-time.Hour), IngressExpiresAt: now.Add(2 * time.Hour), Previous: pin("old-upstream-anchor"), Installed: pin("new-upstream-anchor"), KeySHA256: pin("upstream-anchor-key"), PreviousValidUntil: now.Add(-time.Hour), ValidUntil: floor.Add(time.Hour)}}
 	post.PostTerminalExpiredRoles = []string{"operator", "writer"}
 	post.RecipeSHA, post.InstallationSHA, post.StockBinary = pin("recipe"), pin("install"), pin("stock-bin")
+	post.PolicySHA = pin("policy exact fixture")
+	post.Readers = map[string]RenewalInventoryPin{}
+	for _, b := range post.Original.Spec.BirthScopes {
+		post.Readers[b.Scope.PoolID] = RenewalInventoryPin{EndpointSHA: pin("reader endpoint " + b.Scope.PoolID), ServerSPKI: pin("reader key " + b.Scope.PoolID)}
+	}
 	roles := renewalRoles(&post.Original.Spec)
 	for _, b := range post.Original.Spec.BirthScopes {
 		roles["external-client/stock-maintenance-"+b.Authority.ProviderName] = nil
@@ -672,6 +677,11 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 	if !signHeld(held).ValidPostTerminalTransition() {
 		t.Fatal("actual prior proof plus signed held review rejected")
 	}
+	// The separate offline approval may be exchanged well before the
+	// independent live witness, but it cannot outlast or refresh this exact
+	// held review. Test the full portable receipt with the existing real
+	// synthetic prior history and original signer roles.
+	testPostTerminalOfflineApproval(t, held, signHeld(held), fencePrivate, private)
 	changed := review
 	changed.HeldPlanSHA256 = pin("forged held recipe")
 	alteredHeld := held

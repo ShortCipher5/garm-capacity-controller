@@ -3,6 +3,7 @@
 package admission
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -18,6 +19,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -254,10 +256,33 @@ func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, pat
 	if public != nil && plan.PostTerminalPublicWebhookChain == nil {
 		t.Fatal("public chain omitted from native plan")
 	}
-	p.marker("/etc/garm-tier1-renewal-"+prior.LineageID, plan.Digest())
 	w := DIRRenewalWitness{Plan: plan.Digest(), Fence: evidenceDigest([]byte("fenced test only")), Queue: evidenceDigest([]byte("empty test only")), Installed: plan.InstallationSHA, Observed: time.Now().Unix()}
-	w.PostTerminalSignature = hex.EncodeToString(ed25519.Sign(reviewer, PostTerminalRenewalSigningBytes(w)))
-	w.Signature = hex.EncodeToString(ed25519.Sign(fence, PostTerminalFenceSigningBytes(w)))
+	if os.Getenv("GARM_TEST_RENEWAL_OFFLINE_APPROVAL") == "1" {
+		if signer := os.Getenv("GARM_TEST_RENEWAL_OFFLINE_SIGNER"); signer != "" {
+			w = p.offlineSignerFixture(ctx, signer, plan, w, fence, reviewer)
+		} else {
+			approval, err := NewPostTerminalOfflineApproval(plan, fence, time.Now().UTC())
+			if err != nil {
+				t.Fatal("exact plan offline approval", err)
+			}
+			w.Observed = time.Now().Unix()
+			w.PostTerminalOfflineApproval = &approval
+			if !w.ValidPostTerminalOfflineWitnessForReview(plan, time.Now().UTC()) {
+				t.Fatal("unsigned fresh reviewer witness rejected")
+			}
+			w.PostTerminalSignature = hex.EncodeToString(ed25519.Sign(reviewer, PostTerminalOfflineReviewerSigningBytes(w)))
+		}
+	} else {
+		w.PostTerminalSignature = hex.EncodeToString(ed25519.Sign(reviewer, PostTerminalRenewalSigningBytes(w)))
+		w.Signature = hex.EncodeToString(ed25519.Sign(fence, PostTerminalFenceSigningBytes(w)))
+	}
+	if plan.Authorize(w) == nil {
+		t.Fatal("authorization accepted without exact root floor")
+	}
+	p.marker("/etc/garm-tier1-renewal-"+prior.LineageID, plan.Digest())
+	if plan.Authorize(w) != nil {
+		t.Fatal("exact root floor authorization refused")
+	}
 	// Fresh authenticated loopback host readers and stock inventory after the
 	// signed fence. No real provider/controller/planning effects occur.
 	stock, e := stockidentity.ObserveEmptyManagedInventory(ctx, stockCfg)
@@ -286,6 +311,22 @@ func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, pat
 	badWitness.Signature = hex.EncodeToString(make([]byte, 64))
 	if e = writer.ApplyPostTerminalRenewal(ctx, req, badWitness, observations, stock); e == nil {
 		t.Fatal("bad fence signature accepted")
+	}
+	if w.PostTerminalOfflineApproval != nil {
+		badWitness = w
+		badApproval := *w.PostTerminalOfflineApproval
+		badApproval.Nonce = evidenceDigest([]byte("tampered permit"))
+		badWitness.PostTerminalOfflineApproval = &badApproval
+		badWitness.PostTerminalSignature = hex.EncodeToString(ed25519.Sign(reviewer, PostTerminalOfflineReviewerSigningBytes(badWitness)))
+		if e = writer.ApplyPostTerminalRenewal(ctx, req, badWitness, observations, stock); e == nil {
+			t.Fatal("fresh reviewer masked invalid owner permit")
+		}
+		badWitness = w
+		badWitness.Observed = time.Now().Add(-31 * time.Second).Unix()
+		badWitness.PostTerminalSignature = hex.EncodeToString(ed25519.Sign(reviewer, PostTerminalOfflineReviewerSigningBytes(badWitness)))
+		if e = writer.ApplyPostTerminalRenewal(ctx, req, badWitness, observations, stock); e == nil {
+			t.Fatal("stale live reviewer witness accepted")
+		}
 	}
 	if e = writer.ApplyPostTerminalRenewal(ctx, req, w, observations, stock); e != nil {
 		t.Fatal("actual offline apply", e)
@@ -375,6 +416,99 @@ func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, pat
 		}
 	}
 	t.Logf("actual fixture native renewal plan/apply/readback/reopen/proof PASS, generation %d audit %d (%s)", status.Generation, status.AuditSequence, fmt.Sprintf("%.12s", receipt.Digest()))
+}
+
+// offlineSignerFixture uses only the local fixture-generated synthetic keys
+// and the exact native plan. The caller is the opt-in private tmpfs /etc
+// fixture; no system or deployment keys are read or written.
+func (p *renewalTestPKI) offlineSignerFixture(ctx context.Context, signer string, plan DIRRenewalPlan, w DIRRenewalWitness, fence, reviewer ed25519.PrivateKey) DIRRenewalWitness {
+	t := p.t
+	t.Helper()
+	if !filepath.IsAbs(signer) {
+		t.Fatal("fixture signer must be an absolute path")
+	}
+	dir := t.TempDir()
+	write := func(name string, data []byte) {
+		if e := os.WriteFile(filepath.Join(dir, name), data, 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	jsonFile := func(name string, v any) {
+		raw, e := json.Marshal(v)
+		if e != nil {
+			t.Fatal(e)
+		}
+		write(name, raw)
+	}
+	keyFile := func(name string, key ed25519.PrivateKey) {
+		raw, e := x509.MarshalPKCS8PrivateKey(key)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer clear(raw)
+		write(name, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw}))
+	}
+	run := func(ok bool, mode, key, input string) {
+		cmd := exec.CommandContext(ctx, signer, mode, key, input)
+		cmd.Dir = dir
+		raw, e := cmd.CombinedOutput()
+		if (e == nil) != ok {
+			t.Fatalf("fixture signer %s exit=%v: %s", mode, e, raw)
+		}
+	}
+	read := func(name string) []byte {
+		path := filepath.Join(dir, name)
+		info, e := os.Lstat(path)
+		if e != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+			t.Fatalf("fixture signer output %s not private: %v", name, e)
+		}
+		raw, e := os.ReadFile(path)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return raw
+	}
+	const planFile = "post-terminal-renewal-plan.json"
+	const approvalFile = "post-terminal-renewal-owner-approval.json"
+	const witnessFile = "unsigned-witness.json"
+	const reviewedFile = "post-terminal-renewal-offline-reviewed-witness.json"
+	jsonFile(planFile, plan)
+	keyFile("owner.pem", fence)
+	keyFile("reviewer.pem", reviewer)
+	// The original reviewer cannot issue an owner approval, and a signer
+	// must not overwrite an already returned permit.
+	run(false, "post-terminal-renewal-offline-approval", "reviewer.pem", planFile)
+	if _, e := os.Lstat(filepath.Join(dir, approvalFile)); !os.IsNotExist(e) {
+		t.Fatal("refused owner approval created output")
+	}
+	run(true, "post-terminal-renewal-offline-approval", "owner.pem", planFile)
+	raw := read(approvalFile)
+	run(false, "post-terminal-renewal-offline-approval", "owner.pem", planFile)
+	if !bytes.Equal(raw, read(approvalFile)) {
+		t.Fatal("fixture signer overwrote owner approval")
+	}
+	var approval PostTerminalOfflineApproval
+	if e := json.Unmarshal(raw, &approval); e != nil {
+		t.Fatal(e)
+	}
+	w.Observed = time.Now().Unix()
+	w.PostTerminalOfflineApproval = &approval
+	jsonFile(witnessFile, w)
+	run(false, "post-terminal-renewal-reviewer", "reviewer.pem", witnessFile)
+	run(false, "post-terminal-renewal-fence", "owner.pem", witnessFile)
+	run(false, "post-terminal-renewal-offline-reviewer", "owner.pem", witnessFile)
+	run(true, "post-terminal-renewal-offline-reviewer", "reviewer.pem", witnessFile)
+	raw = read(reviewedFile)
+	run(false, "post-terminal-renewal-offline-reviewer", "reviewer.pem", witnessFile)
+	if !bytes.Equal(raw, read(reviewedFile)) {
+		t.Fatal("fixture signer overwrote reviewer witness")
+	}
+	var result DIRRenewalWitness
+	if e := json.Unmarshal(raw, &result); e != nil || !(DIRRenewalReceipt{Plan: plan, Witness: result, Applied: time.Now().UTC()}).ValidPostTerminalTransition() {
+		t.Fatal("fixture CLI did not produce verifiable exact witness", e)
+	}
+	t.Log("offline owner approval + live reviewer signroutes CLI round-trip PASS")
+	return result
 }
 
 var _ = nativeidentity.Fingerprint

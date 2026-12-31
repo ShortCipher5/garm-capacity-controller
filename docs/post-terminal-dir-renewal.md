@@ -595,7 +595,62 @@ writes `post-terminal-renewal-fenced-witness.json`. Transfer that exact signed
 file back to the native ledger operator for `post-terminal-apply --witness`.
 All fresh stock/host observations and the apply must fit the existing
 30-second fence window. Keep original and fence keys separate and local to
-their own authority. After successful native readback publish the exact
+their own authority.
+
+Alternatively, for a separately approved **offline, exact-plan** recovery,
+the owner may authorize the full native plan before the live observation:
+
+1. Privately transfer the exact decoded plan (not a raw request, digest-only
+   file or a projected plan) to the isolated owner. Independently review the
+   full plan, its printed digest and the enrolled owner key. On the offline
+   workstation, run
+   `signroutes post-terminal-renewal-offline-approval <fence-key> post-terminal-renewal-plan.json`.
+   This writes a new `post-terminal-renewal-owner-approval.json` containing
+   only a domain-separated signed exact-plan permit, random nonce, issue
+   time and expiry. The permit is valid for at most 15 minutes and never
+   beyond the held gateway review or certificate horizon. Both authorities
+   must use accurate UTC. No keys are transferred and no network connection
+   is needed by the owner. Copy only the new signed permit back over the
+   approved private exchange before expiry. This permit is **not** a fence
+   or a live-state observation.
+2. Do not publish the exact existing one-way plan floor or begin the live
+   witness until the permit and all reviewed installation resources are
+   ready. Recheck the exact plan and approvals; a changed plan (including
+   refreshed held review, changed audit head, scope, pin or generation)
+   invalidates the permit and requires independent approval of a new plan.
+   Never overwrite the floor or extend a held review to rescue an
+   expired approval.
+3. The original independent reviewer still independently measures the
+   actual fence, empty queue and installation. Prepare the exact native
+   witness with that current observation and the signed permit as its
+   `post_terminal_offline_approval` object. Leave both
+   `signature_hex` and `post_terminal_signature` empty for signing.
+   Run `signroutes post-terminal-renewal-offline-reviewer <original-reviewer-key> <witness.json>`
+   with the same exact native `post-terminal-renewal-plan.json` alongside
+   it. This writes `post-terminal-renewal-offline-reviewed-witness.json`.
+   The original reviewer's new signature binds the actual fresh witness
+   and the *complete signed permit*. Do not use the legacy fence-signing
+   mode on this witness; mixed protocols are refused.
+4. Run the existing bounded native `post-terminal-apply --witness` with
+   that signed witness and the reviewed config. The actual independent
+   stock and host observations must still be after the signed observation
+   and the apply must finish within the unchanged 30-second live window,
+   before the owner permit or held review expires. The native transaction
+   re-derives the exact plan, verifies both signer roles and all existing
+   fences, and commits the sole original-to-successor generation with the
+   permit retained in its immutable receipt. Exact root floor and new
+   receipt seal checks are unchanged. Invalid, expired, uncertain or
+   mismatched evidence holds; no repeat transition, enable or writer
+   restart is authorized by this path.
+
+The legacy direct dual-signature path remains available and retains its
+original signing domains and unchanged receipt encoding. The short offline
+permit only changes which data the owner signs; it does not substitute the
+owner's approval for a fresh independent reviewer observation. It is not
+routine or per-job signing, and a long-lived authorization across refreshed
+plans remains separate from this deliberately narrow recovery protocol.
+
+After successful native readback publish the exact
 receipt digest as the one-way sealed marker under independently controlled
 root custody; do not start new writer on an unsealed receipt. If the
 required independent authorities cannot complete the prepared bounded batch,

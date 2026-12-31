@@ -275,20 +275,19 @@ func PostTerminalRenewalSigningBytes(w DIRRenewalWitness) []byte {
 	return append([]byte("garm-post-terminal-expired-leaf-renewal/v1\x00"), raw...)
 }
 
-func (w DIRRenewalWitness) validPostTerminalSignature(p DIRRenewalPlan) bool {
-	if p.PostTerminal == nil {
-		return w.PostTerminalSignature == "" && p.PostTerminalPriorSHA256 == "" && p.PostTerminalEpoch == 0 && p.PostTerminalNonceSHA256 == "" && p.PostTerminalValidThrough == nil && len(p.PostTerminalExpiredRoles) == 0 && p.PostTerminalManagedEvidenceSHA256 == "" && p.PostTerminalFencePublicKey == "" && len(p.PostTerminalRoleRoster) == 0 && len(p.PostTerminalRoleSources) == 0 && p.PostTerminalHeldGateway == nil && len(p.PostTerminalTrustPins) == 0 && p.PostTerminalPublicWebhookChain == nil && len(p.PostTerminalGitHubTransport) == 0
-	}
+// validPostTerminalPlanAt is the shared structural plan gate for both
+// independently signed live witnesses and offline exact-plan approvals.
+func (p DIRRenewalPlan) validPostTerminalPlanAt(at time.Time) bool {
 	old := p.PostTerminal
-	if !old.completedOriginalRelease() || p.Reboot != nil || w.Post != nil || w.Plan != p.Digest() ||
+	if old == nil || !old.completedOriginalRelease() || p.Reboot != nil ||
 		!nonZeroDigest(p.PostTerminalPriorSHA256) || p.PostTerminalEpoch <= 0 || !nonZeroDigest(p.PostTerminalNonceSHA256) || !nonZeroDigest(p.PostTerminalManagedEvidenceSHA256) || p.PostTerminalValidThrough == nil || !slices.Contains(p.PostTerminalExpiredRoles, "writer") || !slices.Contains(p.PostTerminalExpiredRoles, "operator") ||
-		!p.validPostTerminalRoleRoster() || !p.validHeldGateway(time.Unix(w.Observed, 0)) || !p.validPublicWebhookChain(time.Unix(w.Observed, 0)) || !p.validGitHubTransport(time.Unix(w.Observed, 0)) || !p.validPostTerminalTrustPins(time.Unix(w.Observed, 0)) || p.LastAudit != old.AuditSequence || p.Authority.Generation != 1 || p.NextGeneration != 2 || !p.Authority.GrantsPaused ||
+		!p.validPostTerminalRoleRoster() || !p.validHeldGateway(at) || !p.validPublicWebhookChain(at) || !p.validGitHubTransport(at) || !p.validPostTerminalTrustPins(at) || p.LastAudit != old.AuditSequence || p.Authority.Generation != 1 || p.NextGeneration != 2 || !p.Authority.GrantsPaused ||
 		p.Authority.Status != "active" || p.Authority.AuthorityID != old.AuthorityID || p.Authority.LastOperationSeq != old.PauseOperationSequence ||
 		p.Original.PayloadHash != old.ActivationSHA256 || p.Original.RecordSequence <= 0 || p.Original.RecordSequence >= old.PauseOperationSequence || p.Original.Spec.LineageID != old.LineageID ||
 		p.Original.Spec.WriterAuthorityID != old.AuthorityID || p.Original.Spec.ControllerID != old.ControllerID ||
 		p.Original.Spec.QualificationID != old.QualificationID || p.Original.Spec.GatewayClientLeaf != old.GatewayClientLeafSHA256 ||
 		p.Original.Spec.AllocatorClientLeaf != old.AllocatorClientLeafSHA256 ||
-		!time.Unix(w.Observed, 0).After(old.GatewaySuccessorExclusionRelease.ReleasedAt) {
+		!at.After(old.GatewaySuccessorExclusionRelease.ReleasedAt) {
 		return false
 	}
 	_, oldHash, e := canonicalTier1ActivationPayload(p.Original.Spec)
@@ -299,10 +298,28 @@ func (w DIRRenewalWitness) validPostTerminalSignature(p DIRRenewalPlan) bool {
 	if e != nil || !reflect.DeepEqual(next, p.Next) || next.WriterAuthorityID == old.AuthorityID || next.WriterAuthorityID == "" {
 		return false
 	}
+	return true
+}
+
+func (w DIRRenewalWitness) validPostTerminalSignature(p DIRRenewalPlan) bool {
+	if p.PostTerminal == nil {
+		return w.PostTerminalOfflineApproval == nil && w.PostTerminalSignature == "" && p.PostTerminalPriorSHA256 == "" && p.PostTerminalEpoch == 0 && p.PostTerminalNonceSHA256 == "" && p.PostTerminalValidThrough == nil && len(p.PostTerminalExpiredRoles) == 0 && p.PostTerminalManagedEvidenceSHA256 == "" && p.PostTerminalFencePublicKey == "" && len(p.PostTerminalRoleRoster) == 0 && len(p.PostTerminalRoleSources) == 0 && p.PostTerminalHeldGateway == nil && len(p.PostTerminalTrustPins) == 0 && p.PostTerminalPublicWebhookChain == nil && len(p.PostTerminalGitHubTransport) == 0
+	}
+	if w.Post != nil || w.Plan != p.Digest() || !p.validPostTerminalPlanAt(time.Unix(w.Observed, 0)) {
+		return false
+	}
+	old := p.PostTerminal
 	key, e := hex.DecodeString(old.GatewaySuccessorExclusion.ReviewPublicKey)
 	sig, se := hex.DecodeString(w.PostTerminalSignature)
-	return e == nil && se == nil && len(key) == ed25519.PublicKeySize && hex.EncodeToString(sig) == w.PostTerminalSignature &&
-		ed25519.Verify(ed25519.PublicKey(key), PostTerminalRenewalSigningBytes(w), sig)
+	if e != nil || se != nil || len(key) != ed25519.PublicKeySize || hex.EncodeToString(sig) != w.PostTerminalSignature {
+		return false
+	}
+	if w.PostTerminalOfflineApproval != nil {
+		fence, err := hex.DecodeString(p.PostTerminalFencePublicKey)
+		return err == nil && w.validPostTerminalOfflineApproval(p, ed25519.PublicKey(fence), time.Unix(w.Observed, 0)) &&
+			ed25519.Verify(ed25519.PublicKey(key), PostTerminalOfflineReviewerSigningBytes(w), sig)
+	}
+	return ed25519.Verify(ed25519.PublicKey(key), PostTerminalRenewalSigningBytes(w), sig)
 }
 
 // ValidPostTerminalReviewer verifies the original reviewer signature before
@@ -336,9 +353,15 @@ func (r DIRRenewalReceipt) ValidPostTerminalTransition() bool {
 	fenceKey, kerr := hex.DecodeString(p.PostTerminalFencePublicKey)
 	fencePin := GatewaySuccessorReviewKeySHA256(ed25519.PublicKey(fenceKey))
 	reviewerPin := p.PostTerminal.GatewaySuccessorExclusion.ReviewKeySHA256
-	if e != nil || kerr != nil || len(fenceKey) != ed25519.PublicKeySize || hex.EncodeToString(fenceKey) != p.PostTerminalFencePublicKey ||
-		fencePin == reviewerPin || !separateRenewalKeys(p.Pins, fencePin) || !separateRenewalKeys(p.Pins, reviewerPin) ||
-		len(fenceSig) != ed25519.SignatureSize || hex.EncodeToString(fenceSig) != w.Signature ||
+	if kerr != nil || len(fenceKey) != ed25519.PublicKeySize || hex.EncodeToString(fenceKey) != p.PostTerminalFencePublicKey ||
+		fencePin == reviewerPin || !separateRenewalKeys(p.Pins, fencePin) || !separateRenewalKeys(p.Pins, reviewerPin) {
+		return false
+	}
+	if w.PostTerminalOfflineApproval != nil {
+		if !w.validPostTerminalOfflineApproval(p, ed25519.PublicKey(fenceKey), r.Applied) {
+			return false
+		}
+	} else if e != nil || len(fenceSig) != ed25519.SignatureSize || hex.EncodeToString(fenceSig) != w.Signature ||
 		!ed25519.Verify(ed25519.PublicKey(fenceKey), PostTerminalFenceSigningBytes(w), fenceSig) {
 		return false
 	}
