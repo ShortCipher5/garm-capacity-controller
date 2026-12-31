@@ -126,6 +126,12 @@ func (c renewalConfig) checkFiles(p admission.DIRRenewalPlan, draft map[string]a
 			return err
 		}
 		hashes[role] = [2]string{fmt.Sprintf("%x", sha256.Sum256(prev)), fmt.Sprintf("%x", sha256.Sum256(installed))}
+		if admission.IsHostHeldObserverAlias(role) {
+			if draft != nil || !c.checkHeldHostObserverManifest(role, prev, installed, p) {
+				return admission.ErrRenewal
+			}
+			continue
+		}
 		if role == "gateway" && p.PostTerminalHeldGateway != nil {
 			if draft != nil || !c.checkHeldGatewayFiles(prev, installed, p) {
 				return admission.ErrRenewal
@@ -185,7 +191,7 @@ func (c renewalConfig) verifyRoleSourceSnapshots(hashes map[string][2]string) bo
 			}
 			docs[ref.SnapshotAlias] = doc
 		}
-		if ref.Reference != "" {
+		if ref.Reference != "" && ref.Reference != admission.HostHeldObserverReference {
 			if !c.heldGatewayPinSource(doc, ref) {
 				return false
 			}

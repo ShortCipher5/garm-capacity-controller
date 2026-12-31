@@ -511,6 +511,22 @@ each source config digest must match an exact old configuration snapshot in
 the installation package. Both the original reviewer and independent fence
 signatures bind these records and require actual inventory closure.
 
+For the paired original held-gateway transition only, the three external-client
+observer roles (exclusion, native-keeper reader, storage-keeper reader) on each
+original host may refer to its immutable historical host-role-tls-held.json
+manifest via reserved alias `host-held/<original pool UUID>` and
+`reference: "host-held-observer"`. Supply both original hosts' exact complete
+manifest bytes, unchanged as both previous and staged installed_files values;
+do not rewrite recorded historical DER or SPKI. Each manifest requires the
+exact role-specific leaf and issuer JSON pointers, prior leaf/issuer DER and
+recorded leaf SPKI, and the signed source_boot_id and
+source_host_identity_sha256 matching that host's original activated birth
+scope. The fresh independently signed role-source census authenticates the
+actual original host snapshot digests; the historical review did not include
+these snapshot digests. No ordinary source may use the reserved alias or the
+host identity metadata. This does not replace the certificate evidence or
+any of the original native role-coverage and dual-signature requirements.
+
 Provide the separate `post_terminal_trust_anchors` one-element entry
 (`role: upstream-stock-ingress`) with exact measured private endpoint,
 `ingress_executable_sha256`, old/new public PEM paths (`previous` and
