@@ -166,17 +166,19 @@ func (p DIRRenewalPlan) validPostTerminalRoleRoster() bool {
 // installation package; the independent reviewer verifies the complete
 // configured inventory on each relevant host before signing.
 type PostTerminalRoleSource struct {
-	Role                 string `json:"role"`
-	Kind                 string `json:"kind"`
-	Source               string `json:"source"`
-	SnapshotAlias        string `json:"snapshot_alias"`
-	ConfigField          string `json:"config_field"`
-	ConfigBaseDir        string `json:"config_base_dir,omitempty"`
-	ConfigSHA256         string `json:"config_sha256"`
-	CertificatePath      string `json:"certificate_path"`
-	PreviousDER          string `json:"previous_der_sha256"`
-	PreviousBundleSHA256 string `json:"previous_bundle_sha256,omitempty"`
-	Reference            string `json:"reference,omitempty"`
+	Role                     string `json:"role"`
+	Kind                     string `json:"kind"`
+	Source                   string `json:"source"`
+	SnapshotAlias            string `json:"snapshot_alias"`
+	ConfigField              string `json:"config_field"`
+	ConfigBaseDir            string `json:"config_base_dir,omitempty"`
+	ConfigSHA256             string `json:"config_sha256"`
+	CertificatePath          string `json:"certificate_path"`
+	PreviousDER              string `json:"previous_der_sha256"`
+	PreviousBundleSHA256     string `json:"previous_bundle_sha256,omitempty"`
+	Reference                string `json:"reference,omitempty"`
+	SourceBootID             string `json:"source_boot_id,omitempty"`
+	SourceHostIdentitySHA256 string `json:"source_host_identity_sha256,omitempty"`
 }
 
 func (r PostTerminalRoleSource) key() string {
@@ -212,6 +214,9 @@ func (p DIRRenewalPlan) validPostTerminalRoleSources() bool {
 	coverage := map[string]bool{}
 	previous := ""
 	publicSource := false
+	if !p.validHostHeldObserverSources() {
+		return false
+	}
 	for _, ref := range p.PostTerminalRoleSources {
 		pin, ok := pins[ref.Role]
 		key := ref.key()
@@ -228,7 +233,7 @@ func (p DIRRenewalPlan) validPostTerminalRoleSources() bool {
 		if ref.PreviousBundleSHA256 != "" {
 			return false
 		}
-		if ref.Reference != "" {
+		if ref.Reference != "" && ref.Reference != HostHeldObserverReference {
 			if ref.Reference != "sealed-gateway-pin" || p.PostTerminalHeldGateway == nil || ref.SnapshotAlias != "sealed-stock-gateway" || ref.ConfigSHA256 != p.PostTerminalHeldGateway.SealedStockReceiptSHA256 || ref.ConfigBaseDir != "" || HeldGatewayPinField(ref.Role) == "" || ref.ConfigField != HeldGatewayPinField(ref.Role) {
 				return false
 			}
