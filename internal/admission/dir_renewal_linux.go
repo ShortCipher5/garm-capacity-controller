@@ -93,14 +93,15 @@ func (p DIRRenewalPlan) Digest() string {
 }
 
 type DIRRenewalWitness struct {
-	Plan                  string          `json:"plan_sha256"`
-	Fence                 string          `json:"fence_receipt_sha256"`
-	Queue                 string          `json:"empty_queue_receipt_sha256"`
-	Installed             string          `json:"verified_installation_sha256"`
-	Observed              int64           `json:"observed_unix"`
-	Signature             string          `json:"signature_hex"`
-	Post                  *RebootEvidence `json:"post_barrier,omitempty"`
-	PostTerminalSignature string          `json:"post_terminal_signature,omitempty"`
+	Plan                        string                       `json:"plan_sha256"`
+	Fence                       string                       `json:"fence_receipt_sha256"`
+	Queue                       string                       `json:"empty_queue_receipt_sha256"`
+	Installed                   string                       `json:"verified_installation_sha256"`
+	Observed                    int64                        `json:"observed_unix"`
+	Signature                   string                       `json:"signature_hex"`
+	Post                        *RebootEvidence              `json:"post_barrier,omitempty"`
+	PostTerminalSignature       string                       `json:"post_terminal_signature,omitempty"`
+	PostTerminalOfflineApproval *PostTerminalOfflineApproval `json:"post_terminal_offline_approval,omitempty"`
 }
 
 type DIRRenewalReceipt struct {
@@ -178,6 +179,12 @@ func (w DIRRenewalWitness) verify(plan DIRRenewalPlan, now time.Time, historical
 		if !separateRenewalKeys(plan.Pins, fence) || plan.PostTerminal != nil && (fence == plan.PostTerminal.GatewaySuccessorExclusion.ReviewKeySHA256 || !separateRenewalKeys(plan.Pins, plan.PostTerminal.GatewaySuccessorExclusion.ReviewKeySHA256)) {
 			return ErrRenewal
 		}
+	}
+	if w.PostTerminalOfflineApproval != nil {
+		if !w.validPostTerminalOfflineApproval(plan, key, now) {
+			return ErrRenewal
+		}
+		return nil
 	}
 	sig, err := hex.DecodeString(w.Signature)
 	w.Signature = ""
