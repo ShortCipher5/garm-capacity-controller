@@ -576,6 +576,122 @@ approved bounded daemon-only step, not authorization to start any container.
 Prepare the actual read-only stock/host observation routes while every
 mutating route, pool and grant remains independently fenced.
 
+### Dedicated colocated dormant reader (held gateway)
+
+The native held-gateway absence check applies to every visible local
+`capacity-gateway` process, even a wait-only process. The ordinary managed
+stock observer requires all three containers live. On a host where the
+native ledger and retained stock Docker daemon share the PID namespace,
+do not try to use the ordinary three-live stock facade or passthrough to
+satisfy native apply. Stopping a gateway after its initial observation,
+hiding it in another namespace, or substituting cached stock data is not
+a valid workaround.
+
+The separate `capacity-managed-garm inspect-post-terminal-dormant-reader`
+and `serve-post-terminal-dormant-reader` commands are source-only facilities
+for this precise retained post-terminal boundary. They do not start
+containers, install files, run the future gateway, open a native writer,
+authorize a floor, or enable jobs. Actual deployment and read-only route
+commissioning require a separate independently reviewed operation.
+
+Provide a root-private JSON recipe with:
+
+* `enrolled`: the exact previously retained, no-enable
+  EnrolledControllerPlan used by the all-stopped inspector (including the
+  authenticated original successor and restart-from pins).
+* `managed_evidence_sha256`: the independently measured value from
+  `inspect-post-terminal-managed-evidence` while all four containers
+  were stopped. It must still match the sealed stock files.
+* `tls`: exact protected server certificate, private key and dedicated
+  client-trust CA paths; `reader_leaf` is the DER SHA-256 of the one
+  reviewed stock reader client. `server_spki_sha256`,
+  `server_leaf_sha256`, and `trust_bundle_sha256` are exact server
+  key, leaf DER and client CA file pins. Preserve the original stock
+  reader origin and server SPKI; reissued leaf material must be the
+  reviewed installation, never a replacement trust domain.
+* `source_identity`: the original managed source identity from the
+  two immutable birth scopes. The reader independently reconstructs it
+  using the existing source domain, exact loopback origin, reviewed
+  server SPKI, retained stock container ID and controller UUID.
+* `expires_at`: canonical UTC RFC3339 expiry, no more than two hours
+  from starting this temporary read-only stage. This does not extend
+  either the held review or the owner permit.
+
+Prepare and independently verify the existing exact retained stock and
+ingress only, with both candidate and retired gateways still stopped,
+original stock database mounted, exact original stock executable and
+immutable config retained, original writer and all mutation/queue ingress
+fenced, and both pools disabled. The existing stock-only network and
+firewall must be re-measured in the new live namespace, without the
+writer/owner/ingress peer exceptions. A fresh stock namespace does not
+inherit the historical firewall. If the existing independently verified
+stock-only firewall is not yet installed, use the separately approved
+colocated boot-firewall protocol (without either expected pin in the
+recipe):
+
+* `capacity-managed-garm inspect-post-terminal-dormant-boot <recipe.json>`
+  independently measures the actual complete *safe initial* ruleset on
+  the exact fresh namespace. The returned boot digest has its own domain;
+  it is not the later live-reader generation.
+* Only after independent site review and explicit authorization for the
+  bounded firewall installation, pin that exact boot digest as
+  `expected_boot_ruleset_sha256` and run `capacity-managed-garm
+  commission-post-terminal-dormant-firewall <recipe.json>`. It repeats
+  the safe raw ruleset and exact retained topology measurements; it may
+  install only the existing canonical stock-only rules program using
+  the observed namespace FD. It checks the actual new firewall and
+  unchanged topology before returning. Neither a caller-supplied script
+  nor arbitrary namespace path is accepted. It never starts a container
+  or listener, installs a gateway, enables a pool or resumes a writer.
+* On an uncertain result, inspect the actual final policy; do not rerun
+  commissioning with the old boot pin. Remove the boot pin from a new
+  *reader recipe* (not from historical evidence), then use the separate
+  live-reader inspection. The raw boot pin cannot authorize live
+  serving and the live generation cannot authorize the mutation.
+
+Neither measure proves remote ingress is fenced; the independent actual
+fence review must establish those physical prerequisites. Prepare the
+two separate host read-only commissioner and inventory routes, not the
+Unix birth or writer service.
+
+Inspect the actual generation with `capacity-managed-garm
+inspect-post-terminal-dormant-reader <recipe.json>` (omit
+`expected_generation`); the independent reviewer pins the returned digest
+into that exact recipe before starting `serve-post-terminal-dormant-reader
+<recipe.json>`. Do not use the generation for the ordinary three-live
+facade, legacy relay, or later gateway activation. The distinct dormant
+generation binds the actual stock/ingress PID and namespace, both stopped
+gateway histories, original immutable record and config pins, measured
+firewall and TLS identity. The service opens only the existing stock
+namespace mTLS loopback listener and its one literal loopback relay;
+every relay connection (and idle/active connection checks) and upstream
+read rechecks the same actual generation. Its only exposed route is
+`GET /v1/managed/dormant-inventory`, and the private upstream session can
+only authenticate the existing controller and read the complete raw
+instance collection and exact two enrolled pool records. No general
+management or mutation handler is installed. Any drift closes the
+invocation, not an automatic restart or retarget.
+
+The native recipe continues to use the existing
+`https://127.0.0.1:9445` stock origin, exact reader credential and server
+SPKI. Native `post-terminal-apply` still derives the same complete plan,
+requires independent live fencing and installation approval, and rejects
+stale, incomplete or wrong source/host/pool proofs. After the witness it
+serially repeats both commissioner challenges, both physical reads and
+the exact stock read, and commits within the existing 30-second and
+owner-permit windows. Do not infer installed qualification from source
+fixtures; measure actual per-read latency and finish the entire bounded
+batch with margin, without weakening the freshness check. Native
+stock-client response headers must arrive in under 10 seconds and the
+entire stock request in under 15 seconds, within the complete 30-second
+witness batch; obtain measured installed timings, not a fixture claim.
+Each TLS request is bounded to one inventory read at a time. Full
+historical source and stock DB proof is repeated before and after the
+complete inventory; every intervening relay and private stock RPC check
+freshly observes actual topology, listeners, custody, no-enable
+journals, TLS public pins and live firewall, without cached live
+observations.
+
 Native `post-terminal-plan` outputs an envelope including `plan`,
 `plan_sha256` and host reviews. Transfer only the exact decoded `plan` object
 as a private `post-terminal-renewal-plan.json` to each isolated signing
@@ -642,6 +758,31 @@ the owner may authorize the full native plan before the live observation:
    receipt seal checks are unchanged. Invalid, expired, uncertain or
    mismatched evidence holds; no repeat transition, enable or writer
    restart is authorized by this path.
+
+### Irreversible approval-floor interruption (still held)
+
+A host renewal review commits to `DIRRenewalPlan.Digest()`, including
+the time-limited held-gateway review. The independently published host
+floor and host successor record cannot be overwritten; the central plan
+floor also fences old writer startup. Refreshing a held review after
+expiry changes that same digest and both host reviews. The temporary
+dormant reader does not implement recovery of a partial, expired floor.
+Before opening a signing window, complete reversible staging, verify
+the actual read-only paths and timing, prepare both exact host review
+commands and independent custody, and inspect every permanent floor.
+Do not publish them merely to test that a recipe works. Once a permanent
+floor is published, any expiration or unknown result holds the whole
+pair; preserve existing floor/receipt bytes and inspect actual state
+before attempting further action.
+
+A separate reviewed recovery protocol is required to safely continue the
+*same immutable approved transition* after a partial host or central
+floor or interrupted commit. It needs independent fresh approval and
+actual observations without editing the old floor, replacing host seals,
+altering the original plan digest, replaying expiry, or permitting an
+old writer to serve. It must distinguish absent, identical and conflicting
+host/central receipts and readback after commit. Until qualified, this
+remains fail-closed, not an alternative apply path.
 
 The legacy direct dual-signature path remains available and retains its
 original signing domains and unchanged receipt encoding. The short offline

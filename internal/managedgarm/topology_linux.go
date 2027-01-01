@@ -123,6 +123,13 @@ func contains(v []string, w string) bool {
 	return false
 }
 func validateContainers(s Specification, c [3]container) error {
+	return validateContainerStates(s, c, [3]bool{true, true, true})
+}
+
+// The separate post-terminal dormant reader may use this with an explicitly
+// stopped controller only after authenticating its retained successor receipt.
+// Generic topology inspection always requires all three running.
+func validateContainerStates(s Specification, c [3]container, running [3]bool) error {
 	ids := []string{s.GarmID, s.ControllerID, s.IngressID}
 	images := []string{s.GarmImage, s.ControllerImage, s.IngressImage}
 	users := []string{"65530:65530", "65532:65532", "65531:65531"}
@@ -134,7 +141,7 @@ func validateContainers(s Specification, c [3]container) error {
 			return ErrBoundary
 		}
 		seenMounts := map[string]bool{}
-		if v.ID != ids[i] || v.Image != images[i] || v.Config.User != users[i] || !v.State.Running || v.State.Pid <= 1 || v.HostConfig.Privileged || !v.HostConfig.ReadonlyRootfs || len(v.HostConfig.CapAdd) != 0 || !contains(v.HostConfig.CapDrop, "ALL") || !contains(v.HostConfig.SecurityOpt, "no-new-privileges:true") || v.HostConfig.PidMode != "" || v.HostConfig.IpcMode == "host" || len(v.HostConfig.Devices) != 0 {
+		if v.ID != ids[i] || v.Image != images[i] || v.Config.User != users[i] || v.State.Running != running[i] || (running[i] && v.State.Pid <= 1) || (!running[i] && (v.State.Pid != 0 || v.State.Status != "exited" || v.State.Paused || v.State.Restarting || v.State.Dead)) || v.HostConfig.Privileged || !v.HostConfig.ReadonlyRootfs || len(v.HostConfig.CapAdd) != 0 || !contains(v.HostConfig.CapDrop, "ALL") || !contains(v.HostConfig.SecurityOpt, "no-new-privileges:true") || v.HostConfig.PidMode != "" || v.HostConfig.IpcMode == "host" || len(v.HostConfig.Devices) != 0 {
 			return ErrBoundary
 		}
 		if i == 0 {

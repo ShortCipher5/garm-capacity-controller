@@ -202,6 +202,13 @@ func checkedSuccessorDefinitions(old, next successorFullDefinition) (string, err
 // copies hostname and domainname from the joined stock container. The signed
 // full-definition hash remains the exact dormant representation (except Image).
 func checkedSharedGatewayDefinitions(old, next, stock successorFullDefinition, stockID string, candidate container, committed ...string) (string, error) {
+	return checkedSharedGatewayDefinitionState(old, next, stock, stockID, candidate, false, committed...)
+}
+
+// Only the dedicated post-terminal reader may validate an exited, previously
+// started candidate. The caller separately checks authenticated stop history.
+func checkedSharedGatewayDefinitionState(old, next, stock successorFullDefinition, stockID string, candidate container, allowStopped bool, committed ...string) (string, error) {
+
 	if !digest.MatchString(stockID) || !digest.MatchString(candidate.ID) || stockID == candidate.ID ||
 		old.Config == nil || next.Config == nil || stock.Config == nil {
 		return "", ErrBoundary
@@ -238,8 +245,13 @@ func checkedSharedGatewayDefinitions(old, next, stock successorFullDefinition, s
 	if state.Paused || state.Restarting || state.Dead {
 		return "", ErrBoundary
 	}
+	priorRan := state.Running || allowStopped && state.Status == "exited" && state.Pid == 0 && state.StartedAt != "" && state.StartedAt != neverStarted
 	if state.Running {
 		if state.Status != "running" || state.Pid <= 1 || state.StartedAt == "" || state.StartedAt == neverStarted || nh != host {
+			return "", ErrBoundary
+		}
+	} else if priorRan {
+		if nh != host {
 			return "", ErrBoundary
 		}
 	} else if state.Status != "created" || state.Pid != 0 || state.StartedAt != neverStarted || nh != dormantHost {
@@ -257,7 +269,7 @@ func checkedSharedGatewayDefinitions(old, next, stock successorFullDefinition, s
 	}
 	old.Config, next.Config = copyFields(old.Config), copyFields(next.Config)
 	raw, _ := json.Marshal(dormantHost)
-	if !state.Running && !bytes.Equal(next.Config["Hostname"], raw) {
+	if !priorRan && !bytes.Equal(next.Config["Hostname"], raw) {
 		return "", ErrBoundary
 	}
 	old.Config["Hostname"] = raw
@@ -277,7 +289,7 @@ func checkedSharedGatewayDefinitions(old, next, stock successorFullDefinition, s
 	// candidate. The dormant false commitment is still required, not a new
 	// hash over the running representation. Prove the exact narrow
 	// projection against the prior signed hash; never guess a commitment.
-	if state.Running && len(committed) == 1 && digest.MatchString(committed[0]) &&
+	if priorRan && len(committed) == 1 && digest.MatchString(committed[0]) &&
 		bytes.Equal(old.HostConfig["OomKillDisable"], []byte("null")) &&
 		bytes.Equal(next.HostConfig["OomKillDisable"], []byte("null")) &&
 		bytes.Equal(old.HostConfig["Memory"], []byte("0")) &&
