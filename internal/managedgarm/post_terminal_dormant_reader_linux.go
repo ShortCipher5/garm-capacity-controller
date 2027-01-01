@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -48,6 +49,22 @@ type PostTerminalDormantReaderConfig struct {
 	ExpiresAt                 string                 `json:"expires_at"`
 	ExpectedBootRulesetSHA256 string                 `json:"expected_boot_ruleset_sha256,omitempty"`
 	ExpectedGeneration        string                 `json:"expected_generation,omitempty"`
+}
+
+// CLI-safe fixed labels only. Never include paths, credentials, raw
+// transport errors or caller-provided data in a boundary diagnostic.
+type dormantReaderDiagnostic string
+
+func (d dormantReaderDiagnostic) Error() string {
+	return "post-terminal-dormant predicate=" + string(d)
+}
+func (d dormantReaderDiagnostic) Unwrap() error { return ErrBoundary }
+func DormantReaderDiagnostic(err error) string {
+	var d dormantReaderDiagnostic
+	if errors.As(err, &d) {
+		return d.Error()
+	}
+	return ""
 }
 
 type dormantAuthority struct {
@@ -355,6 +372,44 @@ func noDormantGatewayListener(raw string) bool {
 	return true
 }
 
+// A numeric nsfs inode can be recycled on the same boot. The retained
+// process start tick, not the PID or namespace inode alone, identifies the
+// old process generation. Prove every historic peer absent: a reused PID
+// must have a strictly newer start tick; inaccessible/ambiguous reads hold.
+func historicalPeerGenerationsAbsent(old initialControllerURLGeneration, readStart func(int) (uint64, error)) bool {
+	if readStart == nil {
+		return false
+	}
+	seen := map[int]bool{}
+	for i, pid := range old.PIDs {
+		if pid <= 1 || seen[pid] || old.Starts[i] == 0 {
+			return false
+		}
+		seen[pid] = true
+		start, err := readStart(pid)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil || start <= old.Starts[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// Validate the fresh shared private namespace and actual process generations.
+// Namespace numbers are observations, not ever-increasing generation IDs.
+// This is dedicated to the held two-live topology, not generic Observe.
+func freshDormantPeerGenerations(old initialControllerURLGeneration, current Observation, self string, readStart func(int) (uint64, error)) bool {
+	if self == "" || current.namespace == "" || current.namespace == self || current.namespaceIno == 0 ||
+		current.containerPIDs[0] <= 1 || current.containerPIDs[2] <= 1 || current.containerPIDs[0] == current.containerPIDs[2] ||
+		current.containerPIDs[1] != 0 || current.containerStarts[1] != 0 ||
+		current.containerStarts[0] <= max(old.Starts[0], old.Starts[1], old.Starts[2]) || current.containerStarts[2] <= max(old.Starts[0], old.Starts[1], old.Starts[2]) {
+		return false
+	}
+	return historicalPeerGenerationsAbsent(old, readStart)
+}
+
 // measure uses the retained authority, not caller-selected replacement IDs.
 // Only the two live processes are measured; there is no synthetic gateway PID.
 func (a dormantAuthority) measure(ctx context.Context, deep, bootOnly bool) (dormantStockObservation, error) {
@@ -410,7 +465,7 @@ func (a dormantAuthority) measure(ctx context.Context, deep, bootOnly bool) (dor
 		return exactDormantRows(x, y, ids)
 	}
 	if !inventory() {
-		return out, ErrBoundary
+		return out, dormantReaderDiagnostic("exact-container-inventory")
 	}
 	var rows [4]container
 	var states [4]restartLifecycleState
@@ -450,7 +505,7 @@ func (a dormantAuthority) measure(ctx context.Context, deep, bootOnly bool) (dor
 		return out, ErrBoundary
 	}
 	if validateContainerStates(spec, [3]container{rows[0], rows[1], rows[2]}, [3]bool{true, false, true}) != nil {
-		return out, ErrBoundary
+		return out, dormantReaderDiagnostic("container-boundary")
 	}
 	// Keep the full historical gateway definition commitment, allowing only
 	// the original explicit Moby compatibility projections, never a new hash.
@@ -486,9 +541,11 @@ func (a dormantAuthority) measure(ctx context.Context, deep, bootOnly bool) (dor
 		o.containerPIDs[i], o.containerStarts[i] = pid, t
 	}
 	self, e := os.Readlink("/proc/self/ns/net")
-	if e != nil || self == o.namespace || (o.namespaceDev == r.Generation.NamespaceDev && o.namespaceIno == r.Generation.NamespaceInode) ||
-		checkDormantListeners(o.garmPID) != nil {
-		return out, ErrBoundary
+	if e != nil || !freshDormantPeerGenerations(r.Generation, o, self, processStartTime) {
+		return out, dormantReaderDiagnostic("historical-process-generation")
+	}
+	if checkDormantListeners(o.garmPID) != nil {
+		return out, dormantReaderDiagnostic("stock-listeners")
 	}
 	dev, inode, e := dormantGatewayAbsence(spec, r.Generation.BootID)
 	if e != nil {
@@ -504,7 +561,7 @@ func (a dormantAuthority) measure(ctx context.Context, deep, bootOnly bool) (dor
 		gen := r.Generation
 		gen.PIDs = o.containerPIDs
 		if retainedStockDB(ctx, a.journal, gen) != nil {
-			return out, ErrBoundary
+			return out, dormantReaderDiagnostic("retained-stock-database")
 		}
 		root, e := os.OpenRoot(fmt.Sprintf("/proc/%d/root", o.garmPID))
 		if e != nil {
@@ -517,20 +574,20 @@ func (a dormantAuthority) measure(ctx context.Context, deep, bootOnly bool) (dor
 		}
 		root.Close()
 		if ve != nil {
-			return out, ErrBoundary
+			return out, dormantReaderDiagnostic("stock-executable")
 		}
 	}
 	var fw string
 	if bootOnly {
 		raw, e := rawStockBootRuleset(ctx, a.fence, o)
 		if e != nil {
-			return out, ErrBoundary
+			return out, dormantReaderDiagnostic("safe-boot-ruleset")
 		}
 		fw = hashBytes(raw)
 	} else {
 		fw, e = observeStockEgressPolicy(ctx, a.fence, o)
 		if e != nil || !digest.MatchString(fw) {
-			return out, ErrBoundary
+			return out, dormantReaderDiagnostic("stock-only-firewall")
 		}
 	}
 	// Both stopped states and both live process/namespace identities must
@@ -544,14 +601,25 @@ func (a dormantAuthority) measure(ctx context.Context, deep, bootOnly bool) (dor
 		if i == 0 || i == 2 {
 			pid := o.containerPIDs[i]
 			t, e := processStartTime(pid)
-			ns, ne := os.Readlink(fmt.Sprintf("/proc/%d/ns/net", pid))
-			if e != nil || ne != nil || t != o.containerStarts[i] || ns != o.namespace {
-				return out, ErrBoundary
+			path := fmt.Sprintf("/proc/%d/ns/net", pid)
+			ns, ne := os.Readlink(path)
+			info, ie := os.Stat(path)
+			if e != nil || ne != nil || ie != nil || t != o.containerStarts[i] || ns != o.namespace {
+				return out, dormantReaderDiagnostic("live-process-drift")
+			}
+			st, ok := info.Sys().(*syscall.Stat_t)
+			if !ok || uint64(st.Dev) != o.namespaceDev || st.Ino != o.namespaceIno {
+				return out, dormantReaderDiagnostic("live-namespace-drift")
 			}
 		}
 	}
+	finalSelf, se := os.Readlink("/proc/self/ns/net")
+	if se != nil || finalSelf != self {
+		return out, dormantReaderDiagnostic("observer-namespace-drift")
+	}
 	dev2, inode2, e := dormantGatewayAbsence(spec, r.Generation.BootID)
-	if e != nil || dev != dev2 || inode != inode2 || !inventory() || checkDormantListeners(o.garmPID) != nil || ctx.Err() != nil {
+	if e != nil || dev != dev2 || inode != inode2 || !inventory() || checkDormantListeners(o.garmPID) != nil ||
+		!freshDormantPeerGenerations(r.Generation, o, self, processStartTime) || ctx.Err() != nil {
 		return out, ErrBoundary
 	}
 	o.at = time.Now().UTC()

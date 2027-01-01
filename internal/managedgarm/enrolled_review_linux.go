@@ -217,7 +217,7 @@ func enrolledApproval(f *bootstrapFiles, o enrolledObservation) (string, time.Ti
 		}
 		if o.GatewaySuccessorRestartFromSHA256 != "" &&
 			(prior.Exclusion == nil || o.GatewaySuccessorRestartFromSHA256 != receipt.Generation.PassthroughGeneration ||
-				!freshGatewaySuccessorRestart(receipt.Generation, o.Generation) || validateGatewayRestartHistory(f, o, newWriter, current.Pilot) != nil) {
+				!freshRestartForObservation(receipt.Generation, o) || !postTerminalHistoricalPeersAbsent(receipt.Generation, o) || validateGatewayRestartHistory(f, o, newWriter, current.Pilot) != nil) {
 			return "", time.Time{}, ErrBoundary
 		}
 		if prior.Exclusion != nil {

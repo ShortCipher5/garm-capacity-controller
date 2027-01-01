@@ -4,6 +4,7 @@ package managedgarm
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -189,5 +190,53 @@ func TestRestartFullDefinitionOnlyExactZeroDNSProjection(t *testing.T) {
 		if _, e := checkedRestartSharedGatewayDefinitions(a, b, stock, stockID, candidate, want); e == nil {
 			t.Fatal("unexpected definition mutation accepted")
 		}
+	}
+}
+
+func TestPostTerminalSuccessorRecycledNamespaceRequiresHistoricalAbsence(t *testing.T) {
+	h := func(c string) string { return strings.Repeat(c, 64) }
+	old := initialControllerURLGeneration{StockID: h("a"), ControllerUUID: "11111111-1111-4111-8111-111111111111", NetworkID: h("b"), BootID: "22222222-2222-4222-8222-222222222222", Namespace: "net:[42]", NamespaceDev: 4, NamespaceInode: 42, PassthroughGeneration: h("c"), PIDs: [3]int{10, 11, 12}, Starts: [3]uint64{100, 101, 102}}
+	next := old
+	next.PassthroughGeneration = h("d")
+	next.PIDs = [3]int{20, 21, 22}
+	next.Starts = [3]uint64{200, 201, 202}
+	absent := func(int) (uint64, error) { return 0, os.ErrNotExist }
+	if freshGatewaySuccessorRestart(old, next) || !freshPostTerminalRestart(old, next, absent) {
+		t.Fatal("generic loosened or post-terminal reuse refused")
+	}
+	initial := initialStockZeroObservation{StockID: old.StockID, ControllerUUID: old.ControllerUUID, BootID: old.BootID, PassthroughGeneration: old.PassthroughGeneration, Namespace: old.Namespace, NamespaceDev: old.NamespaceDev, NamespaceInode: old.NamespaceInode, ContainerPIDs: old.PIDs, ContainerStarts: old.Starts}
+	if freshSuccessor(initial, next) || !freshPostTerminalInitialSuccessor(initial, next, absent) {
+		t.Fatal("initial generic loosened or post-terminal reuse refused")
+	}
+	for i := range old.PIDs {
+		for _, err := range []error{nil, os.ErrPermission} {
+			read := func(pid int) (uint64, error) {
+				if pid == old.PIDs[i] {
+					return old.Starts[i], err
+				}
+				return absent(pid)
+			}
+			if freshPostTerminalRestart(old, next, read) || freshPostTerminalInitialSuccessor(initial, next, read) {
+				t.Fatal("historical process not absent")
+			}
+		}
+	}
+	for _, mutate := range []func(*initialControllerURLGeneration){
+		func(g *initialControllerURLGeneration) { g.BootID = "33333333-3333-4333-8333-333333333333" },
+		func(g *initialControllerURLGeneration) { g.Starts[1] = old.Starts[1] },
+		func(g *initialControllerURLGeneration) { g.PassthroughGeneration = old.PassthroughGeneration },
+		func(g *initialControllerURLGeneration) { g.NamespaceInode = 0 },
+	} {
+		v := next
+		mutate(&v)
+		if freshPostTerminalRestart(old, v, absent) || freshPostTerminalInitialSuccessor(initial, v, absent) {
+			t.Fatal("wrong or stale post-terminal generation")
+		}
+	}
+	// A later original PID may legitimately be reused by a completely new
+	// process, but only a strictly greater observed start tick proves it.
+	reused := func(pid int) (uint64, error) { return uint64(pid + 300), nil }
+	if !freshPostTerminalRestart(old, next, reused) || !freshPostTerminalInitialSuccessor(initial, next, reused) {
+		t.Fatal("legitimate PID reuse denied")
 	}
 }

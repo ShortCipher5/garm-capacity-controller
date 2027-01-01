@@ -240,6 +240,9 @@ func main() {
 		if diagnostic := managedgarm.CredentialEnrollmentDiagnostic(err); diagnostic != "" {
 			fmt.Fprintln(os.Stderr, diagnostic)
 		}
+		if diagnostic := managedgarm.DormantReaderDiagnostic(err); diagnostic != "" {
+			fmt.Fprintln(os.Stderr, diagnostic)
+		}
 		fmt.Fprintln(os.Stderr, "managed boundary unavailable; no writer authorization issued")
 		os.Exit(1)
 	}

@@ -836,7 +836,7 @@ func (p EnrolledControllerPlan) readSuccessor(f *bootstrapFiles) (gatewaySuccess
 }
 func (p EnrolledControllerPlan) verifySuccessorObservation(ctx context.Context, f *bootstrapFiles, o *enrolledObservation) error {
 	r, e := p.readSuccessor(f)
-	if e != nil || o == nil || !successorObservationMatches(p, r, *o) || gatewaySuccessorRunningExecutable(r.Plan.Candidate, o.Generation, r.Plan.ExecutableSHA256) != nil {
+	if e != nil || o == nil || !successorObservationMatches(p, r, *o) || !postTerminalHistoricalPeersAbsent(r.Generation, *o) || gatewaySuccessorRunningExecutable(r.Plan.Candidate, o.Generation, r.Plan.ExecutableSHA256) != nil {
 		return ErrBoundary
 	}
 	d, e := openRestartDocker(r.Plan.Candidate.DockerSocket)

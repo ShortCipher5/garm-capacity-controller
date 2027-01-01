@@ -50,11 +50,15 @@ type enrolledObservation struct {
 }
 
 func freshSuccessor(old initialStockZeroObservation, g initialControllerURLGeneration) bool {
+	return freshSuccessorMode(old, g, false)
+}
+
+func freshSuccessorMode(old initialStockZeroObservation, g initialControllerURLGeneration, recycled bool) bool {
 	if g.ControllerUUID != old.ControllerUUID || g.StockID != old.StockID || g.PassthroughGeneration == old.PassthroughGeneration || !digest.MatchString(g.PassthroughGeneration) || !stockUUID(g.BootID) || g.NamespaceInode == 0 || g.Namespace == "" {
 		return false
 	}
 	sameBoot := g.BootID == old.BootID
-	if sameBoot && g.NamespaceDev == old.NamespaceDev && g.NamespaceInode == old.NamespaceInode {
+	if !recycled && sameBoot && g.NamespaceDev == old.NamespaceDev && g.NamespaceInode == old.NamespaceInode {
 		return false
 	}
 	for i, pid := range g.PIDs {
@@ -63,6 +67,22 @@ func freshSuccessor(old initialStockZeroObservation, g initialControllerURLGener
 		}
 	}
 	return true
+}
+
+// The post-terminal path must still supersede the original stock-generation
+// commitment. Only a same-boot live observation may accept a reused nsfs
+// number, and it must prove each original process epoch absent.
+func freshPostTerminalInitialSuccessor(old initialStockZeroObservation, g initialControllerURLGeneration, readStart func(int) (uint64, error)) bool {
+	if old.BootID != g.BootID || !freshSuccessorMode(old, g, true) {
+		return false
+	}
+	latest := max(old.ContainerStarts[0], old.ContainerStarts[1], old.ContainerStarts[2])
+	if g.PIDs[0] == g.PIDs[1] || g.PIDs[0] == g.PIDs[2] || g.PIDs[1] == g.PIDs[2] ||
+		g.Starts[0] <= latest || g.Starts[1] <= latest || g.Starts[2] <= latest {
+		return false
+	}
+	historical := initialControllerURLGeneration{PIDs: old.ContainerPIDs, Starts: old.ContainerStarts}
+	return historicalPeerGenerationsAbsent(historical, readStart)
 }
 
 // Recompute the historical commitment with its original (empty) counts ONLY
@@ -173,7 +193,11 @@ func (p EnrolledControllerPlan) measure(ctx context.Context, s *Session, f *boot
 		}
 		return measuredControllerGeneration(ctx, s, network)
 	}, func() (initialControllerURLState, error) { return initialControllerURLRead(ctx, s) })
-	if err != nil || !freshSuccessor(receipt.Stock, g) || intent.Review.Generation != providerOriginalGeneration(r) || r.Evidence.ReviewSHA256 != intent.ReviewSHA256 || r.Evidence.ReviewerSPKISHA256 != intent.ReviewerSPKISHA256 {
+	fresh := freshSuccessor(receipt.Stock, g)
+	if p.postTerminalPinned() {
+		fresh = freshPostTerminalInitialSuccessor(receipt.Stock, g, processStartTime)
+	}
+	if err != nil || !fresh || intent.Review.Generation != providerOriginalGeneration(r) || r.Evidence.ReviewSHA256 != intent.ReviewSHA256 || r.Evidence.ReviewerSPKISHA256 != intent.ReviewerSPKISHA256 {
 		return zero, ErrBoundary
 	}
 	listener, err := ObserveStockEgressListener(ctx, p.Relay)
