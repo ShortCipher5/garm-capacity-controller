@@ -74,6 +74,26 @@ func TestExplicitGatewaySuccessorRestartGeneration(t *testing.T) {
 			t.Fatal("changed generation or custody accepted")
 		}
 	}
+	// The pure historical comparator permits recycled nsfs only with
+	// the explicit matching post-terminal pin. Actual live callers
+	// separately require historicalPeerGenerationsAbsent.
+	recycled := obs
+	recycled.Generation.Namespace = r.Generation.Namespace
+	recycled.Generation.NamespaceDev = r.Generation.NamespaceDev
+	recycled.Generation.NamespaceInode = r.Generation.NamespaceInode
+	if successorObservationMatches(plan, r, recycled) {
+		t.Fatal("ordinary successor accepted recycled namespace")
+	}
+	postPlan := plan
+	postPlan.PostTerminalRenewalSHA256 = h("e")
+	recycled.PostTerminalRenewalSHA256 = h("e")
+	if !successorObservationMatches(postPlan, r, recycled) {
+		t.Fatal("exact post-terminal pin refused structural reuse")
+	}
+	recycled.PostTerminalRenewalSHA256 = h("f")
+	if successorObservationMatches(postPlan, r, recycled) {
+		t.Fatal("mismatched post-terminal pin accepted")
+	}
 	plan.PausedWriter = nil
 	if successorObservationMatches(plan, r, obs) {
 		t.Fatal("restart without original active writer")
@@ -224,6 +244,8 @@ func TestPostTerminalSuccessorRecycledNamespaceRequiresHistoricalAbsence(t *test
 	for _, mutate := range []func(*initialControllerURLGeneration){
 		func(g *initialControllerURLGeneration) { g.BootID = "33333333-3333-4333-8333-333333333333" },
 		func(g *initialControllerURLGeneration) { g.Starts[1] = old.Starts[1] },
+		func(g *initialControllerURLGeneration) { g.Starts[0] = old.Starts[0] + 1 }, // newer own role, not newer than all historical peers
+		func(g *initialControllerURLGeneration) { g.PIDs[1] = g.PIDs[0] },
 		func(g *initialControllerURLGeneration) { g.PassthroughGeneration = old.PassthroughGeneration },
 		func(g *initialControllerURLGeneration) { g.NamespaceInode = 0 },
 	} {

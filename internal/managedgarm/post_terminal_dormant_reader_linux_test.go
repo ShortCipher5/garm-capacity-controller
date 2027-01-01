@@ -291,6 +291,7 @@ func TestPostTerminalDormantRecycledNamespace(t *testing.T) {
 	}
 	for _, mutate := range []func(*Observation){
 		func(o *Observation) { o.containerStarts[0] = old.Starts[0] },
+		func(o *Observation) { o.containerStarts[0] = old.Starts[0] + 1 }, // newer own role, not newer than all historical peers
 		func(o *Observation) { o.containerStarts[2] = old.Starts[2] },
 		func(o *Observation) { o.containerPIDs[2] = o.containerPIDs[0] },
 		func(o *Observation) { o.containerPIDs[1] = old.PIDs[1] },
