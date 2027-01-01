@@ -95,7 +95,7 @@ func runBirth(ctx context.Context, mode, path, reviewPath string) error {
 		return runInventory(ctx, mode, path)
 	}
 	reboot := mode == "reboot-commission" || mode == "reboot-commission-apply"
-	renew := reboot || mode == "renew-commission" || mode == "renew-commission-apply"
+	renew := reboot || mode == "renew-commission" || mode == "renew-commission-apply" || mode == "renew-commission-status"
 	if renew != (reviewPath != "") || !renew && mode != "check" && mode != "serve" && mode != "commission" {
 		return errors.New("usage: capacity-dir-lane-birth check|serve|commission|inventory-discover|inventory-check|inventory-check-unborn|inventory CONFIG")
 	}
@@ -228,6 +228,13 @@ func runBirth(ctx context.Context, mode, path, reviewPath string) error {
 			return lanebirth.ErrHeld
 		}
 		claim := dircustody.InitialHostCommission{Scope: scope, BootID: boot, ServerSPKI: commission.serverSPKI, ObserverLeaf: c.Commissioning.ObserverLeaf}
+		if mode == "renew-commission-status" {
+			status, err := dircustody.ReadHostCommissionRenewalStatus(ctx, c.StateDirectory, c.Storage.ReservationDir, c.HandoffDirectory, onboard, claim, review)
+			if err != nil {
+				return lanebirth.ErrHeld
+			}
+			return json.NewEncoder(os.Stdout).Encode(status)
+		}
 		renewHost, digest := dircustody.RenewHostCommission, review.Digest()
 		if reboot {
 			renewHost, digest = dircustody.RebootHostCommission, review.RebootDigest()
@@ -285,10 +292,10 @@ func runBirth(ctx context.Context, mode, path, reviewPath string) error {
 
 func main() {
 	var reviewPath string
-	if len(os.Args) == 4 && (os.Args[1] == "reboot-commission" || os.Args[1] == "reboot-commission-apply" || os.Args[1] == "renew-commission" || os.Args[1] == "renew-commission-apply") && os.Args[3] != "" {
+	if len(os.Args) == 4 && (os.Args[1] == "reboot-commission" || os.Args[1] == "reboot-commission-apply" || os.Args[1] == "renew-commission" || os.Args[1] == "renew-commission-apply" || os.Args[1] == "renew-commission-status") && os.Args[3] != "" {
 		reviewPath = os.Args[3]
 	} else if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr, "usage: capacity-dir-lane-birth renew-commission|renew-commission-apply|reboot-commission|reboot-commission-apply CONFIG REVIEW")
+		fmt.Fprintln(os.Stderr, "usage: capacity-dir-lane-birth renew-commission|renew-commission-status|renew-commission-apply|reboot-commission|reboot-commission-apply CONFIG REVIEW")
 		fmt.Fprintln(os.Stderr, "usage: capacity-dir-lane-birth check|serve|commission|inventory-discover|inventory-check|inventory-check-unborn|inventory CONFIG")
 		os.Exit(2)
 	}

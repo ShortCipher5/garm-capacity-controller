@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -93,15 +94,16 @@ func (p DIRRenewalPlan) Digest() string {
 }
 
 type DIRRenewalWitness struct {
-	Plan                        string                       `json:"plan_sha256"`
-	Fence                       string                       `json:"fence_receipt_sha256"`
-	Queue                       string                       `json:"empty_queue_receipt_sha256"`
-	Installed                   string                       `json:"verified_installation_sha256"`
-	Observed                    int64                        `json:"observed_unix"`
-	Signature                   string                       `json:"signature_hex"`
-	Post                        *RebootEvidence              `json:"post_barrier,omitempty"`
-	PostTerminalSignature       string                       `json:"post_terminal_signature,omitempty"`
-	PostTerminalOfflineApproval *PostTerminalOfflineApproval `json:"post_terminal_offline_approval,omitempty"`
+	Plan                        string                           `json:"plan_sha256"`
+	Fence                       string                           `json:"fence_receipt_sha256"`
+	Queue                       string                           `json:"empty_queue_receipt_sha256"`
+	Installed                   string                           `json:"verified_installation_sha256"`
+	Observed                    int64                            `json:"observed_unix"`
+	Signature                   string                           `json:"signature_hex"`
+	Post                        *RebootEvidence                  `json:"post_barrier,omitempty"`
+	PostTerminalSignature       string                           `json:"post_terminal_signature,omitempty"`
+	PostTerminalOfflineApproval *PostTerminalOfflineApproval     `json:"post_terminal_offline_approval,omitempty"`
+	PostTerminalContinuation    *PostTerminalContinuationWitness `json:"post_terminal_continuation,omitempty"`
 }
 
 type DIRRenewalReceipt struct {
@@ -179,6 +181,12 @@ func (w DIRRenewalWitness) verify(plan DIRRenewalPlan, now time.Time, historical
 		if !separateRenewalKeys(plan.Pins, fence) || plan.PostTerminal != nil && (fence == plan.PostTerminal.GatewaySuccessorExclusion.ReviewKeySHA256 || !separateRenewalKeys(plan.Pins, plan.PostTerminal.GatewaySuccessorExclusion.ReviewKeySHA256)) {
 			return ErrRenewal
 		}
+	}
+	if w.PostTerminalContinuation != nil {
+		if !w.validPostTerminalContinuation(plan, now) {
+			return ErrRenewal
+		}
+		return nil
 	}
 	if w.PostTerminalOfflineApproval != nil {
 		if !w.validPostTerminalOfflineApproval(plan, key, now) {
@@ -535,13 +543,30 @@ func (s *SQLiteStore) ApplyRebootRenewal(ctx context.Context, req DIRRenewalRequ
 }
 
 func (s *SQLiteStore) applyRenewal(ctx context.Context, req DIRRenewalRequest, w DIRRenewalWitness, lanes []DormantBirthLaneEvidence, stock stockidentity.EmptyManagedInventory) error {
-	if s.writerAuthorityID != "" {
+	if w.PostTerminalContinuation != nil {
+		return ErrRenewal
+	}
+	return s.applyRenewalExact(ctx, req, w, lanes, stock, nil)
+}
+
+// The distinct continuation entry point may use the immutable original plan
+// only after rederiving all actual current inputs using the separately signed
+// fresh held review. Ordinary renewal never enters this path.
+func (s *SQLiteStore) applyRenewalExact(ctx context.Context, req DIRRenewalRequest, w DIRRenewalWitness, lanes []DormantBirthLaneEvidence, stock stockidentity.EmptyManagedInventory, original *DIRRenewalPlan) error {
+	if s.writerAuthorityID != "" || (original != nil) != (w.PostTerminalContinuation != nil) {
 		return ErrRenewal
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		p, err := s.renewalPlan(tx, req)
 		if err != nil {
 			return err
+		}
+		if original != nil {
+			if !SamePostTerminalContinuationPlan(*original, p) || p.PostTerminalHeldGateway == nil ||
+				!reflect.DeepEqual(*p.PostTerminalHeldGateway, w.PostTerminalContinuation.Review.FreshHeldGateway) {
+				return ErrRenewal
+			}
+			p = *original
 		}
 		now := s.now().UTC()
 		if p.Authorize(w) != nil || p.verifyEmpty(lanes, stock, now) != nil || !p.postTerminalObservationFresh(w, lanes, stock) {
@@ -560,6 +585,9 @@ func (s *SQLiteStore) applyRenewal(ctx context.Context, req DIRRenewalRequest, w
 		raw, err := json.Marshal(DIRRenewalReceipt{p, w, now})
 		if err != nil {
 			return err
+		}
+		if original != nil && len(raw) > PostTerminalProofMaxBytes {
+			return ErrRenewal
 		}
 		digest := evidenceDigest(raw)
 		seq, err := nativeAuditSequence(tx, renewalAudit, digest, now)

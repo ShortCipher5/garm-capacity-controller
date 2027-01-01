@@ -784,6 +784,134 @@ old writer to serve. It must distinguish absent, identical and conflicting
 host/central receipts and readback after commit. Until qualified, this
 remains fail-closed, not an alternative apply path.
 
+### Distinct same-plan continuation after an expired partial approval
+
+This is a held recovery protocol for the **exact previously approved
+post-terminal offline plan only**, not a new approval for a modified plan.
+Do not begin it if no permanent marker was published: obtain a new normal
+plan instead. Do not use it for legacy direct-signature plans, conflicting
+markers, an already committed native receipt, changed original ledger/head,
+newly altered role pins, rebooted hosts, or an insufficient certificate
+horizon. Those require the separately reviewed recovery workflow. The
+procedure does not authorize any host action or enablement.
+
+If an interrupted bound expires after a host or central approval floor,
+the full original plan digest is still the only allowed transition.
+The native host review digest commits to that plan digest (including the
+original held review timestamp); a fresh held review would normally change
+it. Keep the original exact `post-terminal-renewal-plan.json` and the
+historically valid, now expired owner approval. Both are required for
+continuation. Never replace a floor or an original successor journal.
+Do not reuse the expired permit as live authorization.
+
+1. Keep the old writer, gateway and every mutation/queue ingress physically
+   fenced. Read existing central native receipt first; if committed, verify
+   its exact receipt and complete only independently approved seal/readback.
+   On either original host run the new **read-only**
+   `capacity-dir-lane-birth renew-commission-status <reviewed-config> <original-host-review.json>`.
+   It locks and re-reads the original durable seal, reservation and handoff
+   emptiness, matching immutable floor and successor, current host/boot,
+   and emits the typed classification with observed UTC, original host
+   review digest and actual markers (empty or exact original matching).
+   Unknown/mismatched or missing-original records hold; no mutation occurs.
+2. Independently re-observe the original held B gateway and obtain the
+   normal original reviewer's signed current held-gateway review including
+   actual unit/process/socket inventories. It may change only the three
+   inventory hashes, observation timestamp and reviewer signature; all
+   historical, role, config, path, directory and boot identities remain
+   exactly the same. Use this current review in the otherwise identical
+   native renewal config. Run
+   `capacity-ledger dir-renewal --mode post-terminal-continuation-plan
+   --source <original-ledger> --identity-file <original-identity>
+   --config <same-config-with-fresh-held-review> --original-plan
+   <immutable-original-plan>`.
+   This re-derives actual current native state, proves byte-exact equality
+   after substituting **only** the fresh held observation, and returns the
+   immutable original plan/host reviews and central floor classification.
+   No alternative refreshed plan digest is authorized and no floor is
+   created. The actual current audit head, prior suffix, native lineage,
+   installation digest, trust pins, scopes and roles must all match.
+3. The original reviewer prepares the typed
+   `post-terminal-continuation-review/v1` over the exact immutable plan
+   digest, historically valid expired initial owner permit, signed fresh
+   held review, actual central floor classification (empty or original
+   digest), both ordered host classifications (only empty or exact original
+   review digest) and actual independently acquired evidence hash. At least
+   one irreversible original floor must exist. Use the fixed private
+   `post-terminal-continuation-site-evidence.json` containing actual site,
+   native preflight, fence and marker observations, and exact native
+   `post-terminal-continuation-host-<poolUUID>.json` status output for
+   each pool; the signer checks hashes and typed host fields and times.
+   From the isolated original reviewer workstation, with the immutable
+   original plan alongside it, run
+   `signroutes post-terminal-continuation-review <reviewer-key.pem> <unsigned-review.json>`.
+   This exclusively creates `post-terminal-continuation-review.json`.
+4. The independent owner reviews the same original plan and the fresh
+   signed review. On their isolated signer execute
+   `signroutes post-terminal-continuation-approval <owner-key.pem>
+   post-terminal-continuation-review.json`. This produces a new distinct
+   exact-plan continuation permit `post-terminal-continuation-permit.json`
+   bound to the fresh signed review, nonce, short expiry and same certificate
+   horizon. The old permit validates only at its actual historical issue,
+   not now. A refreshed continuation review never changes the original plan
+   or original host reviews. Do not mix legacy signatures or previous
+   owner approvals with this new witness domain.
+5. Only after complete independent review, valid new owner permit and
+   actual staged routes ready, complete absent matching host floor/journal
+   operations using the **original** host review digest and existing
+   renew-commission readback/apply commands. If already installed, verify
+   exact same digest, never overwrite. Publish missing central floor only
+   with exact original plan digest. If already present, it must match.
+   With any uncertain result re-read state; do not replay a mutation.
+6. The original reviewer independently re-reads both actual installed
+   host successor states, exact matching central floor, actual old-writer
+   fence, empty queue and installation. Prepare the normal live witness
+   (same original plan digest, distinct fence and queue evidence hashes,
+   exact installation hash, fresh observed time) with the
+   `post_terminal_continuation` object containing signed review, signed
+   new permit, both final matching host states and exact central floor.
+   `signature_hex` and `post_terminal_signature` must initially be empty;
+   no legacy offline permit object/post-barrier is allowed. Fixed actual
+   native status files are
+   `post-terminal-continuation-final-host-<poolUUID>.json` and distinct
+   retained evidence files
+   `post-terminal-continuation-final-fence-receipt.json`,
+   `post-terminal-continuation-final-empty-queue-receipt.json`.
+   Their SHA-256 and typed current status must match the witness; final
+   evidence is newly acquired after the new permit, not the preflight
+   observation. Run
+   `signroutes post-terminal-continuation-witness <reviewer-key.pem>
+   <unsigned-witness.json>`; it writes
+   `post-terminal-continuation-reviewed-witness.json`.
+7. The preapproved native bounded operation is
+   `capacity-ledger dir-renewal --mode post-terminal-continuation-apply
+   --source <original-ledger> --identity-file <original-identity>
+   --config <same-config-with-fresh-held-review> --original-plan
+   <immutable-original-plan> --witness <reviewed-witness>`.
+   Native verification requires the independently signed current witness,
+   new owner permit, original plan and real exact central floor. It
+   re-derives the exact native original plan using current proof once more
+   inside the atomic transaction, checks both physical host and stock
+   observations are after the witness, and commits the immutable original
+   plan with the new continuation evidence, not the refreshed held review
+   as a substitute plan. The existing 30-second live freshness, held
+   review/permit expiry, certificate horizon, unchanged one-shot native
+   handover and independently sealed receipt all remain mandatory.
+8. Check actual native readback on any uncertain outcome before another
+   attempt. If already committed, inspect and independently seal the exact
+   original receipt as usual; there is no second generation transition.
+   If still gen1 with exact matching partial floors and no committed
+   receipt, a later continuation requires a newly signed actual review and
+   new owner permit for the **same** original plan. If the native current
+   derivation no longer equals it, or any marker, role, certificate or
+   original ledger identity changed, hold for the separate reviewed
+   recovery workflow. No automatic reauthorization, deployment or restart.
+
+The continuation signer validates typed evidence and cryptographic
+custody; it does not independently contact the hosts. The reviewer's actual
+site observation and native current checks remain separate, mandatory
+trust boundaries. Do not infer installed qualification from fixtures.
+
 The legacy direct dual-signature path remains available and retains its
 original signing domains and unchanged receipt encoding. The short offline
 permit only changes which data the owner signs; it does not substitute the

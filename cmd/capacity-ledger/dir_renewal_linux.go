@@ -21,6 +21,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 )
 
 type renewalConfig struct {
@@ -148,11 +149,15 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 	f.SetOutput(io.Discard)
 	source := f.String("source", "", "active ledger")
 	id := f.String("identity-file", "", "independent identity")
-	mode := f.String("mode", "", "draft, plan, apply, readback, post-terminal-{draft,plan,apply} or reboot-{preflight,draft,plan,fence,apply}")
+	mode := f.String("mode", "", "draft, plan, apply, readback, post-terminal-{draft,plan,apply,continuation-plan,continuation-apply} or reboot-{preflight,draft,plan,fence,apply}")
 	config := f.String("config", "", "private role and observation config")
 	witness := f.String("witness", "", "signed current fence and empty queue")
+	originalPlan := f.String("original-plan", "", "immutable original full plan for distinct post-terminal continuation only")
 	if f.Parse(args) != nil || f.NArg() != 0 || *source == "" || *id == "" ||
-		!slices.Contains([]string{"draft", "plan", "apply", "readback", "reboot-preflight", "reboot-draft", "reboot-plan", "reboot-fence", "reboot-apply", "post-terminal-draft", "post-terminal-plan", "post-terminal-apply"}, *mode) || (*mode == "apply" || *mode == "post-terminal-apply" || *mode == "reboot-apply" || *mode == "reboot-fence") != (*witness != "") || (*mode == "readback") != (*config == "") {
+		!slices.Contains([]string{"draft", "plan", "apply", "readback", "reboot-preflight", "reboot-draft", "reboot-plan", "reboot-fence", "reboot-apply", "post-terminal-draft", "post-terminal-plan", "post-terminal-apply", "post-terminal-continuation-plan", "post-terminal-continuation-apply"}, *mode) ||
+		(*mode == "apply" || *mode == "post-terminal-apply" || *mode == "post-terminal-continuation-apply" || *mode == "reboot-apply" || *mode == "reboot-fence") != (*witness != "") ||
+		(*mode == "post-terminal-continuation-plan" || *mode == "post-terminal-continuation-apply") != (*originalPlan != "") ||
+		(*mode == "readback") != (*config == "") {
 		fmt.Fprintln(diagnostics, "invalid dir-renewal arguments, see --help")
 		return 2
 	}
@@ -167,6 +172,11 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 	defer store.Close()
 	action, reboot := strings.CutPrefix(*mode, "reboot-")
 	action, postTerminal := strings.CutPrefix(action, "post-terminal-")
+	action, continuation := strings.CutPrefix(action, "continuation-")
+	var original admission.DIRRenewalPlan
+	if continuation && (!postTerminal || !privateJSONBound(*originalPlan, &original, admission.PostTerminalProofMaxBytes)) {
+		return fail("immutable original plan")
+	}
 	if action != "readback" {
 		var cfg renewalConfig
 		limit := int64(1 << 20)
@@ -218,11 +228,27 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 				}
 			}
 		}
-		plan, err := build(ctx, req)
-		if err != nil {
-			return fail("dormant state, certificates or generation")
+		var plan admission.DIRRenewalPlan
+		centralFloor := ""
+		if continuation {
+			pre, e := store.PlanPostTerminalContinuation(ctx, req, original)
+			if e != nil {
+				return fail("same immutable plan or central floor")
+			}
+			plan, centralFloor = pre.Plan, pre.CentralFloorSHA256
+		} else {
+			plan, err = build(ctx, req)
+			if err != nil {
+				return fail("dormant state, certificates or generation")
+			}
 		}
-		if cfg.checkFiles(plan, draft) != nil {
+		// The current package is checked with the newly reviewed held evidence;
+		// all host reviews, authorization and eventual receipt remain original.
+		checkedPlan := plan
+		if continuation {
+			checkedPlan.PostTerminalHeldGateway = req.PostTerminalHeldGateway
+		}
+		if cfg.checkFiles(checkedPlan, draft) != nil {
 			return fail("configuration pin or scope mismatch")
 		}
 		if cfg.Recipe.Controller != plan.Next.ControllerID {
@@ -248,6 +274,17 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 			return fail("host reviews")
 		}
 		if action == "plan" {
+			if continuation {
+				if json.NewEncoder(out).Encode(struct {
+					Reviews      map[string]hostReview    `json:"host_reviews"`
+					Plan         admission.DIRRenewalPlan `json:"plan"`
+					Digest       string                   `json:"plan_sha256"`
+					CentralFloor string                   `json:"central_floor_sha256"`
+				}{reviews, plan, plan.Digest(), centralFloor}) != nil {
+					return fail("same-plan continuation preflight")
+				}
+				return 0
+			}
 			if json.NewEncoder(out).Encode(struct {
 				Reviews map[string]hostReview    `json:"host_reviews"`
 				Plan    admission.DIRRenewalPlan `json:"plan"`
@@ -272,6 +309,11 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 		apply := store.ApplyDormantRenewal
 		if postTerminal {
 			apply = store.ApplyPostTerminalRenewal
+		}
+		if continuation {
+			apply = func(ctx context.Context, req admission.DIRRenewalRequest, w admission.DIRRenewalWitness, lanes []admission.DormantBirthLaneEvidence, stock stockidentity.EmptyManagedInventory) error {
+				return store.ApplyPostTerminalContinuation(ctx, req, original, w, lanes, stock)
+			}
 		}
 		if reboot {
 			apply = store.ApplyRebootRenewal
@@ -299,10 +341,10 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 			if !privateJSON(*witness, &proof) || proof.Post == nil || proof.Post.Barrier != barrier {
 				return fail("post-barrier evidence")
 			}
-		} else if !privateJSON(*witness, &proof) {
+		} else if continuation && !privateJSONBound(*witness, &proof, admission.PostTerminalProofMaxBytes) || !continuation && !privateJSON(*witness, &proof) {
 			return fail("witness")
 		}
-		if plan.Authorize(proof) != nil {
+		if continuation != (proof.PostTerminalContinuation != nil) || plan.Authorize(proof) != nil {
 			return fail("independent authorization")
 		}
 		read, cancel := context.WithDeadline(ctx, deadline)
@@ -313,7 +355,7 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 		}
 		req, err = cfg.request()
 		req.PostTerminalIdentityFile = *id
-		if err != nil || req.InstallationSHA != plan.InstallationSHA || cfg.checkFiles(plan, nil) != nil {
+		if err != nil || req.InstallationSHA != plan.InstallationSHA || cfg.checkFiles(checkedPlan, nil) != nil {
 			return fail("installation changed")
 		}
 		if err := apply(read, req, proof, lanes, stock); err != nil {

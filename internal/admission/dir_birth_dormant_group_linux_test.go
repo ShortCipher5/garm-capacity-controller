@@ -139,6 +139,13 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 	pk := newRenewalTestPKI(t, scopes)
 	var renewalLanes []renewalTestLane
 	if pk != nil {
+		if os.Getenv("GARM_TEST_RENEWAL_CONTINUATION") == "1" {
+			boot, e := os.ReadFile("/proc/sys/kernel/random/boot_id")
+			if e != nil {
+				t.Fatal(e)
+			}
+			scopes[0].BootID = strings.TrimSpace(string(boot))
+		}
 		for i := range scopes {
 			b := &scopes[i]
 			id := b.Scope.PoolID
@@ -682,6 +689,7 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 	// held review. Test the full portable receipt with the existing real
 	// synthetic prior history and original signer roles.
 	testPostTerminalOfflineApproval(t, held, signHeld(held), fencePrivate, private)
+	testPostTerminalContinuation(t, held, signHeld(held), fencePrivate, private)
 	changed := review
 	changed.HeldPlanSHA256 = pin("forged held recipe")
 	alteredHeld := held
