@@ -31,6 +31,11 @@ type Session struct {
 	record    bootstrapRecord
 	token     string
 	revoked   bool
+	// Only the dedicated dormantReader constructor populates this callback.
+	// Such a session exposes no general managed API or mutation.
+	dormantObserve       func(context.Context) (Observation, error)
+	dormantPools         [2]string
+	dormantAuthenticated bool
 }
 
 // Bootstrap uses only actual observed topology and the prepared private root
@@ -62,6 +67,10 @@ func Bootstrap(ctx context.Context, spec Specification) error {
 // Authentication is renewed using the same generated private credential and the
 // authenticated controller ID must still match the immutable bootstrap record.
 func OpenSession(ctx context.Context, spec Specification) (*Session, error) {
+	return openSession(ctx, spec, nil, [2]string{})
+}
+
+func openSession(ctx context.Context, spec Specification, dormant func(context.Context) (Observation, error), pools [2]string) (*Session, error) {
 	if os.Geteuid() != 0 {
 		return nil, ErrBoundary
 	}
@@ -78,7 +87,12 @@ func OpenSession(ctx context.Context, spec Specification) (*Session, error) {
 	if files.read("bootstrap-attempt.json", &attempt) != nil || before.bootstrapAttempt != attempt {
 		return nil, ErrBoundary
 	}
-	observed, e := Observe(ctx, spec)
+	var observed Observation
+	if dormant == nil {
+		observed, e = Observe(ctx, spec)
+	} else {
+		observed, e = dormant(ctx)
+	}
 	if e != nil {
 		return nil, ErrBoundary
 	}
@@ -86,13 +100,14 @@ func OpenSession(ctx context.Context, spec Specification) (*Session, error) {
 	if e != nil {
 		return nil, ErrBoundary
 	}
-	s := &Session{spec: spec, namespace: observed.Namespace(), trust: trust}
+	s := &Session{spec: spec, namespace: observed.Namespace(), trust: trust, dormantObserve: dormant, dormantPools: pools}
 	record, token, e := authenticateExistingProtocol(ctx, files, spec.GarmID, before, s.exchange)
 	if e != nil || record != before {
 		return nil, ErrBoundary
 	}
 	s.record = record
 	s.token = token
+	s.dormantAuthenticated = dormant != nil
 	return s, nil
 }
 func (s *Session) Close() { s.mu.Lock(); defer s.mu.Unlock(); s.revoked = true; s.token = "" }
@@ -108,7 +123,13 @@ func (s *Session) check(ctx context.Context) (Observation, error) {
 	if s.revoked {
 		return Observation{}, ErrBoundary
 	}
-	o, e := Observe(ctx, s.spec)
+	var o Observation
+	var e error
+	if s.dormantObserve != nil {
+		o, e = s.dormantObserve(ctx)
+	} else {
+		o, e = Observe(ctx, s.spec)
+	}
 	if e != nil || o.Namespace() != s.namespace {
 		s.revoked = true
 		s.token = ""
@@ -192,6 +213,9 @@ func (s *Session) exchange(ctx context.Context, method, path, token string, body
 }
 
 func (s *Session) exchangeCollection(ctx context.Context, method, path, token string, body any, complete bool) ([]byte, error) {
+	if s.dormantObserve != nil && !dormantExchangeAllowed(s.dormantAuthenticated, s.dormantPools, method, path, token != "", body != nil, complete) {
+		return nil, ErrBoundary
+	}
 	o, e := s.check(ctx)
 	if e != nil {
 		return nil, ErrBoundary
@@ -250,7 +274,7 @@ func (s *Session) exchangeCollection(ctx context.Context, method, path, token st
 func (s *Session) RoundTrip(r *http.Request) (*http.Response, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if r == nil || r.URL == nil || r.URL.Scheme != "https" || r.URL.Host != "managed-garm.invalid" || r.URL.RawQuery != "" || r.URL.RawPath != "" || r.URL.Fragment != "" || r.URL.User != nil || s.token == "" || s.revoked {
+	if s.dormantObserve != nil || r == nil || r.URL == nil || r.URL.Scheme != "https" || r.URL.Host != "managed-garm.invalid" || r.URL.RawQuery != "" || r.URL.RawPath != "" || r.URL.Fragment != "" || r.URL.User != nil || s.token == "" || s.revoked {
 		return nil, ErrBoundary
 	}
 	path := r.URL.Path
@@ -451,7 +475,7 @@ func (s *Session) ReadDormantStock022(ctx context.Context, executable string, po
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.revoked || s.token == "" || executable != StockGARM022AMD64SHA256 || len(pools) != 2 ||
-		!stockUUID(pools[0]) || !stockUUID(pools[1]) || pools[0] >= pools[1] {
+		!stockUUID(pools[0]) || !stockUUID(pools[1]) || pools[0] >= pools[1] || s.dormantObserve != nil && ([2]string{pools[0], pools[1]} != s.dormantPools) {
 		return nil, nil, ErrBoundary
 	}
 	checkExe := func() (Observation, error) {

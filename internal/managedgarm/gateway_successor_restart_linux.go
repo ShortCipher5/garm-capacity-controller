@@ -68,7 +68,12 @@ func successorDefinitionMatches(row container, pin string, restarted bool) bool 
 // three known fields. The original full signed hash remains the required
 // result. Do not normalize missing, nonempty, or different values.
 func checkedRestartSharedGatewayDefinitions(old, next, stock successorFullDefinition, stockID string, candidate container, committed string) (string, error) {
-	if !candidate.State.Running || !digest.MatchString(committed) {
+	return checkedRestartSharedGatewayDefinitionState(old, next, stock, stockID, candidate, committed, false)
+}
+
+func checkedRestartSharedGatewayDefinitionState(old, next, stock successorFullDefinition, stockID string, candidate container, committed string, allowStopped bool) (string, error) {
+
+	if (!candidate.State.Running && !allowStopped) || !digest.MatchString(committed) {
 		return "", ErrBoundary
 	}
 	clone := func(in map[string]json.RawMessage) map[string]json.RawMessage {
@@ -103,7 +108,7 @@ func checkedRestartSharedGatewayDefinitions(old, next, stock successorFullDefini
 			a.HostConfig[field], b.HostConfig[field] = value, value
 		}
 		if valid {
-			if h, e := checkedSharedGatewayDefinitions(a, b, stock, stockID, candidate, committed); e == nil && h == committed {
+			if h, e := checkedSharedGatewayDefinitionState(a, b, stock, stockID, candidate, allowStopped, committed); e == nil && h == committed {
 				return h, nil
 			}
 		}

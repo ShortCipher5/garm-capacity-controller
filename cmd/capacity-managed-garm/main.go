@@ -11,6 +11,8 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 )
 
@@ -22,7 +24,7 @@ func run(args []string) error {
 		return managedgarm.ErrBoundary
 	}
 	limit := int64(16384)
-	if args[0] == "inspect-post-terminal-upstream-trust" {
+	if args[0] == "inspect-post-terminal-upstream-trust" || args[0] == "inspect-post-terminal-dormant-reader" || args[0] == "serve-post-terminal-dormant-reader" || args[0] == "inspect-post-terminal-dormant-boot" || args[0] == "commission-post-terminal-dormant-firewall" {
 		limit = admission.PostTerminalProofMaxBytes
 	}
 	b, e := securefiles.Read(args[1], limit)
@@ -77,6 +79,30 @@ func run(args []string) error {
 		raw, e := managedgarm.InspectPostTerminalUpstreamTrust(ctx, input)
 		if e == nil {
 			fmt.Println(string(raw))
+		}
+		return e
+	case "inspect-post-terminal-dormant-reader", "serve-post-terminal-dormant-reader", "inspect-post-terminal-dormant-boot", "commission-post-terminal-dormant-firewall":
+		var cfg managedgarm.PostTerminalDormantReaderConfig
+		if gatewayrpc.DecodePrivateEvidence(bytes.NewReader(b), &cfg, admission.PostTerminalProofMaxBytes) != nil {
+			return managedgarm.ErrBoundary
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		switch args[0] {
+		case "serve-post-terminal-dormant-reader":
+			return managedgarm.ServePostTerminalDormantReader(ctx, cfg)
+		case "commission-post-terminal-dormant-firewall":
+			return managedgarm.CommissionPostTerminalDormantFirewall(ctx, cfg)
+		case "inspect-post-terminal-dormant-boot":
+			pin, e := managedgarm.InspectPostTerminalDormantBoot(ctx, cfg)
+			if e == nil {
+				fmt.Println(pin)
+			}
+			return e
+		}
+		generation, e := managedgarm.InspectPostTerminalDormantReader(ctx, cfg)
+		if e == nil {
+			fmt.Println(generation)
 		}
 		return e
 	case "inspect-post-terminal-managed-evidence":
@@ -218,7 +244,7 @@ func main() {
 		os.Exit(1)
 	}
 	// Both generation reports are consumed as a single JSON document.
-	if os.Args[1] != "inspect-post-terminal-upstream-trust" && os.Args[1] != "inspect-post-terminal-managed-evidence" && os.Args[1] != "inspect-gateway-successor" && os.Args[1] != "replace-gateway-successor" && os.Args[1] != "abort-gateway-successor" && os.Args[1] != "inspect-gateway-successor-terminal" && os.Args[1] != "inspect-gateway-successor-recovery" && os.Args[1] != "recover-gateway-successor" && os.Args[1] != "inspect-enrolled-controller" && os.Args[1] != "inspect-initial-controller-url-generation" && os.Args[1] != "inspect-current-controller-url-generation" {
+	if os.Args[1] != "inspect-post-terminal-dormant-reader" && os.Args[1] != "inspect-post-terminal-dormant-boot" && os.Args[1] != "inspect-post-terminal-upstream-trust" && os.Args[1] != "inspect-post-terminal-managed-evidence" && os.Args[1] != "inspect-gateway-successor" && os.Args[1] != "replace-gateway-successor" && os.Args[1] != "abort-gateway-successor" && os.Args[1] != "inspect-gateway-successor-terminal" && os.Args[1] != "inspect-gateway-successor-recovery" && os.Args[1] != "recover-gateway-successor" && os.Args[1] != "inspect-enrolled-controller" && os.Args[1] != "inspect-initial-controller-url-generation" && os.Args[1] != "inspect-current-controller-url-generation" {
 		fmt.Println("managed boundary step completed; writer activation remains disabled")
 	}
 }
