@@ -14,19 +14,28 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 )
 
 func main() {
-	if len(os.Args) != 4 || (os.Args[1] != "initial" && os.Args[1] != "current" && os.Args[1] != "enrolled" && os.Args[1] != "gateway-successor" && os.Args[1] != "gateway-successor-exclusion" && os.Args[1] != "gateway-successor-abort" && os.Args[1] != "gateway-successor-release" && os.Args[1] != "gateway-successor-recovery" && os.Args[1] != "post-terminal-renewal-reviewer" && os.Args[1] != "post-terminal-renewal-fence" && os.Args[1] != "post-terminal-renewal-offline-approval" && os.Args[1] != "post-terminal-renewal-offline-reviewer" && os.Args[1] != "post-terminal-upstream-observer" && os.Args[1] != "post-terminal-held-gateway-review") {
-		fmt.Fprintln(os.Stderr, "usage: signroutes initial|current|enrolled|gateway-successor|gateway-successor-exclusion|gateway-successor-abort|gateway-successor-release|gateway-successor-recovery|post-terminal-renewal-reviewer|post-terminal-renewal-fence|post-terminal-renewal-offline-approval|post-terminal-renewal-offline-reviewer|post-terminal-upstream-observer|post-terminal-held-gateway-review private-key.pem observation.json")
+	if len(os.Args) != 4 || (os.Args[1] != "initial" && os.Args[1] != "current" && os.Args[1] != "enrolled" && os.Args[1] != "gateway-successor" && os.Args[1] != "gateway-successor-exclusion" && os.Args[1] != "gateway-successor-abort" && os.Args[1] != "gateway-successor-release" && os.Args[1] != "gateway-successor-recovery" && os.Args[1] != "post-terminal-renewal-reviewer" && os.Args[1] != "post-terminal-renewal-fence" && os.Args[1] != "post-terminal-renewal-offline-approval" && os.Args[1] != "post-terminal-renewal-offline-reviewer" && os.Args[1] != "post-terminal-upstream-observer" && os.Args[1] != "post-terminal-held-gateway-review" && !continuationSignerMode(os.Args[1])) {
+		fmt.Fprintln(os.Stderr, "usage: signroutes initial|current|enrolled|gateway-successor|gateway-successor-exclusion|gateway-successor-abort|gateway-successor-release|gateway-successor-recovery|post-terminal-renewal-reviewer|post-terminal-renewal-fence|post-terminal-renewal-offline-approval|post-terminal-renewal-offline-reviewer|post-terminal-upstream-observer|post-terminal-held-gateway-review|post-terminal-continuation-review|post-terminal-continuation-approval|post-terminal-continuation-witness private-key.pem observation.json")
 		os.Exit(2)
 	}
 	if run(os.Args[1], os.Args[2], os.Args[3]) != nil {
 		fmt.Fprintln(os.Stderr, "route review failed; check private inputs, evidence and output paths")
 		os.Exit(1)
+	}
+}
+func continuationSignerMode(mode string) bool {
+	switch mode {
+	case "post-terminal-continuation-review", "post-terminal-continuation-approval", "post-terminal-continuation-witness":
+		return true
+	default:
+		return false
 	}
 }
 func write(name string, b []byte) error {
@@ -59,12 +68,21 @@ func run(mode, keyPath, reportPath string) error {
 	}
 	defer clear(key)
 	reportLimit := int64(1 << 20)
-	if mode == "post-terminal-renewal-reviewer" || mode == "post-terminal-renewal-fence" || mode == "post-terminal-upstream-observer" || mode == "post-terminal-renewal-offline-approval" {
+	if mode == "post-terminal-renewal-reviewer" || mode == "post-terminal-renewal-fence" || mode == "post-terminal-upstream-observer" || mode == "post-terminal-renewal-offline-approval" || continuationSignerMode(mode) {
 		reportLimit = admission.PostTerminalProofMaxBytes
 	}
 	report, err := securefiles.Read(reportPath, reportLimit)
 	if err != nil {
 		return err
+	}
+	if continuationSignerMode(mode) {
+		// Each continuation role uses the exact original immutable plan. The
+		// refreshed held-gateway review lives only in continuation evidence.
+		planRaw, e := securefiles.Read("post-terminal-renewal-plan.json", admission.PostTerminalProofMaxBytes)
+		if e != nil {
+			return e
+		}
+		return signPostTerminalContinuation(mode, key, planRaw, report)
 	}
 	if mode == "post-terminal-renewal-offline-approval" {
 		// This input is the actual complete native plan, not a caller's
@@ -302,7 +320,7 @@ func run(mode, keyPath, reportPath string) error {
 func signPostTerminalWitness(mode string, key ed25519.PrivateKey, planRaw, witnessRaw []byte) error {
 	var p admission.DIRRenewalPlan
 	var w admission.DIRRenewalWitness
-	if gatewayrpc.DecodePrivateEvidence(bytes.NewReader(planRaw), &p, admission.PostTerminalProofMaxBytes) != nil || gatewayrpc.Decode(bytes.NewReader(witnessRaw), &w) != nil || p.PostTerminal == nil || p.PostTerminal.GatewaySuccessorExclusion == nil || w.Plan != p.Digest() || w.Signature != "" || w.Observed <= 0 || time.Unix(w.Observed, 0).After(time.Now().UTC()) {
+	if gatewayrpc.DecodePrivateEvidence(bytes.NewReader(planRaw), &p, admission.PostTerminalProofMaxBytes) != nil || gatewayrpc.Decode(bytes.NewReader(witnessRaw), &w) != nil || p.PostTerminal == nil || p.PostTerminal.GatewaySuccessorExclusion == nil || w.Plan != p.Digest() || w.Signature != "" || w.PostTerminalContinuation != nil || w.Observed <= 0 || time.Unix(w.Observed, 0).After(time.Now().UTC()) {
 		return managedgarm.ErrBoundary
 	}
 	pub := hex.EncodeToString(key.Public().(ed25519.PublicKey))
@@ -344,4 +362,150 @@ func signPostTerminalWitness(mode string, key ed25519.PrivateKey, planRaw, witne
 		return managedgarm.ErrBoundary
 	}
 	return write(name, b)
+}
+
+// Continuation uses deliberately separate signing domains and output paths.
+// The offline signer never replaces the original plan or existing approvals.
+func signPostTerminalContinuation(mode string, key ed25519.PrivateKey, planRaw, report []byte) error {
+	var p admission.DIRRenewalPlan
+	if gatewayrpc.DecodePrivateEvidence(bytes.NewReader(planRaw), &p, admission.PostTerminalProofMaxBytes) != nil || p.PostTerminal == nil || p.PostTerminal.GatewaySuccessorExclusion == nil || p.PostTerminalHeldGateway == nil {
+		return managedgarm.ErrBoundary
+	}
+	now := time.Now().UTC()
+	var raw []byte
+	var name string
+	var err error
+	switch mode {
+	case "post-terminal-continuation-review":
+		var review admission.PostTerminalContinuationReview
+		if gatewayrpc.DecodePrivateEvidence(bytes.NewReader(report), &review, admission.PostTerminalProofMaxBytes) != nil || review.Signature != "" {
+			return managedgarm.ErrBoundary
+		}
+		// These retained, independently acquired artifacts are local to the
+		// reviewer. Merely supplying a caller-authored digest is insufficient.
+		if !continuationArtifactMatches("post-terminal-continuation-site-evidence.json", review.EvidenceSHA256) ||
+			!continuationHostArtifactsMatch(p, review.HostStates, "post-terminal-continuation-host-", review.InitialApproval.Expires, review.Observed, now, 15*time.Minute) {
+			return managedgarm.ErrBoundary
+		}
+		signed, e := admission.SignPostTerminalContinuationReview(p, review, key, time.Now().UTC())
+		if e != nil {
+			return managedgarm.ErrBoundary
+		}
+		raw, err = json.Marshal(signed)
+		name = "post-terminal-continuation-review.json"
+	case "post-terminal-continuation-approval":
+		var review admission.PostTerminalContinuationReview
+		if gatewayrpc.DecodePrivateEvidence(bytes.NewReader(report), &review, admission.PostTerminalProofMaxBytes) != nil || review.Signature == "" {
+			return managedgarm.ErrBoundary
+		}
+		permit, e := admission.NewPostTerminalContinuationPermit(p, review, key, now)
+		if e != nil {
+			return managedgarm.ErrBoundary
+		}
+		raw, err = json.Marshal(permit)
+		name = "post-terminal-continuation-permit.json"
+	case "post-terminal-continuation-witness":
+		var w admission.DIRRenewalWitness
+		if gatewayrpc.DecodePrivateEvidence(bytes.NewReader(report), &w, admission.PostTerminalProofMaxBytes) != nil || w.PostTerminalContinuation == nil || w.PostTerminalOfflineApproval != nil || w.Post != nil || w.Signature != "" || w.PostTerminalSignature != "" || w.Plan != p.Digest() || !validContinuationSHA256(w.Fence) || !validContinuationSHA256(w.Queue) || w.Fence == w.Queue || w.Installed != p.InstallationSHA || w.Observed <= 0 {
+			return managedgarm.ErrBoundary
+		}
+		pub := hex.EncodeToString(key.Public().(ed25519.PublicKey))
+		if pub != p.PostTerminal.GatewaySuccessorExclusion.ReviewPublicKey || pub == p.PostTerminalFencePublicKey || !admission.ValidPostTerminalContinuationWitnessForReview(p, w, now) {
+			return managedgarm.ErrBoundary
+		}
+		if !continuationArtifactMatches("post-terminal-continuation-final-fence-receipt.json", w.Fence) ||
+			!continuationArtifactMatches("post-terminal-continuation-final-empty-queue-receipt.json", w.Queue) ||
+			!continuationHostArtifactsMatch(p, w.PostTerminalContinuation.FinalHostStates, "post-terminal-continuation-final-host-", w.PostTerminalContinuation.Permit.Issued, w.Observed, now, 30*time.Second) ||
+			!admission.ValidPostTerminalContinuationWitnessForReview(p, w, time.Now().UTC()) {
+			return managedgarm.ErrBoundary
+		}
+		w.PostTerminalSignature = hex.EncodeToString(ed25519.Sign(key, admission.PostTerminalContinuationReviewerSigningBytes(w)))
+		if !(admission.DIRRenewalReceipt{Plan: p, Witness: w, Applied: time.Now().UTC()}).ValidPostTerminalTransition() {
+			return managedgarm.ErrBoundary
+		}
+		raw, err = json.Marshal(w)
+		name = "post-terminal-continuation-reviewed-witness.json"
+	default:
+		return managedgarm.ErrBoundary
+	}
+	if err != nil {
+		return err
+	}
+	return write(name, raw)
+}
+
+func validContinuationSHA256(s string) bool {
+	b, err := hex.DecodeString(s)
+	return err == nil && len(b) == sha256.Size && hex.EncodeToString(b) == s && !bytes.Equal(b, make([]byte, sha256.Size))
+}
+
+// Fixed names are selected by the signer, not by supplied evidence. The
+// digest pins the complete actual private artifact received by the reviewer.
+func continuationArtifactMatches(name, digest string) bool {
+	if !validContinuationSHA256(digest) {
+		return false
+	}
+	raw, e := securefiles.Read(name, admission.PostTerminalProofMaxBytes)
+	return e == nil && len(raw) != 0 && fmt.Sprintf("%x", sha256.Sum256(raw)) == digest
+}
+
+// Enforce canonical lowercase UUIDs before using original-plan pool IDs
+// in filenames; do not permit an observed record to select an arbitrary path.
+func continuationPoolUUID(pool string) bool {
+	if len(pool) != 36 {
+		return false
+	}
+	for i := 0; i < len(pool); i++ {
+		c := pool[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+		} else if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func continuationHostArtifactsMatch(p admission.DIRRenewalPlan, states []admission.PostTerminalContinuationHostState, prefix string, notBefore, notAfter int64, now time.Time, window time.Duration) bool {
+	if len(states) != 2 || len(p.Next.BirthScopes) != 2 || notBefore <= 0 || notAfter < notBefore || time.Unix(notAfter, 0).After(now) {
+		return false
+	}
+	seen := map[string]bool{}
+	oldest := now
+	for _, state := range states {
+		if !continuationPoolUUID(state.PoolID) || seen[state.PoolID] || !validContinuationSHA256(state.EvidenceSHA256) {
+			return false
+		}
+		scope, ok := p.Next.PendingBirthScope(state.PoolID)
+		if !ok || state.Host != scope.Scope.Host || state.BootID != scope.BootID || state.HostIdentitySHA256 != scope.Scope.HostIdentitySHA256 || state.ReviewSHA256 != p.HostReview(state.PoolID, scope).Digest() {
+			return false
+		}
+		raw, e := securefiles.Read(prefix+state.PoolID+".json", 16384)
+		var actual dircustody.HostCommissionRenewalStatus
+		if e != nil || fmt.Sprintf("%x", sha256.Sum256(raw)) != state.EvidenceSHA256 || gatewayrpc.Decode(bytes.NewReader(raw), &actual) != nil {
+			return false
+		}
+		// Require the complete canonical host-status record, including explicit
+		// empty fields for absent markers. The CLI emits a single final newline.
+		canonical, e := json.Marshal(actual)
+		if e != nil || (!bytes.Equal(raw, canonical) && !bytes.Equal(raw, append(canonical, '\n'))) {
+			return false
+		}
+		// Equality includes absent/identical classification of each permanent
+		// record, not merely the current role identity or a boolean status.
+		if actual.PoolID != state.PoolID || actual.Host != state.Host || actual.BootID != state.BootID || actual.HostIdentitySHA256 != state.HostIdentitySHA256 || actual.ReviewSHA256 != state.ReviewSHA256 || actual.FloorSHA256 != state.FloorSHA256 || actual.SuccessorSHA256 != state.SuccessorSHA256 || actual.Installed != state.Installed || actual.ObservedUnix < notBefore || actual.ObservedUnix > notAfter {
+			return false
+		}
+		observed := time.Unix(actual.ObservedUnix, 0)
+		if observed.After(now) || now.Sub(observed) > window {
+			return false
+		}
+		if observed.Before(oldest) {
+			oldest = observed
+		}
+		seen[state.PoolID] = true
+	}
+	return time.Now().UTC().Sub(oldest) <= window
 }

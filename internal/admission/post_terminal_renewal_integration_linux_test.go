@@ -21,7 +21,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -249,6 +251,10 @@ func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, pat
 	if _, e := writer.PlanPostTerminalRenewal(ctx, bad); e == nil {
 		t.Fatal("missing trust anchor accepted")
 	}
+	continuation := os.Getenv("GARM_TEST_RENEWAL_CONTINUATION") == "1"
+	if continuation {
+		req.PostTerminalHeldGateway = p.continuationFixtureHeld(&req, prior, lanes[0].scope, reviewer)
+	}
 	plan, e := writer.PlanPostTerminalRenewal(ctx, req)
 	if e != nil {
 		t.Fatal("actual plan", e)
@@ -257,7 +263,70 @@ func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, pat
 		t.Fatal("public chain omitted from native plan")
 	}
 	w := DIRRenewalWitness{Plan: plan.Digest(), Fence: evidenceDigest([]byte("fenced test only")), Queue: evidenceDigest([]byte("empty test only")), Installed: plan.InstallationSHA, Observed: time.Now().Unix()}
-	if os.Getenv("GARM_TEST_RENEWAL_OFFLINE_APPROVAL") == "1" {
+	if continuation {
+		// Only the disposable root/private-/etc fixture generates a deliberately
+		// short but valid historical approval; no real key or wall clock is changed.
+		initial, err := NewPostTerminalOfflineApproval(plan, fence, time.Now().UTC())
+		if err != nil {
+			t.Fatal("initial continuation plan", err)
+		}
+		initial.Expires = initial.Issued + 2
+		initial.Signature = hex.EncodeToString(ed25519.Sign(fence, PostTerminalOfflineApprovalSigningBytes(initial)))
+		p.marker("/etc/garm-tier1-renewal-"+prior.LineageID, plan.Digest())
+		if wait := time.Until(time.Unix(initial.Expires, 0).Add(time.Second)); wait > 0 {
+			time.Sleep(wait)
+		}
+		fresh := *req.PostTerminalHeldGateway
+		fresh.ObservedUnix = time.Now().Unix()
+		fresh.UnitInventorySHA256 = evidenceDigest([]byte("fresh fixture units"))
+		fresh.ProcessInventorySHA256 = evidenceDigest([]byte("fresh fixture processes"))
+		fresh.SocketInventorySHA256 = evidenceDigest([]byte("fresh fixture sockets"))
+		fresh.Signature = hex.EncodeToString(ed25519.Sign(reviewer, PostTerminalHeldGatewaySigningBytes(fresh)))
+		req.PostTerminalHeldGateway = &fresh
+		pre, err := writer.PlanPostTerminalContinuation(ctx, req, plan)
+		if err != nil || pre.Plan.Digest() != plan.Digest() || pre.CentralFloorSHA256 != plan.Digest() {
+			t.Fatal("same-plan central-floor preflight", err)
+		}
+		bad := req
+		bad.RecipeSHA = evidenceDigest([]byte("changed recipe"))
+		if _, err := writer.PlanPostTerminalContinuation(ctx, bad, plan); err == nil {
+			t.Fatal("changed immutable plan accepted")
+		}
+		states := func(final bool) []PostTerminalContinuationHostState {
+			var out []PostTerminalContinuationHostState
+			for _, b := range plan.Next.BirthScopes {
+				pin := plan.HostReview(b.Scope.PoolID, b).Digest()
+				state := PostTerminalContinuationHostState{PoolID: b.Scope.PoolID, Host: b.Scope.Host, BootID: b.BootID, HostIdentitySHA256: b.Scope.HostIdentitySHA256, ReviewSHA256: pin, EvidenceSHA256: evidenceDigest([]byte(fmt.Sprintf("fixture host %t %s", final, b.Scope.PoolID)))}
+				if final {
+					state.FloorSHA256, state.SuccessorSHA256, state.Installed = pin, pin, true
+				}
+				out = append(out, state)
+			}
+			slices.SortFunc(out, func(a, b PostTerminalContinuationHostState) int { return strings.Compare(a.PoolID, b.PoolID) })
+			return out
+		}
+		review := PostTerminalContinuationReview{Version: postTerminalContinuationReviewVersion, PlanSHA256: plan.Digest(), InitialApproval: initial, FreshHeldGateway: fresh,
+			CentralFloorSHA256: pre.CentralFloorSHA256, HostStates: states(false), EvidenceSHA256: evidenceDigest([]byte("independent fixture site classification")), Observed: time.Now().Unix()}
+		review, err = SignPostTerminalContinuationReview(plan, review, reviewer, time.Now().UTC())
+		if err != nil {
+			t.Fatal("review", err)
+		}
+		permit, err := NewPostTerminalContinuationPermit(plan, review, fence, time.Now().UTC())
+		if err != nil {
+			t.Fatal("renewed exact-plan owner permit", err)
+		}
+		// Host classification here is synthetic for this native SQLite/TLS
+		// fixture; separate dircustody tests exercise the locked local reader.
+		for _, b := range plan.Next.BirthScopes {
+			p.marker("/etc/garm-dir-renewal-"+b.Scope.PoolID, plan.HostReview(b.Scope.PoolID, b).Digest())
+		}
+		w.PostTerminalContinuation = &PostTerminalContinuationWitness{Review: review, Permit: permit, FinalHostStates: states(true), FinalCentralFloorSHA256: plan.Digest()}
+		w.Observed = time.Now().Unix()
+		if !ValidPostTerminalContinuationWitnessForReview(plan, w, time.Now().UTC()) {
+			t.Fatal("fresh same-plan witness")
+		}
+		w.PostTerminalSignature = hex.EncodeToString(ed25519.Sign(reviewer, PostTerminalContinuationReviewerSigningBytes(w)))
+	} else if os.Getenv("GARM_TEST_RENEWAL_OFFLINE_APPROVAL") == "1" {
 		if signer := os.Getenv("GARM_TEST_RENEWAL_OFFLINE_SIGNER"); signer != "" {
 			w = p.offlineSignerFixture(ctx, signer, plan, w, fence, reviewer)
 		} else {
@@ -276,10 +345,12 @@ func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, pat
 		w.PostTerminalSignature = hex.EncodeToString(ed25519.Sign(reviewer, PostTerminalRenewalSigningBytes(w)))
 		w.Signature = hex.EncodeToString(ed25519.Sign(fence, PostTerminalFenceSigningBytes(w)))
 	}
-	if plan.Authorize(w) == nil {
-		t.Fatal("authorization accepted without exact root floor")
+	if !continuation {
+		if plan.Authorize(w) == nil {
+			t.Fatal("authorization accepted without exact root floor")
+		}
+		p.marker("/etc/garm-tier1-renewal-"+prior.LineageID, plan.Digest())
 	}
-	p.marker("/etc/garm-tier1-renewal-"+prior.LineageID, plan.Digest())
 	if plan.Authorize(w) != nil {
 		t.Fatal("exact root floor authorization refused")
 	}
@@ -307,9 +378,18 @@ func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, pat
 		}
 		observations = append(observations, DormantBirthLaneEvidence{Commission: commission, Physical: physical, PhysicalEndpoint: l.target.Endpoint, PhysicalServerSPKI: l.target.ServerSPKI, Pool: stock.Pool(b.Scope.PoolID)})
 	}
+	apply := writer.ApplyPostTerminalRenewal
+	if continuation {
+		if e = writer.ApplyPostTerminalRenewal(ctx, req, w, observations, stock); e == nil {
+			t.Fatal("ordinary path accepted continuation")
+		}
+		apply = func(ctx context.Context, req DIRRenewalRequest, w DIRRenewalWitness, lanes []DormantBirthLaneEvidence, stock stockidentity.EmptyManagedInventory) error {
+			return writer.ApplyPostTerminalContinuation(ctx, req, plan, w, lanes, stock)
+		}
+	}
 	badWitness := w
 	badWitness.Signature = hex.EncodeToString(make([]byte, 64))
-	if e = writer.ApplyPostTerminalRenewal(ctx, req, badWitness, observations, stock); e == nil {
+	if e = apply(ctx, req, badWitness, observations, stock); e == nil {
 		t.Fatal("bad fence signature accepted")
 	}
 	if w.PostTerminalOfflineApproval != nil {
@@ -318,24 +398,24 @@ func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, pat
 		badApproval.Nonce = evidenceDigest([]byte("tampered permit"))
 		badWitness.PostTerminalOfflineApproval = &badApproval
 		badWitness.PostTerminalSignature = hex.EncodeToString(ed25519.Sign(reviewer, PostTerminalOfflineReviewerSigningBytes(badWitness)))
-		if e = writer.ApplyPostTerminalRenewal(ctx, req, badWitness, observations, stock); e == nil {
+		if e = apply(ctx, req, badWitness, observations, stock); e == nil {
 			t.Fatal("fresh reviewer masked invalid owner permit")
 		}
 		badWitness = w
 		badWitness.Observed = time.Now().Add(-31 * time.Second).Unix()
 		badWitness.PostTerminalSignature = hex.EncodeToString(ed25519.Sign(reviewer, PostTerminalOfflineReviewerSigningBytes(badWitness)))
-		if e = writer.ApplyPostTerminalRenewal(ctx, req, badWitness, observations, stock); e == nil {
+		if e = apply(ctx, req, badWitness, observations, stock); e == nil {
 			t.Fatal("stale live reviewer witness accepted")
 		}
 	}
-	if e = writer.ApplyPostTerminalRenewal(ctx, req, w, observations, stock); e != nil {
+	if e = apply(ctx, req, w, observations, stock); e != nil {
 		t.Fatal("actual offline apply", e)
 	}
 	receipt, e := writer.ReadDormantRenewal(ctx)
 	if e != nil || !receipt.ValidPostTerminalTransition() {
 		t.Fatal("actual readback", e)
 	}
-	if e = writer.ApplyPostTerminalRenewal(ctx, req, w, observations, stock); e == nil {
+	if e = apply(ctx, req, w, observations, stock); e == nil {
 		t.Fatal("renewal replay accepted")
 	}
 	if VerifyPostTerminalRenewalPlatformRecords(receipt) {
@@ -512,3 +592,69 @@ func (p *renewalTestPKI) offlineSignerFixture(ctx context.Context, signer string
 }
 
 var _ = nativeidentity.Fingerprint
+
+// continuationFixtureHeld is only called from the explicit private tmpfs /etc
+// integration fixture above; all certs and keys are synthetic fixture material.
+func (p *renewalTestPKI) continuationFixtureHeld(req *DIRRenewalRequest, prior ProspectivePilotProof, b Tier1BirthScope, reviewer ed25519.PrivateKey) *PostTerminalHeldGatewayReview {
+	t := p.t
+	base := filepath.Join(p.dir, "control", "deployment")
+	dir := filepath.Join(base, "controller-config")
+	leafPath := filepath.Join(base, "supervisor-admin", "initial-provider-tls", "gateway-server-cert.pem")
+	issuerPath := filepath.Join(base, "garm-config", "provider-fixture-ca.pem")
+	for _, path := range []string{dir, filepath.Dir(leafPath), filepath.Dir(issuerPath)} {
+		if e := os.MkdirAll(path, 0700); e != nil {
+			t.Fatal(e)
+		}
+	}
+	info, e := os.Stat(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	pin := func(s string) string { return evidenceDigest([]byte(s)) }
+	role := "external-server/managed-gateway-stock"
+	roleCert := p.roles[role].cert
+	publicFile := func(src, dst string) HeldGatewayPublicFile {
+		raw, e := os.ReadFile(src)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = os.WriteFile(dst, raw, 0444); e != nil {
+			t.Fatal(e)
+		}
+		info, e := os.Stat(dst)
+		if e != nil {
+			t.Fatal(e)
+		}
+		stats := info.Sys().(*syscall.Stat_t)
+		return HeldGatewayPublicFile{Path: dst, Device: uint64(stats.Dev), Inode: stats.Ino, UID: stats.Uid, GID: stats.Gid, PEMSHA256: evidenceDigest(raw)}
+	}
+	leaf := publicFile(roleCert.Previous, leafPath)
+	issuer := publicFile(roleCert.PreviousCA, issuerPath)
+	sealed := pin("fixture sealed receipt")
+	req.PostTerminalRoleSources = append(req.PostTerminalRoleSources,
+		PostTerminalRoleSource{Role: role, Kind: "leaf", Source: "fixture", SnapshotAlias: "sealed-stock-gateway", ConfigField: HeldGatewayPinField(role), ConfigSHA256: sealed, CertificatePath: leafPath, PreviousDER: p.roles[role].old, Reference: "sealed-gateway-pin"},
+		PostTerminalRoleSource{Role: role, Kind: "issuer", Source: "fixture", SnapshotAlias: "sealed-stock-gateway", ConfigField: HeldGatewayPinField(role), ConfigSHA256: sealed, CertificatePath: issuerPath, PreviousDER: evidenceDigest(p.ca.Raw), Reference: "sealed-gateway-pin"})
+	stockCert, e := readRenewalCertificate(p.roles["external-server/test-stock"].cert.Installed)
+	if e != nil {
+		t.Fatal(e)
+	}
+	raw, _ := json.Marshal(prior)
+	if wait := time.Until(prior.ObservedAt.Truncate(time.Second).Add(time.Second)); wait > 0 {
+		time.Sleep(wait)
+	}
+	review := PostTerminalHeldGatewayReview{Version: "held-gateway-review/v1", PriorWriterProofSHA256: evidenceDigest(raw), PriorReviewPacketSHA256: pin("fixture prospective packet"),
+		HeldPlanSHA256: pin("fixture held plan"), SealedStockReceiptSHA256: sealed, SealedLeafSource: leaf, SealedIssuerSource: issuer, SuccessorConfigSHA256: pin("fixture successor staged config"), RoleSourcesSHA256: PostTerminalRoleSourcesDigest(req.PostTerminalRoleSources),
+		Host: b.Scope.Host, BootID: b.BootID, ConfigDirectory: dir, ConfigDirectoryDevice: uint64(st.Dev), ConfigDirectoryInode: st.Ino, ConfigDirectoryUID: st.Uid, ConfigDirectoryGID: st.Gid,
+		UnitInventorySHA256: pin("fixture units"), ProcessInventorySHA256: pin("fixture processes"), SocketInventorySHA256: pin("fixture sockets"), NativeGatewayUnits: []string{}, NativeGatewayProcesses: []string{}, NativeGatewaySockets: []string{},
+		OriginalWriterEndpoint: "https://172.31.254.2:9440", WriterRelayEndpoint: "https://172.31.248.1:19440", WriterRelayTLSServerName: "172.31.254.2", ManagedStockEndpoint: "https://127.0.0.1:9445", ManagedStockServerSPKI: renewalKeyDigest(stockCert.PublicKey), ManagedStockServerRole: "external-server/test-stock", NativeListen: "127.0.0.1:9443", ObservedUnix: time.Now().Unix()}
+	for _, item := range []struct{ base, role string }{{"/active_tier1_writer/gateway_tls", "gateway"}, {"/active_tier1_writer/allocator_tls", "allocator"}, {"/server_tls", role}, {"/garm/tls", "external-client/test-stock-reader"}} {
+		cr := p.roles[item.role].cert
+		review.TLSReferences = append(review.TLSReferences, HeldGatewayTLSReference{Field: item.base + "/certificate", Role: item.role, Kind: "leaf", ConfigPath: "/run/controlplane/config/cert.pem", StagedPublicPEM: cr.Installed}, HeldGatewayTLSReference{Field: item.base + "/ca", Role: item.role, Kind: "issuer", ConfigPath: "/run/controlplane/config/ca.pem", StagedPublicPEM: cr.InstalledCA})
+	}
+	review.Signature = hex.EncodeToString(ed25519.Sign(reviewer, PostTerminalHeldGatewaySigningBytes(review)))
+	if !VerifyPostTerminalHeldGatewayReview(review, prior, time.Now().UTC()) || !review.CheckLocalAbsence() {
+		t.Fatal("fixture held review")
+	}
+	return &review
+}
