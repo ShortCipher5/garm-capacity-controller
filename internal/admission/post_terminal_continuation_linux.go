@@ -13,8 +13,8 @@ import (
 )
 
 const (
-	postTerminalContinuationReviewVersion = "post-terminal-continuation-review/v1"
-	postTerminalContinuationPermitVersion = "post-terminal-continuation-permit/v1"
+	PostTerminalContinuationReviewVersion = "post-terminal-continuation-review/v2"
+	postTerminalContinuationPermitVersion = "post-terminal-continuation-permit/v2"
 )
 
 // PostTerminalContinuationHostState is the original reviewer's independently
@@ -105,13 +105,19 @@ func PostTerminalContinuationReviewerSigningBytes(w DIRRenewalWitness) []byte {
 }
 
 // Held review invariants cannot change. Only evidence inventories, their
-// measurement time and the authentic renewed reviewer signature may differ.
+// measurement time, supported new signing-window version and the authentic
+// renewed reviewer signature may differ.
 // Deep equality deliberately includes all slices, source metadata and pins.
 func sameContinuationHeldReview(old, fresh *PostTerminalHeldGatewayReview) bool {
-	if old == nil || fresh == nil || fresh.ObservedUnix <= old.ObservedUnix {
+	if old == nil || fresh == nil || fresh.ObservedUnix <= old.ObservedUnix ||
+		old.signingWindow() == 0 || fresh.signingWindow() < old.signingWindow() {
 		return false
 	}
 	normalized := *fresh
+	// Only a newly signed review may use the new bounded policy. A fresh
+	// v2 observation can recover an immutable original v1 plan, without
+	// altering the original plan, historical approval or any floor.
+	normalized.Version = old.Version
 	normalized.ObservedUnix = old.ObservedUnix
 	normalized.Signature = old.Signature
 	normalized.UnitInventorySHA256 = old.UnitInventorySHA256
@@ -196,9 +202,31 @@ func continuationSignature(key ed25519.PublicKey, signing []byte, signature stri
 
 // Review and permit must expire before the earliest independently reviewed
 // held observation or certificate horizon. Issued times cannot refresh them.
+func (r PostTerminalContinuationReview) signingWindow() time.Duration {
+	switch r.Version {
+	case "post-terminal-continuation-review/v1":
+		return postTerminalLegacySigningWindow
+	case PostTerminalContinuationReviewVersion:
+		return postTerminalHeldReviewWindow
+	default:
+		return 0
+	}
+}
+
+func (a PostTerminalContinuationPermit) signingWindow() time.Duration {
+	switch a.Version {
+	case "post-terminal-continuation-permit/v1":
+		return postTerminalLegacySigningWindow
+	case postTerminalContinuationPermitVersion:
+		return postTerminalSigningWindow
+	default:
+		return 0
+	}
+}
+
 func continuationReviewExpiry(p DIRRenewalPlan, r PostTerminalContinuationReview) time.Time {
-	end := minTime(time.Unix(r.Observed, 0).Add(postTerminalOfflineApprovalWindow),
-		time.Unix(r.FreshHeldGateway.ObservedUnix, 0).Add(postTerminalOfflineApprovalWindow))
+	end := minTime(time.Unix(r.Observed, 0).Add(r.signingWindow()),
+		time.Unix(r.FreshHeldGateway.ObservedUnix, 0).Add(r.FreshHeldGateway.signingWindow()))
 	if p.PostTerminalValidThrough == nil {
 		return time.Time{}
 	}
@@ -210,7 +238,7 @@ func continuationReviewValid(p DIRRenewalPlan, r PostTerminalContinuationReview,
 	issued := time.Unix(r.InitialApproval.Issued, 0)
 	expired := time.Unix(r.InitialApproval.Expires, 0)
 	observed := time.Unix(r.Observed, 0)
-	if !ok || p.Reboot != nil || r.Version != postTerminalContinuationReviewVersion ||
+	if !ok || p.Reboot != nil || r.signingWindow() == 0 ||
 		!nonZeroDigest(r.PlanSHA256) || r.PlanSHA256 != p.Digest() ||
 		!nonZeroDigest(r.EvidenceSHA256) ||
 		(r.CentralFloorSHA256 != "" && r.CentralFloorSHA256 != r.PlanSHA256) ||
@@ -253,8 +281,8 @@ func SignPostTerminalContinuationReview(p DIRRenewalPlan, r PostTerminalContinua
 	return r, nil
 }
 
-func continuationPermitExpiry(p DIRRenewalPlan, r PostTerminalContinuationReview, issued time.Time) time.Time {
-	return minTime(continuationReviewExpiry(p, r), issued.Add(postTerminalOfflineApprovalWindow))
+func continuationPermitExpiry(p DIRRenewalPlan, r PostTerminalContinuationReview, issued time.Time, window time.Duration) time.Time {
+	return minTime(continuationReviewExpiry(p, r), issued.Add(window))
 }
 
 func NewPostTerminalContinuationPermit(p DIRRenewalPlan, r PostTerminalContinuationReview, owner ed25519.PrivateKey, now time.Time) (PostTerminalContinuationPermit, error) {
@@ -266,7 +294,15 @@ func NewPostTerminalContinuationPermit(p DIRRenewalPlan, r PostTerminalContinuat
 		!ValidPostTerminalContinuationReview(p, r, issued) {
 		return a, ErrRenewal
 	}
-	expiry := continuationPermitExpiry(p, r, issued).Unix()
+	version, window := postTerminalContinuationPermitVersion, postTerminalSigningWindow
+	if r.Version == "post-terminal-continuation-review/v1" {
+		version, window = "post-terminal-continuation-permit/v1", postTerminalLegacySigningWindow
+	}
+	end := continuationPermitExpiry(p, r, issued, window)
+	if version == postTerminalContinuationPermitVersion && end.Before(issued.Add(window)) {
+		return a, insufficientPostTerminalWindow(end)
+	}
+	expiry := end.Unix()
 	if expiry <= issued.Unix() {
 		return a, ErrRenewal
 	}
@@ -278,7 +314,7 @@ func NewPostTerminalContinuationPermit(p DIRRenewalPlan, r PostTerminalContinuat
 	if !nonZeroDigest(n) || n == r.InitialApproval.Nonce {
 		return a, ErrRenewal
 	}
-	a = PostTerminalContinuationPermit{Version: postTerminalContinuationPermitVersion,
+	a = PostTerminalContinuationPermit{Version: version,
 		PlanSHA256: p.Digest(), ReviewSHA256: r.Digest(), Nonce: n,
 		Issued: issued.Unix(), Expires: expiry}
 	a.Signature = hex.EncodeToString(ed25519.Sign(owner, PostTerminalContinuationPermitSigningBytes(a)))
@@ -291,11 +327,11 @@ func NewPostTerminalContinuationPermit(p DIRRenewalPlan, r PostTerminalContinuat
 func continuationPermitValid(p DIRRenewalPlan, r PostTerminalContinuationReview, a PostTerminalContinuationPermit, observed, at time.Time) bool {
 	owner, _, ok := continuationOwnerReviewer(p)
 	issued, expires := time.Unix(a.Issued, 0), time.Unix(a.Expires, 0)
-	return ok && a.Version == postTerminalContinuationPermitVersion && nonZeroDigest(a.PlanSHA256) &&
+	return ok && a.signingWindow() != 0 && nonZeroDigest(a.PlanSHA256) &&
 		a.PlanSHA256 == p.Digest() && nonZeroDigest(a.ReviewSHA256) && a.ReviewSHA256 == r.Digest() &&
 		nonZeroDigest(a.Nonce) && a.Nonce != r.InitialApproval.Nonce &&
 		a.Issued > 0 && a.Expires > a.Issued && !issued.After(observed) && !observed.After(at) &&
-		at.Before(expires) && !expires.After(continuationPermitExpiry(p, r, issued)) &&
+		at.Before(expires) && !expires.After(continuationPermitExpiry(p, r, issued, a.signingWindow())) &&
 		ValidPostTerminalContinuationReview(p, r, issued) && ValidPostTerminalContinuationReview(p, r, at) &&
 		continuationSignature(owner, PostTerminalContinuationPermitSigningBytes(a), a.Signature)
 }

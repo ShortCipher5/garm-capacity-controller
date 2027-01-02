@@ -291,6 +291,7 @@ func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, pat
 			time.Sleep(wait)
 		}
 		fresh := *req.PostTerminalHeldGateway
+		fresh.Version = PostTerminalHeldGatewayReviewVersion
 		fresh.ObservedUnix = time.Now().Unix()
 		fresh.UnitInventorySHA256 = evidenceDigest([]byte("fresh fixture units"))
 		fresh.ProcessInventorySHA256 = evidenceDigest([]byte("fresh fixture processes"))
@@ -319,7 +320,7 @@ func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, pat
 			slices.SortFunc(out, func(a, b PostTerminalContinuationHostState) int { return strings.Compare(a.PoolID, b.PoolID) })
 			return out
 		}
-		review := PostTerminalContinuationReview{Version: postTerminalContinuationReviewVersion, PlanSHA256: plan.Digest(), InitialApproval: initial, FreshHeldGateway: fresh,
+		review := PostTerminalContinuationReview{Version: PostTerminalContinuationReviewVersion, PlanSHA256: plan.Digest(), InitialApproval: initial, FreshHeldGateway: fresh,
 			CentralFloorSHA256: pre.CentralFloorSHA256, HostStates: states(false), EvidenceSHA256: evidenceDigest([]byte("independent fixture site classification")), Observed: time.Now().Unix()}
 		review, err = SignPostTerminalContinuationReview(plan, review, reviewer, time.Now().UTC())
 		if err != nil {

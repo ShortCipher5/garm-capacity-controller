@@ -7,14 +7,41 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"slices"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/ed25519key"
 )
 
-const postTerminalOfflineApprovalVersion = "post-terminal-offline-approval/v1"
-const postTerminalOfflineApprovalWindow = 15 * time.Minute
+// Versioned, finite policy: legacy signed artifacts never gain extra
+// validity on upgrade. The exact version is covered by the signature.
+const (
+	postTerminalLegacySigningWindow    = 15 * time.Minute
+	postTerminalSigningWindow          = 30 * time.Minute
+	postTerminalHeldReviewWindow       = 60 * time.Minute
+	postTerminalOfflineApprovalVersion = "post-terminal-offline-approval/v2"
+)
+
+// ErrPostTerminalSigningWindow distinguishes an otherwise valid plan whose
+// reviewed evidence or certificate horizon cannot accommodate a full v2 permit.
+var ErrPostTerminalSigningWindow = errors.New("insufficient reviewed validity for a full 30-minute owner permit")
+
+func insufficientPostTerminalWindow(expiry time.Time) error {
+	return fmt.Errorf("%w; evidence deadline %s UTC; refresh independent review before retrying", ErrPostTerminalSigningWindow, expiry.UTC().Format(time.RFC3339))
+}
+
+func (a PostTerminalOfflineApproval) signingWindow() time.Duration {
+	switch a.Version {
+	case "post-terminal-offline-approval/v1":
+		return postTerminalLegacySigningWindow
+	case postTerminalOfflineApprovalVersion:
+		return postTerminalSigningWindow
+	default:
+		return 0
+	}
+}
 
 // PostTerminalOfflineApproval is an independently authorized, short-lived,
 // single-generation permit over the exact full native plan (not a projection).
@@ -82,12 +109,12 @@ func (p DIRRenewalPlan) offlineApprovalPlanAt(key ed25519.PublicKey, at time.Tim
 	return true
 }
 
-func (p DIRRenewalPlan) offlineApprovalExpiry(issued time.Time) time.Time {
-	end := issued.Add(postTerminalOfflineApprovalWindow)
+func (p DIRRenewalPlan) offlineApprovalExpiry(issued time.Time, window time.Duration) time.Time {
+	end := issued.Add(window)
 	// A held-gateway review is part of the exact plan, including its original
 	// observation and signature. Never extend it or permit a refreshed plan.
 	if h := p.PostTerminalHeldGateway; h != nil {
-		end = minTime(end, time.Unix(h.ObservedUnix, 0).Add(postTerminalOfflineApprovalWindow))
+		end = minTime(end, time.Unix(h.ObservedUnix, 0).Add(h.signingWindow()))
 	}
 	if p.PostTerminalValidThrough != nil {
 		end = minTime(end, p.PostTerminalValidThrough.Add(-24*time.Hour))
@@ -112,7 +139,15 @@ func NewPostTerminalOfflineApproval(p DIRRenewalPlan, owner ed25519.PrivateKey, 
 		!p.offlineApprovalPlanAt(owner.Public().(ed25519.PublicKey), issued) {
 		return a, ErrRenewal
 	}
-	expiry := p.offlineApprovalExpiry(issued).Unix()
+	version, window := postTerminalOfflineApprovalVersion, postTerminalSigningWindow
+	if h := p.PostTerminalHeldGateway; h != nil && h.Version == "held-gateway-review/v1" {
+		version, window = "post-terminal-offline-approval/v1", postTerminalLegacySigningWindow
+	}
+	end := p.offlineApprovalExpiry(issued, window)
+	if version == postTerminalOfflineApprovalVersion && end.Before(issued.Add(window)) {
+		return a, insufficientPostTerminalWindow(end)
+	}
+	expiry := end.Unix()
 	if expiry <= issued.Unix() {
 		return a, ErrRenewal
 	}
@@ -120,7 +155,7 @@ func NewPostTerminalOfflineApproval(p DIRRenewalPlan, owner ed25519.PrivateKey, 
 	if _, err := rand.Read(nonce[:]); err != nil || !nonZeroDigest(hex.EncodeToString(nonce[:])) {
 		return a, ErrRenewal
 	}
-	a = PostTerminalOfflineApproval{Version: postTerminalOfflineApprovalVersion, Plan: p.Digest(),
+	a = PostTerminalOfflineApproval{Version: version, Plan: p.Digest(),
 		Nonce: hex.EncodeToString(nonce[:]), Issued: issued.Unix(), Expires: expiry}
 	a.Signature = hex.EncodeToString(ed25519.Sign(owner, PostTerminalOfflineApprovalSigningBytes(a)))
 	if !a.verify(p, owner.Public().(ed25519.PublicKey), issued, now.UTC()) {
@@ -131,10 +166,10 @@ func NewPostTerminalOfflineApproval(p DIRRenewalPlan, owner ed25519.PrivateKey, 
 
 func (a PostTerminalOfflineApproval) verify(p DIRRenewalPlan, owner ed25519.PublicKey, observed, at time.Time) bool {
 	issued, expiry := time.Unix(a.Issued, 0), time.Unix(a.Expires, 0)
-	if a.Version != postTerminalOfflineApprovalVersion || !nonZeroDigest(a.Plan) || a.Plan != p.Digest() ||
+	if a.signingWindow() == 0 || !nonZeroDigest(a.Plan) || a.Plan != p.Digest() ||
 		!nonZeroDigest(a.Nonce) || a.Issued <= 0 || a.Expires <= a.Issued ||
 		issued.After(observed) || observed.After(at) || !at.Before(expiry) ||
-		expiry.After(p.offlineApprovalExpiry(issued)) ||
+		expiry.After(p.offlineApprovalExpiry(issued, a.signingWindow())) ||
 		!p.offlineApprovalPlanAt(owner, issued) || !p.offlineApprovalPlanAt(owner, at) {
 		return false
 	}
