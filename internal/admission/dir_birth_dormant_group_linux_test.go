@@ -695,6 +695,41 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 	// synthetic prior history and original signer roles.
 	testPostTerminalOfflineApproval(t, held, signHeld(held), fencePrivate, private)
 	testPostTerminalContinuation(t, held, signHeld(held), fencePrivate, private)
+	t.Run("versioned thirty-minute offline approval and continuation", func(t *testing.T) {
+		newHeld := held
+		fresh := *held.PostTerminalHeldGateway
+		fresh.Version = PostTerminalHeldGatewayReviewVersion
+		fresh.Signature = hex.EncodeToString(ed25519.Sign(private, PostTerminalHeldGatewaySigningBytes(fresh)))
+		newHeld.PostTerminalHeldGateway = &fresh
+		observed := time.Unix(fresh.ObservedUnix, 0)
+		at := observed.Add(16 * time.Minute)
+		if held.validHeldGateway(at) || !newHeld.validHeldGateway(at) {
+			t.Fatal("legacy held review was resurrected or fresh v2 rejected")
+		}
+		if newHeld.validHeldGateway(observed.Add(60*time.Minute + time.Second)) {
+			t.Fatal("v2 held review outlived bounded policy")
+		}
+		permit, err := NewPostTerminalOfflineApproval(newHeld, fencePrivate, observed.Add(time.Minute))
+		if err != nil || permit.Expires != observed.Add(31*time.Minute).Unix() {
+			t.Fatal("v2 permit did not bind 30-minute held window", err)
+		}
+		if !permit.verify(newHeld, fencePrivate.Public().(ed25519.PublicKey), at, at) ||
+			permit.verify(newHeld, fencePrivate.Public().(ed25519.PublicKey), observed.Add(31*time.Minute), observed.Add(31*time.Minute)) {
+			t.Fatal("30-minute permit did not enforce exact cutoff")
+		}
+		if _, err := NewPostTerminalOfflineApproval(newHeld, fencePrivate, observed.Add(31*time.Minute)); err == nil {
+			t.Fatal("short v2 permit issued when fewer than thirty minutes remain")
+		}
+		oldPermit := permit
+		oldPermit.Version = "post-terminal-offline-approval/v1"
+		oldPermit.Signature = hex.EncodeToString(ed25519.Sign(fencePrivate, PostTerminalOfflineApprovalSigningBytes(oldPermit)))
+		if oldPermit.verify(newHeld, fencePrivate.Public().(ed25519.PublicKey), at, at) {
+			t.Fatal("legacy permit silently gained v2 duration")
+		}
+		testPostTerminalOfflineApproval(t, newHeld, signHeld(newHeld), fencePrivate, private)
+		testPostTerminalContinuation(t, newHeld, signHeld(newHeld), fencePrivate, private)
+	})
+
 	t.Run("public webhook successor native signatures and continuation", func(t *testing.T) {
 		if publicFixture == nil {
 			t.Fatal("missing original public review fixture")

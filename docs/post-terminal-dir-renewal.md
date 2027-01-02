@@ -178,7 +178,7 @@ installation held until its independent new-generation commissioning gate.
 Use the ordinary previous/installed gateway snapshot path whenever a native
 configuration actually existed. For the held-only pre-enable state, the
 optional `post_terminal_held_gateway` config contains `review` (the original
-independent reviewer's signed `held-gateway-review/v1`) and
+independent reviewer's signed `held-gateway-review/v2` (legacy v1 also supported)) and
 `prior_review_packet` (the exact prospective packet). This exception is not
 an installation or service-start operation. Do not reconstruct an old
 `active_tier1_writer` object.
@@ -281,13 +281,15 @@ For this specific branch only:
   `held-gateway-unit-inventory.txt`, `held-gateway-process-inventory.txt`,
   `held-gateway-socket-inventory.txt` and
   `held-gateway-role-sources.json` (exact role-source array).
+  Use the explicit `version: held-gateway-review/v2` in a freshly measured unsigned review.
   Run `signroutes post-terminal-held-gateway-review private-key.pem unsigned-review.json`.
   The signer verifies the original reviewer identity and exact actual evidence
   hashes, emits a new `post-terminal-held-gateway-reviewed.json`, and never
   modifies the old proof. The reviewer must inspect all actual inventory
   outputs before signing; file hashes alone do not prove their provenance.
   Feed that signed review into the native renewal config and retain all
-  evidence. This review is valid for at most 15 minutes at native witness time,
+  evidence. A v2 review is valid for at most 60 minutes at native witness time;
+  v1 retains its original 15-minute limit. Do not relabel old signed reviews.
   **separate from** the existing 30-second live fence/stock/host witness.
   Both original reviewer and distinct fence authority still sign the final
   complete native renewal plan. Any evidence change, expiry, present
@@ -738,7 +740,8 @@ the owner may authorize the full native plan before the live observation:
    `signroutes post-terminal-renewal-offline-approval <fence-key> post-terminal-renewal-plan.json`.
    This writes a new `post-terminal-renewal-owner-approval.json` containing
    only a domain-separated signed exact-plan permit, random nonce, issue
-   time and expiry. The permit is valid for at most 15 minutes and never
+   time and expiry. A newly issued v2 permit is valid for at most 30 minutes
+   (legacy v1 remains 15 minutes) and never
    beyond the held gateway review or certificate horizon. Both authorities
    must use accurate UTC. No keys are transferred and no network connection
    is needed by the owner. Copy only the new signed permit back over the
@@ -750,7 +753,16 @@ the owner may authorize the full native plan before the live observation:
    refreshed held review, changed audit head, scope, pin or generation)
    invalidates the permit and requires independent approval of a new plan.
    Never overwrite the floor or extend a held review to rescue an
-   expired approval.
+   expired approval. A v2 owner permit cannot extend a v1 held review.
+   New permits against v2 evidence are issued only when the entire 30-minute
+   period remains within the signed held evidence and certificate horizon.
+   Before transferring the plan, check the latest issuance deadline: the
+   earlier of held `observed_unix + 1800` and
+   `post_terminal_valid_through - 24 hours - 30 minutes`. Refresh the
+   independently signed held evidence and derive a new exact plan if
+   necessary, before publishing any immutable floor. The signer reports
+   the bounded UTC evidence deadline rather than silently issuing a short
+   permit. Historic v1 plans retain the original v1 permit behavior.
 3. The original independent reviewer still independently measures the
    actual fence, empty queue and installation. Prepare the exact native
    witness with that current observation and the signed permit as its
@@ -847,7 +859,7 @@ Do not reuse the expired permit as live authorization.
    created. The actual current audit head, prior suffix, native lineage,
    installation digest, trust pins, scopes and roles must all match.
 3. The original reviewer prepares the typed
-   `post-terminal-continuation-review/v1` over the exact immutable plan
+   `post-terminal-continuation-review/v2` over the exact immutable plan
    digest, historically valid expired initial owner permit, signed fresh
    held review, actual central floor classification (empty or original
    digest), both ordered host classifications (only empty or exact original
@@ -857,6 +869,14 @@ Do not reuse the expired permit as live authorization.
    native preflight, fence and marker observations, and exact native
    `post-terminal-continuation-host-<poolUUID>.json` status output for
    each pool; the signer checks hashes and typed host fields and times.
+   The actual preflight host artifacts still must be at most 15 minutes old
+   at signing; the signed v2 continuation review and fresh held evidence have bounded
+   60-minute validity to accommodate a full 30-minute owner permit.
+   The earlier review/evidence deadline and certificate horizon still apply.
+   If fewer than 30 minutes remain, sign a fresh independently reviewed
+   classification instead of issuing a short permit. Legacy v1 reviews and permits retain 15 minutes.
+   A newly observed v2 held review may be used for exact same-plan recovery
+   of a historical v1 plan; the original plan and floors remain unchanged.
    From the isolated original reviewer workstation, with the immutable
    original plan alongside it, run
    `signroutes post-terminal-continuation-review <reviewer-key.pem> <unsigned-review.json>`.

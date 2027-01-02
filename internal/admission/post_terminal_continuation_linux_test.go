@@ -22,6 +22,7 @@ func testPostTerminalContinuation(t *testing.T, p DIRRenewalPlan, legacy DIRRene
 	}
 	at := time.Unix(initial.Expires+10, 0)
 	fresh := *p.PostTerminalHeldGateway
+	fresh.Version = PostTerminalHeldGatewayReviewVersion
 	fresh.ObservedUnix = at.Unix() - 1
 	fresh.UnitInventorySHA256, fresh.ProcessInventorySHA256, fresh.SocketInventorySHA256 = pin("units"), pin("processes"), pin("sockets")
 	fresh.Signature = hex.EncodeToString(ed25519.Sign(reviewer, PostTerminalHeldGatewaySigningBytes(fresh)))
@@ -43,7 +44,7 @@ func testPostTerminalContinuation(t *testing.T, p DIRRenewalPlan, legacy DIRRene
 	slices.SortFunc(states, func(a, b PostTerminalContinuationHostState) int { return strings.Compare(a.PoolID, b.PoolID) })
 	// Simulate one irreversible marker, with its successor not yet committed.
 	states[0].FloorSHA256 = states[0].ReviewSHA256
-	unsigned := PostTerminalContinuationReview{Version: postTerminalContinuationReviewVersion, PlanSHA256: p.Digest(), InitialApproval: initial,
+	unsigned := PostTerminalContinuationReview{Version: PostTerminalContinuationReviewVersion, PlanSHA256: p.Digest(), InitialApproval: initial,
 		FreshHeldGateway: fresh, HostStates: states, EvidenceSHA256: pin("site-observation"), Observed: at.Unix()}
 	r, e := SignPostTerminalContinuationReview(p, unsigned, reviewer, at)
 	if e != nil || !ValidPostTerminalContinuationReview(p, r, at) {
@@ -58,6 +59,23 @@ func testPostTerminalContinuation(t *testing.T, p DIRRenewalPlan, legacy DIRRene
 	permit, e := NewPostTerminalContinuationPermit(p, r, owner, at.Add(time.Second))
 	if e != nil || permit.PlanSHA256 != p.Digest() || permit.ReviewSHA256 != r.Digest() || permit.Nonce == initial.Nonce {
 		t.Fatal("new owner permit did not bind original plan and fresh exact signed review", e)
+	}
+	late := at.Add(16 * time.Minute)
+	if !ValidPostTerminalContinuationReview(p, r, late) ||
+		!continuationPermitValid(p, r, permit, late, late) {
+		t.Fatal("new review and permit rejected inside thirty-minute window")
+	}
+	if ValidPostTerminalContinuationReview(p, r, time.Unix(fresh.ObservedUnix, 0).Add(60*time.Minute)) {
+		t.Fatal("continuation review outlived held-review cutoff")
+	}
+	if _, err := NewPostTerminalContinuationPermit(p, r, owner, at.Add(31*time.Minute)); err == nil {
+		t.Fatal("short v2 continuation permit issued")
+	}
+	legacyReview := r
+	legacyReview.Version = "post-terminal-continuation-review/v1"
+	legacyReview.Signature = hex.EncodeToString(ed25519.Sign(reviewer, PostTerminalContinuationReviewSigningBytes(legacyReview)))
+	if ValidPostTerminalContinuationReview(p, legacyReview, late) {
+		t.Fatal("historic continuation review silently gained v2 time")
 	}
 	second, e := NewPostTerminalContinuationPermit(p, r, owner, at.Add(time.Second))
 	if e != nil || second.Nonce == permit.Nonce {

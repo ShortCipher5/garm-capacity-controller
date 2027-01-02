@@ -156,8 +156,24 @@ func (r PostTerminalHeldGatewayReview) validWriterRoute() bool {
 		r.WriterRelayTLSServerName == direct.Addr().String()
 }
 
+// PostTerminalHeldGatewayReviewVersion selects the 60-minute held evidence
+// policy for newly measured and independently signed held inventories.
+// Historic v1 reviews retain their original 15-minute validity.
+const PostTerminalHeldGatewayReviewVersion = "held-gateway-review/v2"
+
+func (r PostTerminalHeldGatewayReview) signingWindow() time.Duration {
+	switch r.Version {
+	case "held-gateway-review/v1":
+		return postTerminalLegacySigningWindow
+	case PostTerminalHeldGatewayReviewVersion:
+		return postTerminalHeldReviewWindow
+	default:
+		return 0
+	}
+}
+
 func (r PostTerminalHeldGatewayReview) validBinding(prior ProspectivePilotProof, now time.Time, priorDigest string) bool {
-	if r.Version != "held-gateway-review/v1" || !prior.completedOriginalRelease() || r.PriorWriterProofSHA256 != priorDigest ||
+	if r.signingWindow() == 0 || !prior.completedOriginalRelease() || r.PriorWriterProofSHA256 != priorDigest ||
 		!bindingName(r.Host) || !bindingName(r.BootID) || r.ManagedStockEndpoint != "https://127.0.0.1:9445" || r.NativeListen != "127.0.0.1:9443" || !r.validWriterRoute() ||
 		!nonZeroDigest(r.ManagedStockServerSPKI) || !strings.HasPrefix(r.ManagedStockServerRole, "external-server/") || !bindingName(r.ManagedStockServerRole) ||
 		r.ManagedStockServerRole == "external-server/managed-gateway-stock" || !r.validSealedGatewayFiles() ||
@@ -179,7 +195,7 @@ func (r PostTerminalHeldGatewayReview) validBinding(prior ProspectivePilotProof,
 	}
 	observed := time.Unix(r.ObservedUnix, 0)
 	if !observed.After(prior.GatewaySuccessorExclusionRelease.ReleasedAt) || observed.Before(prior.ObservedAt) ||
-		observed.After(now) || now.Sub(observed) > 15*time.Minute {
+		observed.After(now) || now.Sub(observed) > r.signingWindow() {
 		return false
 	}
 	return slices.ContainsFunc(prior.BirthScopes, func(s ProspectivePilotScope) bool { return s.Host == r.Host })

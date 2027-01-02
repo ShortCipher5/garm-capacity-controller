@@ -21,7 +21,7 @@ func testPostTerminalOfflineApproval(t *testing.T, p DIRRenewalPlan, legacy DIRR
 	if err != nil {
 		t.Fatal("owner exact full plan approval refused", err)
 	}
-	if approval.Issued != issued.Unix() || approval.Expires != p.PostTerminalHeldGateway.ObservedUnix+900 ||
+	if approval.Issued != issued.Unix() || approval.Expires != p.offlineApprovalExpiry(issued, approval.signingWindow()).Unix() ||
 		approval.Plan != p.Digest() || !nonZeroDigest(approval.Nonce) {
 		t.Fatal("permit did not preserve exact full plan and held review cutoff")
 	}
@@ -37,7 +37,7 @@ func testPostTerminalOfflineApproval(t *testing.T, p DIRRenewalPlan, legacy DIRR
 			t.Fatal("unrelated signing key accepted")
 		}
 	}
-	if _, err := NewPostTerminalOfflineApproval(p, owner, time.Unix(approval.Expires, 0)); err == nil {
+	if _, err := NewPostTerminalOfflineApproval(p, owner, time.Unix(p.PostTerminalHeldGateway.ObservedUnix, 0).Add(p.PostTerminalHeldGateway.signingWindow())); err == nil {
 		t.Fatal("permit generated at held review expiry")
 	}
 	at := issued.Add(2 * time.Minute)

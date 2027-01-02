@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -25,8 +26,12 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: signroutes initial|current|enrolled|gateway-successor|gateway-successor-exclusion|gateway-successor-abort|gateway-successor-release|gateway-successor-recovery|post-terminal-renewal-reviewer|post-terminal-renewal-fence|post-terminal-renewal-offline-approval|post-terminal-renewal-offline-reviewer|post-terminal-upstream-observer|post-terminal-held-gateway-review|post-terminal-continuation-review|post-terminal-continuation-approval|post-terminal-continuation-witness private-key.pem observation.json")
 		os.Exit(2)
 	}
-	if run(os.Args[1], os.Args[2], os.Args[3]) != nil {
-		fmt.Fprintln(os.Stderr, "route review failed; check private inputs, evidence and output paths")
+	if err := run(os.Args[1], os.Args[2], os.Args[3]); err != nil {
+		if errors.Is(err, admission.ErrPostTerminalSigningWindow) {
+			fmt.Fprintln(os.Stderr, err)
+		} else {
+			fmt.Fprintln(os.Stderr, "route review failed; check private inputs, evidence and output paths")
+		}
 		os.Exit(1)
 	}
 }
@@ -92,6 +97,9 @@ func run(mode, keyPath, reportPath string) error {
 			return managedgarm.ErrBoundary
 		}
 		approval, e := admission.NewPostTerminalOfflineApproval(p, key, time.Now().UTC())
+		if errors.Is(e, admission.ErrPostTerminalSigningWindow) {
+			return e
+		}
 		if e != nil {
 			return managedgarm.ErrBoundary
 		}
@@ -411,6 +419,9 @@ func signPostTerminalContinuation(mode string, key ed25519.PrivateKey, planRaw, 
 			return managedgarm.ErrBoundary
 		}
 		permit, e := admission.NewPostTerminalContinuationPermit(p, review, key, now)
+		if errors.Is(e, admission.ErrPostTerminalSigningWindow) {
+			return e
+		}
 		if e != nil {
 			return managedgarm.ErrBoundary
 		}
