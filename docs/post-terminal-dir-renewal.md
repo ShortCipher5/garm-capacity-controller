@@ -93,8 +93,10 @@ only for transport identities, never to give a new ledger principal access.
   distinct aliases for metadata and callback. Use
   `external-server/managed-route-webhook` for its separate certificate when
   applicable. Retain a valid unchanged certificate only with the same leaf and
-  trust evidence. The narrowly typed unchanged public fullchain below is the only exception
-  to the existing direct self-signed issuer + leaf contract; all other
+  trust evidence. The narrowly typed public fullchain below is the only exception
+  to the existing direct self-signed issuer + leaf contract. An independently
+  reviewed successor public fullchain may rotate intermediates only under
+  the unchanged historical trust root and exact leaf key/SAN. All other
   different or changed chain shapes remain held. Never invent an issuer.
 * Stock's own `api-cert.pem` is a separate stock TLS trust anchor; the
   [stock native verifier](../internal/managedgarm/stock_tls_linux.go) uses its
@@ -225,7 +227,12 @@ For this specific branch only:
   may likewise omit a duplicate own role-file pair only when the already
   typed physical ingress anchor and public webhook share the very same
   previous/staged paths, the signed source rows cite the exact unchanged
-  private certificate and CA fields, and native pins prove both retained DERs.
+  private certificate and CA fields, and native pins prove the retained issuer
+  DER and exact old/new leaf. If the remaining private callback lifetime
+  cannot cover the reviewed horizon, a still-valid leaf may renew under its
+  exact original issuer/key/scope. The actual physical readback of a renewed
+  callback also requires the exact configured leaf and issuer files and a
+  normal pinned TLS-only handshake against the existing private listener.
   The specialized ingress trust recipe still verifies the authorized
   StockCertificate, StockFingerprint and ExpiresAt transition and rejects
   changes to any other field.
@@ -1006,11 +1013,11 @@ trust-store rollovers, recovery without current mTLS, and automatic
 operator-visible warnings. This narrow never-used, pre-enable recovery is not
 that design and must never be used to claim production readiness.
 
-### Unchanged historical public webhook chain
+### Historical public webhook chain and separately reviewed successor
 
 Only the exact original public webhook alias can use
 `post_terminal_public_webhook` in the native certificate package.
-This is retention, not public or private CA rotation.
+This is same-route key continuity, not public root or private CA rotation.
 
 * Stage private (0600) copies of the exact original successor receipt,
   original signed controller URL review, raw original review signature,
@@ -1019,8 +1026,14 @@ This is retention, not public or private CA rotation.
   `original_route_review`, `original_route_signature`,
   `original_webhook_evidence`, `original_route_ca_bundle`, and
   `original_route_certificate` path fields.
-* The previous/installed certificate copies must be byte-identical to that
-  original bundle. The previous/installed CA copies must contain exactly
+* The previous certificate copy must be byte-identical to that original
+  bundle. If it covers the required lifetime horizon, the installed copy can
+  remain byte-identical and the existing signed format is unchanged. Otherwise
+  retain the exact historical copy and stage the genuinely CA-issued successor
+  fullchain as the installed certificate copy. Obtain the new certificate using
+  the existing authorized CA process (same key and exact SAN); never reissue
+  from a private/ambient CA or falsify the old observation.
+  The previous/installed CA copies must contain exactly
   the same one self-signed public trust root, already present in that
   historically signed CA bundle. Set `source_host`, `source_certificate_path`
   (the exact historical and current physical ingress `PublicCertificate`),
@@ -1030,13 +1043,50 @@ This is retention, not public or private CA rotation.
   field `/PublicCertificate`; do not fabricate a service issuer field.
 * Native plan, apply and dual witness paths bind the exact old release to
   the original signed review and its distinct webhook DER/endpoint evidence.
-  Full ordered chain and HTTPS SAN/server-auth validation must pass at the
-  original review, current observation and reviewed lifetime horizon.
+  The old fullchain is verified at the actual original observed/review times.
+  The successor (or still-valid retained chain) is independently verified at
+  the new time and through the exact reviewed >24h lifetime horizon. No
+  expiry, key, route, root or historical signature is waived. A changed
+  public leaf must have later expiry, non-regressing issuance time, identical
+  leaf SPKI and exact SAN extension; newly issued intermediate certificates
+  must form the complete ordered chain to the exact already-approved root.
   All private roles and stock trust pins retain their original checks.
+* For a changed chain, build the unsigned public-only stage packet from the
+  actual renewal config with the new installed certificate and intended
+  horizon (keep the actual private copies on their owner-controlled host):
+
+  ```sh
+  umask 077
+  capacity-ledger inspect-post-terminal-public-webhook --config PRIVATE_RENEWAL_JSON > held-gateway-public-webhook-successor.json
+  sha256sum held-gateway-public-webhook-successor.json
+  ```
+
+  The command opens no database, does not contact a server, sign, install or
+  start any service. It emits canonical JSON without a newline, and prints
+  `public_webhook_successor_sha256` to stderr. Have the original independent
+  reviewer inspect exact historical/actual staged material, endpoint, root,
+  physical configured paths and both config snapshots. Add this digest to
+  the unsigned held-gateway review's `public_webhook_successor_sha256` field,
+  and transfer the packet as `held-gateway-public-webhook-successor.json`
+  to the original offline reviewer alongside the existing held-review inputs.
+  The existing `signroutes post-terminal-held-gateway-review ...` command
+  now verifies that packet and cryptographic chain/horizon before signing.
+  The signature must correspond to these exact bytes; changing either
+  configuration, any certificate byte, or the horizon requires new review
+  and a new exact owner plan before a floor exists. Never rewrite an existing
+  floor to extend a certificate lifetime. An interrupted continuation can
+  refresh only the approved observation fields of the same immutable plan,
+  not either successor chain or its reviewed digest.
 * At the subsequent separately authorized physical listener observation,
-  the attestor checks the actual unchanged bundle, measured system root and
-  membership in the installed CA bundle, then performs a normal TLS-only
-  handshake with exact peer DER order and verified historical hostname.
+  the attestor checks the actual reviewed retained/successor bundle, measured
+  system root and membership in the installed CA bundle, then performs a
+  normal TLS-only handshake with exact peer DER order and verified historical
+  hostname. For a renewed private metadata/callback certificate, the exact
+  configured private leaf, pinned CA and their SPKIs must also match the native
+  plan and the actual private listener TLS-only handshake. These readbacks
+  are signed by the original independent reviewer before enrolled activation.
+  The prior offline native transaction stays grant-paused; the distinct
+  physical proof is still required before authorizing an actual live gateway.
   This does not send a webhook, enable a pool, or authorize starting a
   stopped listener. The native stage cannot claim fresh physical endpoint
   evidence before that separately held observation passes.

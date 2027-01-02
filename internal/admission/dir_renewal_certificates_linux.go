@@ -157,6 +157,33 @@ func (r RenewalCertificate) inspect(now time.Time, server bool) (RenewalPin, err
 	}, nil
 }
 
+// MetadataCallbackRenewalRole is the private server of the physical pilot
+// ingress. Its renewed leaf retains the original CA, SAN and key; no other
+// service or issuer can share its scope.
+const MetadataCallbackRenewalRole = "external-server/managed-route-metadata-callback"
+
+// InspectMetadataCallbackRenewal is shared by the native plan and the
+// narrowly typed physical-config CLI exception. A still-valid old leaf may
+// be renewed before it ages out, but the exact dedicated issuer is immutable.
+func InspectMetadataCallbackRenewal(r RenewalCertificate, now time.Time) (RenewalPin, error) {
+	if r.Role != MetadataCallbackRenewalRole {
+		return RenewalPin{}, ErrRenewal
+	}
+	p, err := r.inspect(now, true)
+	if err != nil || p.PreviousCA != p.InstalledCA || p.PreviousCAKey != p.InstalledCAKey {
+		return RenewalPin{}, ErrRenewal
+	}
+	if p.Previous != p.Installed {
+		previous, pe := readRenewalCertificate(r.Previous)
+		installed, ie := readRenewalCertificate(r.Installed)
+		if pe != nil || ie != nil || evidenceDigest(previous.Raw) != p.Previous || evidenceDigest(installed.Raw) != p.Installed ||
+			!installed.NotAfter.After(previous.NotAfter) || installed.NotBefore.Before(previous.NotBefore) {
+			return RenewalPin{}, ErrRenewal
+		}
+	}
+	return p, nil
+}
+
 // Returning pointers keeps the set of editable fields explicit. Everything
 // else (including workload, stock source and host scope) is copied unchanged.
 func renewalRoles(spec *Tier1ActivationSpec) map[string]*string {

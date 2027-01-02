@@ -142,6 +142,18 @@ func run(mode, keyPath, reportPath string) error {
 			len(sources) == 0 || admission.PostTerminalRoleSourcesDigest(sources) != review.RoleSourcesSHA256 {
 			return managedgarm.ErrBoundary
 		}
+		if review.PublicWebhookSuccessorSHA256 != "" {
+			// The stage-only packet contains both ordered chains and the exact
+			// historic proof, config digests and horizon. Independently inspect
+			// actual public certificate staging before signing this packet.
+			raw, e := securefiles.Read("held-gateway-public-webhook-successor.json", admission.PostTerminalProofMaxBytes)
+			var chain admission.PostTerminalPublicWebhookChain
+			if e != nil || gatewayrpc.DecodePrivateEvidence(bytes.NewReader(raw), &chain, admission.PostTerminalProofMaxBytes) != nil ||
+				chain.SuccessorReviewDigest() != review.PublicWebhookSuccessorSHA256 ||
+				!admission.VerifyPublicWebhookSuccessorReview(chain, prior, time.Now().UTC()) {
+				return managedgarm.ErrBoundary
+			}
+		}
 		review.Signature = hex.EncodeToString(ed25519.Sign(key, admission.PostTerminalHeldGatewaySigningBytes(review)))
 		if !admission.VerifyPostTerminalHeldGatewayReview(review, prior, time.Now().UTC()) {
 			return managedgarm.ErrBoundary

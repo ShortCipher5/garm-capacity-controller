@@ -25,13 +25,19 @@ type publicWebhookFixture struct {
 	done                        time.Time
 	planID, lineage, controller string
 	reviewer                    ed25519.PrivateKey
+	rootKey, leafKey            ed25519.PrivateKey
 }
 
 func publicWebhookTestFixture(t *testing.T, controller, lineage, plan string, reviewer ed25519.PrivateKey, now time.Time) publicWebhookFixture {
 	t.Helper()
+	return publicWebhookTestFixtureAt(t, controller, lineage, plan, reviewer, now, now.Add(10*24*time.Hour))
+}
+
+func publicWebhookTestFixtureAt(t *testing.T, controller, lineage, plan string, reviewer ed25519.PrivateKey, now, leafExpires time.Time) publicWebhookFixture {
+	t.Helper()
 	digest := func(s string) string { return evidenceDigest([]byte(s)) }
 	var certs []*x509.Certificate
-	var key ed25519.PrivateKey
+	var key, rootKey ed25519.PrivateKey
 	// Exact four presented certs + separate self-signed root. This synthetic
 	// hierarchy mirrors the chain shape, not the site's actual certificates.
 	for i := 0; i < 5; i++ {
@@ -40,10 +46,14 @@ func publicWebhookTestFixture(t *testing.T, controller, lineage, plan string, re
 			Subject: pkix.Name{CommonName: "fixture only"}, NotBefore: now.Add(-72 * time.Hour), NotAfter: now.Add(10 * 24 * time.Hour),
 			IsCA: i < 4, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature}
 		parent, signing := template, k
+		if i == 0 {
+			rootKey = k
+		}
 		if i > 0 {
 			parent, signing = certs[len(certs)-1], key
 		}
 		if i == 4 {
+			template.NotAfter = leafExpires
 			template.Subject = pkix.Name{}
 			template.KeyUsage = x509.KeyUsageDigitalSignature
 			template.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
@@ -76,7 +86,7 @@ func publicWebhookTestFixture(t *testing.T, controller, lineage, plan string, re
 		CABundleSHA256: evidenceDigest(root), RouteLeafSHA256: map[string]string{"metadata": digest("metadata"), "callback": digest("callback"), "webhook": e.LeafSHA256},
 		ReachabilityEvidenceSHA256:    map[string]string{"metadata": digest("metadata evidence"), "callback": digest("callback evidence")},
 		FreshEmptyStockEvidenceSHA256: digest("empty fixture"), IssuedAt: now.Add(-time.Minute), ExpiresAt: now.Add(time.Hour)}
-	f := publicWebhookFixture{review: r, observed: e, done: now.Add(-time.Second), planID: plan, lineage: lineage, controller: controller, reviewer: reviewer,
+	f := publicWebhookFixture{review: r, observed: e, done: now.Add(-time.Second), planID: plan, lineage: lineage, controller: controller, reviewer: reviewer, rootKey: rootKey, leafKey: key,
 		chain: PostTerminalPublicWebhookChain{OriginalBundle: bundle, Root: root, OriginalRouteCABundle: root,
 			SourceHost: "physical-fixture", SourceCertificatePath: "/fixture/public-webhook.pem", SystemTrustRootPath: "/usr/share/ca-certificates/fixture-test-only.crt",
 			PreviousConfigSHA256: digest("old"), InstalledConfigSHA256: digest("next")}}
@@ -123,7 +133,7 @@ func (f publicWebhookFixture) write(t *testing.T, dir string) (PublicWebhookChai
 		OriginalRouteCertificate: write("public-original-cert.pem", f.chain.OriginalBundle),
 		SourceHost:               f.chain.SourceHost, SourceCertificatePath: f.chain.SourceCertificatePath, SystemTrustRootPath: f.chain.SystemTrustRootPath,
 	}
-	cert := RenewalCertificate{Role: PublicWebhookRenewalRole, Previous: write("public-prev.pem", f.chain.OriginalBundle), Installed: write("public-next.pem", f.chain.OriginalBundle),
+	cert := RenewalCertificate{Role: PublicWebhookRenewalRole, Previous: write("public-prev.pem", f.chain.OriginalBundle), Installed: write("public-next.pem", f.chain.CurrentBundle()),
 		PreviousCA: write("public-root-prev.pem", f.chain.Root), InstalledCA: write("public-root-next.pem", f.chain.Root)}
 	return in, cert
 }
@@ -251,5 +261,172 @@ func TestPostTerminalPublicWebhookChainBoundToHistoricalRelease(t *testing.T) {
 	// Time limit independent of the invalid substitution above.
 	if _, ok := p.PostTerminalPublicWebhookChain.pin(p, now); ok {
 		t.Fatal("expired horizon accepted")
+	}
+}
+
+// Renewal fixtures never use the site's real CA, keys, host or endpoint.
+func successorPublicFixture(t *testing.T, f publicWebhookFixture, now, expiry time.Time, changeKey, changeSAN, wrongRoot bool) []byte {
+	t.Helper()
+	old, ok := publicCerts(f.chain.OriginalBundle, 8)
+	roots, rootOK := publicCerts(f.chain.Root, 1)
+	if !ok || !rootOK {
+		t.Fatal("invalid synthetic history")
+	}
+	root, signer := roots[0], f.rootKey
+	if wrongRoot {
+		pub, key, _ := ed25519.GenerateKey(rand.Reader)
+		template := &x509.Certificate{SerialNumber: big.NewInt(20), Subject: pkix.Name{CommonName: "unrelated root fixture"}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(10 * 24 * time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+		der, e := x509.CreateCertificate(rand.Reader, template, template, pub, key)
+		if e != nil {
+			t.Fatal(e)
+		}
+		root, e = x509.ParseCertificate(der)
+		if e != nil {
+			t.Fatal(e)
+		}
+		signer = key
+	}
+	// A legitimate successor may rotate intermediates beneath the exact
+	// previously reviewed root, while keeping the same leaf key and SAN.
+	pub, key, _ := ed25519.GenerateKey(rand.Reader)
+	template := &x509.Certificate{SerialNumber: big.NewInt(21), Subject: pkix.Name{CommonName: "rotated intermediate fixture"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(5 * 24 * time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	der, e := x509.CreateCertificate(rand.Reader, template, root, pub, signer)
+	if e != nil {
+		t.Fatal(e)
+	}
+	issuer, e := x509.ParseCertificate(der)
+	if e != nil {
+		t.Fatal(e)
+	}
+	leafPub := f.leafKey.Public().(ed25519.PublicKey)
+	if changeKey {
+		leafPub, _, _ = ed25519.GenerateKey(rand.Reader)
+	}
+	leafT := &x509.Certificate{SerialNumber: big.NewInt(22), Subject: old[0].Subject, NotBefore: now.Add(-time.Minute), NotAfter: expiry,
+		IPAddresses: old[0].IPAddresses, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	if changeSAN {
+		leafT.IPAddresses = []net.IP{net.ParseIP("203.0.113.8"), net.ParseIP("203.0.113.9")}
+	}
+	leafDER, e := x509.CreateCertificate(rand.Reader, leafT, issuer, leafPub, key)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issuer.Raw})...)
+}
+
+func TestPostTerminalPublicWebhookSuccessorHistoricalExpiryAndReview(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	historic := now.Add(-48 * time.Hour)
+	floor := now.Add(36 * time.Hour)
+	digest := func(v string) string { return evidenceDigest([]byte(v)) }
+	pub, reviewer, _ := ed25519.GenerateKey(rand.Reader)
+	// Both expired and nearly expired historical leaves must support a
+	// separately reviewed valid successor. Exact original proof is retained.
+	for _, historicExpiry := range []time.Time{now.Add(-time.Hour), now.Add(time.Hour)} {
+		t.Run(historicExpiry.Format(time.RFC3339), func(t *testing.T) {
+			f := publicWebhookTestFixtureAt(t, "22222222-2222-4222-8222-222222222222", digest("lineage"), digest("plan"), reviewer, historic, historicExpiry)
+			lock := GatewaySuccessorExclusion{GatewaySuccessorExclusionRequest: GatewaySuccessorExclusionRequest{
+				OperationID: digest("lock operation"), PlanSHA256: f.planID, LineageID: f.lineage, ControllerID: f.controller, AuthorityID: digest("old authority"),
+				QualificationID: digest("qualification"), ActivationSHA256: digest("activation"), PauseOperationSHA256: digest("pause"), ReviewKeySHA256: GatewaySuccessorReviewKeySHA256(pub), Generation: 1, PauseOperationSequence: 2, HeldUntil: historic.Add(-time.Second)},
+				LockID: digest("lock"), ReviewPublicKey: hex.EncodeToString(pub), AcquiredAt: historic.Add(-time.Minute), AuditSequence: 3}
+			release := f.release(lock, historic)
+			p := DIRRenewalPlan{PostTerminal: &ProspectivePilotProof{GatewaySuccessorExclusion: &lock, GatewaySuccessorExclusionRelease: &release, LineageID: f.lineage, ControllerID: f.controller},
+				PostTerminalValidThrough: &floor, PostTerminalPublicWebhookChain: &f.chain, PostTerminalTrustPins: []PostTerminalTrustPin{{PublicCertificate: f.chain.SourceCertificatePath, PreviousConfigSHA256: f.chain.PreviousConfigSHA256, InstalledConfigSHA256: f.chain.InstalledConfigSHA256}}}
+			if _, ok := f.chain.pin(p, now); ok {
+				t.Fatal("short retained history accepted")
+			}
+			f.chain.Successor = &PublicWebhookSuccessorChain{Bundle: successorPublicFixture(t, f, now, now.Add(4*24*time.Hour), false, false, false), ValidThrough: floor}
+			pin, ok := f.chain.pin(p, now)
+			if !ok || pin.Previous == pin.Installed || pin.Previous != f.review.RouteLeafSHA256["webhook"] || pin.PreviousCA != pin.InstalledCA {
+				t.Fatal("same-key successor rejected")
+			}
+			p.Pins = []RenewalPin{pin}
+			if p.validPublicWebhookChain(now) {
+				t.Fatal("missing separate review accepted")
+			}
+			p.PostTerminalHeldGateway = &PostTerminalHeldGatewayReview{PublicWebhookSuccessorSHA256: f.chain.SuccessorReviewDigest()}
+			if !p.validPublicWebhookChain(now) || !VerifyPublicWebhookSuccessorReview(f.chain, *p.PostTerminal, now) {
+				t.Fatal("valid reviewed successor rejected")
+			}
+			_, _, peers, e := p.PublicWebhookTLSMaterial(now)
+			if e != nil || len(peers) != 2 || evidenceDigest(peers[0]) != pin.Installed {
+				t.Fatal("physical handshake did not switch to exact successor", e)
+			}
+			if !p.PublicWebhookSuccessorListenerMatches("203.0.113.8:443", now) ||
+				p.PublicWebhookSuccessorListenerMatches("203.0.113.8:444", now) ||
+				p.PublicWebhookSuccessorListenerMatches("203.0.113.9:443", now) {
+				t.Fatal("changed literal endpoint accepted under historical route")
+			}
+			origDigest := p.Digest()
+			for name, mut := range map[string]func(*PostTerminalPublicWebhookChain){
+				"wrong leaf key": func(q *PostTerminalPublicWebhookChain) {
+					q.Successor.Bundle = successorPublicFixture(t, f, now, now.Add(4*24*time.Hour), true, false, false)
+				},
+				"expanded SAN": func(q *PostTerminalPublicWebhookChain) {
+					q.Successor.Bundle = successorPublicFixture(t, f, now, now.Add(4*24*time.Hour), false, true, false)
+				},
+				"wrong root": func(q *PostTerminalPublicWebhookChain) {
+					q.Successor.Bundle = successorPublicFixture(t, f, now, now.Add(4*24*time.Hour), false, false, true)
+				},
+				"short successor": func(q *PostTerminalPublicWebhookChain) {
+					q.Successor.Bundle = successorPublicFixture(t, f, now, now.Add(24*time.Hour), false, false, false)
+				},
+				"changed horizon": func(q *PostTerminalPublicWebhookChain) {
+					q.Successor.ValidThrough = q.Successor.ValidThrough.Add(time.Hour)
+				},
+				"replayed historic signature over replacement": func(q *PostTerminalPublicWebhookChain) { q.OriginalBundle = q.Successor.Bundle },
+				"removed intermediate": func(q *PostTerminalPublicWebhookChain) {
+					b, _ := pem.Decode(q.Successor.Bundle)
+					q.Successor.Bundle = pem.EncodeToMemory(b)
+				},
+				"changed exact physical config": func(q *PostTerminalPublicWebhookChain) { q.InstalledConfigSHA256 = digest("other config") },
+			} {
+				t.Run(name, func(t *testing.T) {
+					q := f.chain
+					x := *q.Successor
+					q.Successor = &x
+					mut(&q)
+					bad := p
+					bad.PostTerminalPublicWebhookChain = &q
+					if bad.Digest() == origDigest || bad.validPublicWebhookChain(now) {
+						t.Fatal("changed successor plan or proof reused existing review")
+					}
+					if name != "changed exact physical config" {
+						// A reviewer digest cannot excuse invalid cryptographic material.
+						r := *p.PostTerminalHeldGateway
+						r.PublicWebhookSuccessorSHA256 = q.SuccessorReviewDigest()
+						bad.PostTerminalHeldGateway = &r
+						if bad.validPublicWebhookChain(now) {
+							t.Fatal("invalid successor accepted with recomputed digest")
+						}
+					}
+				})
+			}
+			input, cert := f.write(t, t.TempDir())
+			oldCfg, nextCfg := filepath.Join(t.TempDir(), "old"), filepath.Join(t.TempDir(), "next")
+			oldRaw, _ := json.Marshal(map[string]any{"PublicCertificate": f.chain.SourceCertificatePath, "Pending": true})
+			nextRaw, _ := json.Marshal(map[string]any{"PublicCertificate": f.chain.SourceCertificatePath, "Pending": true, "ExpiresAt": floor})
+			if e := os.WriteFile(oldCfg, oldRaw, 0600); e != nil {
+				t.Fatal(e)
+			}
+			if e := os.WriteFile(nextCfg, nextRaw, 0600); e != nil {
+				t.Fatal(e)
+			}
+			req := DIRRenewalRequest{PostTerminal: p.PostTerminal, PostTerminalValidThrough: &floor, PostTerminalPublicWebhook: &input,
+				PostTerminalTrustAnchors: []PostTerminalTrustAnchor{{PreviousConfig: oldCfg, InstalledConfig: nextCfg}}, Certificates: []RenewalCertificate{cert}}
+			packet, e := ReadPublicWebhookSuccessorReview(req, now)
+			if e != nil || packet == nil || packet.SuccessorReviewDigest() == "" {
+				t.Fatal("stage-only exact packet preparation refused", e)
+			}
+			if _, _, e := inspectPublicWebhook(req, p, cert, now); e == nil {
+				t.Fatal("staged config change silently substituted")
+			}
+			p.PostTerminalHeldGateway.PublicWebhookSuccessorSHA256 = packet.SuccessorReviewDigest()
+			got, _, e := inspectPublicWebhook(req, p, cert, now)
+			if e != nil || got != pin {
+				t.Fatal("exact reviewed staged material refused", e)
+			}
+		})
 	}
 }

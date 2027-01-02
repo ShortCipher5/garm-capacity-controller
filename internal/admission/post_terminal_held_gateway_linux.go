@@ -30,14 +30,17 @@ type PostTerminalHeldGatewayReview struct {
 	SealedLeafSource         HeldGatewayPublicFile `json:"sealed_leaf_source"`
 	SealedIssuerSource       HeldGatewayPublicFile `json:"sealed_issuer_source"`
 	SuccessorConfigSHA256    string                `json:"successor_config_sha256"`
-	RoleSourcesSHA256        string                `json:"role_sources_sha256"`
-	Host                     string                `json:"host"`
-	BootID                   string                `json:"boot_id"`
-	ConfigDirectory          string                `json:"config_directory"`
-	ConfigDirectoryDevice    uint64                `json:"config_directory_device"`
-	ConfigDirectoryInode     uint64                `json:"config_directory_inode"`
-	ConfigDirectoryUID       uint32                `json:"config_directory_uid"`
-	ConfigDirectoryGID       uint32                `json:"config_directory_gid"`
+	// Optional only for the existing retained-public-chain path. A renewed
+	// public leaf requires a fresh independently reviewed exact chain packet.
+	PublicWebhookSuccessorSHA256 string `json:"public_webhook_successor_sha256,omitempty"`
+	RoleSourcesSHA256            string `json:"role_sources_sha256"`
+	Host                         string `json:"host"`
+	BootID                       string `json:"boot_id"`
+	ConfigDirectory              string `json:"config_directory"`
+	ConfigDirectoryDevice        uint64 `json:"config_directory_device"`
+	ConfigDirectoryInode         uint64 `json:"config_directory_inode"`
+	ConfigDirectoryUID           uint32 `json:"config_directory_uid"`
+	ConfigDirectoryGID           uint32 `json:"config_directory_gid"`
 	// Hashes of actual, independently acquired inventories (not caller claims
 	// about a prospective packet). The authority must inspect these inventories
 	// and classify all entries before signing the empty native-gateway sets.
@@ -170,6 +173,9 @@ func (r PostTerminalHeldGatewayReview) validBinding(prior ProspectivePilotProof,
 			return false
 		}
 		seen[h] = true
+	}
+	if r.PublicWebhookSuccessorSHA256 != "" && (!nonZeroDigest(r.PublicWebhookSuccessorSHA256) || seen[r.PublicWebhookSuccessorSHA256]) {
+		return false
 	}
 	observed := time.Unix(r.ObservedUnix, 0)
 	if !observed.After(prior.GatewaySuccessorExclusionRelease.ReleasedAt) || observed.Before(prior.ObservedAt) ||

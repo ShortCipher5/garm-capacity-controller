@@ -21,6 +21,11 @@ import (
 
 func metadataCallbackFixture(t *testing.T) (renewalConfig, admission.DIRRenewalPlan, []byte, []byte) {
 	t.Helper()
+	return metadataCallbackFixtureWithRenewal(t, false)
+}
+
+func metadataCallbackFixtureWithRenewal(t *testing.T, renew bool) (renewalConfig, admission.DIRRenewalPlan, []byte, []byte) {
+	t.Helper()
 	dir := t.TempDir()
 	write := func(name string, raw []byte) string {
 		t.Helper()
@@ -43,18 +48,31 @@ func metadataCallbackFixture(t *testing.T) (renewalConfig, admission.DIRRenewalP
 	}
 	lp, _, _ := ed25519.GenerateKey(rand.Reader)
 	lt := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "fixture edge"}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(48 * time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
-	leafDER, e := x509.CreateCertificate(rand.Reader, lt, ca, lp, priv)
-	if e != nil {
-		t.Fatal(e)
+	if renew {
+		lt.NotAfter = now.Add(time.Hour) // still valid, insufficient >24h floor
 	}
-	leaf, e := x509.ParseCertificate(leafDER)
+	leafDER, e := x509.CreateCertificate(rand.Reader, lt, ca, lp, priv)
 	if e != nil {
 		t.Fatal(e)
 	}
 	leafPath := write("leaf.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}))
 	caPath := write("ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}))
 	physicalDir := "/root/garm-fresh27-edge-runtime-b75c7933/"
-	pin := admission.RenewalPin{Role: metadataCallbackRenewalRole, Previous: bytesDigest(leafDER), Installed: bytesDigest(leafDER), PreviousCA: bytesDigest(caDER), InstalledCA: bytesDigest(caDER), LeafKey: bytesDigest(leaf.RawSubjectPublicKeyInfo)}
+	installedPath := leafPath
+	if renew {
+		lt.SerialNumber = big.NewInt(3)
+		lt.NotBefore = now.Add(-time.Minute)
+		lt.NotAfter = now.Add(60 * time.Hour)
+		newDER, e := x509.CreateCertificate(rand.Reader, lt, ca, lp, priv)
+		if e != nil {
+			t.Fatal(e)
+		}
+		installedPath = write("renewed.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: newDER}))
+	}
+	pin, err := admission.InspectMetadataCallbackRenewal(admission.RenewalCertificate{Role: metadataCallbackRenewalRole, Previous: leafPath, PreviousCA: caPath, Installed: installedPath, InstalledCA: caPath}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
 	a := admission.PostTerminalTrustPin{Role: "upstream-stock-ingress", Endpoint: "https://172.31.250.3:18443", PreviousConfigCertificatePath: physicalDir + "old-stock.crt", InstalledConfigCertificatePath: physicalDir + "new-stock.crt", Previous: bytesDigest([]byte("old")), Installed: bytesDigest([]byte("new")), PreviousIngressExpiresAt: now.Add(-time.Hour), IngressExpiresAt: now.Add(time.Hour), PublicCertificate: physicalDir + "public-edge.crt"}
 	doc := map[string]any{"Controller": "fixture", "Upstream": a.Endpoint, "StockCertificate": a.PreviousConfigCertificatePath, "StockFingerprint": a.Previous, "ExpiresAt": a.PreviousIngressExpiresAt.Format(time.RFC3339), "PrivateCertificate": physicalDir + "private-edge.crt", "PrivateCA": physicalDir + "private-edge-ca.crt", "PublicCertificate": a.PublicCertificate}
 	old, _ := json.Marshal(doc)
@@ -66,7 +84,7 @@ func metadataCallbackFixture(t *testing.T) (renewalConfig, admission.DIRRenewalP
 	pair := roleFiles{Previous: write("old.json", old), Installed: write("next.json", next)}
 	c := renewalConfig{PostTerminal: &admission.ProspectivePilotProof{}, PostTerminalHeldGateway: &heldGatewayConfig{}, PostTerminalPublicWebhook: &admission.PublicWebhookChainInput{SourceHost: "physical", SourceCertificatePath: a.PublicCertificate}, PostTerminalTrustAnchors: []admission.PostTerminalTrustAnchor{{Role: a.Role, PreviousConfig: pair.Previous, InstalledConfig: pair.Installed}},
 		Files:        map[string]roleFiles{physicalIngressAlias: pair, admission.PublicWebhookRenewalRole: pair},
-		Certificates: []admission.RenewalCertificate{{Role: metadataCallbackRenewalRole, Previous: leafPath, PreviousCA: caPath, Installed: leafPath, InstalledCA: caPath}},
+		Certificates: []admission.RenewalCertificate{{Role: metadataCallbackRenewalRole, Previous: leafPath, PreviousCA: caPath, Installed: installedPath, InstalledCA: caPath}},
 		PostTerminalRoleSources: []admission.PostTerminalRoleSource{
 			{Role: metadataCallbackRenewalRole, Kind: "leaf", Source: "physical", SnapshotAlias: physicalIngressAlias, ConfigField: "/PrivateCertificate", CertificatePath: physicalDir + "private-edge.crt", ConfigSHA256: a.PreviousConfigSHA256, PreviousDER: pin.Previous},
 			{Role: metadataCallbackRenewalRole, Kind: "issuer", Source: "physical", SnapshotAlias: physicalIngressAlias, ConfigField: "/PrivateCA", CertificatePath: physicalDir + "private-edge-ca.crt", ConfigSHA256: a.PreviousConfigSHA256, PreviousDER: pin.PreviousCA},
@@ -164,5 +182,48 @@ func TestPostTerminalRetainedMetadataCallbackSource(t *testing.T) {
 	changed.InstallationSHA = renewalHash(map[string][2]string{physicalIngressAlias: {bytesDigest(old), bytesDigest(altered)}, admission.PublicWebhookRenewalRole: {bytesDigest(old), bytesDigest(altered)}})
 	if !q.checkOmittedMetadataCallbackRole(old, altered, changed) || q.checkFiles(changed, nil) == nil {
 		t.Fatal("typed trust recipe failed to independently reject changed controller")
+	}
+}
+
+func TestPostTerminalMetadataCallbackSameIssuerRenewalBeforeExpiry(t *testing.T) {
+	c, p, old, next := metadataCallbackFixtureWithRenewal(t, true)
+	pin := p.Pins[0]
+	if pin.Previous == pin.Installed || pin.PreviousCA != pin.InstalledCA || !c.hasRenewalRoleFiles(metadataCallbackRenewalRole) ||
+		!c.checkOmittedMetadataCallbackRole(old, next, p) || c.checkFiles(p, nil) != nil {
+		t.Fatal("legitimate still-valid same-key private callback renewal refused")
+	}
+	if evidence, e := p.MetadataCallbackSuccessor(); e != nil || evidence == nil || evidence.Pin != pin {
+		t.Fatal("changed private callback missing exact physical source binding", e)
+	}
+	// A signed pin cannot stand in for altered public copies or different
+	// path, issuer, leaf identity, or shared ingress recipe.
+	for name, change := range map[string]func(*renewalConfig, *admission.DIRRenewalPlan){
+		"staged old leaf": func(q *renewalConfig, _ *admission.DIRRenewalPlan) {
+			q.Certificates[0].Installed = q.Certificates[0].Previous
+		},
+		"wrong issuer": func(q *renewalConfig, _ *admission.DIRRenewalPlan) {
+			q.Certificates[0].InstalledCA = q.Certificates[0].Installed
+		},
+		"wrong signed leaf": func(_ *renewalConfig, q *admission.DIRRenewalPlan) {
+			q.Pins[0].Installed = bytesDigest([]byte("other"))
+		},
+		"wrong signed issuer": func(_ *renewalConfig, q *admission.DIRRenewalPlan) {
+			q.Pins[0].InstalledCA = bytesDigest([]byte("other"))
+		},
+		"wrong physical role": func(_ *renewalConfig, q *admission.DIRRenewalPlan) {
+			q.PostTerminalRoleSources[0].ConfigField = "/PublicCertificate"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			q := c
+			q.Certificates = append([]admission.RenewalCertificate{}, c.Certificates...)
+			bad := p
+			bad.Pins = append([]admission.RenewalPin{}, p.Pins...)
+			bad.PostTerminalRoleSources = append([]admission.PostTerminalRoleSource{}, p.PostTerminalRoleSources...)
+			change(&q, &bad)
+			if q.checkOmittedMetadataCallbackRole(old, next, bad) {
+				t.Fatal("changed callback receipt/source accepted")
+			}
+		})
 	}
 }

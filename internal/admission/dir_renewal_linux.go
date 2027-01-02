@@ -408,6 +408,9 @@ func (s *SQLiteStore) renewalPlan(tx *sql.Tx, req DIRRenewalRequest) (DIRRenewal
 			continue
 		}
 		pin, err := cert.inspect(now, server)
+		if p.PostTerminal != nil && cert.Role == MetadataCallbackRenewalRole {
+			pin, err = InspectMetadataCallbackRenewal(cert, now)
+		}
 		if err != nil {
 			return p, ErrRenewal
 		}
@@ -440,6 +443,11 @@ func (s *SQLiteStore) renewalPlan(tx *sql.Tx, req DIRRenewalRequest) (DIRRenewal
 	}
 	if err := bindGitHubTransport(req, &p, now); err != nil {
 		return p, err
+	}
+	if p.PostTerminal != nil {
+		if _, e := p.MetadataCallbackSuccessor(); e != nil {
+			return p, e
+		}
 	}
 	if p.PostTerminal != nil && (!p.validPostTerminalRoleRoster() || !p.validHeldGateway(now) || !p.validPublicWebhookChain(now) || (req.PostTerminalPublicWebhook != nil) != (p.PostTerminalPublicWebhookChain != nil)) {
 		return p, ErrRenewal

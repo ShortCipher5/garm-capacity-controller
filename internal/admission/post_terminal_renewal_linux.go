@@ -148,7 +148,8 @@ func (p DIRRenewalPlan) validPostTerminalRoleRoster() bool {
 		return false
 	}
 	for _, pin := range p.Pins {
-		if p.PostTerminalRoleRoster[pin.Role] != pin.Previous || !nonZeroDigest(pin.Previous) {
+		if p.PostTerminalRoleRoster[pin.Role] != pin.Previous || !nonZeroDigest(pin.Previous) ||
+			pin.Role == MetadataCallbackRenewalRole && (pin.PreviousCA != pin.InstalledCA || pin.PreviousCAKey != pin.InstalledCAKey) {
 			return false
 		}
 	}
@@ -288,6 +289,9 @@ func (p DIRRenewalPlan) validPostTerminalPlanAt(at time.Time) bool {
 		p.Original.Spec.QualificationID != old.QualificationID || p.Original.Spec.GatewayClientLeaf != old.GatewayClientLeafSHA256 ||
 		p.Original.Spec.AllocatorClientLeaf != old.AllocatorClientLeafSHA256 ||
 		!at.After(old.GatewaySuccessorExclusionRelease.ReleasedAt) {
+		return false
+	}
+	if _, e := p.MetadataCallbackSuccessor(); e != nil {
 		return false
 	}
 	_, oldHash, e := canonicalTier1ActivationPayload(p.Original.Spec)

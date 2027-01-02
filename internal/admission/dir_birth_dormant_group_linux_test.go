@@ -513,8 +513,13 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 	rel2.Outcome = "completed"
 	rel2.IssuedAt = now
 	var publicFixture *publicWebhookFixture
-	if pk != nil && os.Getenv("GARM_TEST_PUBLIC_WEBHOOK_CHAIN") == "1" {
+	if pk == nil || os.Getenv("GARM_TEST_PUBLIC_WEBHOOK_CHAIN") == "1" || os.Getenv("GARM_TEST_PUBLIC_WEBHOOK_SUCCESSOR") == "1" {
 		f := publicWebhookTestFixture(t, lock2.ControllerID, lock2.LineageID, lock2.PlanSHA256, private, now)
+		if pk == nil || os.Getenv("GARM_TEST_PUBLIC_WEBHOOK_SUCCESSOR") == "1" {
+			// Lifecycle fixture with original current-at-observation leaf but
+			// insufficient retained horizon, and later same-key successor.
+			f = publicWebhookTestFixtureAt(t, lock2.ControllerID, lock2.LineageID, lock2.PlanSHA256, private, now, now.Add(time.Hour))
+		}
 		publicFixture = &f
 		rel2.ReceiptSHA256 = evidenceDigest(f.chain.OriginalSuccessorReceipt)
 	}
@@ -690,6 +695,64 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 	// synthetic prior history and original signer roles.
 	testPostTerminalOfflineApproval(t, held, signHeld(held), fencePrivate, private)
 	testPostTerminalContinuation(t, held, signHeld(held), fencePrivate, private)
+	t.Run("public webhook successor native signatures and continuation", func(t *testing.T) {
+		if publicFixture == nil {
+			t.Fatal("missing original public review fixture")
+		}
+		chain := publicFixture.chain
+		chain.PreviousConfigSHA256 = held.PostTerminalTrustPins[0].PreviousConfigSHA256
+		chain.InstalledConfigSHA256 = held.PostTerminalTrustPins[0].InstalledConfigSHA256
+		chain.Successor = &PublicWebhookSuccessorChain{Bundle: successorPublicFixture(t, *publicFixture, now, now.Add(4*24*time.Hour), false, false, false), ValidThrough: floor}
+		successor := held
+		successor.PostTerminalPublicWebhookChain = &chain
+		successor.PostTerminalTrustPins = slices.Clone(held.PostTerminalTrustPins)
+		successor.PostTerminalTrustPins[0].PublicCertificate = chain.SourceCertificatePath
+		pubPin, ok := chain.pin(successor, time.Unix(w.Observed, 0))
+		if !ok {
+			t.Fatal("successor fixture refused")
+		}
+		successor.Pins = append(slices.Clone(held.Pins), pubPin)
+		slices.SortFunc(successor.Pins, func(a, b RenewalPin) int { return strings.Compare(a.Role, b.Role) })
+		successor.PostTerminalRoleRoster = make(map[string]string, len(held.PostTerminalRoleRoster)+1)
+		for k, v := range held.PostTerminalRoleRoster {
+			successor.PostTerminalRoleRoster[k] = v
+		}
+		successor.PostTerminalRoleRoster[pubPin.Role] = pubPin.Previous
+		successor.PostTerminalRoleSources = append(slices.Clone(held.PostTerminalRoleSources), PostTerminalRoleSource{Role: pubPin.Role, Kind: "leaf", Source: chain.SourceHost, SnapshotAlias: "external-trust/upstream-stock-ingress", ConfigField: "/PublicCertificate", ConfigSHA256: chain.PreviousConfigSHA256, CertificatePath: chain.SourceCertificatePath, PreviousDER: pubPin.Previous})
+		slices.SortFunc(successor.PostTerminalRoleSources, func(a, b PostTerminalRoleSource) int { return strings.Compare(a.key(), b.key()) })
+		review := *held.PostTerminalHeldGateway
+		review.RoleSourcesSHA256 = PostTerminalRoleSourcesDigest(successor.PostTerminalRoleSources)
+		review.PublicWebhookSuccessorSHA256 = chain.SuccessorReviewDigest()
+		review.Signature = hex.EncodeToString(ed25519.Sign(private, PostTerminalHeldGatewaySigningBytes(review)))
+		successor.PostTerminalHeldGateway = &review
+		var err error
+		successor.Next, err = successor.successor()
+		if err != nil || !signHeld(successor).ValidPostTerminalTransition() {
+			t.Fatal("same-key successor native signed receipt refused", err)
+		}
+		// The full original owner/reviewer/floor, and same-plan continuation,
+		// paths must bind the successor bytes without a new unsigned exception.
+		testPostTerminalOfflineApproval(t, successor, signHeld(successor), fencePrivate, private)
+		testPostTerminalContinuation(t, successor, signHeld(successor), fencePrivate, private)
+		oldPermit, err := NewPostTerminalOfflineApproval(held, fencePrivate, time.Unix(review.ObservedUnix+60, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyWitness := signHeld(successor).Witness
+		legacyWitness.PostTerminalOfflineApproval = &oldPermit
+		if legacyWitness.ValidPostTerminalOfflineWitnessForReview(successor, time.Unix(review.ObservedUnix+61, 0)) {
+			t.Fatal("old exact-plan permit authorized new public chain")
+		}
+		tampered := successor
+		modified := chain
+		candidate := *chain.Successor
+		modified.Successor = &candidate
+		candidate.Bundle = successorPublicFixture(t, *publicFixture, now, now.Add(4*24*time.Hour), false, false, false)
+		tampered.PostTerminalPublicWebhookChain = &modified
+		if signHeld(tampered).ValidPostTerminalTransition() {
+			t.Fatal("different successor chain accepted after old review")
+		}
+	})
 	changed := review
 	changed.HeldPlanSHA256 = pin("forged held recipe")
 	alteredHeld := held

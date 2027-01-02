@@ -219,6 +219,12 @@ func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, pat
 		req.PostTerminalRoleSources = append(req.PostTerminalRoleSources, PostTerminalRoleSource{Role: name, Kind: "leaf", Source: "fixture", SnapshotAlias: "fixture", ConfigField: "/certificate", ConfigSHA256: evidenceDigest([]byte("config")), CertificatePath: r.cert.Previous, PreviousDER: r.old}, PostTerminalRoleSource{Role: name, Kind: "issuer", Source: "fixture", SnapshotAlias: "fixture", ConfigField: "/ca", ConfigSHA256: evidenceDigest([]byte("config")), CertificatePath: r.cert.PreviousCA, PreviousDER: evidenceDigest(p.ca.Raw)})
 	}
 	if public != nil {
+		if os.Getenv("GARM_TEST_PUBLIC_WEBHOOK_SUCCESSOR") == "1" {
+			if os.Getenv("GARM_TEST_RENEWAL_CONTINUATION") != "1" {
+				t.Fatal("successor requires independently signed held fixture")
+			}
+			public.chain.Successor = &PublicWebhookSuccessorChain{Bundle: successorPublicFixture(t, *public, time.Now().UTC(), floor.Add(24*time.Hour), false, false, false), ValidThrough: floor}
+		}
 		input, cert := public.write(t, p.dir)
 		oldConfig, err := os.ReadFile(p.trust.PreviousConfig)
 		if err != nil {
@@ -254,6 +260,14 @@ func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, pat
 	continuation := os.Getenv("GARM_TEST_RENEWAL_CONTINUATION") == "1"
 	if continuation {
 		req.PostTerminalHeldGateway = p.continuationFixtureHeld(&req, prior, lanes[0].scope, reviewer)
+		if public != nil && public.chain.Successor != nil {
+			packet, e := ReadPublicWebhookSuccessorReview(req, time.Now().UTC())
+			if e != nil {
+				t.Fatal("stage-only public renewal fixture", e)
+			}
+			req.PostTerminalHeldGateway.PublicWebhookSuccessorSHA256 = packet.SuccessorReviewDigest()
+			req.PostTerminalHeldGateway.Signature = hex.EncodeToString(ed25519.Sign(reviewer, PostTerminalHeldGatewaySigningBytes(*req.PostTerminalHeldGateway)))
+		}
 	}
 	plan, e := writer.PlanPostTerminalRenewal(ctx, req)
 	if e != nil {

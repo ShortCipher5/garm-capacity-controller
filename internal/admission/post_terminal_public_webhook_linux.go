@@ -31,7 +31,7 @@ const PublicWebhookRenewalRole = "external-server/managed-route-webhook"
 
 // All inputs are independently measured, owner-only copies of public
 // evidence. The original reviewer must check actual physical system trust,
-// the actual configuration and the exact unchanged bundle before signing.
+// the actual configuration and exact retained or staged successor bundle before signing.
 type PublicWebhookChainInput struct {
 	OriginalSuccessorReceipt string `json:"original_successor_receipt"`
 	OriginalRouteReview      string `json:"original_route_review"`
@@ -46,21 +46,30 @@ type PublicWebhookChainInput struct {
 
 // Carry the actual public bytes, not just asserted certificate digests. The
 // two native offline signers can verify without consulting the operator's
-// filesystem or ambient CA store. No online fetch, new trust, or issuer
-// transition is authorized by this evidence.
+// filesystem or ambient CA store. No online fetch or new root is authorized.
+// An optional successor carries a separately reviewed same-key chain.
 type PostTerminalPublicWebhookChain struct {
-	OriginalSuccessorReceipt []byte `json:"original_successor_receipt"`
-	OriginalRouteReview      []byte `json:"original_route_review"`
-	OriginalRouteSignature   []byte `json:"original_route_signature"`
-	OriginalWebhookEvidence  []byte `json:"original_webhook_evidence"`
-	OriginalRouteCABundle    []byte `json:"original_route_ca_bundle"`
-	OriginalBundle           []byte `json:"original_bundle"`
-	Root                     []byte `json:"root"`
-	SourceHost               string `json:"source_host"`
-	SourceCertificatePath    string `json:"source_certificate_path"`
-	SystemTrustRootPath      string `json:"system_trust_root_path"`
-	PreviousConfigSHA256     string `json:"previous_config_sha256"`
-	InstalledConfigSHA256    string `json:"installed_config_sha256"`
+	OriginalSuccessorReceipt []byte                       `json:"original_successor_receipt"`
+	OriginalRouteReview      []byte                       `json:"original_route_review"`
+	OriginalRouteSignature   []byte                       `json:"original_route_signature"`
+	OriginalWebhookEvidence  []byte                       `json:"original_webhook_evidence"`
+	OriginalRouteCABundle    []byte                       `json:"original_route_ca_bundle"`
+	OriginalBundle           []byte                       `json:"original_bundle"`
+	Root                     []byte                       `json:"root"`
+	SourceHost               string                       `json:"source_host"`
+	SourceCertificatePath    string                       `json:"source_certificate_path"`
+	SystemTrustRootPath      string                       `json:"system_trust_root_path"`
+	PreviousConfigSHA256     string                       `json:"previous_config_sha256"`
+	InstalledConfigSHA256    string                       `json:"installed_config_sha256"`
+	Successor                *PublicWebhookSuccessorChain `json:"successor,omitempty"`
+}
+
+// PublicWebhookSuccessorChain is a candidate replacement, not a grant to
+// install or start a listener. Its exact bytes and horizon are signed in the
+// independent held review and again in the full native plan.
+type PublicWebhookSuccessorChain struct {
+	Bundle       []byte    `json:"bundle"`
+	ValidThrough time.Time `json:"valid_through"`
 }
 
 type publicRouteGeneration struct {
@@ -252,42 +261,37 @@ func (r PostTerminalPublicWebhookChain) historicalReview(p DIRRenewalPlan, now t
 	return review, true
 }
 
-func (r PostTerminalPublicWebhookChain) pin(p DIRRenewalPlan, now time.Time) (RenewalPin, bool) {
-	var pin RenewalPin
-	if p.PostTerminalValidThrough == nil || !p.PostTerminalValidThrough.After(now) ||
-		!bindingName(r.SourceHost) || !measuredPublicPath(r.SourceCertificatePath) ||
-		!measuredPublicPath(r.SystemTrustRootPath) ||
-		(!strings.HasPrefix(r.SystemTrustRootPath, "/usr/share/ca-certificates/") || !strings.HasSuffix(r.SystemTrustRootPath, ".crt")) ||
-		!nonZeroDigest(r.PreviousConfigSHA256) || !nonZeroDigest(r.InstalledConfigSHA256) {
-		return pin, false
+// CurrentBundle returns the exact ordered public certificate bytes to be
+// compared with the actual configured file and live peer chain. It never
+// returns a TLS key and does not grant any authority by itself.
+func (r PostTerminalPublicWebhookChain) CurrentBundle() []byte {
+	if r.Successor != nil {
+		return bytes.Clone(r.Successor.Bundle)
 	}
-	review, ok := r.historicalReview(p, now)
-	host, routeOK := publicWebhookHostname(review.WebhookURL)
-	if !ok || !routeOK {
-		return pin, false
+	return bytes.Clone(r.OriginalBundle)
+}
+
+// SuccessorReviewDigest binds the complete historic proof, same route,
+// reviewed physical paths, original and successor bytes, root, config
+// digests and explicit lifetime horizon. The held reviewer signs this
+// digest before the native plan, not a caller-asserted leaf fingerprint.
+func (r PostTerminalPublicWebhookChain) SuccessorReviewDigest() string {
+	if r.Successor == nil {
+		return ""
 	}
-	chain, chainOK := publicCerts(r.OriginalBundle, 8)
-	anchors, caOK := publicCerts(r.OriginalRouteCABundle, 64)
-	rootCerts, rootOK := publicCerts(r.Root, 1)
-	if !chainOK || !caOK || !rootOK || len(rootCerts) != 1 || chain[0].IsCA ||
-		evidenceDigest(chain[0].Raw) != review.RouteLeafSHA256["webhook"] {
-		return pin, false
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return ""
 	}
-	root := rootCerts[0]
-	if !root.IsCA || !bytes.Equal(root.RawIssuer, root.RawSubject) || root.CheckSignatureFrom(root) != nil {
-		return pin, false
-	}
-	// The measured system root must match the actual immutable original
-	// reviewer-signed trusted CA bundle. A newly supplied root is not enough.
-	rootApproved := false
-	for _, ca := range anchors {
-		if !ca.IsCA {
-			return pin, false
-		}
-		rootApproved = rootApproved || bytes.Equal(ca.Raw, root.Raw)
-	}
-	if !rootApproved {
-		return pin, false
+	return evidenceDigest(raw)
+}
+
+// exactPublicChain validates the presented ordered chain without alternate
+// paths or ambient trust. Historic and current chains have independent
+// clocks but must both terminate at the originally approved exact root.
+func exactPublicChain(chain []*x509.Certificate, root *x509.Certificate, host string, times ...time.Time) (time.Time, bool) {
+	if len(chain) == 0 || chain[0].IsCA || len(times) == 0 {
+		return time.Time{}, false
 	}
 	intermediates, roots := x509.NewCertPool(), x509.NewCertPool()
 	roots.AddCert(root)
@@ -299,25 +303,26 @@ func (r PostTerminalPublicWebhookChain) pin(p DIRRenewalPlan, now time.Time) (Re
 		}
 		if i > 0 {
 			if !cert.IsCA || cert.Equal(root) {
-				return pin, false
+				return time.Time{}, false
 			}
 			intermediates.AddCert(cert)
 		}
-		if !bytes.Equal(cert.RawIssuer, parent.RawSubject) || cert.CheckSignatureFrom(parent) != nil || now.Before(cert.NotBefore) ||
-			cert.NotAfter.Before(now) || !cert.NotAfter.After(*p.PostTerminalValidThrough) {
-			return pin, false
+		if !bytes.Equal(cert.RawIssuer, parent.RawSubject) || cert.CheckSignatureFrom(parent) != nil {
+			return time.Time{}, false
 		}
 		if cert.NotAfter.Before(validUntil) {
 			validUntil = cert.NotAfter
 		}
+		for _, at := range times {
+			if at.Before(cert.NotBefore) || !at.Before(cert.NotAfter) {
+				return time.Time{}, false
+			}
+		}
 	}
-	if !validUntil.After(*p.PostTerminalValidThrough) || now.Before(root.NotBefore) {
-		return pin, false
-	}
-	// No fallback to ambient roots, optional TLS verification or different
-	// chain. Validate normal server-auth, SAN hostname and full ordered chain
-	// during both the original observation and the retained lifetime horizon.
-	for _, at := range []time.Time{review.IssuedAt, now, *p.PostTerminalValidThrough} {
+	for _, at := range times {
+		if at.Before(root.NotBefore) || !at.Before(validUntil) {
+			return time.Time{}, false
+		}
 		verified, e := chain[0].Verify(x509.VerifyOptions{DNSName: host, Roots: roots, Intermediates: intermediates,
 			KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, CurrentTime: at})
 		exact := false
@@ -332,23 +337,157 @@ func (r PostTerminalPublicWebhookChain) pin(p DIRRenewalPlan, now time.Time) (Re
 			exact = exact || match
 		}
 		if e != nil || !exact {
+			return time.Time{}, false
+		}
+	}
+	return validUntil.UTC(), true
+}
+
+// Preserve the exact SAN extension, including criticality and every identity,
+// rather than merely matching one hostname while silently expanding scope.
+func samePublicWebhookSAN(old, next *x509.Certificate) bool {
+	var previous, installed []byte
+	var previousCritical, installedCritical bool
+	for _, e := range old.Extensions {
+		if e.Id.String() == "2.5.29.17" {
+			previous, previousCritical = e.Value, e.Critical
+		}
+	}
+	for _, e := range next.Extensions {
+		if e.Id.String() == "2.5.29.17" {
+			installed, installedCritical = e.Value, e.Critical
+		}
+	}
+	return len(previous) > 0 && previousCritical == installedCritical && bytes.Equal(previous, installed)
+}
+
+func (r PostTerminalPublicWebhookChain) pin(p DIRRenewalPlan, now time.Time) (RenewalPin, bool) {
+	var pin RenewalPin
+	if p.PostTerminalValidThrough == nil || !p.PostTerminalValidThrough.After(now) ||
+		!bindingName(r.SourceHost) || !measuredPublicPath(r.SourceCertificatePath) ||
+		!measuredPublicPath(r.SystemTrustRootPath) ||
+		(!strings.HasPrefix(r.SystemTrustRootPath, "/usr/share/ca-certificates/") || !strings.HasSuffix(r.SystemTrustRootPath, ".crt")) ||
+		!nonZeroDigest(r.PreviousConfigSHA256) || !nonZeroDigest(r.InstalledConfigSHA256) {
+		return pin, false
+	}
+	review, ok := r.historicalReview(p, now)
+	host, routeOK := publicWebhookHostname(review.WebhookURL)
+	if !ok || !routeOK {
+		return pin, false
+	}
+	old, oldOK := publicCerts(r.OriginalBundle, 8)
+	anchors, caOK := publicCerts(r.OriginalRouteCABundle, 64)
+	rootCerts, rootOK := publicCerts(r.Root, 1)
+	if !oldOK || !caOK || !rootOK || len(rootCerts) != 1 || old[0].IsCA ||
+		evidenceDigest(old[0].Raw) != review.RouteLeafSHA256["webhook"] {
+		return pin, false
+	}
+	root := rootCerts[0]
+	if !root.IsCA || !bytes.Equal(root.RawIssuer, root.RawSubject) || root.CheckSignatureFrom(root) != nil {
+		return pin, false
+	}
+	rootApproved := false
+	for _, ca := range anchors {
+		if !ca.IsCA {
+			return pin, false
+		}
+		rootApproved = rootApproved || bytes.Equal(ca.Raw, root.Raw)
+	}
+	if !rootApproved {
+		return pin, false
+	}
+	// Signature/release verification is historical. In particular, an
+	// expired historical leaf must not be required to validate today, nor
+	// may a newly issued certificate substitute for that historical proof.
+	var observation publicRouteEvidence
+	if !exactPublicRouteEvidence(r.OriginalWebhookEvidence, &observation) {
+		return pin, false
+	}
+	if _, ok = exactPublicChain(old, root, host, observation.ObservedAt, review.IssuedAt); !ok {
+		return pin, false
+	}
+	current := old
+	if r.Successor != nil {
+		current, ok = publicCerts(r.Successor.Bundle, 8)
+		if !ok || !r.Successor.ValidThrough.Equal(*p.PostTerminalValidThrough) ||
+			current[0].Equal(old[0]) || !bytes.Equal(current[0].RawSubjectPublicKeyInfo, old[0].RawSubjectPublicKeyInfo) ||
+			!samePublicWebhookSAN(old[0], current[0]) || !current[0].NotAfter.After(old[0].NotAfter) ||
+			current[0].NotBefore.Before(old[0].NotBefore) {
 			return pin, false
 		}
 	}
-	leaf := evidenceDigest(chain[0].Raw)
+	validUntil, ok := exactPublicChain(current, root, host, now, *p.PostTerminalValidThrough)
+	if !ok {
+		return pin, false
+	}
 	anchor := evidenceDigest(root.Raw)
-	leafKey, anchorKey := renewalKeyDigest(chain[0].PublicKey), renewalKeyDigest(root.PublicKey)
+	leafKey, anchorKey := renewalKeyDigest(old[0].PublicKey), renewalKeyDigest(root.PublicKey)
 	if leafKey == anchorKey || !nonZeroDigest(leafKey) || !nonZeroDigest(anchorKey) {
 		return pin, false
 	}
-	return RenewalPin{Role: PublicWebhookRenewalRole, Previous: leaf, Installed: leaf,
-		PreviousCA: anchor, InstalledCA: anchor, PreviousCAKey: anchorKey, InstalledCAKey: anchorKey, LeafKey: leafKey, ValidUntil: validUntil.UTC()}, true
+	return RenewalPin{Role: PublicWebhookRenewalRole, Previous: evidenceDigest(old[0].Raw), Installed: evidenceDigest(current[0].Raw),
+		PreviousCA: anchor, InstalledCA: anchor, PreviousCAKey: anchorKey, InstalledCAKey: anchorKey, LeafKey: leafKey, ValidUntil: validUntil}, true
 }
 
-// Inspect actual old/current config paths and identical public certificate
-// bytes as well as the historical cryptographic anchors before planning or
+// VerifyPublicWebhookSuccessorReview is used by the independent held-review
+// signer before creating the signature. It validates staged public material
+// and the authentic historical route, not physical observation assertions.
+// The original reviewer must independently inspect the actual staging.
+func VerifyPublicWebhookSuccessorReview(r PostTerminalPublicWebhookChain, prior ProspectivePilotProof, now time.Time) bool {
+	if r.Successor == nil || !r.Successor.ValidThrough.After(now.Add(24*time.Hour)) ||
+		r.Successor.ValidThrough.After(now.Add(30*24*time.Hour)) {
+		return false
+	}
+	p := DIRRenewalPlan{PostTerminal: &prior, PostTerminalValidThrough: &r.Successor.ValidThrough}
+	_, ok := r.pin(p, now)
+	return ok
+}
+
+func (r PostTerminalPublicWebhookChain) successorReviewBound(p DIRRenewalPlan) bool {
+	if r.Successor == nil {
+		return p.PostTerminalHeldGateway == nil || p.PostTerminalHeldGateway.PublicWebhookSuccessorSHA256 == ""
+	}
+	return p.PostTerminalHeldGateway != nil &&
+		p.PostTerminalHeldGateway.PublicWebhookSuccessorSHA256 == r.SuccessorReviewDigest()
+}
+
+// Inspect actual old/current config paths, staged public certificate bytes
+// and historical cryptographic anchors before planning or
 // applying. Never infer public trust from a private role/CA filename.
 func inspectPublicWebhook(req DIRRenewalRequest, p DIRRenewalPlan, cert RenewalCertificate, now time.Time) (RenewalPin, *PostTerminalPublicWebhookChain, error) {
+	pin, r, err := readPublicWebhook(req, p, cert, now)
+	if err != nil || !r.successorReviewBound(p) {
+		return RenewalPin{}, nil, ErrRenewal
+	}
+	return pin, r, nil
+}
+
+// ReadPublicWebhookSuccessorReview prepares a public-only, stage-only review
+// packet from the exact requested snapshots, without opening a native ledger,
+// signing anything, changing files or claiming that a live listener exists.
+func ReadPublicWebhookSuccessorReview(req DIRRenewalRequest, now time.Time) (*PostTerminalPublicWebhookChain, error) {
+	if req.PostTerminal == nil || req.PostTerminalValidThrough == nil {
+		return nil, ErrRenewal
+	}
+	floor := req.PostTerminalValidThrough.UTC()
+	p := DIRRenewalPlan{PostTerminal: req.PostTerminal, PostTerminalValidThrough: &floor}
+	var cert RenewalCertificate
+	for _, c := range req.Certificates {
+		if c.Role == PublicWebhookRenewalRole {
+			if cert.Role != "" {
+				return nil, ErrRenewal
+			}
+			cert = c
+		}
+	}
+	_, r, err := readPublicWebhook(req, p, cert, now)
+	if err != nil || !VerifyPublicWebhookSuccessorReview(*r, *req.PostTerminal, now) {
+		return nil, ErrRenewal
+	}
+	return r, nil
+}
+
+func readPublicWebhook(req DIRRenewalRequest, p DIRRenewalPlan, cert RenewalCertificate, now time.Time) (RenewalPin, *PostTerminalPublicWebhookChain, error) {
 	in := req.PostTerminalPublicWebhook
 	if in == nil || p.PostTerminal == nil || cert.Role != PublicWebhookRenewalRole || len(req.PostTerminalTrustAnchors) != 1 {
 		return RenewalPin{}, nil, ErrRenewal
@@ -375,7 +514,7 @@ func inspectPublicWebhook(req DIRRenewalRequest, p DIRRenewalPlan, cert RenewalC
 		!read(cert.Previous, 64<<10, &r.OriginalBundle) || !read(cert.Installed, 64<<10, &installed) ||
 		!read(cert.PreviousCA, 64<<10, &r.Root) || !read(cert.InstalledCA, 64<<10, &installedRoot) ||
 		!read(a.PreviousConfig, 1<<20, &oldConfig) || !read(a.InstalledConfig, 1<<20, &nextConfig) ||
-		!bytes.Equal(r.OriginalBundle, historicalBundle) || !bytes.Equal(r.OriginalBundle, installed) || !bytes.Equal(r.Root, installedRoot) {
+		!bytes.Equal(r.OriginalBundle, historicalBundle) || !bytes.Equal(r.Root, installedRoot) {
 		return RenewalPin{}, nil, ErrRenewal
 	}
 	oldPath, oldOK := physicalPublicCertificate(oldConfig)
@@ -384,6 +523,12 @@ func inspectPublicWebhook(req DIRRenewalRequest, p DIRRenewalPlan, cert RenewalC
 		return RenewalPin{}, nil, ErrRenewal
 	}
 	r.PreviousConfigSHA256, r.InstalledConfigSHA256 = evidenceDigest(oldConfig), evidenceDigest(nextConfig)
+	if !bytes.Equal(r.OriginalBundle, installed) {
+		if p.PostTerminalValidThrough == nil {
+			return RenewalPin{}, nil, ErrRenewal
+		}
+		r.Successor = &PublicWebhookSuccessorChain{Bundle: installed, ValidThrough: p.PostTerminalValidThrough.UTC()}
+	}
 	pin, ok := r.pin(p, now)
 	if !ok {
 		return RenewalPin{}, nil, ErrRenewal
@@ -428,7 +573,8 @@ func (p DIRRenewalPlan) validPublicWebhookChain(now time.Time) bool {
 		}
 	}
 	if r == nil {
-		return found == nil && (len(p.PostTerminalTrustPins) != 1 || p.PostTerminalTrustPins[0].PublicCertificate == "")
+		return found == nil && (len(p.PostTerminalTrustPins) != 1 || p.PostTerminalTrustPins[0].PublicCertificate == "") &&
+			(p.PostTerminalHeldGateway == nil || p.PostTerminalHeldGateway.PublicWebhookSuccessorSHA256 == "")
 	}
 	if found == nil || len(p.PostTerminalTrustPins) != 1 {
 		return false
@@ -438,22 +584,70 @@ func (p DIRRenewalPlan) validPublicWebhookChain(now time.Time) bool {
 		return false
 	}
 	pin, ok := r.pin(p, now)
-	if !ok || *found != pin {
+	if !ok || *found != pin || !r.successorReviewBound(p) {
 		return false
 	}
-	chain, _ := publicCerts(r.OriginalBundle, 8)
-	for _, ca := range chain[1:] {
-		key := renewalKeyDigest(ca.PublicKey)
-		fence, _ := hex.DecodeString(p.PostTerminalFencePublicKey)
-		if key == p.PostTerminal.GatewaySuccessorExclusion.ReviewKeySHA256 ||
-			key == GatewaySuccessorReviewKeySHA256(ed25519.PublicKey(fence)) || key == physical.KeySHA256 {
+	callback, err := p.MetadataCallbackSuccessor()
+	if err != nil {
+		return false
+	}
+	if callback != nil {
+		review, valid := r.historicalReview(p, now)
+		if !valid || review.RouteLeafSHA256["metadata"] != callback.Pin.Previous ||
+			review.RouteLeafSHA256["callback"] != callback.Pin.Previous {
 			return false
 		}
-		for _, role := range p.Pins {
-			if key == role.LeafKey || key == role.PreviousCAKey || key == role.InstalledCAKey {
+	}
+	// Both historic and current intermediate keys must remain isolated
+	// from every private domain (including native owner/reviewer keys).
+	for _, raw := range [][]byte{r.OriginalBundle, r.CurrentBundle()} {
+		chain, ok := publicCerts(raw, 8)
+		if !ok {
+			return false
+		}
+		for _, ca := range chain[1:] {
+			key := renewalKeyDigest(ca.PublicKey)
+			fence, _ := hex.DecodeString(p.PostTerminalFencePublicKey)
+			if key == p.PostTerminal.GatewaySuccessorExclusion.ReviewKeySHA256 ||
+				key == GatewaySuccessorReviewKeySHA256(ed25519.PublicKey(fence)) || key == physical.KeySHA256 {
 				return false
 			}
+			for _, role := range p.Pins {
+				if key == role.LeafKey || key == role.PreviousCAKey || key == role.InstalledCAKey {
+					return false
+				}
+			}
 		}
+	}
+	return true
+}
+
+// PublicWebhookSuccessorListenerMatches binds a renewed chain's actual
+// listener to the unchanged, reviewer-signed URL authority. DNS names are
+// verified by TLS SAN; the independently reviewed physical ingress owns its
+// address. The explicit/default public HTTPS port and literal IP (if used)
+// must match, rather than validating a different TLS service with the key.
+func (p DIRRenewalPlan) PublicWebhookSuccessorListenerMatches(listen string, now time.Time) bool {
+	r := p.PostTerminalPublicWebhookChain
+	if r == nil || r.Successor == nil {
+		return true // retain existing unchanged-chain semantics
+	}
+	review, ok := r.historicalReview(p, now)
+	host, hostOK := publicWebhookHostname(review.WebhookURL)
+	u, e := url.Parse(review.WebhookURL)
+	endpoint, ep := netip.ParseAddrPort(listen)
+	if !ok || !hostOK || e != nil || ep != nil || !endpoint.Addr().Is4() || endpoint.String() != listen {
+		return false
+	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	if strconv.Itoa(int(endpoint.Port())) != port {
+		return false
+	}
+	if ip, e := netip.ParseAddr(host); e == nil {
+		return ip == endpoint.Addr()
 	}
 	return true
 }
@@ -468,7 +662,7 @@ func (p DIRRenewalPlan) PublicWebhookTLSMaterial(now time.Time) (string, []byte,
 	}
 	review, _ := r.historicalReview(p, now)
 	host, _ := publicWebhookHostname(review.WebhookURL)
-	certs, _ := publicCerts(r.OriginalBundle, 8)
+	certs, _ := publicCerts(r.CurrentBundle(), 8)
 	var peers [][]byte
 	for _, cert := range certs {
 		peers = append(peers, cert.Raw)
