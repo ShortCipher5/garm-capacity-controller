@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -246,5 +247,74 @@ func TestPostTerminalDormantBootPinAndFirewallTransition(t *testing.T) {
 		noDormantGatewayListener("header\n 0: 0100007F:24E3 remote 0A\n") ||
 		noDormantGatewayListener("header\n 0: 0100007F:24E4 remote 0A\n") {
 		t.Fatal("gateway socket")
+	}
+}
+
+// Reproduce kernel recycling the numeric namespace inode after both old
+// retained containers stopped. No historical PID or namespace number alone
+// authorizes a reader; the current unique process epochs are still pinned.
+func TestPostTerminalDormantRecycledNamespace(t *testing.T) {
+	old := initialControllerURLGeneration{Namespace: "net:[42]", NamespaceDev: 4, NamespaceInode: 42, PIDs: [3]int{10, 11, 12}, Starts: [3]uint64{100, 101, 102}}
+	fresh := Observation{namespace: old.Namespace, namespaceDev: old.NamespaceDev, namespaceIno: old.NamespaceInode, garmPID: 20, processStart: 200, containerPIDs: [3]int{20, 0, 22}, containerStarts: [3]uint64{200, 0, 202}}
+	absent := func(int) (uint64, error) { return 0, os.ErrNotExist }
+	reused := func(pid int) (uint64, error) { return uint64(pid + 300), nil }
+	for _, read := range []func(int) (uint64, error){absent, reused} {
+		if !freshDormantPeerGenerations(old, fresh, "net:[1]", read) {
+			t.Fatal("fresh process epochs with recycled nsfs denied")
+		}
+	}
+	for i := range old.PIDs {
+		for _, read := range []func(int) (uint64, error){
+			func(pid int) (uint64, error) {
+				if pid == old.PIDs[i] {
+					return old.Starts[i], nil
+				}
+				return absent(pid)
+			},
+			func(pid int) (uint64, error) {
+				if pid == old.PIDs[i] {
+					return old.Starts[i] - 1, nil
+				}
+				return absent(pid)
+			},
+			func(pid int) (uint64, error) {
+				if pid == old.PIDs[i] {
+					return 0, os.ErrPermission
+				}
+				return absent(pid)
+			},
+		} {
+			if freshDormantPeerGenerations(old, fresh, "net:[1]", read) {
+				t.Fatal("live, older or uncertain historical peer accepted")
+			}
+		}
+	}
+	for _, mutate := range []func(*Observation){
+		func(o *Observation) { o.containerStarts[0] = old.Starts[0] },
+		func(o *Observation) { o.containerStarts[0] = old.Starts[0] + 1 }, // newer own role, not newer than all historical peers
+		func(o *Observation) { o.containerStarts[2] = old.Starts[2] },
+		func(o *Observation) { o.containerPIDs[2] = o.containerPIDs[0] },
+		func(o *Observation) { o.containerPIDs[1] = old.PIDs[1] },
+		func(o *Observation) { o.namespace = "net:[1]" },
+		func(o *Observation) { o.namespaceIno = 0 },
+	} {
+		v := fresh
+		mutate(&v)
+		if freshDormantPeerGenerations(old, v, "net:[1]", absent) {
+			t.Fatal("wrong or replayed current generation accepted")
+		}
+	}
+	a := dormantAuthority{}
+	a.receipt.Generation = old
+	o := dormantStockObservation{topology: fresh, firewall: strings.Repeat("f", 64), configDevice: 1, configInode: 2}
+	pin, e := dormantBootPin(a, o)
+	if e != nil {
+		t.Fatal(e)
+	}
+	v := o
+	v.topology.containerStarts[0]++
+	newPin, e := dormantBootPin(a, v)
+	if e != nil || pin == newPin || sameDormantTopology(o, v) {
+		t.Fatal("old boot pin survived new process epoch")
 	}
 }

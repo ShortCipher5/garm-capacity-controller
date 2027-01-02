@@ -662,7 +662,15 @@ into that exact recipe before starting `serve-post-terminal-dormant-reader
 facade, legacy relay, or later gateway activation. The distinct dormant
 generation binds the actual stock/ingress PID and namespace, both stopped
 gateway histories, original immutable record and config pins, measured
-firewall and TLS identity. The service opens only the existing stock
+firewall and TLS identity. Same-boot Linux can recycle an nsfs inode after
+its last reference is released. The dormant and explicitly pinned
+post-terminal restart paths therefore prove every historical process
+epoch absent (missing PID or a strictly newer kernel start tick at that
+PID), with fresh current process generations and strict live shared
+namespace measurements. Ambiguous, inaccessible or old live epochs hold.
+A recycled namespace number does not authorize reusing a prior boot or
+reader pin. Generic initial enrollment and ordinary successor rules remain
+unchanged. The service opens only the existing stock
 namespace mTLS loopback listener and its one literal loopback relay;
 every relay connection (and idle/active connection checks) and upstream
 read rechecks the same actual generation. Its only exposed route is

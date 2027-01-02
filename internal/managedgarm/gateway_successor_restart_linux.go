@@ -18,15 +18,20 @@ import (
 // verified independently by the enrolled measurement and successor checks.
 // Host reboots and partially restarted/shared namespaces are out of scope.
 func freshGatewaySuccessorRestart(old, next initialControllerURLGeneration) bool {
+	return freshGatewaySuccessorRestartMode(old, next, false)
+}
+
+// Only live post-terminal verification can opt in to recycled nsfs identity.
+// The generic structural predicate above retains its stricter historical rule.
+func freshGatewaySuccessorRestartMode(old, next initialControllerURLGeneration, recycled bool) bool {
 	if old.StockID != next.StockID || old.ControllerUUID != next.ControllerUUID ||
 		old.NetworkID != next.NetworkID || old.BootID != next.BootID ||
 		!digest.MatchString(old.StockID) || !stockUUID(old.ControllerUUID) ||
 		!digest.MatchString(old.NetworkID) || !stockUUID(old.BootID) ||
 		!digest.MatchString(old.PassthroughGeneration) || !digest.MatchString(next.PassthroughGeneration) ||
 		old.PassthroughGeneration == next.PassthroughGeneration ||
-		old.Namespace == "" || next.Namespace == "" || old.Namespace == next.Namespace ||
-		old.NamespaceInode == 0 || next.NamespaceInode == 0 ||
-		(old.NamespaceDev == next.NamespaceDev && old.NamespaceInode == next.NamespaceInode) {
+		old.Namespace == "" || next.Namespace == "" || old.NamespaceInode == 0 || next.NamespaceInode == 0 ||
+		(!recycled && (old.Namespace == next.Namespace || old.NamespaceDev == next.NamespaceDev && old.NamespaceInode == next.NamespaceInode)) {
 		return false
 	}
 	seen := map[int]bool{}
@@ -37,6 +42,31 @@ func freshGatewaySuccessorRestart(old, next initialControllerURLGeneration) bool
 		seen[pid] = true
 	}
 	return true
+}
+
+// This helper is called only for a live post-terminal observation. Pure
+// historical receipt comparisons remain strict unless actual old-process
+// absence has been established on the present same-boot host.
+func freshPostTerminalRestart(old, next initialControllerURLGeneration, readStart func(int) (uint64, error)) bool {
+	return freshPostTerminalStructuralRestart(old, next) && historicalPeerGenerationsAbsent(old, readStart)
+}
+
+func freshPostTerminalStructuralRestart(old, next initialControllerURLGeneration) bool {
+	latest := max(old.Starts[0], old.Starts[1], old.Starts[2])
+	return freshGatewaySuccessorRestartMode(old, next, true) && next.Starts[0] > latest && next.Starts[1] > latest && next.Starts[2] > latest
+}
+
+func freshRestartForObservation(old initialControllerURLGeneration, o enrolledObservation) bool {
+	if digest.MatchString(o.PostTerminalRenewalSHA256) {
+		return freshPostTerminalStructuralRestart(old, o.Generation)
+	}
+	return freshGatewaySuccessorRestart(old, o.Generation)
+}
+
+// The structural comparison can be used for immutable history. The live
+// caller additionally proves old process epochs absent before accepting it.
+func postTerminalHistoricalPeersAbsent(old initialControllerURLGeneration, o enrolledObservation) bool {
+	return !digest.MatchString(o.PostTerminalRenewalSHA256) || historicalPeerGenerationsAbsent(old, processStartTime)
 }
 
 // The historical receipt and writer binding stay unchanged. A new plan must
@@ -54,7 +84,7 @@ func successorObservationMatches(p EnrolledControllerPlan, r gatewaySuccessorRec
 		return !postTerminalObservationPinned(o) && o.Generation == r.Generation && o.RestartFirstStartedAt == "" && o.RestartLastStartedAt == ""
 	}
 	return p.PausedWriter != nil && p.GatewaySuccessorRestartFromSHA256 == r.Generation.PassthroughGeneration &&
-		freshGatewaySuccessorRestart(r.Generation, o.Generation)
+		freshRestartForObservation(r.Generation, o)
 }
 
 func successorDefinitionMatches(row container, pin string, restarted bool) bool {
@@ -303,7 +333,7 @@ func validateGatewayRestartHistory(f *bootstrapFiles, o enrolledObservation, cur
 			continue
 		}
 		var complete recoveryCompletion
-		if !freshGatewaySuccessorRestart(old.Generation, o.Generation) || !completes[id] ||
+		if !freshRestartForObservation(old.Generation, o) || !postTerminalHistoricalPeersAbsent(old.Generation, o) || !completes[id] ||
 			f.read(prefix+id+completeSuffix, &complete) != nil || complete.IntentSHA256 != r.digest() || !digest.MatchString(complete.ReviewSHA256) {
 			return ErrBoundary
 		}
