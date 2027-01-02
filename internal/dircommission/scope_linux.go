@@ -78,18 +78,20 @@ func (s Scope) Valid() bool {
 }
 
 type Observation struct {
-	scope        Scope
-	bootID       string
-	observedAt   time.Time
-	serverSPKI   string
-	observerLeaf string
+	scope          Scope
+	bootID         string
+	observedAt     time.Time
+	serverSPKI     string
+	observerLeaf   string
+	evidenceSHA256 string
 }
 
-func (o Observation) ObserverLeaf() string  { return o.observerLeaf }
-func (o Observation) Scope() Scope          { return o.scope }
-func (o Observation) BootID() string        { return o.bootID }
-func (o Observation) ObservedAt() time.Time { return o.observedAt }
-func (o Observation) ServerSPKI() string    { return o.serverSPKI }
+func (o Observation) ObserverLeaf() string   { return o.observerLeaf }
+func (o Observation) Scope() Scope           { return o.scope }
+func (o Observation) BootID() string         { return o.bootID }
+func (o Observation) ObservedAt() time.Time  { return o.observedAt }
+func (o Observation) ServerSPKI() string     { return o.serverSPKI }
+func (o Observation) EvidenceSHA256() string { return o.evidenceSHA256 }
 func (o Observation) Valid() bool {
 	return o.scope.Valid() && uuid(o.bootID) && !o.observedAt.IsZero() && digest(o.serverSPKI)
 }
@@ -225,7 +227,11 @@ func Observe(ctx context.Context, endpoint, serverSPKI string, trust *tls.Config
 	if err != nil || !currentCertificate(cert) || hash(cert.RawSubjectPublicKeyInfo) != expected.NativeServerKey || publicAlgorithm(cert.PublicKey) == x509.UnknownSignatureAlgorithm || cert.CheckSignature(publicAlgorithm(cert.PublicKey), signed(out.Statement), out.Signature) != nil {
 		return zero, ErrCommission
 	}
-	return Observation{expected, out.Statement.BootID, time.Now().UTC(), serverSPKI, peer}, nil
+	canonical, err := json.Marshal(out)
+	if err != nil {
+		return zero, ErrCommission
+	}
+	return Observation{scope: expected, bootID: out.Statement.BootID, observedAt: time.Now().UTC(), serverSPKI: serverSPKI, observerLeaf: peer, evidenceSHA256: hash(canonical)}, nil
 }
 
 type ReaderConfig struct {

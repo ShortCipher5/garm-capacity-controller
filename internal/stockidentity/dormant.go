@@ -3,6 +3,8 @@ package stockidentity
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -57,11 +59,13 @@ func NormalizeDormantStock022(raw []byte) ([]byte, error) {
 }
 
 type EmptyManagedInventory struct {
-	source, controller string
-	at                 time.Time
-	scope              managedsource.DormantScope
-	pools              [2]DormantObservation
-	executable         string
+	source, controller                string
+	at                                time.Time
+	scope                             managedsource.DormantScope
+	pools                             [2]DormantObservation
+	executable                        string
+	evidenceSHA256                    string
+	recoveryGeneration, recoveryNonce string
 }
 
 func (o EmptyManagedInventory) Pool(id string) DormantObservation {
@@ -78,13 +82,33 @@ func (o EmptyManagedInventory) Verified(source, controller string, want manageds
 		!o.at.IsZero() && !o.at.After(now) && now.Sub(o.at) <= 30*time.Second && slices.Equal(o.scope.Pools, want.Pools) &&
 		slices.Equal(o.scope.Providers, want.Providers) && slices.Equal(o.scope.Repositories, want.Repositories)
 }
-func (o EmptyManagedInventory) ExecutableSHA256() string { return o.executable }
-func (o EmptyManagedInventory) ObservedAt() time.Time    { return o.at }
+func (o EmptyManagedInventory) ExecutableSHA256() string   { return o.executable }
+func (o EmptyManagedInventory) ObservedAt() time.Time      { return o.at }
+func (o EmptyManagedInventory) EvidenceSHA256() string     { return o.evidenceSHA256 }
+func (o EmptyManagedInventory) RecoveryGeneration() string { return o.recoveryGeneration }
+func (o EmptyManagedInventory) RecoveryNonce() string      { return o.recoveryNonce }
 
 // ObserveEmptyManagedInventory accepts only the paired dormant attestation
 // from the pinned source after the server proves raw stock inventory empty.
 // No local provider filtering participates in the proof.
 func ObserveEmptyManagedInventory(ctx context.Context, c Configuration) (EmptyManagedInventory, error) {
+	return observeEmptyManagedInventory(ctx, c, "")
+}
+
+// ObserveEmptyManagedInventoryRecovery requires the exact measured generation
+// of the dedicated dormant reader, challenged over its existing pinned TLS.
+func ObserveEmptyManagedInventoryRecovery(ctx context.Context, c Configuration, generation string) (EmptyManagedInventory, error) {
+	if len(generation) != 64 || generation == strings.Repeat("0", 64) {
+		return EmptyManagedInventory{}, ErrObservation
+	}
+	b, err := hex.DecodeString(generation)
+	if err != nil || hex.EncodeToString(b) != generation {
+		return EmptyManagedInventory{}, ErrObservation
+	}
+	return observeEmptyManagedInventory(ctx, c, generation)
+}
+
+func observeEmptyManagedInventory(ctx context.Context, c Configuration, generation string) (EmptyManagedInventory, error) {
 	fail := func() (EmptyManagedInventory, error) { return EmptyManagedInventory{}, ErrObservation }
 	if ctx == nil || ctx.Err() != nil || c.ManagedServerKeyPin == "" || ValidateConfiguration(c) != nil {
 		return fail()
@@ -106,6 +130,16 @@ func ObserveEmptyManagedInventory(ctx context.Context, c Configuration) (EmptyMa
 		return fail()
 	}
 	req.Header.Set("Accept", "application/json")
+	var nonce string
+	if generation != "" {
+		var raw [32]byte
+		if _, err := rand.Read(raw[:]); err != nil {
+			return fail()
+		}
+		nonce = hex.EncodeToString(raw[:])
+		req.Header.Set(managedsource.DormantRecoveryNonceHeader, nonce)
+		req.Header.Set(managedsource.DormantGenerationHeader, generation)
+	}
 	at := time.Now().UTC()
 	res, err := (&http.Client{Transport: source, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(req)
 	if err != nil {
@@ -117,11 +151,17 @@ func ObserveEmptyManagedInventory(ctx context.Context, c Configuration) (EmptyMa
 		res.Header.Get("Link") != "" || ctx.Err() != nil || source.Identity() == "" {
 		return fail()
 	}
+	if generation != "" && (len(res.Header.Values(managedsource.DormantRecoveryNonceHeader)) != 1 ||
+		res.Header.Get(managedsource.DormantRecoveryNonceHeader) != nonce ||
+		len(res.Header.Values(managedsource.DormantGenerationHeader)) != 1 ||
+		res.Header.Get(managedsource.DormantGenerationHeader) != generation) {
+		return fail()
+	}
 	wire, ok := parseDormantScope(b)
 	if !ok {
 		return fail()
 	}
-	o := EmptyManagedInventory{source: source.Identity(), controller: source.ControllerID(), at: at, scope: wire.Scope, executable: wire.ExecutableSHA256}
+	o := EmptyManagedInventory{source: source.Identity(), controller: source.ControllerID(), at: at, scope: wire.Scope, executable: wire.ExecutableSHA256, evidenceSHA256: hex.EncodeToString(dormantEvidenceSHA(b)), recoveryGeneration: generation, recoveryNonce: nonce}
 	for i, raw := range wire.Pools {
 		f, err := ParseFacts(raw)
 		if err != nil || !disabledOneSlot(raw) || f.Pool != wire.Scope.Pools[i] ||
@@ -162,3 +202,5 @@ func parseDormantScope(raw []byte) (managedsource.DormantStock022, bool) {
 	}
 	return full, true
 }
+
+func dormantEvidenceSHA(b []byte) []byte { d := sha256.Sum256(b); return d[:] }

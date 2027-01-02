@@ -107,9 +107,10 @@ type DIRRenewalWitness struct {
 }
 
 type DIRRenewalReceipt struct {
-	Plan    DIRRenewalPlan    `json:"plan"`
-	Witness DIRRenewalWitness `json:"witness"`
-	Applied time.Time         `json:"applied_at"`
+	Plan              DIRRenewalPlan            `json:"plan"`
+	Witness           DIRRenewalWitness         `json:"witness"`
+	Applied           time.Time                 `json:"applied_at"`
+	RecoveryInventory *RecoveryInventoryReceipt `json:"recovery_inventory,omitempty"`
 }
 
 // The independent platform publishes a one-way floor outside the writer
@@ -590,7 +591,11 @@ func (s *SQLiteStore) applyRenewalExact(ctx context.Context, req DIRRenewalReque
 				return ErrRenewal
 			}
 		}
-		raw, err := json.Marshal(DIRRenewalReceipt{p, w, now})
+		recovery, ok := p.recoveryInventory(w, lanes, stock, now)
+		if !ok {
+			return ErrRenewal
+		}
+		raw, err := json.Marshal(DIRRenewalReceipt{Plan: p, Witness: w, Applied: now, RecoveryInventory: recovery})
 		if err != nil {
 			return err
 		}

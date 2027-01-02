@@ -1110,3 +1110,95 @@ This is same-route key continuity, not public root or private CA rotation.
   This does not send a webhook, enable a pool, or authorize starting a
   stopped listener. The native stage cannot claim fresh physical endpoint
   evidence before that separately held observation passes.
+
+### Colocated dormant-stock inventory recovery (#1288)
+
+A recovery graph is **not** an added system-service allowlist or amended
+installation. If the irreversible original central floor and both exact host
+floors/successor journals already exist, but the original reviewed B inventory
+roster excludes the actual native colocated applier/reader, keep every original
+floor, role file, config digest, original plan, lineage and certificate
+unchanged. Do not resume the writer, enable pools, hide the reader, start the
+ordinary gateway or replace the original plan.
+
+Use only the original independent reviewer plus the separate enrolled owner.
+After the original permit has actually expired, stage fresh signed v2 held
+evidence and the following bounded v3 continuation (not a new initial
+approval):
+
+1. Verify exact original retained ledger/identity, paused generation 1, absent
+   central committed renewal/seal, installed original paired host floors and
+   successor journals, unchanged installed role snapshots. Independently
+   inspect every process tuple and exact executable/cgroup/UID/argv; measure
+   the original stock namespace and loaded generation via the dedicated
+   dormant reader's read-only inspection. Review the exact config/recipe
+   hashes and ledger/identity backing object identities. Use a separate
+   `post-terminal-roster-evidence.json` containing actual evidence, not a
+   fabricated roster. The `post-terminal-roster-supplement/v1` graph binds
+   these facts to the immutable plan. Only the fixed B recovery collector,
+   one native applier, one dedicated reader and the reader's direct
+   read-only nsenter/IP/nft helpers are authorized; no shell or diagnostic
+   requester is included. Original A collector and both original
+   commissioners remain unchanged. A helper may exec in-place only to its
+   exact read-only IP/nft phase in the reviewed stock network namespace.
+2. The original reviewer signs `post-terminal-continuation-review/v3` with
+   the typed `recovery_roster` graph, fresh held evidence and both installed
+   classifications, independent site and graph evidence files. The owner
+   signs a separate v3 continuation permit over that exact review, full
+   30 minutes or refusal. Package exact original `plan`, `review`, and
+   `permit` in a private root-owned authorization file. The collector and
+   applier must see identical authorization bytes. Never store keys there.
+3. Start the reviewed B collector with `capacity-dir-lane-birth inventory-recovery
+   <original-inventory-config> <authorization>`, under its exact signed
+   original service cgroup with its reviewed new binary. It verifies the
+   original local permanent host floor and successor before/after every
+   full physical inventory, checks the original config bytes and exact
+   graph. No ordinary/legacy request is accepted by this mode.
+4. Directly execute the separately reviewed native applier under its exact
+   service cgroup with mapped original ledger and identity:
+   `capacity-ledger dir-renewal --mode post-terminal-continuation-apply
+   --source <ledger> --identity-file <identity> --config <reviewed-config>
+   --original-plan <original-plan> --witness <new-absent-witness-path>
+   --recovery-authorization <authorization>`. Use exactly the reviewed
+   argument ordering. The native process first verifies the existing
+   original floor and authorization, then runs **all five** pinned
+   read-only probes (two commissioners, two physical inventories and the
+   dedicated stock read), with a maximum 30-second preflight. B requires
+   the explicit roster challenge and real exact process graph; stock must
+   echo a fresh challenge and exact measured reader generation. The
+   applier emits a typed native preflight receipt containing exact paired
+   challenge evidence digests, nonce, roster and process proof, source
+   generation and UTC timing. It creates no record or floor.
+5. The original reviewer independently inspects the actual receipt and
+   original evidence/custody, retains it as
+   `post-terminal-continuation-native-preflight.json`, and binds the exact
+   receipt in the final signed witness's `recovery_preflight`. The native
+   applier waits at most 30 seconds from receipt completion, and stops if
+   authority expires; publish the newly signed witness atomically to the
+   previously absent exact reviewed path while the applier is still
+   waiting. A missing, stale, conflicting or replayed witness stops the
+   attempt. The application repeats all five actual native probes after
+   the independent final witness; the live witness remains 30 seconds,
+   not 30 minutes. New B and A challenge proofs and stock nonce must
+   differ from preflight; native commit/readback retains exact preflight
+   and new live proof digests in the original immutable renewal receipt.
+   Do not repeat a mutation on uncertain outcome; inspect original
+   readback, and when held use a newly measured v3 continuation under
+   proper authority.
+
+For a future **unfloored** candidate, before exchanging the initial owner
+approval, run the read-only
+`capacity-ledger dir-renewal --mode post-terminal-roster-preflight --source
+<ledger> --identity-file <identity> --config <candidate-config>
+--proposed-roster <proposed-graph>`. This checks exact original ledger,
+candidate plan, absent central floor, and static inclusion of the exact
+proposed collector/reader/applier/qualified helper executable+cgroup+hash
+tuples in the original reviewed role snapshot, with the successor snapshot
+hash unchanged. A mismatch holds the candidate, before irreversible floors.
+Where the retained **original** role TLS and commissioning are still valid,
+add `--rehearsal-recipe <approved-original-role-recipe>` for a bounded
+30-second actual five-route timing rehearsal on the original roles.
+An omitted rehearsal reports explicitly unobserved; if expired or
+unreachable, hold or separately document the limitation. Do not assert or
+fabricate a successor handshake before its actual host installation, and
+do not silently bypass or broaden a roster to rescue an initial plan.

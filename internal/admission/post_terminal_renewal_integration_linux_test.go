@@ -29,6 +29,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirinventory"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirroster"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 	"golang.org/x/sys/unix"
@@ -175,6 +176,7 @@ type renewalTestLane struct {
 	physicalTLS   *tls.Config
 	target        dirinventory.ClientConfig
 	scope         Tier1BirthScope
+	setRecovery   func(*dirroster.Graph)
 }
 
 func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, path, identity string, prior ProspectivePilotProof, priorStatus Tier1ActiveStatusReport, stockCfg stockidentity.Configuration, lanes []renewalTestLane, reviewer ed25519.PrivateKey, stockBinary string, public *publicWebhookFixture) {
@@ -258,6 +260,10 @@ func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, pat
 		t.Fatal("missing trust anchor accepted")
 	}
 	continuation := os.Getenv("GARM_TEST_RENEWAL_CONTINUATION") == "1"
+	rosterMode := os.Getenv("GARM_TEST_RENEWAL_ROSTER") == "1"
+	if rosterMode && !continuation {
+		t.Fatal("v3 roster fixture requires continuation and isolated private /etc")
+	}
 	if continuation {
 		req.PostTerminalHeldGateway = p.continuationFixtureHeld(&req, prior, lanes[0].scope, reviewer)
 		if public != nil && public.chain.Successor != nil {
@@ -322,6 +328,17 @@ func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, pat
 		}
 		review := PostTerminalContinuationReview{Version: PostTerminalContinuationReviewVersion, PlanSHA256: plan.Digest(), InitialApproval: initial, FreshHeldGateway: fresh,
 			CentralFloorSHA256: pre.CentralFloorSHA256, HostStates: states(false), EvidenceSHA256: evidenceDigest([]byte("independent fixture site classification")), Observed: time.Now().Unix()}
+		if rosterMode {
+			pin := func(s string) string { return evidenceDigest([]byte("recovery-roster-native-fixture/" + s)) }
+			g := makeFixtureRecoveryGraph(t, plan, pin)
+			review.Version = PostTerminalRecoveryRosterReviewVersion
+			review.RecoveryRoster = &g
+			review.HostStates = states(true)
+			// Retain separate preflight and final classifications.
+			for i := range review.HostStates {
+				review.HostStates[i].EvidenceSHA256 = pin("preclass/" + review.HostStates[i].PoolID)
+			}
+		}
 		review, err = SignPostTerminalContinuationReview(plan, review, reviewer, time.Now().UTC())
 		if err != nil {
 			t.Fatal("review", err)
@@ -336,6 +353,25 @@ func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, pat
 			p.marker("/etc/garm-dir-renewal-"+b.Scope.PoolID, plan.HostReview(b.Scope.PoolID, b).Digest())
 		}
 		w.PostTerminalContinuation = &PostTerminalContinuationWitness{Review: review, Permit: permit, FinalHostStates: states(true), FinalCentralFloorSHA256: plan.Digest()}
+		if rosterMode {
+			g := review.RecoveryRoster
+			for _, l := range lanes {
+				if l.scope.Scope.PoolID == g.PoolID {
+					l.setRecovery(g)
+				}
+			}
+			auth := PostTerminalRecoveryAuthorization{Plan: plan, Review: review, Permit: permit}
+			start := time.Now().UTC()
+			actual, stock, e := fixtureObserveFiveRecovery(ctx, plan, lanes, stockCfg, g)
+			if e != nil {
+				t.Fatal("actual loopback v3 five-route preflight", e)
+			}
+			proof, e := MeasurePostTerminalRecoveryPreflight(auth, actual, stock, start, time.Now().UTC())
+			if e != nil {
+				t.Fatal("native v3 preflight fixture", e)
+			}
+			w.PostTerminalContinuation.RecoveryPreflight = &proof
+		}
 		w.Observed = time.Now().Unix()
 		if !ValidPostTerminalContinuationWitnessForReview(plan, w, time.Now().UTC()) {
 			t.Fatal("fresh same-plan witness")
@@ -371,27 +407,36 @@ func (p *renewalTestPKI) integrate(ctx context.Context, writer *SQLiteStore, pat
 	}
 	// Fresh authenticated loopback host readers and stock inventory after the
 	// signed fence. No real provider/controller/planning effects occur.
-	stock, e := stockidentity.ObserveEmptyManagedInventory(ctx, stockCfg)
-	if e != nil {
-		t.Fatal("new stock read", e)
-	}
+	var stock stockidentity.EmptyManagedInventory
 	var observations []DormantBirthLaneEvidence
-	for _, l := range lanes {
-		b, _ := plan.Next.PendingBirthScope(l.scope.Scope.PoolID)
-		commission, e := dircommission.Observe(ctx, l.commission.URL, b.CommissionerSPKI, l.commissionTLS, b.Scope)
+	if rosterMode {
+		observations, stock, e = fixtureObserveFiveRecovery(ctx, plan, lanes, stockCfg, w.PostTerminalContinuation.Review.RecoveryRoster)
 		if e != nil {
-			t.Fatal("new commission read", e)
+			t.Fatal("actual five-route v3 post-witness probes", e)
 		}
-		client, e := dirinventory.NewClient(l.target, l.physicalTLS)
+	} else {
+		stock, e = stockidentity.ObserveEmptyManagedInventory(ctx, stockCfg)
 		if e != nil {
-			t.Fatal(e)
+			t.Fatal("new stock read", e)
 		}
-		physical, e := client.ObserveEmpty(ctx)
-		client.Close()
-		if e != nil {
-			t.Fatal(e)
+
+		for _, l := range lanes {
+			b, _ := plan.Next.PendingBirthScope(l.scope.Scope.PoolID)
+			commission, e := dircommission.Observe(ctx, l.commission.URL, b.CommissionerSPKI, l.commissionTLS, b.Scope)
+			if e != nil {
+				t.Fatal("new commission read", e)
+			}
+			client, e := dirinventory.NewClient(l.target, l.physicalTLS)
+			if e != nil {
+				t.Fatal(e)
+			}
+			physical, e := client.ObserveEmpty(ctx)
+			client.Close()
+			if e != nil {
+				t.Fatal(e)
+			}
+			observations = append(observations, DormantBirthLaneEvidence{Commission: commission, Physical: physical, PhysicalEndpoint: l.target.Endpoint, PhysicalServerSPKI: l.target.ServerSPKI, Pool: stock.Pool(b.Scope.PoolID)})
 		}
-		observations = append(observations, DormantBirthLaneEvidence{Commission: commission, Physical: physical, PhysicalEndpoint: l.target.Endpoint, PhysicalServerSPKI: l.target.ServerSPKI, Pool: stock.Pool(b.Scope.PoolID)})
 	}
 	apply := writer.ApplyPostTerminalRenewal
 	if continuation {
@@ -672,4 +717,40 @@ func (p *renewalTestPKI) continuationFixtureHeld(req *DIRRenewalRequest, prior P
 		t.Fatal("fixture held review")
 	}
 	return &review
+}
+
+// Exercise the actual five authenticated loopback TLS routes in the required
+// order. The B process evidence is synthetic, not a host census qualification.
+func fixtureObserveFiveRecovery(ctx context.Context, plan DIRRenewalPlan, lanes []renewalTestLane, stockCfg stockidentity.Configuration, g *dirroster.Graph) ([]DormantBirthLaneEvidence, stockidentity.EmptyManagedInventory, error) {
+	var observations []DormantBirthLaneEvidence
+	for _, l := range lanes {
+		b, _ := plan.Next.PendingBirthScope(l.scope.Scope.PoolID)
+		seal, e := dircommission.Observe(ctx, l.commission.URL, b.CommissionerSPKI, l.commissionTLS, b.Scope)
+		if e != nil {
+			return nil, stockidentity.EmptyManagedInventory{}, e
+		}
+		c, e := dirinventory.NewClient(l.target, l.physicalTLS)
+		if e != nil {
+			return nil, stockidentity.EmptyManagedInventory{}, e
+		}
+		var o dirinventory.EmptyObservation
+		if b.Scope.PoolID == g.PoolID {
+			o, e = c.ObserveEmptyRecovery(ctx, g.Digest())
+		} else {
+			o, e = c.ObserveEmpty(ctx)
+		}
+		c.Close()
+		if e != nil {
+			return nil, stockidentity.EmptyManagedInventory{}, e
+		}
+		observations = append(observations, DormantBirthLaneEvidence{Commission: seal, Physical: o, PhysicalEndpoint: l.target.Endpoint, PhysicalServerSPKI: l.target.ServerSPKI})
+	}
+	stock, e := stockidentity.ObserveEmptyManagedInventoryRecovery(ctx, stockCfg, g.StockGeneration)
+	if e != nil {
+		return nil, stockidentity.EmptyManagedInventory{}, e
+	}
+	for i := range observations {
+		observations[i].Pool = stock.Pool(observations[i].Commission.Scope().PoolID)
+	}
+	return observations, stock, nil
 }

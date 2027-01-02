@@ -17,11 +17,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirinventory"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirroster"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedsource"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
@@ -198,6 +200,17 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 		})
 	}
 	mux.HandleFunc(managedsource.DormantInventoryPath, func(w http.ResponseWriter, r *http.Request) {
+		if pk != nil && os.Getenv("GARM_TEST_RENEWAL_ROSTER") == "1" {
+			expected := evidenceDigest([]byte("recovery-roster-native-fixture/stock generation"))
+			if n := r.Header.Get(managedsource.DormantRecoveryNonceHeader); n != "" {
+				if r.Header.Get(managedsource.DormantGenerationHeader) != expected {
+					w.WriteHeader(403)
+					return
+				}
+				w.Header().Set(managedsource.DormantRecoveryNonceHeader, n)
+				w.Header().Set(managedsource.DormantGenerationHeader, expected)
+			}
+		}
 		w.Header().Set(managedsource.SourceHeader, source)
 		w.Header().Set(managedsource.ControllerHeader, controller)
 		json.NewEncoder(w).Encode(wire)
@@ -259,7 +272,22 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		imux.Handle(dirinventory.Path, ih)
+		var recovery atomic.Pointer[dirroster.Graph]
+		imux.HandleFunc(dirinventory.Path, func(w http.ResponseWriter, r *http.Request) {
+			g := recovery.Load()
+			if g == nil {
+				ih.ServeHTTP(w, r)
+				return
+			}
+			h, e := dirinventory.RecoveryHandler(nativeidentity.Fingerprint(ic.Certificates[0].Certificate[0]), g.Digest(), func(context.Context) (dirinventory.Observation, error) {
+				return dirinventory.Observation{Host: b.Scope.Host, HostIdentitySHA256: b.Scope.HostIdentitySHA256, BootID: b.BootID, Generations: []dirinventory.Generation{}, RecoveryRosterSHA256: g.Digest(), RecoveryProcessSHA256: evidenceDigest([]byte("synthetic measured graph fixture"))}, nil
+			})
+			if e != nil {
+				w.WriteHeader(409)
+				return
+			}
+			h.ServeHTTP(w, r)
+		})
 		target := dirinventory.ClientConfig{Endpoint: isrv.URL, ServerSPKI: nativeidentity.Fingerprint(isrv.Certificate().RawSubjectPublicKeyInfo), Host: b.Scope.Host, HostIdentitySHA256: b.Scope.HostIdentitySHA256}
 		icl, err := dirinventory.NewClient(target, ic)
 		if err != nil {
@@ -288,7 +316,7 @@ func TestDormantBirthFreshTLSFixturesCommitOnlyZeroCap(t *testing.T) {
 		}
 		*b = receipt
 		if pk != nil {
-			renewalLanes = append(renewalLanes, renewalTestLane{commission: comm, commissionTLS: cc, physical: isrv, physicalTLS: ic, target: target, scope: receipt})
+			renewalLanes = append(renewalLanes, renewalTestLane{commission: comm, commissionTLS: cc, physical: isrv, physicalTLS: ic, target: target, scope: receipt, setRecovery: recovery.Store})
 		}
 	}
 	observed, err := stockidentity.ObserveEmptyManagedInventory(ctx, last)

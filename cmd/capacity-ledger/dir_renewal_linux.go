@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirroster"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
@@ -153,11 +154,16 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 	config := f.String("config", "", "private role and observation config")
 	witness := f.String("witness", "", "signed current fence and empty queue")
 	originalPlan := f.String("original-plan", "", "immutable original full plan for distinct post-terminal continuation only")
+	recoveryAuthorization := f.String("recovery-authorization", "", "v3 signed exact original recovery graph authorization; final witness path must be absent at invocation")
+	proposedRoster := f.String("proposed-roster", "", "read-only pre-floor process graph closure check against the immutable role snapshot")
+	rehearsalRecipe := f.String("rehearsal-recipe", "", "optional separately approved original-role five-route rehearsal recipe; never successor proof")
 	if f.Parse(args) != nil || f.NArg() != 0 || *source == "" || *id == "" ||
-		!slices.Contains([]string{"draft", "plan", "apply", "readback", "reboot-preflight", "reboot-draft", "reboot-plan", "reboot-fence", "reboot-apply", "post-terminal-draft", "post-terminal-plan", "post-terminal-apply", "post-terminal-continuation-plan", "post-terminal-continuation-apply"}, *mode) ||
+		!slices.Contains([]string{"draft", "plan", "apply", "readback", "reboot-preflight", "reboot-draft", "reboot-plan", "reboot-fence", "reboot-apply", "post-terminal-draft", "post-terminal-plan", "post-terminal-apply", "post-terminal-continuation-plan", "post-terminal-continuation-apply", "post-terminal-roster-preflight"}, *mode) ||
 		(*mode == "apply" || *mode == "post-terminal-apply" || *mode == "post-terminal-continuation-apply" || *mode == "reboot-apply" || *mode == "reboot-fence") != (*witness != "") ||
 		(*mode == "post-terminal-continuation-plan" || *mode == "post-terminal-continuation-apply") != (*originalPlan != "") ||
-		(*mode == "readback") != (*config == "") {
+		(*mode == "readback") != (*config == "") || *recoveryAuthorization != "" && *mode != "post-terminal-continuation-apply" ||
+		(*proposedRoster != "") != (*mode == "post-terminal-roster-preflight") ||
+		*rehearsalRecipe != "" && *mode != "post-terminal-roster-preflight" {
 		fmt.Fprintln(diagnostics, "invalid dir-renewal arguments, see --help")
 		return 2
 	}
@@ -273,6 +279,46 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 		if err != nil {
 			return fail("host reviews")
 		}
+		if action == "roster-preflight" {
+			// Only candidate planning, with no published floor and no new
+			// authority. Static closure catches the exact omitted processes;
+			// never claim future successor TLS/journal evidence.
+			var graph dirroster.Graph
+			if !privateJSON(*proposedRoster, &graph) || !plan.ValidPostTerminalPreFloorRoster(graph) ||
+				!cfg.staticOriginalRosterClosure(graph, plan) || !plan.PostTerminalPreFloorAbsent() {
+				return fail("pre-floor exact process roster closure")
+			}
+			var rehearsal *admission.PostTerminalOriginalRehearsal
+			if *rehearsalRecipe != "" {
+				var old dormantBirthGroupConfig
+				if !privateJSON(*rehearsalRecipe, &old) {
+					return fail("original rehearsal recipe")
+				}
+				started := time.Now().UTC()
+				rctx, cancel := context.WithDeadline(ctx, started.Add(30*time.Second))
+				lanes, stock, step := observeDormantPair(rctx, old)
+				cancel()
+				if step != "" {
+					return fail("original-role rehearsal: " + step)
+				}
+				v, e := plan.MeasurePostTerminalOriginalRehearsal(lanes, stock, started, time.Now().UTC())
+				if e != nil {
+					return fail("original-role pinned rehearsal")
+				}
+				rehearsal = &v
+			}
+			// A nil rehearsal explicitly means not observed. This command
+			// cannot authorize a floor, a successor or a production release.
+			if json.NewEncoder(out).Encode(struct {
+				Version               string                                   `json:"version"`
+				PlanSHA256            string                                   `json:"plan_sha256"`
+				RosterSHA256          string                                   `json:"roster_sha256"`
+				OriginalRoleRehearsal *admission.PostTerminalOriginalRehearsal `json:"original_role_rehearsal"`
+			}{"post-terminal-prefloor-roster-check/v1", plan.Digest(), graph.Digest(), rehearsal}) != nil {
+				return fail("read-only preflight output")
+			}
+			return 0
+		}
 		if action == "plan" {
 			if continuation {
 				if json.NewEncoder(out).Encode(struct {
@@ -306,6 +352,43 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 			return 0
 		}
 		deadline := time.Now().Add(30 * time.Second)
+		var recoveryAuth admission.PostTerminalRecoveryAuthorization
+		var recoveryPreflight *admission.PostTerminalRecoveryPreflight
+		var recovery *dirroster.Graph
+		if *recoveryAuthorization != "" {
+			if !privateJSONBound(*recoveryAuthorization, &recoveryAuth, admission.PostTerminalProofMaxBytes) ||
+				recoveryAuth.Plan.Digest() != plan.Digest() || centralFloor != plan.Digest() {
+				return fail("immutable v3 recovery authorization")
+			}
+			g, ok := recoveryAuth.Graph(time.Now().UTC())
+			if !ok || g.ApplierAuthorizationPath != *recoveryAuthorization ||
+				!cfg.checkRecoveryRoster(g, plan, *source, *id, *config, *originalPlan, *witness) {
+				return fail("exact approved v3 recovery process graph")
+			}
+			if _, e := os.Lstat(*witness); !os.IsNotExist(e) {
+				return fail("new v3 witness path required")
+			}
+			recovery = g
+			started := time.Now().UTC()
+			preCtx, cancel := context.WithDeadline(ctx, started.Add(30*time.Second))
+			lanes, stock, step := observeDormantPairRecovery(preCtx, cfg.Recipe, recovery)
+			cancel()
+			if step != "" {
+				return fail("read-only v3 preflight: " + step)
+			}
+			preflight, e := admission.MeasurePostTerminalRecoveryPreflight(recoveryAuth, lanes, stock, started, time.Now().UTC())
+			if e != nil || json.NewEncoder(out).Encode(preflight) != nil {
+				return fail("read-only complete five-route v3 preflight")
+			}
+			recoveryPreflight = &preflight
+			// The original independent reviewer receives the native preflight
+			// receipt and publishes a new final signed witness. Do not extend
+			// either the preflight or final observation freshness interval.
+			if e := waitNativeRecoveryWitness(ctx, *witness, preflight.Completed.Add(30*time.Second), recoveryAuth.Valid); e != nil {
+				return fail("fresh v3 witness timeout, refused or expired authorization")
+			}
+			deadline = time.Now().Add(30 * time.Second)
+		}
 		apply := store.ApplyDormantRenewal
 		if postTerminal {
 			apply = store.ApplyPostTerminalRenewal
@@ -347,9 +430,31 @@ func dirRenewal(ctx context.Context, args []string, out, diagnostics io.Writer) 
 		if continuation != (proof.PostTerminalContinuation != nil) || plan.Authorize(proof) != nil {
 			return fail("independent authorization")
 		}
+		if recovery != nil {
+			witnessDeadline := time.Unix(proof.Observed, 0).Add(30 * time.Second)
+			if witnessDeadline.Before(deadline) {
+				deadline = witnessDeadline
+			}
+		}
 		read, cancel := context.WithDeadline(ctx, deadline)
 		defer cancel()
-		lanes, stock, step := observeDormantPair(read, cfg.Recipe)
+		var reviewedRecovery *dirroster.Graph
+		if proof.PostTerminalContinuation != nil {
+			reviewedRecovery = proof.PostTerminalContinuation.Review.RecoveryRoster
+		}
+		if (reviewedRecovery != nil) != (recovery != nil) {
+			return fail("v3 requires current native preflight")
+		}
+		if recovery != nil && (reviewedRecovery.Digest() != recovery.Digest() ||
+			proof.PostTerminalContinuation.Review.Digest() != recoveryAuth.Review.Digest() ||
+			proof.PostTerminalContinuation.Permit != recoveryAuth.Permit ||
+			proof.PostTerminalContinuation.RecoveryPreflight.Digest() != recoveryPreflight.Digest()) {
+			return fail("v3 final witness does not bind actual native preflight")
+		}
+		if recovery != nil && !cfg.checkRecoveryRoster(recovery, plan, *source, *id, *config, *originalPlan, *witness) {
+			return fail("exact immutable roster continuation and process recipe")
+		}
+		lanes, stock, step := observeDormantPairRecovery(read, cfg.Recipe, recovery)
 		if step != "" {
 			return fail(step)
 		}
@@ -469,4 +574,35 @@ func tlsExpiry(args []string, out, diag io.Writer) int {
 		return 1
 	}
 	return code
+}
+
+// Wait only for a fresh independent witness to be published atomically.
+// No data mutation, marker creation, replay, extension or automatic retry.
+func waitNativeRecoveryWitness(ctx context.Context, path string, deadline time.Time, valid func(time.Time) bool) error {
+	if ctx == nil || path == "" || valid == nil {
+		return admission.ErrRenewal
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		now := time.Now().UTC()
+		if ctx.Err() != nil || !now.Before(deadline) || !valid(now) {
+			return admission.ErrRenewal
+		}
+		info, e := os.Lstat(path)
+		if e == nil {
+			if !info.Mode().IsRegular() {
+				return admission.ErrRenewal
+			}
+			return nil
+		}
+		if !os.IsNotExist(e) {
+			return admission.ErrRenewal
+		}
+		select {
+		case <-ctx.Done():
+			return admission.ErrRenewal
+		case <-ticker.C:
+		}
+	}
 }

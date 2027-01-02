@@ -14,6 +14,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirinventory"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirroster"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
@@ -80,6 +81,10 @@ func prepareDormantBirthGroup(ctx context.Context, args []string, out, diagnosti
 }
 
 func observeDormantPair(read context.Context, c dormantBirthGroupConfig) ([]admission.DormantBirthLaneEvidence, stockidentity.EmptyManagedInventory, string) {
+	return observeDormantPairRecovery(read, c, nil)
+}
+
+func observeDormantPairRecovery(read context.Context, c dormantBirthGroupConfig, recovery *dirroster.Graph) ([]admission.DormantBirthLaneEvidence, stockidentity.EmptyManagedInventory, string) {
 	fail := func(step string) ([]admission.DormantBirthLaneEvidence, stockidentity.EmptyManagedInventory, string) {
 		return nil, stockidentity.EmptyManagedInventory{}, step
 	}
@@ -116,14 +121,24 @@ func observeDormantPair(read context.Context, c dormantBirthGroupConfig) ([]admi
 		if e != nil {
 			return fail("independent physical reader config")
 		}
-		physical, e := cl.ObserveEmpty(read)
+		var physical dirinventory.EmptyObservation
+		if recovery != nil && lane.Inventory.Host == recovery.Host {
+			physical, e = cl.ObserveEmptyRecovery(read, recovery.Digest())
+		} else {
+			physical, e = cl.ObserveEmpty(read)
+		}
 		cl.Close()
 		if e != nil {
 			return fail("complete physical inventory")
 		}
 		ev[i] = admission.DormantBirthLaneEvidence{Commission: seal, Physical: physical, PhysicalEndpoint: lane.Inventory.Endpoint, PhysicalServerSPKI: lane.Inventory.ServerSPKI}
 	}
-	stock, err := stockidentity.ObserveEmptyManagedInventory(read, last)
+	var stock stockidentity.EmptyManagedInventory
+	if recovery != nil {
+		stock, err = stockidentity.ObserveEmptyManagedInventoryRecovery(read, last, recovery.StockGeneration)
+	} else {
+		stock, err = stockidentity.ObserveEmptyManagedInventory(read, last)
+	}
 	if err != nil || stock.ExecutableSHA256() != c.StockGarm022SHA256 {
 		return fail("complete empty managed stock inventory and exact binary pin")
 	}

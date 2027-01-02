@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -19,11 +20,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirinventory"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirphysicalinventory"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecapsule"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 )
 
@@ -49,8 +53,8 @@ type inventoryConfig struct {
 	Routes     []inventoryRoute                     `json:"routes"`
 }
 
-func runInventory(ctx context.Context, mode, path string) error {
-	live := mode == "inventory"
+func runInventory(ctx context.Context, mode, path string, recoveryPath ...string) error {
+	live := mode == "inventory" || mode == "inventory-recovery"
 	var cfg inventoryConfig
 	if err := load(path, &cfg); err != nil {
 		return err
@@ -155,7 +159,76 @@ func runInventory(ctx context.Context, mode, path string) error {
 
 		host.Routes = append(host.Routes, h)
 	}
-	handler, err := dirinventory.Handler(cfg.ReaderLeaf, host.Inventory)
+	var handler http.Handler
+	if mode == "inventory-recovery" {
+		if len(recoveryPath) != 1 || recoveryPath[0] == "" {
+			return dirinventory.ErrIncomplete
+		}
+		authPath := recoveryPath[0]
+		if managedgarm.ValidateSupervisorFilePath(authPath) != nil {
+			return dirinventory.ErrIncomplete
+		}
+		authRaw, err := securefiles.Read(authPath, admission.PostTerminalProofMaxBytes)
+		var auth admission.PostTerminalRecoveryAuthorization
+		if err != nil || gatewayrpc.DecodePrivateEvidence(bytes.NewReader(authRaw), &auth, admission.PostTerminalProofMaxBytes) != nil {
+			return dirinventory.ErrIncomplete
+		}
+		g, ok := auth.Graph(time.Now().UTC())
+		if !ok || g.Host != cfg.Host || g.HostIdentitySHA256 != cfg.Machine ||
+			len(host.Routes) != 1 || g.CollectorConfigPath != path || g.CollectorAuthorizationPath != authPath {
+			return dirinventory.ErrIncomplete
+		}
+		if g.PoolID != host.Routes[0].Commission.Scope.PoolID {
+			return dirinventory.ErrIncomplete
+		}
+		check := func(ctx context.Context) error {
+			if !auth.Valid(time.Now().UTC()) || !auth.LocalCentralFloorMatches() || managedgarm.ValidateSupervisorFilePath(path) != nil ||
+				managedgarm.ValidateSupervisorFilePath(authPath) != nil {
+				return dirinventory.ErrIncomplete
+			}
+			b, err := securefiles.Read(authPath, admission.PostTerminalProofMaxBytes)
+			if err != nil || !bytes.Equal(authRaw, b) {
+				return dirinventory.ErrIncomplete
+			}
+			raw, err := securefiles.Read(path, 1<<20)
+			if err != nil {
+				return dirinventory.ErrIncomplete
+			}
+			digest := sha256.Sum256(raw)
+			if hex.EncodeToString(digest[:]) != g.InventoryConfigSHA256 {
+				return dirinventory.ErrIncomplete
+			}
+			boot, err := nativecapsule.CommissioningBootID(cfg.Machine)
+			if err != nil || boot != g.BootID {
+				return dirinventory.ErrIncomplete
+			}
+			rt := host.Routes[0]
+			claim := rt.Commission
+			claim.BootID = boot
+			birth, ok := auth.Plan.Next.PendingBirthScope(g.PoolID)
+			if !ok {
+				return dirinventory.ErrIncomplete
+			}
+			review := auth.Plan.HostReview(g.PoolID, birth)
+			// This external, immutable host floor ties the embedded original
+			// plan and both original enrolled signer authorities to local state.
+			status, err := dircustody.ReadHostCommissionRenewalStatus(ctx, rt.Root, rt.Storage, rt.Source.HandoffDirectory, rt.Onboard, claim, review)
+			if err != nil || !status.Installed || status.FloorSHA256 != g.HostReviewSHA256 || status.SuccessorSHA256 != g.HostReviewSHA256 {
+				return dirinventory.ErrIncomplete
+			}
+			return nil
+		}
+		if err := check(ctx); err != nil {
+			return err
+		}
+		host.Recovery, host.RecoveryValid = g, check
+		handler, err = dirinventory.RecoveryHandler(cfg.ReaderLeaf, g.Digest(), host.Inventory)
+	} else {
+		if len(recoveryPath) != 0 && (len(recoveryPath) != 1 || recoveryPath[0] != "") {
+			return dirinventory.ErrIncomplete
+		}
+		handler, err = dirinventory.Handler(cfg.ReaderLeaf, host.Inventory)
+	}
 	if err != nil {
 		return err
 	}
