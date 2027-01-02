@@ -10,11 +10,15 @@ import (
 	"encoding/json"
 	"reflect"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirroster"
 )
 
 const (
-	PostTerminalContinuationReviewVersion = "post-terminal-continuation-review/v2"
-	postTerminalContinuationPermitVersion = "post-terminal-continuation-permit/v2"
+	PostTerminalContinuationReviewVersion   = "post-terminal-continuation-review/v2"
+	postTerminalContinuationPermitVersion   = "post-terminal-continuation-permit/v2"
+	PostTerminalRecoveryRosterReviewVersion = "post-terminal-continuation-review/v3"
+	postTerminalRecoveryRosterPermitVersion = "post-terminal-continuation-permit/v3"
 )
 
 // PostTerminalContinuationHostState is the original reviewer's independently
@@ -48,6 +52,7 @@ type PostTerminalContinuationReview struct {
 	EvidenceSHA256     string                              `json:"evidence_sha256"`
 	Observed           int64                               `json:"observed_unix"`
 	Signature          string                              `json:"signature_hex"`
+	RecoveryRoster     *dirroster.Graph                    `json:"recovery_roster,omitempty"`
 }
 
 // A separate, short-lived owner permit binds the newly signed classification,
@@ -71,6 +76,7 @@ type PostTerminalContinuationWitness struct {
 	Permit                  PostTerminalContinuationPermit      `json:"permit"`
 	FinalHostStates         []PostTerminalContinuationHostState `json:"final_host_states"`
 	FinalCentralFloorSHA256 string                              `json:"final_central_floor_sha256"`
+	RecoveryPreflight       *PostTerminalRecoveryPreflight      `json:"recovery_preflight,omitempty"`
 }
 
 func continuationSigningBytes(domain string, value any) []byte {
@@ -83,11 +89,19 @@ func continuationSigningBytes(domain string, value any) []byte {
 
 func PostTerminalContinuationReviewSigningBytes(r PostTerminalContinuationReview) []byte {
 	r.Signature = ""
-	return continuationSigningBytes("garm-post-terminal-continuation-review/v1", r)
+	domain := "garm-post-terminal-continuation-review/v1"
+	if r.Version == PostTerminalRecoveryRosterReviewVersion {
+		domain = "garm-post-terminal-continuation-review/v3"
+	}
+	return continuationSigningBytes(domain, r)
 }
 
 func (r PostTerminalContinuationReview) Digest() string {
-	raw := continuationSigningBytes("garm-post-terminal-continuation-signed-review/v1", r)
+	domain := "garm-post-terminal-continuation-signed-review/v1"
+	if r.Version == PostTerminalRecoveryRosterReviewVersion {
+		domain = "garm-post-terminal-continuation-signed-review/v3"
+	}
+	raw := continuationSigningBytes(domain, r)
 	if len(raw) == 0 {
 		return ""
 	}
@@ -96,12 +110,20 @@ func (r PostTerminalContinuationReview) Digest() string {
 
 func PostTerminalContinuationPermitSigningBytes(a PostTerminalContinuationPermit) []byte {
 	a.Signature = ""
-	return continuationSigningBytes("garm-post-terminal-continuation-owner-permit/v1", a)
+	domain := "garm-post-terminal-continuation-owner-permit/v1"
+	if a.Version == postTerminalRecoveryRosterPermitVersion {
+		domain = "garm-post-terminal-continuation-owner-permit/v3"
+	}
+	return continuationSigningBytes(domain, a)
 }
 
 func PostTerminalContinuationReviewerSigningBytes(w DIRRenewalWitness) []byte {
 	w.PostTerminalSignature = ""
-	return continuationSigningBytes("garm-post-terminal-continuation-live-witness/v1", w)
+	domain := "garm-post-terminal-continuation-live-witness/v1"
+	if w.PostTerminalContinuation != nil && w.PostTerminalContinuation.Review.Version == PostTerminalRecoveryRosterReviewVersion {
+		domain = "garm-post-terminal-continuation-live-witness/v3"
+	}
+	return continuationSigningBytes(domain, w)
 }
 
 // Held review invariants cannot change. Only evidence inventories, their
@@ -206,7 +228,7 @@ func (r PostTerminalContinuationReview) signingWindow() time.Duration {
 	switch r.Version {
 	case "post-terminal-continuation-review/v1":
 		return postTerminalLegacySigningWindow
-	case PostTerminalContinuationReviewVersion:
+	case PostTerminalContinuationReviewVersion, PostTerminalRecoveryRosterReviewVersion:
 		return postTerminalHeldReviewWindow
 	default:
 		return 0
@@ -217,7 +239,7 @@ func (a PostTerminalContinuationPermit) signingWindow() time.Duration {
 	switch a.Version {
 	case "post-terminal-continuation-permit/v1":
 		return postTerminalLegacySigningWindow
-	case postTerminalContinuationPermitVersion:
+	case postTerminalContinuationPermitVersion, postTerminalRecoveryRosterPermitVersion:
 		return postTerminalSigningWindow
 	default:
 		return 0
@@ -238,7 +260,7 @@ func continuationReviewValid(p DIRRenewalPlan, r PostTerminalContinuationReview,
 	issued := time.Unix(r.InitialApproval.Issued, 0)
 	expired := time.Unix(r.InitialApproval.Expires, 0)
 	observed := time.Unix(r.Observed, 0)
-	if !ok || p.Reboot != nil || r.signingWindow() == 0 ||
+	if !ok || p.Reboot != nil || r.signingWindow() == 0 || !validRecoveryRosterReview(p, r) ||
 		!nonZeroDigest(r.PlanSHA256) || r.PlanSHA256 != p.Digest() ||
 		!nonZeroDigest(r.EvidenceSHA256) ||
 		(r.CentralFloorSHA256 != "" && r.CentralFloorSHA256 != r.PlanSHA256) ||
@@ -297,9 +319,11 @@ func NewPostTerminalContinuationPermit(p DIRRenewalPlan, r PostTerminalContinuat
 	version, window := postTerminalContinuationPermitVersion, postTerminalSigningWindow
 	if r.Version == "post-terminal-continuation-review/v1" {
 		version, window = "post-terminal-continuation-permit/v1", postTerminalLegacySigningWindow
+	} else if r.Version == PostTerminalRecoveryRosterReviewVersion {
+		version = postTerminalRecoveryRosterPermitVersion
 	}
 	end := continuationPermitExpiry(p, r, issued, window)
-	if version == postTerminalContinuationPermitVersion && end.Before(issued.Add(window)) {
+	if version != "post-terminal-continuation-permit/v1" && end.Before(issued.Add(window)) {
 		return a, insufficientPostTerminalWindow(end)
 	}
 	expiry := end.Unix()
@@ -327,7 +351,9 @@ func NewPostTerminalContinuationPermit(p DIRRenewalPlan, r PostTerminalContinuat
 func continuationPermitValid(p DIRRenewalPlan, r PostTerminalContinuationReview, a PostTerminalContinuationPermit, observed, at time.Time) bool {
 	owner, _, ok := continuationOwnerReviewer(p)
 	issued, expires := time.Unix(a.Issued, 0), time.Unix(a.Expires, 0)
-	return ok && a.signingWindow() != 0 && nonZeroDigest(a.PlanSHA256) &&
+	return ok && a.signingWindow() != 0 &&
+		(a.Version == postTerminalRecoveryRosterPermitVersion) == (r.Version == PostTerminalRecoveryRosterReviewVersion) &&
+		(a.Version != postTerminalRecoveryRosterPermitVersion || a.Expires-a.Issued == int64(postTerminalSigningWindow/time.Second)) && nonZeroDigest(a.PlanSHA256) &&
 		a.PlanSHA256 == p.Digest() && nonZeroDigest(a.ReviewSHA256) && a.ReviewSHA256 == r.Digest() &&
 		nonZeroDigest(a.Nonce) && a.Nonce != r.InitialApproval.Nonce &&
 		a.Issued > 0 && a.Expires > a.Issued && !issued.After(observed) && !observed.After(at) &&
@@ -342,10 +368,13 @@ func continuationPermitValid(p DIRRenewalPlan, r PostTerminalContinuationReview,
 // native witness verification path.
 func ValidPostTerminalContinuationWitness(p DIRRenewalPlan, w PostTerminalContinuationWitness, observed, at time.Time) bool {
 	if !continuationPermitValid(p, w.Review, w.Permit, observed, at) ||
-		!freshBirth(at, observed) || w.FinalCentralFloorSHA256 != p.Digest() {
+		!freshBirth(at, observed) || w.FinalCentralFloorSHA256 != p.Digest() || !w.RecoveryPreflight.valid(p, w.Review.RecoveryRoster, observed) {
 		return false
 	}
 	seen := map[string]bool{w.Review.EvidenceSHA256: true}
+	if g := w.Review.RecoveryRoster; g != nil {
+		seen[g.EvidenceSHA256] = true
+	}
 	for _, state := range w.Review.HostStates {
 		seen[state.EvidenceSHA256] = true
 	}

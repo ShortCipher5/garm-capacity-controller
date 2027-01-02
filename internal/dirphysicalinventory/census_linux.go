@@ -22,6 +22,7 @@ import (
 	"syscall"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirinventory"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirroster"
 	"golang.org/x/sys/unix"
 )
 
@@ -85,6 +86,45 @@ func hostProcesses(ctx context.Context, slices []string, rules []ProcessPolicy) 
 	return scanHostProcesses(ctx, slices, allowed, nil)
 }
 
+func hostProcessesRecovery(ctx context.Context, lanes []string, rules []ProcessPolicy, g dirroster.Graph) (map[int]process, *recoveryScan, error) {
+	allowed, e := serviceSet(rules)
+	if e != nil || g.Validate() != nil {
+		return nil, nil, held
+	}
+	// Replace only the reviewed original inventory unit's process; fresh
+	// dedicated reader and applier units may not shadow existing services.
+	var collectorEntries int
+	for _, r := range rules {
+		if r.Cgroup == g.Reader.Cgroup || r.Cgroup == g.Applier.Cgroup {
+			return nil, nil, held
+		}
+		if r.Cgroup == g.Collector.Cgroup {
+			if filepath.Base(r.Executable) != "capacity-dir-lane-birth" {
+				return nil, nil, held
+			}
+			collectorEntries++
+		}
+	}
+	if collectorEntries != 1 {
+		return nil, nil, held
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		rec := newRecoveryScan(g)
+		out, err := scanOriginalProcesses(ctx, lanes, allowed, nil, rec)
+		if errors.Is(err, errProcessSetChanged) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if e = rec.finish(); e != nil {
+			return nil, nil, e
+		}
+		return out, rec, nil
+	}
+	return nil, nil, held
+}
+
 // DiscoverServices emits a candidate for independent operator review. It
 // never writes or activates policy. Run inside the installed inventory unit's
 // own systemd cgroup, on the clean original host before physical birth.
@@ -109,7 +149,7 @@ func scanHostProcesses(ctx context.Context, slices []string, allowed, candidate 
 
 	for attempt := 0; attempt < 3; attempt++ {
 		sampled := maps.Clone(candidate)
-		out, err := scanOriginalProcesses(ctx, slices, allowed, sampled)
+		out, err := scanOriginalProcesses(ctx, slices, allowed, sampled, nil)
 		if errors.Is(err, errProcessSetChanged) {
 			continue
 		}
@@ -177,7 +217,7 @@ func inspectOriginalPID(id int, inspect func(string) error) (os.FileInfo, error)
 	return info, err
 }
 
-func scanOriginalProcesses(ctx context.Context, slices []string, allowed, candidate map[[2]string]string) (map[int]process, error) {
+func scanOriginalProcesses(ctx context.Context, slices []string, allowed, candidate map[[2]string]string, rec *recoveryScan) (map[int]process, error) {
 	entries, e := items("/proc", 32768)
 	if e != nil {
 		return nil, e
@@ -199,7 +239,7 @@ func scanOriginalProcesses(ctx context.Context, slices []string, allowed, candid
 		}
 		// A dirfd pins the kernel proc inode even if its numeric PID is reused.
 		info, err := inspectOriginalPID(id, func(base string) error {
-			return inspectProcess(base, id, slices, allowed, candidate, cached, out)
+			return inspectProcess(base, id, slices, allowed, candidate, cached, out, rec)
 		})
 		if err != nil {
 			return nil, err
@@ -239,7 +279,7 @@ func scanOriginalProcesses(ctx context.Context, slices []string, allowed, candid
 	return out, nil
 }
 
-func inspectProcess(base string, id int, slices []string, allowed, candidate map[[2]string]string, cached map[[2]uint64]string, out map[int]process) error {
+func inspectProcess(base string, id int, slices []string, allowed, candidate map[[2]string]string, cached map[[2]uint64]string, out map[int]process, rec *recoveryScan) error {
 	status, e := bounded(base+"/status", 1<<16)
 	if e != nil {
 		return e
@@ -301,6 +341,15 @@ func inspectProcess(base string, id int, slices []string, allowed, candidate map
 	if e := noVirtualMachineFD(base + "/fd"); e != nil {
 		return e
 	}
+	var recoveredRole dirroster.Role
+	var recoveredSHA string
+	var reserved bool
+	if rec != nil {
+		recoveredRole, recoveredSHA, reserved = rec.graph.Classify(group, path)
+		if reserved && (managed || recoveredRole == "") {
+			return held
+		}
+	}
 	if managed {
 		out[id] = process{id, uint32(uid), group, path, ns, fields[19]}
 		return nil
@@ -314,6 +363,9 @@ func inspectProcess(base string, id int, slices []string, allowed, candidate map
 	}
 	k := [2]string{group, path}
 	want, ok := allowed[k]
+	if reserved {
+		want, ok = recoveredSHA, true
+	}
 	if candidate == nil && !ok {
 		return fmt.Errorf("%w: unreviewed service %s executable %s", held, group, path)
 	}
@@ -351,6 +403,12 @@ func inspectProcess(base string, id int, slices []string, allowed, candidate map
 		candidate[k] = got
 	} else if got != want {
 		return held
+	}
+	if reserved {
+		if candidate != nil || rec == nil {
+			return held
+		}
+		return rec.observe(base, id, recoveredRole, got, group, path, ns, fields[19], fields[1], uint32(uid), fi)
 	}
 	return nil
 }

@@ -17,6 +17,8 @@ import (
 )
 
 const DormantInventoryPath = "/v1/managed/dormant-inventory"
+const DormantRecoveryNonceHeader = "X-Capacity-Dormant-Recovery-Nonce"
+const DormantGenerationHeader = "X-Capacity-Dormant-Generation"
 const SiteAssignmentsPath = "/v1/managed/site-assignments"
 const SiteGuardHeader = "X-Capacity-Site-Guard"
 const SiteEpochHeader = "X-Capacity-Site-Epoch"

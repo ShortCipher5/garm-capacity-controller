@@ -103,6 +103,9 @@ func testPostTerminalContinuation(t *testing.T, p DIRRenewalPlan, legacy DIRRene
 	if !receipt.ValidPostTerminalTransition() || receipt.Plan.Digest() != p.Digest() {
 		t.Fatal("native continuation receipt invalid or re-pinned immutable floor")
 	}
+	t.Run("exact v3 roster same-plan recovery", func(t *testing.T) {
+		testPostTerminalRecoveryRoster(t, p, legacy, owner, reviewer, r, at)
+	})
 	if signed(w, observed.Add(31*time.Second)).ValidPostTerminalTransition() {
 		t.Fatal("live observation window extended")
 	}

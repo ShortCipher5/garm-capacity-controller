@@ -403,6 +403,9 @@ func signPostTerminalContinuation(mode string, key ed25519.PrivateKey, planRaw, 
 		}
 		// These retained, independently acquired artifacts are local to the
 		// reviewer. Merely supplying a caller-authored digest is insufficient.
+		if g := review.RecoveryRoster; g != nil && !continuationArtifactMatches("post-terminal-roster-evidence.json", g.EvidenceSHA256) {
+			return managedgarm.ErrBoundary
+		}
 		if !continuationArtifactMatches("post-terminal-continuation-site-evidence.json", review.EvidenceSHA256) ||
 			!continuationHostArtifactsMatch(p, review.HostStates, "post-terminal-continuation-host-", review.InitialApproval.Expires, review.Observed, now, 15*time.Minute) {
 			return managedgarm.ErrBoundary
@@ -432,6 +435,13 @@ func signPostTerminalContinuation(mode string, key ed25519.PrivateKey, planRaw, 
 		if gatewayrpc.DecodePrivateEvidence(bytes.NewReader(report), &w, admission.PostTerminalProofMaxBytes) != nil || w.PostTerminalContinuation == nil || w.PostTerminalOfflineApproval != nil || w.Post != nil || w.Signature != "" || w.PostTerminalSignature != "" || w.Plan != p.Digest() || !validContinuationSHA256(w.Fence) || !validContinuationSHA256(w.Queue) || w.Fence == w.Queue || w.Installed != p.InstallationSHA || w.Observed <= 0 {
 			return managedgarm.ErrBoundary
 		}
+		if v := w.PostTerminalContinuation.RecoveryPreflight; v != nil {
+			raw, e := securefiles.Read("post-terminal-continuation-native-preflight.json", 16384)
+			var actual admission.PostTerminalRecoveryPreflight
+			if e != nil || gatewayrpc.Decode(bytes.NewReader(raw), &actual) != nil || actual.Digest() != v.Digest() {
+				return managedgarm.ErrBoundary
+			}
+		}
 		pub := hex.EncodeToString(key.Public().(ed25519.PublicKey))
 		if pub != p.PostTerminal.GatewaySuccessorExclusion.ReviewPublicKey || pub == p.PostTerminalFencePublicKey || !admission.ValidPostTerminalContinuationWitnessForReview(p, w, now) {
 			return managedgarm.ErrBoundary
@@ -443,7 +453,7 @@ func signPostTerminalContinuation(mode string, key ed25519.PrivateKey, planRaw, 
 			return managedgarm.ErrBoundary
 		}
 		w.PostTerminalSignature = hex.EncodeToString(ed25519.Sign(key, admission.PostTerminalContinuationReviewerSigningBytes(w)))
-		if !(admission.DIRRenewalReceipt{Plan: p, Witness: w, Applied: time.Now().UTC()}).ValidPostTerminalTransition() {
+		if !(admission.DIRRenewalReceipt{Plan: p, Witness: w, Applied: time.Now().UTC()}).ValidPostTerminalTransitionAuthorization() {
 			return managedgarm.ErrBoundary
 		}
 		raw, err = json.Marshal(w)

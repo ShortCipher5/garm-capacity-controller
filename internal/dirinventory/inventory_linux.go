@@ -26,6 +26,7 @@ import (
 var ErrIncomplete = errors.New("guarded host inventory incomplete")
 
 const Path = "/v1/guarded-host-inventory"
+const RecoveryRosterHeader = "X-Garm-Recovery-Roster"
 const limit = 2 << 20
 
 type Instance struct {
@@ -48,11 +49,13 @@ type Generation struct {
 	Operations     []Operation                  `json:"operations"`
 }
 type Observation struct {
-	Host               string       `json:"host"`
-	HostIdentitySHA256 string       `json:"host_identity_sha256"`
-	BootID             string       `json:"boot_id"`
-	Generations        []Generation `json:"generations"`
-	ObservedAt         time.Time    `json:"-"`
+	Host                  string       `json:"host"`
+	HostIdentitySHA256    string       `json:"host_identity_sha256"`
+	BootID                string       `json:"boot_id"`
+	Generations           []Generation `json:"generations"`
+	ObservedAt            time.Time    `json:"-"`
+	RecoveryRosterSHA256  string       `json:"recovery_roster_sha256,omitempty"`
+	RecoveryProcessSHA256 string       `json:"recovery_process_sha256,omitempty"`
 }
 
 func digest(s string) bool {
@@ -70,6 +73,12 @@ func uuid(s string) bool {
 func (o Observation) Complete() bool {
 	if o.Host == "" || !digest(o.HostIdentitySHA256) || !uuid(o.BootID) || o.Generations == nil || len(o.Generations) > 128 {
 		return false
+	}
+	if o.RecoveryRosterSHA256 != "" || o.RecoveryProcessSHA256 != "" {
+		if !digest(o.RecoveryRosterSHA256) || !digest(o.RecoveryProcessSHA256) ||
+			o.RecoveryRosterSHA256 == o.RecoveryProcessSHA256 || len(o.Generations) != 0 {
+			return false
+		}
 	}
 	seen := map[string]bool{}
 	for _, g := range o.Generations {
@@ -160,8 +169,12 @@ func (c *Client) Inventory(ctx context.Context) (Observation, error) {
 // InventoryEvidence retains the exact successful challenge bytes for an
 // independent installed witness. A failed challenge never returns evidence.
 func (c *Client) InventoryEvidence(ctx context.Context) (Observation, []byte, error) {
+	return c.inventoryEvidence(ctx, "")
+}
+
+func (c *Client) inventoryEvidence(ctx context.Context, recovery string) (Observation, []byte, error) {
 	var zero Observation
-	if ctx == nil || c == nil {
+	if ctx == nil || c == nil || recovery != "" && !digest(recovery) {
 		return zero, nil, ErrIncomplete
 	}
 	var nonce [32]byte
@@ -175,6 +188,9 @@ func (c *Client) InventoryEvidence(ctx context.Context) (Observation, []byte, er
 		return zero, nil, err
 	}
 	r.Header.Set("X-Garm-Inventory-Challenge", chal)
+	if recovery != "" {
+		r.Header.Set(RecoveryRosterHeader, recovery)
+	}
 	resp, err := c.http.Do(r)
 	if err != nil {
 		return zero, nil, ErrIncomplete
@@ -187,13 +203,26 @@ func (c *Client) InventoryEvidence(ctx context.Context) (Observation, []byte, er
 	var out envelope
 	d := json.NewDecoder(strings.NewReader(string(b)))
 	d.DisallowUnknownFields()
-	if d.Decode(&out) != nil || d.Decode(new(any)) != io.EOF || out.Challenge != chal || out.Observation.Host != c.cfg.Host || out.Observation.HostIdentitySHA256 != c.cfg.HostIdentitySHA256 || !out.Observation.Complete() {
+	if d.Decode(&out) != nil || d.Decode(new(any)) != io.EOF || out.Challenge != chal || out.Observation.Host != c.cfg.Host || out.Observation.HostIdentitySHA256 != c.cfg.HostIdentitySHA256 || out.Observation.RecoveryRosterSHA256 != recovery || !out.Observation.Complete() {
 		return zero, nil, ErrIncomplete
 	}
 	out.Observation.ObservedAt = at
 	return out.Observation, b, nil
 }
 func Handler(readerLeaf string, read func(context.Context) (Observation, error)) (http.Handler, error) {
+	return inventoryHandler(readerLeaf, "", read)
+}
+
+// RecoveryHandler serves only explicitly challenge-bound supplemental
+// observations. An unmodified legacy reader cannot accidentally accept one.
+func RecoveryHandler(readerLeaf, recovery string, read func(context.Context) (Observation, error)) (http.Handler, error) {
+	if !digest(recovery) {
+		return nil, ErrIncomplete
+	}
+	return inventoryHandler(readerLeaf, recovery, read)
+}
+
+func inventoryHandler(readerLeaf, recovery string, read func(context.Context) (Observation, error)) (http.Handler, error) {
 	if !digest(readerLeaf) || read == nil {
 		return nil, ErrIncomplete
 	}
@@ -204,12 +233,14 @@ func Handler(readerLeaf string, read func(context.Context) (Observation, error))
 		}
 		h := sha256.Sum256(r.TLS.PeerCertificates[0].Raw)
 		chal := r.Header.Get("X-Garm-Inventory-Challenge")
-		if hex.EncodeToString(h[:]) != readerLeaf || !digest(chal) {
+		headers := r.Header.Values(RecoveryRosterHeader)
+		if hex.EncodeToString(h[:]) != readerLeaf || !digest(chal) ||
+			(recovery == "" && len(headers) != 0 || recovery != "" && (len(headers) != 1 || headers[0] != recovery)) {
 			w.WriteHeader(403)
 			return
 		}
 		result, err := read(r.Context())
-		if err != nil || !result.Complete() {
+		if err != nil || result.RecoveryRosterSHA256 != recovery || !result.Complete() {
 			w.WriteHeader(409)
 			return
 		}

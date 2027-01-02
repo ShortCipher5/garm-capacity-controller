@@ -354,6 +354,13 @@ func PostTerminalFenceSigningBytes(w DIRRenewalWitness) []byte {
 // signature and exact original/effective activation relationship. The offline
 // native reader additionally checks the separately held fence anchor/seal.
 func (r DIRRenewalReceipt) ValidPostTerminalTransition() bool {
+	return r.validRecoveryInventoryReceipt() && r.ValidPostTerminalTransitionAuthorization()
+}
+
+// ValidPostTerminalTransitionAuthorization allows the offline original
+// reviewer to check its live signature before native observations exist. It
+// never validates a committed receipt or permits an apply by itself.
+func (r DIRRenewalReceipt) ValidPostTerminalTransitionAuthorization() bool {
 	p, w := r.Plan, r.Witness
 	if p.PostTerminal == nil || !w.validPostTerminalSignature(p) || !nonZeroDigest(w.Fence) || !nonZeroDigest(w.Queue) || w.Fence == w.Queue ||
 		w.Installed != p.InstallationSHA || !freshBirth(r.Applied, time.Unix(w.Observed, 0)) || r.Applied.IsZero() ||

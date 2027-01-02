@@ -14,6 +14,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirinventory"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirroster"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecapsule"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/remotedisktelemetry"
@@ -36,6 +37,11 @@ type Host struct {
 	Name, Machine string
 	Services      []ProcessPolicy
 	Routes        []Route
+	// Recovery is an independently verified, strictly scoped same-plan graph.
+	// A graph alone is never an authorization: RecoveryValid must revalidate
+	// the original owner/reviewer and exact host floor on each side of a read.
+	Recovery      *dirroster.Graph
+	RecoveryValid func(context.Context) error
 }
 
 func slicePopulated(slice string) (bool, error) {
@@ -142,12 +148,49 @@ func (h Host) CheckUnbornMedia(ctx context.Context) error {
 
 func (h Host) Inventory(ctx context.Context) (dirinventory.Observation, error) {
 	var zero dirinventory.Observation
+	if ctx == nil || ctx.Err() != nil {
+		return zero, held
+	}
+	// Authorization readback itself takes the original journal locks. Do it
+	// before and after (not during) the full physical inventory transaction.
+	if (h.Recovery == nil) != (h.RecoveryValid == nil) {
+		return zero, held
+	}
+	expected := ""
+	if h.Recovery != nil {
+		expected = h.Recovery.Digest()
+		if expected == "" || h.RecoveryValid(ctx) != nil {
+			return zero, held
+		}
+	}
+	obs, e := h.inventory(ctx)
+	if e != nil {
+		return zero, e
+	}
+	if h.Recovery != nil && (h.Recovery.Digest() != expected || obs.RecoveryRosterSHA256 != expected || h.RecoveryValid(ctx) != nil || h.Recovery.Digest() != expected) {
+		return zero, held
+	}
+	return obs, nil
+}
+func (h Host) inventory(ctx context.Context) (dirinventory.Observation, error) {
+	var zero dirinventory.Observation
 	if ctx == nil || os.Geteuid() != 0 || len(h.Routes) == 0 || len(h.Routes) > 128 || h.CheckMediaRoutes() != nil {
 		return zero, held
 	}
 	boot, err := nativecapsule.CommissioningBootID(h.Machine)
 	if err != nil {
 		return zero, err
+	}
+	var graph *dirroster.Graph
+	if (h.Recovery == nil) != (h.RecoveryValid == nil) {
+		return zero, held
+	}
+	if h.Recovery != nil {
+		g := *h.Recovery
+		if g.Validate() != nil || g.Host != h.Name || g.BootID != boot || g.HostIdentitySHA256 != h.Machine || len(h.Routes) != 1 || h.Routes[0].Commission.Scope.PoolID != g.PoolID {
+			return zero, held
+		}
+		graph = &g
 	}
 	routes := slices.Clone(h.Routes)
 	slices.SortFunc(routes, func(a, b Route) int { return strings.Compare(a.Root, b.Root) })
@@ -188,7 +231,18 @@ func (h Host) Inventory(ctx context.Context) (dirinventory.Observation, error) {
 		backing[r.Backing] = true
 		mounts[r.Mount] = false
 	}
-	before, err := hostProcesses(ctx, groups, h.Services)
+	var before map[int]process
+	var beforeRecovery *recoveryScan
+	if graph != nil {
+		for _, j := range all {
+			if len(j.History) != 0 {
+				return zero, held
+			}
+		}
+		before, beforeRecovery, err = hostProcessesRecovery(ctx, groups, h.Services, *graph)
+	} else {
+		before, err = hostProcesses(ctx, groups, h.Services)
+	}
 	if err != nil {
 		return zero, err
 	}
@@ -270,7 +324,21 @@ func (h Host) Inventory(ctx context.Context) (dirinventory.Observation, error) {
 	if err := first.verifyStorageCensus(ctx, active, backing, mounts); err != nil {
 		return zero, err
 	}
-	after, err := hostProcesses(ctx, groups, h.Services)
+	var after map[int]process
+	var afterRecovery *recoveryScan
+	if graph != nil {
+		after, afterRecovery, err = hostProcessesRecovery(ctx, groups, h.Services, *graph)
+		if err != nil || len(obs.Generations) != 0 || len(after) != 0 || h.Recovery == nil || h.Recovery.Digest() != graph.Digest() {
+			return zero, held
+		}
+		obs.RecoveryRosterSHA256 = graph.Digest()
+		obs.RecoveryProcessSHA256 = recoveryEvidence(beforeRecovery, afterRecovery)
+		if obs.RecoveryProcessSHA256 == "" {
+			return zero, held
+		}
+	} else {
+		after, err = hostProcesses(ctx, groups, h.Services)
+	}
 	if err != nil || !maps.Equal(before, after) || !obs.Complete() {
 		return zero, held
 	}

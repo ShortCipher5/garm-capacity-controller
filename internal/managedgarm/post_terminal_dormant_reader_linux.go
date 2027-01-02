@@ -684,6 +684,13 @@ func dormantReaderHandler(a dormantAuthority, read func(context.Context, string,
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
+		nonces, generations := r.Header.Values(managedsource.DormantRecoveryNonceHeader), r.Header.Values(managedsource.DormantGenerationHeader)
+		recovery := len(nonces) != 0 || len(generations) != 0
+		if recovery && (len(nonces) != 1 || len(generations) != 1 || !digest.MatchString(nonces[0]) ||
+			nonces[0] == strings.Repeat("0", 64) || !digest.MatchString(a.config.ExpectedGeneration) || generations[0] != a.config.ExpectedGeneration) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		select {
 		case active <- struct{}{}:
 			defer func() { <-active }()
@@ -696,6 +703,14 @@ func dormantReaderHandler(a dormantAuthority, read func(context.Context, string,
 		if e != nil || pe != nil || identity() == "" || controller() != a.receipt.Generation.ControllerUUID {
 			w.WriteHeader(http.StatusConflict)
 			return
+		}
+		if recovery {
+			// In ServePostTerminalDormantReader, read has checked the
+			// exact actual loaded generation both before and after the raw
+			// stock inventory. Only this dedicated reader can mint the
+			// challenge-bound recovery headers; legacy responses are unchanged.
+			w.Header().Set(managedsource.DormantRecoveryNonceHeader, nonces[0])
+			w.Header().Set(managedsource.DormantGenerationHeader, a.config.ExpectedGeneration)
 		}
 		w.Header().Set(managedsource.SourceHeader, identity())
 		w.Header().Set(managedsource.ControllerHeader, controller())

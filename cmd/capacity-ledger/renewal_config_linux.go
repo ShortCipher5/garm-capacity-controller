@@ -19,6 +19,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirinventory"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirroster"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 )
 
@@ -447,4 +448,62 @@ func hostReviews(p admission.DIRRenewalPlan) (map[string]hostReview, error) {
 		return nil, admission.ErrRenewal
 	}
 	return out, nil
+}
+
+// The separately signed process graph never changes the installed role map
+// or its original native installation digest. The exact B role snapshot
+// and actual central command paths must match the independent review.
+func (c renewalConfig) checkRecoveryRoster(g *dirroster.Graph, p admission.DIRRenewalPlan, source, identity, config, original, witness string) bool {
+	if g == nil || g.Validate() != nil || g.PlanSHA256 != p.Digest() ||
+		g.InstallationSHA256 != p.InstallationSHA || g.ApplierSourcePath != source ||
+		g.ApplierIdentityPath != identity || g.ApplierConfigPath != config ||
+		g.ApplierOriginalPlanPath != original || g.ApplierWitnessPath != witness {
+		return false
+	}
+	b, err := securefiles.Read(config, admission.PostTerminalProofMaxBytes)
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(b)) != g.ApplierConfigSHA256 {
+		return false
+	}
+	role := "reader/" + g.PoolID
+	b, err = securefiles.Read(c.Files[role].Installed, 1<<20)
+	return err == nil && fmt.Sprintf("%x", sha256.Sum256(b)) == g.InventoryConfigSHA256 &&
+		c.serviceScope(role, b, p, true)
+}
+
+// Static compatibility only: the old signed inventory roster is untouched.
+// Exact proposed reader, applier, collector and their narrowly scoped helper
+// executable/group/digest entries must already be present before first floor.
+// This does not mint authority or tell us that successor certificates work.
+func (c renewalConfig) staticOriginalRosterClosure(g dirroster.Graph, p admission.DIRRenewalPlan) bool {
+	role := "reader/" + g.PoolID
+	old, err := securefiles.Read(c.Files[role].Previous, 1<<20)
+	if err != nil || !c.serviceScope(role, old, p, false) {
+		return false
+	}
+	installed, err := securefiles.Read(c.Files[role].Installed, 1<<20)
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(installed)) != g.InventoryConfigSHA256 {
+		return false
+	}
+	var snapshot struct {
+		Services []dirroster.ProcessRole `json:"system_services"`
+	}
+	if json.Unmarshal(old, &snapshot) != nil {
+		return false
+	}
+	want := []dirroster.ProcessRole{g.Reader, g.Applier, g.Collector,
+		{Executable: g.Nsenter.Executable, SHA256: g.Nsenter.SHA256, Cgroup: g.Reader.Cgroup},
+		{Executable: g.IP.Executable, SHA256: g.IP.SHA256, Cgroup: g.Reader.Cgroup},
+		{Executable: g.NFT.Executable, SHA256: g.NFT.SHA256, Cgroup: g.Reader.Cgroup}}
+	for _, t := range want {
+		matches := 0
+		for _, current := range snapshot.Services {
+			if current == t {
+				matches++
+			}
+		}
+		if matches != 1 {
+			return false
+		}
+	}
+	return true
 }
