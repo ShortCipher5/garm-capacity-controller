@@ -4,21 +4,21 @@ package main
 
 import (
 	"bytes"
-	"crypto/x509"
 	"encoding/hex"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strings"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 )
 
-const metadataCallbackRenewalRole = "external-server/managed-route-metadata-callback"
+const metadataCallbackRenewalRole = admission.MetadataCallbackRenewalRole
 const physicalIngressAlias = "external-trust/upstream-stock-ingress"
 
-// The historical metadata/callback server identity is retained, not renewed.
+// The historical metadata/callback server identity is retained. Its leaf
+// may renew under its exact fixed issuer and unchanged key/scope.
 // Its only actual config is the already distinguished physical ingress recipe,
 // which also carries the retained public webhook identity and the renewed
 // upstream trust anchor. No generic role can reuse this special pair.
@@ -62,7 +62,7 @@ func metadataCallbackSources(sources []admission.PostTerminalRoleSource, review 
 
 func metadataCallbackConfig(previous, installed []byte, publicPath string, leaf, issuer admission.PostTerminalRoleSource, pin admission.RenewalPin) bool {
 	if pin.Role != metadataCallbackRenewalRole || pin.Previous == "" || pin.PreviousCA == "" || pin.LeafKey == "" ||
-		pin.Previous != pin.Installed || pin.PreviousCA != pin.InstalledCA || leaf.PreviousDER != pin.Previous || issuer.PreviousDER != pin.PreviousCA {
+		pin.Installed == "" || pin.PreviousCA != pin.InstalledCA || pin.PreviousCAKey != pin.InstalledCAKey || leaf.PreviousDER != pin.Previous || issuer.PreviousDER != pin.PreviousCA {
 		return false
 	}
 	for _, raw := range [][]byte{previous, installed} {
@@ -107,19 +107,22 @@ func (c renewalConfig) hasHeldMetadataCallbackSourcePair() bool {
 	if !ok {
 		return false
 	}
-	cert, ok := c.certificate(metadataCallbackRenewalRole)
-	old, lok := publicCertificate(cert.Previous)
-	oldCA, iok := publicCertificate(cert.PreviousCA)
-	next, nok := publicCertificate(cert.Installed)
-	nextCA, cok := publicCertificate(cert.InstalledCA)
-	if !ok || !lok || !iok || !nok || !cok || !old.Equal(next) || !oldCA.Equal(nextCA) || old.CheckSignatureFrom(oldCA) != nil ||
-		!slices.Equal(old.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}) || len(old.UnknownExtKeyUsage) != 0 ||
-		oldCA.CheckSignatureFrom(oldCA) != nil || !bytes.Equal(old.RawIssuer, oldCA.RawSubject) ||
-		bytes.Equal(old.RawSubjectPublicKeyInfo, oldCA.RawSubjectPublicKeyInfo) {
+	pin, ok := c.metadataCallbackPin()
+	if !ok {
 		return false
 	}
-	pin := admission.RenewalPin{Role: metadataCallbackRenewalRole, Previous: bytesDigest(old.Raw), PreviousCA: bytesDigest(oldCA.Raw), Installed: bytesDigest(next.Raw), InstalledCA: bytesDigest(nextCA.Raw), LeafKey: bytesDigest(old.RawSubjectPublicKeyInfo)}
 	return metadataCallbackConfig(previous, installed, public.SourceCertificatePath, leaf, issuer, pin)
+}
+
+// Never trust a caller-supplied changed pin in this special alias. Use
+// the same native certificate inspector on the actual staged public copies.
+func (c renewalConfig) metadataCallbackPin() (admission.RenewalPin, bool) {
+	cert, ok := c.certificate(metadataCallbackRenewalRole)
+	if !ok {
+		return admission.RenewalPin{}, false
+	}
+	pin, err := admission.InspectMetadataCallbackRenewal(cert, time.Now().UTC())
+	return pin, err == nil
 }
 
 func (c renewalConfig) checkOmittedMetadataCallbackRole(previous, installed []byte, p admission.DIRRenewalPlan) bool {
@@ -149,5 +152,6 @@ func (c renewalConfig) checkOmittedMetadataCallbackRole(previous, installed []by
 		return false
 	}
 	leaf, issuer, ok := metadataCallbackSources(p.PostTerminalRoleSources, p.PostTerminalHeldGateway, public.SourceHost, public.SourceCertificatePath, oldSHA)
-	return ok && metadataCallbackConfig(previous, installed, public.SourceCertificatePath, leaf, issuer, pinFor(p, metadataCallbackRenewalRole))
+	pin, valid := c.metadataCallbackPin()
+	return ok && valid && pin == pinFor(p, metadataCallbackRenewalRole) && metadataCallbackConfig(previous, installed, public.SourceCertificatePath, leaf, issuer, pin)
 }

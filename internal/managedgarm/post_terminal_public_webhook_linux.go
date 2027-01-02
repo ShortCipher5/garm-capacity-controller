@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 )
 
 // Physical observer only, on the original ingress parent after the separately
@@ -73,7 +74,7 @@ func publicObservationExpected(p admission.DIRRenewalPlan, now time.Time) (*publ
 	if e != nil {
 		return nil, "", nil, nil, ErrBoundary
 	}
-	result := &publicWebhookObservation{BundleSHA256: hashBytes(p.PostTerminalPublicWebhookChain.OriginalBundle)}
+	result := &publicWebhookObservation{BundleSHA256: hashBytes(p.PostTerminalPublicWebhookChain.CurrentBundle())}
 	block, rest := pem.Decode(root)
 	if block == nil || block.Type != "CERTIFICATE" || len(bytes.TrimSpace(rest)) != 0 {
 		return nil, "", nil, nil, ErrBoundary
@@ -119,13 +120,13 @@ func observePublicWebhook(ctx context.Context, p admission.DIRRenewalPlan, cfg p
 		cas, ce := readPhysicalSystemCA("/etc/ssl/certs/ca-certificates.crt", 1<<20)
 		r, tail := pem.Decode(actualRoot)
 		if e != nil || re != nil || ce != nil || r == nil || r.Type != "CERTIFICATE" || len(bytes.TrimSpace(tail)) != 0 ||
-			!bytes.Equal(bundle, proof.OriginalBundle) || hashBytes(r.Bytes) != expected.RootSHA256 || !systemCABundleContains(cas, r.Bytes) {
+			!bytes.Equal(bundle, proof.CurrentBundle()) || hashBytes(r.Bytes) != expected.RootSHA256 || !systemCABundleContains(cas, r.Bytes) {
 			return false
 		}
 		return true
 	}
 	endpoint, e := netip.ParseAddrPort(cfg.PublicListen)
-	if e != nil || !endpoint.Addr().Is4() || endpoint.String() != cfg.PublicListen || endpoint.Port() == 0 || !read() {
+	if e != nil || !endpoint.Addr().Is4() || endpoint.String() != cfg.PublicListen || endpoint.Port() == 0 || !p.PublicWebhookSuccessorListenerMatches(cfg.PublicListen, now) || !read() {
 		return nil, ErrBoundary
 	}
 	roots := x509.NewCertPool()
@@ -157,7 +158,11 @@ func observePublicWebhook(ctx context.Context, p admission.DIRRenewalPlan, cfg p
 	return expected, nil
 }
 
-func validPhysicalPublicWebhook(observation *publicWebhookObservation, p admission.DIRRenewalPlan, now time.Time) bool {
+func validPhysicalPublicWebhook(observation *publicWebhookObservation, p admission.DIRRenewalPlan, now time.Time, config []byte) bool {
 	expected, _, _, _, e := publicObservationExpected(p, now)
-	return e == nil && reflect.DeepEqual(observation, expected)
+	if e != nil || !reflect.DeepEqual(observation, expected) {
+		return false
+	}
+	var cfg postTerminalIngressConfig
+	return gatewayrpc.Decode(bytes.NewReader(config), &cfg) == nil && p.PublicWebhookSuccessorListenerMatches(cfg.PublicListen, now)
 }

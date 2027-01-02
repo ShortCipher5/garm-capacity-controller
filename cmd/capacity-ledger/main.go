@@ -35,6 +35,7 @@ const usage = `Usage:
   capacity-ledger tier1-status --source EXISTING_OFFLINE_LEDGER
   capacity-ledger migrate-tier1-active --source EXISTING_ACTIVE_LEDGER --identity-file PRIVATE_IDENTITY
   capacity-ledger dir-renewal --mode plan|apply|readback|post-terminal-continuation-plan|post-terminal-continuation-apply --source ACTIVE_LEDGER --identity-file PRIVATE_IDENTITY [--config PRIVATE_RENEWAL_JSON] [--witness SIGNED_WITNESS] [--original-plan IMMUTABLE_ORIGINAL_PLAN]
+  capacity-ledger inspect-post-terminal-public-webhook --config PRIVATE_RENEWAL_JSON
   capacity-ledger tls-expiry [--signed] --config PRIVATE_CERTIFICATE_LIST [--warn-before 720h]
   capacity-ledger activate-tier1-active --source MIGRATED_ACTIVE_LEDGER --identity-file PRIVATE_IDENTITY --activation PRIVATE_ACTIVATION_JSON
   capacity-ledger compact-grants --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY [--limit 20]
@@ -107,6 +108,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		return 0
+	}
+	if len(args) > 0 && args[0] == "inspect-post-terminal-public-webhook" {
+		return inspectPostTerminalPublicWebhook(args[1:], stdout, stderr)
 	}
 	if len(args) > 0 && args[0] == "dir-renewal" {
 		return dirRenewal(ctx, args[1:], stdout, stderr)

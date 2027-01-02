@@ -376,12 +376,14 @@ func (p DIRRenewalPlan) validGitHubTransport(now time.Time) bool {
 		private[r.KeySHA256] = true
 	}
 	if q := p.PostTerminalPublicWebhookChain; q != nil {
-		chain, ok := publicCerts(q.OriginalBundle, 8)
-		if !ok || len(chain) < 2 {
-			return false
-		}
-		for _, cert := range chain {
-			claimed[renewalKeyDigest(cert.PublicKey)] = true
+		for _, raw := range [][]byte{q.OriginalBundle, q.CurrentBundle()} {
+			chain, ok := publicCerts(raw, 8)
+			if !ok || len(chain) < 2 {
+				return false
+			}
+			for _, cert := range chain {
+				claimed[renewalKeyDigest(cert.PublicKey)] = true
+			}
 		}
 	}
 	hosts, pools, aliases := map[string]bool{}, map[string]bool{}, map[string]bool{}
